@@ -656,6 +656,75 @@ companion two-stage single-checkpoint benchmark on `benchmarks/polynesian.json`
      `residue_policy == "drop"` before propagating intermediate beams to
      `central_eastern -> nuclear_polynesian -> proto_polynesian`.
 
+## B05 offline cross-family scaling, prefix-cache hysteresis, & residue-drop guard — completed 2026-11-14
+
+Committed in four atomic commits (`1868dc8`–`1102a2f`; `$0` offline, verified by
+independent open-ended `self` subagent review and `956 passed` offline tests while
+preserving `100%` of `v1` instruction/schema digests):
+
+1. **`v2` survey slimming & singleton-boundary filtering (`1868dc8`):**
+   `SummarizeCorrespondencesV2Args` defaults `limit = 25` (`le = 50`), strips
+   `SetOutgroupProfile.witnesses` (`()`) while retaining `witness_count` and
+   `OutgroupReflex(segment, node_ids, columns)` (`517,345 B -> ~64 KB` at
+   `limit=50`), and defaults `exclude_singleton_boundaries = True` (filtering
+   1-daughter `+`/`-` compound noise while keeping segment-vs-gap rows such as
+   Proto-Tongic `('ʔ', None)`).
+2. **Prefix-cache-friendly watermark hysteresis & zero-lag post-append projection (`1dfdbcf`):**
+   Defers `_compact_superseded_results` below `compaction_watermark_tokens`,
+   projects post-append prompt tokens at the end of each turn (`raw_bpt <= 12.0`),
+   escalates read-only stubbing (`keep_live = 2 -> 1` on `>= 16 KB` pages) down
+   to `0.65 * watermark`, and peels tiny leading micro-candidates / defers
+   `< 32 KB` batches above `128k` prompt tokens.
+3. **Residue-drop erasure guard & unanimous retention rationale exemption (`63afa36`):**
+   `stored-hypothesis-v2` marks `residue_policy == "drop"` previews
+   `commit_ready = False` (`excessive-unaccounted-residue-drop`, overridable via
+   `allow_high_drop_residue=True`) whenever `> 5%` columns are unaccounted or any
+   attested concept loses all reconstructed segments, warns on accidental
+   reversion from `retain_from_witness` to `drop`, and exempts strict unanimous
+   identity retentions (`[x, x, ...] -> *x`) from `missing-directionality-rationale`.
+4. **Survey-outgroup critic provenance & `B06` benchmark profile (`1102a2f`):**
+   `audit_run_directory` tracks `summarize_correspondences.outgroup_reflexes`
+   alongside `polarize`/`search_forms`/`get_alignments` (`32 -> 1` on `B04`
+   Polynesian, `96 -> 27` on `B04` Burmish), updates `_STORED_HYPOTHESIS_V2_ADDENDUM`,
+   and adds the `B06` profile to `real_family_benchmark_probe.py` plus
+   `tests/workbench/test_b05_polynesian_burmish_fixes.py`.
+
+## B06b full-tree Polynesian live benchmark under B05 — completed 2026-11-14
+
+[B06b Polynesian](research/real_family_benchmark_b06b_polynesian.md)
+([machine results](research/real_family_benchmark_b06b_polynesian_results.json);
+banked run in `runs/experiments/b06b-polynesian-gemini-b05-benchmark/`) executed
+all `7/7` Polynesian internal nodes (`tongic -> futunic -> marquesic -> tahitic ->
+central_eastern -> nuclear_polynesian -> proto_polynesian`) with
+`gemini/gemini-3.8-flash` (`medium` thinking, `max_tokens = 49152`,
+`stored-hypothesis-v2`, `--compaction-watermark-tokens 256000`,
+`--tied-confidence-threshold 0.5`) at `HEAD = 1102a2f`:
+
+- **All `7/7` nodes committed cleanly for `US$4.5230` (`86.69%` cache hit, `-60.06%` spend on Nodes 1–4 vs `B04`):**
+  Stage 1 (`tongic`) passed `gate_stage1.json` with **`0` critic defects**,
+  `93.67%` cache hit, and `US$0.5594` spend (`-37.45%` vs `B04`). Stage 2
+  (`--resume`) completed all remaining `6` nodes (`159` total turns, `156/159`
+  successful tool calls, `0` truncations, `1,918.86 s` wall, `US$4.5230` cached /
+  `US$18.0830` uncached). On the first `4` nodes (`tongic`, `futunic`,
+  `marquesic`, `tahitic`), spend dropped from `US$6.0715` (`3/4` committed in
+  `B04`) to **`US$2.4250` (`4/4` committed, `-60.06%`)**, peak prompt tokens fell
+  from `494,693` to **`256,170` (`-48.22%`, clamped within `+0.066%` of `256k`)**,
+  and `R07` critic defects fell from **`34` (in 3 nodes) to `1` across all `7`
+  nodes (`-97.06%`; `0` `silent_residue_drop_truncation`, `0`
+  `identity_confidence_length_bias`, `0` `unit_provenance_loss`)**.
+- **Root `proto_polynesian` accuracy (`n = 46` held-out Swadesh concepts):**
+  `top_exact = 30/46` (**`65.22%`**, exceeding the deterministic gold-assisted
+  `context_free` rule oracle's `27/46 = 58.70%` and reaching `30/38 = 78.95%` of
+  `oracle_reachable_concepts` and `30/33 = 90.91%` of the `contextual` DSL
+  oracle), median edit distance **`0.0`**, `mean_top_ned = 0.1673`
+  (`beam_best_ned = 0.1625`), `mean_top_bcubed_f1 = 0.9384`, and `R06`
+  `corpus_bcubed_f1 = 0.7550`. At the root, Gemini separated Proto-Polynesian
+  `*s`, `*h`, and `*ʔ` cleanly from its own bottom-up `tongic` and
+  `nuclear_polynesian` beams; of the `16` non-exact forms, `4` reflect `*v/*w`
+  orthography or the unobservable `*r/*l` merger (`*vaʔe`, `*maːva+va`, `*lefu`,
+  `*loŋo`), `9` reconstruct the exact root with optional affix/compound
+  extensions, and only `3` (`6.52%`) involve genuine doublet/compound blending.
+
 ## Authority and reading order
 
 This file summarizes implemented behavior and accepted decisions.
@@ -949,12 +1018,25 @@ benchmarking**:
    `inventory_contrast_reductions` (`346 -> 35` sets on `maruic`), watermark
    read-only page compaction, cached-aware `priced_cost`, `max_tokens = 49152`
    (`48k`), and frozen `B04` candidate bundles (`903 passed, 41 deselected`).
-4. **`B04` (`prompts/03-real-family-b04-live-benchmark.md`, live benchmark — ready to launch):**
-   Run `gemini/gemini-3.8-flash` (`medium` thinking, `max_tokens = 49152`,
-   `--inventory-protocol stored-hypothesis-v2`, `--compaction-watermark-tokens
-   256000`, `--tied-confidence-threshold 0.5`) on `benchmarks/burmish.json`
-   (tones 100% intact; `US$2.50` `maruic` gate -> `US$6.50` cumulative cap,
-   `US$7.470752 <= US$10.00` ceiling), with pre-frozen
-   `benchmarks/polynesian.json` (`US$2.00` `tongic` gate -> `US$6.00` cumulative
-   cap) ready as companion/follow-up, plus local `qwen3.8-27b-splash` (`96k`
-   watermark) transfer evaluation.
+4. **`B04` (`prompts/03-real-family-b04-live-benchmark.md`, live Burmish + Polynesian companion — completed 2026-11-12..13):**
+   Completed full `3/3`-node Burmish ([report](research/real_family_benchmark_b04_burmish.md),
+   `US$3.8010` cached, `22/54 = 40.74%` root exact match, `R06` `corpus_bcubed_f1 = 0.8588`
+   with tones intact) and `3/7`-node Polynesian companion ([report](research/real_family_benchmark_b04_polynesian.md),
+   `US$6.0715` cached, halted cleanly at `US$6.00` cap on `tahitic` Turn 19).
+5. **`B05` (offline cross-family scaling, prefix-cache hysteresis, & `drop` erasure guard — completed 2026-11-14):**
+   Implemented `v2` survey witness slimming + singleton-boundary filtering,
+   prefix-cache-friendly watermark hysteresis + zero-lag post-append token
+   projection, `excessive-unaccounted-residue-drop` commit guard, unanimous
+   identity-retention rationale exemption, and survey-outgroup critic tracking
+   (`956 passed`).
+6. **`B06b` (full-tree `7/7`-node Polynesian live benchmark on `gemini/gemini-3.8-flash` — completed 2026-11-14):**
+   Completed all `7/7` Polynesian internal nodes ([report](research/real_family_benchmark_b06b_polynesian.md),
+   `US$4.5230` cached, `86.69%` cache hit, `1` total critic defect across `7`
+   nodes, `30/46 = 65.22%` root `proto_polynesian` exact match beating the
+   deterministic `context_free` oracle's `27/46 = 58.70%`, `R06`
+   `corpus_bcubed_f1 = 0.7550`).
+7. **Optional `B06a` (local dense `qwen3.8-27b-splash` transfer on Polynesian under `B05`):**
+   Pending owner decision (`$0` API cost; `--compaction-watermark-tokens 80000`,
+   `max_tokens = 32768` within `131,072`-token context window, starting with an
+   optional `tongic` Stage 1 local gate to benchmark local throughput before a
+   full 7-node overnight run).

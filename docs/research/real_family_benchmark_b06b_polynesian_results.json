@@ -1,0 +1,5442 @@
+{
+  "report_version": "b06b-polynesian-results-v1",
+  "generated_at": "2026-11-14T18:00:13.728632+00:00",
+  "stage": "B06b",
+  "experiment_id": "b06b-polynesian-gemini-b05-benchmark",
+  "experiment_dir": "runs/experiments/b06b-polynesian-gemini-b05-benchmark",
+  "run_dir": "runs/experiments/b06b-polynesian-gemini-b05-benchmark/runs/polynesian-gemini",
+  "run_id": "b06b-polynesian-gemini",
+  "trajectory_ids": {
+    "tongic": "trajectory-2b08a9dd-f1d7-4a0e-b55e-66985e02f0cb",
+    "futunic": "trajectory-af707e13-850f-41f7-9f8f-dad0b6b0f399",
+    "marquesic": "trajectory-323f4b95-7219-49e5-aeb6-cbf5b4b68b8b",
+    "tahitic": "trajectory-667df79a-ffdc-486d-804d-0ca6192d579a",
+    "central_eastern": "trajectory-f2ba4fa0-062e-4b5b-abda-60093dbb3927",
+    "nuclear_polynesian": "trajectory-af725d7b-d988-41f3-b839-e8da78f4f42a",
+    "proto_polynesian": "trajectory-e868f207-7fb1-44d8-82bf-2aa58c33f4ff"
+  },
+  "tones_preserved": false,
+  "provenance": {
+    "git_head": "1102a2fc5cb8dd96bac344bdf8a843ef8fc2d549",
+    "git_branch": "main",
+    "dirty_paths": [],
+    "source_manifest_sha256": "4db04ef8f43b8e103c271ee4b07a8d6ed8c0311fe72c6baf5f914bd23e4678a8",
+    "manifest_sha256": "26ebea8797cf2b5390f4c76a23339adbc2a4d9825fbcddb3b374576d33a17bba",
+    "configuration_sha256": "f63359a814cfd46a930f8a74cc5850ec405cbabb08c53226ce78466d9eac3958"
+  },
+  "configuration": null,
+  "experiment_directory_digests": {
+    "manifest.b06-polynesian.json": "26ebea8797cf2b5390f4c76a23339adbc2a4d9825fbcddb3b374576d33a17bba",
+    "source_manifest.json": "4db04ef8f43b8e103c271ee4b07a8d6ed8c0311fe72c6baf5f914bd23e4678a8",
+    "batch_ledger.json": "ecbaa711b1d4636cc02dc74530754683f575d37618fa57f49b66c52a8fb9f7b9",
+    "batch_events.jsonl": "4a828b4ecc1b810fed106425d1024b74cabdb998c32c241d1bee9eb0c437c4e5",
+    "inputs/polynesian.payload.json": "8a0d586868511fd08091777357ffe5c5468f17e8870b2e5d68129de55ed10a2c",
+    "inputs/price-table.json": "f07736e17fe8a06a8b4e9a77d0d43577a071d456066aa0d993d161bc1950f521",
+    "inputs/provider-config.json": "6ffec96c8a9b71c0c80c3b4b2681947d457cc492dcf5e5f4f7382819273ad68c",
+    "runs/polynesian-gemini/result.json": "fb7e4821d7431320f5919c1f6523df47559c9c96eb850709cb566e27664480b7",
+    "runs/polynesian-gemini/run_summary.json": "b380cc8c5547819d516f91d9955f3ad1fcf9d6abcdcdca306b85974ca135b3d7",
+    "runs/polynesian-gemini/checkpoint.json": "9c5f9a9f17c6f40c62b99090890903011c865640a0f98511c08ec92c8117cb76",
+    "runs/polynesian-gemini/checkpoint.requests.jsonl": "365030495f1b0e254de0e87ce7bee2c76f6802b2bdd663006b2f21c13135476b",
+    "runs/polynesian-gemini/trajectories.jsonl": "ac439a778f80e405a997d5a119441ed42f8329bcb780c295edf373ee19eb870f",
+    "runs/polynesian-gemini/events.jsonl": "442f3f7e43822d8f890dddd99141f5476a5c41f8c41f006faaf20bac851013fb",
+    "runs/polynesian-gemini/gate_stage1.json": "2b6ca2292141a33418be14b5b577a1f6fec7e9ede52502f61611fe96a2afcb6a",
+    "runs/polynesian-gemini/evaluation.json": "2cb72ed5592f9c4b46fe36e0f119a53972fd547e7338ca8c7d53ea902a3a7182"
+  },
+  "stage_gates_and_execution_outcome": {
+    "stage1_tongic_gate": {
+      "reason": "tongic committed cleanly without fallback",
+      "usable": true
+    },
+    "stage1_cached_cost_usd": 0.55936,
+    "stage1_cache_hit_rate": 0.936676,
+    "stage1_critic_defects": 0,
+    "full_tree_stage_gate": {
+      "usable": true,
+      "reason": "all 7 Polynesian internal nodes committed without fallback"
+    },
+    "completed_nodes": [
+      "central_eastern",
+      "futunic",
+      "marquesic",
+      "nuclear_polynesian",
+      "proto_polynesian",
+      "tahitic",
+      "tongic"
+    ]
+  },
+  "certified_resources": {
+    "resources": {
+      "run_dir": "/Users/acraev/Work/cognate-reconstruction/runs/experiments/b06b-polynesian-gemini-b05-benchmark/runs/polynesian-gemini",
+      "run_id": "b06b-polynesian-gemini",
+      "outcome": "committed",
+      "present": true,
+      "summary_present": true,
+      "journal_present": true,
+      "legacy": false,
+      "history_certified": true,
+      "history_complete": true,
+      "effort_counts_known": true,
+      "usage_accounting_version": "abrupt-loss-v1",
+      "turns": 159,
+      "tool_calls": 159,
+      "provider_requests": 159,
+      "requests_source": "journal",
+      "responses_with_cost": 159,
+      "known_cost_usd": 4.522957725000003,
+      "unknown_cost_requests": 0,
+      "unrecorded_requests": 0,
+      "cost_known": true,
+      "total_cost_usd": 4.522957725000003,
+      "elapsed_seconds": 1917.3287572080735,
+      "elapsed_is_lower_bound": false,
+      "input_tokens": 23172764,
+      "output_tokens": 187588,
+      "total_tokens": 23360352,
+      "responses_without_token_counts": 0,
+      "max_request_input_tokens": 256170,
+      "max_response_output_tokens": 15085,
+      "cached_input_tokens": 20088993,
+      "reasoning_output_tokens": 131692,
+      "distinct_trajectories": 7,
+      "duplicate_trajectory_records": 0,
+      "result_written": true,
+      "interrupted": false,
+      "void": false
+    },
+    "cost_breakdown": {
+      "price_table_sha256": "f07736e17fe8a06a8b4e9a77d0d43577a071d456066aa0d993d161bc1950f521",
+      "input_usd_per_million": 0.75,
+      "cached_input_usd_per_million": 0.075,
+      "output_usd_per_million": 3.75,
+      "input_tokens": 23172764,
+      "cached_input_tokens": 20088993,
+      "uncached_input_tokens": 3083771,
+      "output_tokens": 187588,
+      "reasoning_output_tokens": 131692,
+      "cache_hit_rate": 0.866923,
+      "uncached_table_known_cost_usd": 18.083028,
+      "uncached_table_total_cost_usd": 18.083028,
+      "cached_adjusted_known_cost_usd": 4.522958,
+      "cached_adjusted_total_cost_usd": 4.522958,
+      "recorded_known_cost_usd": 4.522958,
+      "recorded_total_cost_usd": 4.522958
+    },
+    "wall_seconds": 1918.8624
+  },
+  "deterministic_ceilings": {
+    "context_free": {
+      "beam_exact": 40,
+      "beam_exact_rate": 0.8695652173913043,
+      "beam_width": 5,
+      "benchmark": "/Users/acraev/Work/cognate-reconstruction/runs/benchmarks/polynesian.json",
+      "branches": 16,
+      "commitments_written": null,
+      "evaluated_concepts": 46,
+      "evidence_contract": "legacy_whole_string",
+      "fallback_branches": 0,
+      "gold_node_id": "proto_polynesian",
+      "mean_beam_best_normalized_edit_distance": 0.029573687182382832,
+      "mean_cross_branch_assembly_rate": null,
+      "mean_top_bcubed_f1": 0.9628994008856707,
+      "mean_top_normalized_edit_distance": 0.14737044356609574,
+      "mean_unaccounted_column_rate": null,
+      "measurement": "oracle_ceiling",
+      "measuring": "/Users/acraev/Work/cognate-reconstruction/cognate_reconstruction",
+      "nodes_with_cross_branch_assembly": null,
+      "normalized_edit_distance_selection_gap": 0.11779675638371291,
+      "oracle": "context_free",
+      "residue_policy_choices": [],
+      "root_node_id": "proto_polynesian",
+      "rules_written": 52,
+      "selection_gap": 0.28260869565217384,
+      "top_exact": 27,
+      "top_exact_rate": 0.5869565217391305
+    },
+    "contextual": {
+      "beam_exact": 40,
+      "beam_exact_rate": 0.8695652173913043,
+      "beam_width": 5,
+      "benchmark": "/Users/acraev/Work/cognate-reconstruction/runs/benchmarks/polynesian.json",
+      "branches": 16,
+      "commitments_written": null,
+      "evaluated_concepts": 46,
+      "evidence_contract": "legacy_whole_string",
+      "fallback_branches": 1,
+      "gold_node_id": "proto_polynesian",
+      "mean_beam_best_normalized_edit_distance": 0.023602484472049687,
+      "mean_cross_branch_assembly_rate": null,
+      "mean_top_bcubed_f1": 0.96347585586716,
+      "mean_top_normalized_edit_distance": 0.09692028985507248,
+      "mean_unaccounted_column_rate": null,
+      "measurement": "oracle_ceiling",
+      "measuring": "/Users/acraev/Work/cognate-reconstruction/cognate_reconstruction",
+      "nodes_with_cross_branch_assembly": null,
+      "normalized_edit_distance_selection_gap": 0.0733178053830228,
+      "oracle": "contextual",
+      "residue_policy_choices": [],
+      "root_node_id": "proto_polynesian",
+      "rules_written": 249,
+      "selection_gap": 0.15217391304347827,
+      "top_exact": 33,
+      "top_exact_rate": 0.717391304347826
+    },
+    "assembly": {
+      "beam_exact": 39,
+      "beam_exact_rate": 0.8478260869565217,
+      "beam_width": 5,
+      "benchmark": "/Users/acraev/Work/cognate-reconstruction/runs/benchmarks/polynesian.json",
+      "branches": 16,
+      "commitments_written": 579,
+      "evaluated_concepts": 46,
+      "evidence_contract": "legacy_whole_string",
+      "fallback_branches": 0,
+      "gold_node_id": "proto_polynesian",
+      "mean_beam_best_normalized_edit_distance": 0.03130607315389924,
+      "mean_cross_branch_assembly_rate": 0.9565217391304348,
+      "mean_top_bcubed_f1": 0.983201988749215,
+      "mean_top_normalized_edit_distance": 0.03130607315389924,
+      "mean_unaccounted_column_rate": 0.0,
+      "measurement": "oracle_ceiling",
+      "measuring": "/Users/acraev/Work/cognate-reconstruction/cognate_reconstruction",
+      "nodes_with_cross_branch_assembly": 7,
+      "normalized_edit_distance_selection_gap": 0.0,
+      "oracle": "assembly",
+      "residue_policy_choices": [
+        "tongic=conditioned/drop",
+        "futunic=conditioned/drop",
+        "marquesic=conditioned/drop",
+        "tahitic=conditioned/retain_from_witness[walworthpolynesian:Maori]",
+        "central_eastern=conditioned/retain_from_witness[marquesic]",
+        "nuclear_polynesian=conditioned/retain_from_witness[walworthpolynesian:Samoan]",
+        "proto_polynesian=conditioned/retain_from_witness[tongic]"
+      ],
+      "root_node_id": "proto_polynesian",
+      "rules_written": 0,
+      "selection_gap": 0.0,
+      "top_exact": 39,
+      "top_exact_rate": 0.8478260869565217
+    }
+  },
+  "b04_vs_b06b_summary": {
+    "b04_nodes_completed": "3/7 (halted at $6.00 cap on tahitic Turn 19)",
+    "b06b_nodes_completed": "7/7 (all internal nodes committed cleanly)",
+    "b04_total_cached_cost_usd": 6.071462,
+    "b06b_total_cached_cost_usd": 4.522958,
+    "first_4_nodes_b04_cached_cost_usd": 6.071462,
+    "first_4_nodes_b06b_cached_cost_usd": 2.425007,
+    "first_4_nodes_cost_reduction_pct": 60.06,
+    "b04_cache_hit_rate": 0.661104,
+    "b06b_cache_hit_rate": 0.866923,
+    "b04_peak_input_tokens": 494693,
+    "b06b_peak_input_tokens": 256170,
+    "b04_critic_defects": 34,
+    "b06b_critic_defects": 1,
+    "per_node": {
+      "tongic": {
+        "b06b": {
+          "completed": true,
+          "turns": 29,
+          "tool_calls": 29,
+          "failed_tool_calls": 1,
+          "peak_input_tokens": 210011,
+          "total_input_tokens": 3764993,
+          "total_cached_input_tokens": 3526578,
+          "cache_hit_rate": 0.936676,
+          "cached_adjusted_cost_usd": 0.55936,
+          "compaction": {
+            "watermark_trigger_count": 0,
+            "deferred_compaction_count": 0,
+            "compacted_preview_results": 0,
+            "compacted_read_only_results": 0,
+            "compacted_tool_results": 0,
+            "repeat_guard_hits": 0,
+            "latest_prompt_tokens": 210011,
+            "peak_prompt_tokens": 210011
+          },
+          "residue_policy": "retain_from_witness",
+          "residue_witness_child_id": "walworthpolynesian:Tongan",
+          "committed_set_count": 160,
+          "proto_phoneme_count": 20,
+          "proto_phonemes": [
+            "+",
+            "a",
+            "a\u02d0",
+            "e",
+            "e\u02d0",
+            "f",
+            "h",
+            "i",
+            "k",
+            "l",
+            "m",
+            "n",
+            "o",
+            "o\u02d0",
+            "p",
+            "t",
+            "u",
+            "v",
+            "\u014b",
+            "\u0294"
+          ],
+          "unaccounted_column_count": 65,
+          "assembled_column_count": 235,
+          "unaccounted_column_rate": 0.2765957446808511,
+          "critic_defect_count": 0
+        },
+        "b04": {
+          "completed": true,
+          "turns": 21,
+          "tool_calls": 21,
+          "failed_tool_calls": 0,
+          "peak_input_tokens": 257765,
+          "total_input_tokens": 4063418,
+          "total_cached_input_tokens": 3377021,
+          "cache_hit_rate": 0.831079,
+          "cached_adjusted_cost_usd": 0.894254,
+          "residue_policy": "retain_from_witness",
+          "critic_defect_count": 15
+        },
+        "delta_b06b_minus_b04": {
+          "cached_adjusted_cost_usd": -0.334895,
+          "cost_reduction_pct": 37.45,
+          "peak_input_tokens": -47754,
+          "cache_hit_rate_pp": 10.56,
+          "critic_defect_count": -15
+        }
+      },
+      "futunic": {
+        "b06b": {
+          "completed": true,
+          "turns": 21,
+          "tool_calls": 21,
+          "failed_tool_calls": 0,
+          "peak_input_tokens": 218578,
+          "total_input_tokens": 2446830,
+          "total_cached_input_tokens": 2220223,
+          "cache_hit_rate": 0.907388,
+          "cached_adjusted_cost_usd": 0.444592,
+          "compaction": {
+            "watermark_trigger_count": 0,
+            "deferred_compaction_count": 0,
+            "compacted_preview_results": 0,
+            "compacted_read_only_results": 0,
+            "compacted_tool_results": 0,
+            "repeat_guard_hits": 0,
+            "latest_prompt_tokens": 218578,
+            "peak_prompt_tokens": 218578
+          },
+          "residue_policy": "retain_from_witness",
+          "residue_witness_child_id": "walworthpolynesian:EastFutuna",
+          "committed_set_count": 160,
+          "proto_phoneme_count": 20,
+          "proto_phonemes": [
+            "+",
+            "a",
+            "a\u02d0",
+            "e",
+            "e\u02d0",
+            "f",
+            "i",
+            "k",
+            "l",
+            "m",
+            "n",
+            "o",
+            "o\u02d0",
+            "p",
+            "s",
+            "t",
+            "u",
+            "v",
+            "\u014b",
+            "\u0294"
+          ],
+          "unaccounted_column_count": 54,
+          "assembled_column_count": 215,
+          "unaccounted_column_rate": 0.25116279069767444,
+          "critic_defect_count": 0
+        },
+        "b04": {
+          "completed": true,
+          "turns": 23,
+          "tool_calls": 23,
+          "failed_tool_calls": 0,
+          "peak_input_tokens": 280719,
+          "total_input_tokens": 4396963,
+          "total_cached_input_tokens": 3111719,
+          "cache_hit_rate": 0.707697,
+          "cached_adjusted_cost_usd": 1.332312,
+          "residue_policy": "drop",
+          "critic_defect_count": 1
+        },
+        "delta_b06b_minus_b04": {
+          "cached_adjusted_cost_usd": -0.88772,
+          "cost_reduction_pct": 66.63,
+          "peak_input_tokens": -62141,
+          "cache_hit_rate_pp": 19.97,
+          "critic_defect_count": -1
+        }
+      },
+      "marquesic": {
+        "b06b": {
+          "completed": true,
+          "turns": 23,
+          "tool_calls": 23,
+          "failed_tool_calls": 1,
+          "peak_input_tokens": 247949,
+          "total_input_tokens": 3408328,
+          "total_cached_input_tokens": 3036476,
+          "cache_hit_rate": 0.890899,
+          "cached_adjusted_cost_usd": 0.616837,
+          "compaction": {
+            "watermark_trigger_count": 1,
+            "deferred_compaction_count": 0,
+            "compacted_preview_results": 0,
+            "compacted_read_only_results": 8,
+            "compacted_tool_results": 8,
+            "repeat_guard_hits": 0,
+            "latest_prompt_tokens": 132312,
+            "peak_prompt_tokens": 247949
+          },
+          "residue_policy": "retain_from_witness",
+          "residue_witness_child_id": "walworthpolynesian:NorthMarquesan",
+          "committed_set_count": 171,
+          "proto_phoneme_count": 18,
+          "proto_phonemes": [
+            "+",
+            "a",
+            "a\u02d0",
+            "e",
+            "f",
+            "h",
+            "i",
+            "k",
+            "m",
+            "n",
+            "o",
+            "o\u02d0",
+            "p",
+            "r",
+            "t",
+            "u",
+            "v",
+            "\u0294"
+          ],
+          "unaccounted_column_count": 32,
+          "assembled_column_count": 205,
+          "unaccounted_column_rate": 0.15609756097560976,
+          "critic_defect_count": 0
+        },
+        "b04": {
+          "completed": true,
+          "turns": 20,
+          "tool_calls": 20,
+          "failed_tool_calls": 0,
+          "peak_input_tokens": 357532,
+          "total_input_tokens": 5203994,
+          "total_cached_input_tokens": 2932285,
+          "cache_hit_rate": 0.563468,
+          "cached_adjusted_cost_usd": 2.045983,
+          "residue_policy": "drop",
+          "critic_defect_count": 18
+        },
+        "delta_b06b_minus_b04": {
+          "cached_adjusted_cost_usd": -1.429146,
+          "cost_reduction_pct": 69.85,
+          "peak_input_tokens": -109583,
+          "cache_hit_rate_pp": 32.74,
+          "critic_defect_count": -18
+        }
+      },
+      "tahitic": {
+        "b06b": {
+          "completed": true,
+          "turns": 22,
+          "tool_calls": 22,
+          "failed_tool_calls": 0,
+          "peak_input_tokens": 242727,
+          "total_input_tokens": 3750343,
+          "total_cached_input_tokens": 3093674,
+          "cache_hit_rate": 0.824904,
+          "cached_adjusted_cost_usd": 0.804219,
+          "compaction": {
+            "watermark_trigger_count": 2,
+            "deferred_compaction_count": 0,
+            "compacted_preview_results": 1,
+            "compacted_read_only_results": 8,
+            "compacted_tool_results": 9,
+            "repeat_guard_hits": 0,
+            "latest_prompt_tokens": 214404,
+            "peak_prompt_tokens": 242727
+          },
+          "residue_policy": "retain_from_witness",
+          "residue_witness_child_id": "walworthpolynesian:Maori",
+          "committed_set_count": 166,
+          "proto_phoneme_count": 18,
+          "proto_phonemes": [
+            "+",
+            "a",
+            "a\u02d0",
+            "e",
+            "f",
+            "h",
+            "i",
+            "k",
+            "m",
+            "n",
+            "o",
+            "o\u02d0",
+            "p",
+            "r",
+            "t",
+            "u",
+            "w",
+            "\u014b"
+          ],
+          "unaccounted_column_count": 94,
+          "assembled_column_count": 262,
+          "unaccounted_column_rate": 0.35877862595419846,
+          "critic_defect_count": 0
+        },
+        "b04": {
+          "completed": false,
+          "turns": 19,
+          "tool_calls": 18,
+          "failed_tool_calls": 0,
+          "peak_input_tokens": 494693,
+          "total_input_tokens": 4881624,
+          "total_cached_input_tokens": 2839816,
+          "cache_hit_rate": 0.581736,
+          "cached_adjusted_cost_usd": 1.798912,
+          "residue_policy": null,
+          "critic_defect_count": 0
+        },
+        "delta_b06b_minus_b04": {
+          "cached_adjusted_cost_usd": -0.994694,
+          "cost_reduction_pct": 55.29,
+          "peak_input_tokens": -251966,
+          "cache_hit_rate_pp": 24.32,
+          "critic_defect_count": 0
+        }
+      },
+      "central_eastern": {
+        "b06b": {
+          "completed": true,
+          "turns": 24,
+          "tool_calls": 24,
+          "failed_tool_calls": 0,
+          "peak_input_tokens": 256170,
+          "total_input_tokens": 3682517,
+          "total_cached_input_tokens": 3285085,
+          "cache_hit_rate": 0.892076,
+          "cached_adjusted_cost_usd": 0.665682,
+          "compaction": {
+            "watermark_trigger_count": 1,
+            "deferred_compaction_count": 0,
+            "compacted_preview_results": 0,
+            "compacted_read_only_results": 9,
+            "compacted_tool_results": 9,
+            "repeat_guard_hits": 0,
+            "latest_prompt_tokens": 151760,
+            "peak_prompt_tokens": 256170
+          },
+          "residue_policy": "retain_from_witness",
+          "residue_witness_child_id": "tahitic",
+          "committed_set_count": 169,
+          "proto_phoneme_count": 20,
+          "proto_phonemes": [
+            "+",
+            "a",
+            "a\u02d0",
+            "e",
+            "e\u02d0",
+            "f",
+            "h",
+            "i",
+            "k",
+            "m",
+            "n",
+            "o",
+            "o\u02d0",
+            "p",
+            "r",
+            "t",
+            "u",
+            "u\u02d0",
+            "v",
+            "\u014b"
+          ],
+          "unaccounted_column_count": 40,
+          "assembled_column_count": 219,
+          "unaccounted_column_rate": 0.182648401826484,
+          "critic_defect_count": 1
+        }
+      },
+      "nuclear_polynesian": {
+        "b06b": {
+          "completed": true,
+          "turns": 19,
+          "tool_calls": 19,
+          "failed_tool_calls": 1,
+          "peak_input_tokens": 255702,
+          "total_input_tokens": 3129059,
+          "total_cached_input_tokens": 2629961,
+          "cache_hit_rate": 0.840496,
+          "cached_adjusted_cost_usd": 0.636656,
+          "compaction": {
+            "watermark_trigger_count": 1,
+            "deferred_compaction_count": 0,
+            "compacted_preview_results": 0,
+            "compacted_read_only_results": 5,
+            "compacted_tool_results": 5,
+            "repeat_guard_hits": 0,
+            "latest_prompt_tokens": 249913,
+            "peak_prompt_tokens": 255702
+          },
+          "residue_policy": "retain_from_witness",
+          "residue_witness_child_id": "futunic",
+          "committed_set_count": 134,
+          "proto_phoneme_count": 17,
+          "proto_phonemes": [
+            "+",
+            "a",
+            "a\u02d0",
+            "e",
+            "f",
+            "i",
+            "k",
+            "l",
+            "m",
+            "n",
+            "o",
+            "s",
+            "t",
+            "u",
+            "v",
+            "\u014b",
+            "\u0294"
+          ],
+          "unaccounted_column_count": 137,
+          "assembled_column_count": 286,
+          "unaccounted_column_rate": 0.479020979020979,
+          "critic_defect_count": 0
+        }
+      },
+      "proto_polynesian": {
+        "b06b": {
+          "completed": true,
+          "turns": 21,
+          "tool_calls": 21,
+          "failed_tool_calls": 0,
+          "peak_input_tokens": 254012,
+          "total_input_tokens": 2990694,
+          "total_cached_input_tokens": 2296996,
+          "cache_hit_rate": 0.768048,
+          "cached_adjusted_cost_usd": 0.795613,
+          "compaction": {
+            "watermark_trigger_count": 2,
+            "deferred_compaction_count": 0,
+            "compacted_preview_results": 0,
+            "compacted_read_only_results": 9,
+            "compacted_tool_results": 9,
+            "repeat_guard_hits": 0,
+            "latest_prompt_tokens": 208915,
+            "peak_prompt_tokens": 254012
+          },
+          "residue_policy": "retain_from_witness",
+          "residue_witness_child_id": "nuclear_polynesian",
+          "committed_set_count": 139,
+          "proto_phoneme_count": 20,
+          "proto_phonemes": [
+            "+",
+            "a",
+            "a\u02d0",
+            "e",
+            "f",
+            "h",
+            "i",
+            "k",
+            "l",
+            "m",
+            "n",
+            "o",
+            "o\u02d0",
+            "p",
+            "s",
+            "t",
+            "u",
+            "v",
+            "\u014b",
+            "\u0294"
+          ],
+          "unaccounted_column_count": 104,
+          "assembled_column_count": 254,
+          "unaccounted_column_rate": 0.4094488188976378,
+          "critic_defect_count": 0
+        }
+      }
+    }
+  },
+  "b06b_live_evaluation": {
+    "task02_evaluation": {
+      "evaluator_version": "task02-v1",
+      "run_status": "finished",
+      "planned_node_ids": [
+        "proto_polynesian"
+      ],
+      "targets": [
+        {
+          "node_id": "proto_polynesian",
+          "output_kind": "committed",
+          "failure_kind": null,
+          "failure_error_type": null,
+          "missing_concept_ids": [],
+          "evaluation": {
+            "node_id": "proto_polynesian",
+            "source_variety_id": "walworthpolynesian:Polynesian",
+            "source_reference": "Walworth Polynesian CLDF: Proto-Polynesian reconstructions held out as evaluation target",
+            "target_form_count": 50,
+            "evaluated_concepts": 46,
+            "missing_reconstruction_concepts": 0,
+            "top_exact_matches": 30,
+            "beam_exact_matches": 30,
+            "top_exact_rate": 0.6521739130434783,
+            "beam_exact_rate": 0.6521739130434783,
+            "concepts": [
+              {
+                "concept_id": "1028",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-47_toyawn-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "m",
+                    "a",
+                    "w",
+                    "a",
+                    "+",
+                    "w",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1028:16e8e1dac3f8:8cf088b09d4d8464d5f4414c",
+                "top_candidate_segments": [
+                  "m",
+                  "a\u02d0",
+                  "v",
+                  "a",
+                  "+",
+                  "v",
+                  "a"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "m",
+                  "a",
+                  "w",
+                  "a",
+                  "+",
+                  "w",
+                  "a"
+                ],
+                "top_edit_distance": 3,
+                "top_normalized_edit_distance": 0.42857142857142855,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 0.8095238095238095,
+                "top_bcubed_f1": 0.8947368421052632,
+                "beam_best_candidate_id": "proto_polynesian:1028:16e8e1dac3f8:8cf088b09d4d8464d5f4414c",
+                "beam_best_candidate_segments": [
+                  "m",
+                  "a\u02d0",
+                  "v",
+                  "a",
+                  "+",
+                  "v",
+                  "a"
+                ],
+                "beam_best_edit_distance": 3,
+                "beam_best_normalized_edit_distance": 0.42857142857142855,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.42857142857142855,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "m",
+                      "a\u02d0",
+                      "v",
+                      "a"
+                    ],
+                    [
+                      "v",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "m",
+                        "a",
+                        "w",
+                        "a"
+                      ],
+                      [
+                        "w",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1203",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-155_long-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "l",
+                    "o",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1203:d3883b5836d8:dff3cb26c7333117f7986ec8",
+                "top_candidate_segments": [
+                  "l",
+                  "o",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "l",
+                  "o",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1203:d3883b5836d8:dff3cb26c7333117f7986ec8",
+                "beam_best_candidate_segments": [
+                  "l",
+                  "o",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "l",
+                      "o",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "l",
+                        "o",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1205",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-32_tongue-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "\u0294",
+                    "a",
+                    "l",
+                    "e",
+                    "l",
+                    "o"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1205:1b990f364870:46922636279752540e5a7575",
+                "top_candidate_segments": [
+                  "\u0294",
+                  "a",
+                  "l",
+                  "e",
+                  "l",
+                  "o"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "\u0294",
+                  "a",
+                  "l",
+                  "e",
+                  "l",
+                  "o"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1205:1b990f364870:46922636279752540e5a7575",
+                "beam_best_candidate_segments": [
+                  "\u0294",
+                  "a",
+                  "l",
+                  "e",
+                  "l",
+                  "o"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "\u0294",
+                      "a",
+                      "l",
+                      "e",
+                      "l",
+                      "o"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "\u0294",
+                        "a",
+                        "l",
+                        "e",
+                        "l",
+                        "o"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1209",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-182_i-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "a",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1209:97ba3367ea10:dca7e59226fdc7810bdc1f75",
+                "top_candidate_segments": [
+                  "k",
+                  "+",
+                  "a",
+                  "u"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "a",
+                  "u"
+                ],
+                "top_edit_distance": 2,
+                "top_normalized_edit_distance": 0.5,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 0.75,
+                "top_bcubed_f1": 0.8571428571428571,
+                "beam_best_candidate_id": "proto_polynesian:1209:97ba3367ea10:dca7e59226fdc7810bdc1f75",
+                "beam_best_candidate_segments": [
+                  "k",
+                  "+",
+                  "a",
+                  "u"
+                ],
+                "beam_best_edit_distance": 2,
+                "beam_best_normalized_edit_distance": 0.5,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.5,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "k"
+                    ],
+                    [
+                      "a",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "a",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1212",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-185_we-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "k",
+                    "i",
+                    "+",
+                    "m",
+                    "a",
+                    "+",
+                    "t",
+                    "o",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1212:a5ba9dc64c37:87083cac25cee2b30e25e72f",
+                "top_candidate_segments": [
+                  "m",
+                  "a\u02d0"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "k",
+                  "i",
+                  "+",
+                  "m",
+                  "a",
+                  "+",
+                  "t",
+                  "o",
+                  "u"
+                ],
+                "top_edit_distance": 8,
+                "top_normalized_edit_distance": 0.8888888888888888,
+                "top_bcubed_precision": 0.36507936507936506,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 0.5348837209302325,
+                "beam_best_candidate_id": "proto_polynesian:1212:9a44a245de16:a515cb0e97951cd9f9d65c3b",
+                "beam_best_candidate_segments": [
+                  "t",
+                  "o",
+                  "u"
+                ],
+                "beam_best_edit_distance": 6,
+                "beam_best_normalized_edit_distance": 0.6666666666666666,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.8888888888888888,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "m",
+                      "a\u02d0"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "k",
+                        "i"
+                      ],
+                      [
+                        "m",
+                        "a"
+                      ],
+                      [
+                        "t",
+                        "o",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1215",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-183_thou-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "k",
+                    "o",
+                    "e"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1215:ead8bc1af7b8:0d2909d2da47c58a780f9e5a",
+                "top_candidate_segments": [
+                  "k",
+                  "o",
+                  "e"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "k",
+                  "o",
+                  "e"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1215:ead8bc1af7b8:0d2909d2da47c58a780f9e5a",
+                "beam_best_candidate_segments": [
+                  "k",
+                  "o",
+                  "e"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "k",
+                      "o",
+                      "e"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "k",
+                        "o",
+                        "e"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1217",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-60_father-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "t",
+                    "a",
+                    "m",
+                    "a",
+                    "+",
+                    "n",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1217:d543f5c5b10d:b10dafbfd43f08497267766f",
+                "top_candidate_segments": [
+                  "t",
+                  "a",
+                  "m",
+                  "a"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "t",
+                  "a",
+                  "m",
+                  "a",
+                  "+",
+                  "n",
+                  "a"
+                ],
+                "top_edit_distance": 3,
+                "top_normalized_edit_distance": 0.42857142857142855,
+                "top_bcubed_precision": 0.7142857142857143,
+                "top_bcubed_recall": 0.8095238095238095,
+                "top_bcubed_f1": 0.7589285714285714,
+                "beam_best_candidate_id": "proto_polynesian:1217:d543f5c5b10d:b10dafbfd43f08497267766f",
+                "beam_best_candidate_segments": [
+                  "t",
+                  "a",
+                  "m",
+                  "a"
+                ],
+                "beam_best_edit_distance": 3,
+                "beam_best_normalized_edit_distance": 0.42857142857142855,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.42857142857142855,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "t",
+                      "a",
+                      "m",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "t",
+                        "a",
+                        "m",
+                        "a"
+                      ],
+                      [
+                        "n",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1221",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-27_nose-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "i",
+                    "s",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1221:211c20d95e8f:94f195dc18b20bf5bbc3c682",
+                "top_candidate_segments": [
+                  "i",
+                  "s",
+                  "u"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "i",
+                  "s",
+                  "u"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1221:211c20d95e8f:94f195dc18b20bf5bbc3c682",
+                "beam_best_candidate_segments": [
+                  "i",
+                  "s",
+                  "u"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "i",
+                      "s",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "i",
+                        "s",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1233",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-167_night-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "p",
+                    "o\u02d0"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1233:7592e8c35768:d09bf0b7cc9d69f57cc07e87",
+                "top_candidate_segments": [
+                  "p",
+                  "o\u02d0",
+                  "+",
+                  "\u0294",
+                  "u",
+                  "l",
+                  "i"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "p",
+                  "o\u02d0"
+                ],
+                "top_edit_distance": 5,
+                "top_normalized_edit_distance": 0.7142857142857143,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 0.42857142857142855,
+                "top_bcubed_f1": 0.6,
+                "beam_best_candidate_id": "proto_polynesian:1233:7592e8c35768:d09bf0b7cc9d69f57cc07e87",
+                "beam_best_candidate_segments": [
+                  "p",
+                  "o\u02d0",
+                  "+",
+                  "\u0294",
+                  "u",
+                  "l",
+                  "i"
+                ],
+                "beam_best_edit_distance": 5,
+                "beam_best_normalized_edit_distance": 0.7142857142857143,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.7142857142857143,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "p",
+                      "o\u02d0"
+                    ],
+                    [
+                      "\u0294",
+                      "u",
+                      "l",
+                      "i"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "p",
+                        "o\u02d0"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1235",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-189_who-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "h",
+                    "a",
+                    "i"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1235:96898cf49695:3b716d9fd35e6a69ae3fc762",
+                "top_candidate_segments": [
+                  "h",
+                  "a",
+                  "i"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "h",
+                  "a",
+                  "i"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1235:96898cf49695:3b716d9fd35e6a69ae3fc762",
+                "beam_best_candidate_segments": [
+                  "h",
+                  "a",
+                  "i"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "h",
+                      "a",
+                      "i"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "h",
+                        "a",
+                        "i"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1237",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-181_where-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "f",
+                    "e",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1237:0c6e6cd3c3a2:a1ad61d31c10f700da57e174",
+                "top_candidate_segments": [
+                  "f",
+                  "e",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "f",
+                  "e",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1237:0c6e6cd3c3a2:a1ad61d31c10f700da57e174",
+                "beam_best_candidate_segments": [
+                  "f",
+                  "e",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "f",
+                      "e",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "f",
+                        "e",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1239",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-194_how-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "p",
+                    "e",
+                    "+",
+                    "f",
+                    "e",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1239:b41f69b5e23d:4a84a922bf50cef8ac3240bb",
+                "top_candidate_segments": [
+                  "f",
+                  "e",
+                  "f",
+                  "e",
+                  "+",
+                  "\u0294",
+                  "a",
+                  "k",
+                  "i"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "p",
+                  "e",
+                  "+",
+                  "f",
+                  "e",
+                  "a"
+                ],
+                "top_edit_distance": 6,
+                "top_normalized_edit_distance": 0.6666666666666666,
+                "top_bcubed_precision": 0.9,
+                "top_bcubed_recall": 0.7,
+                "top_bcubed_f1": 0.7875,
+                "beam_best_candidate_id": "proto_polynesian:1239:b41f69b5e23d:4a84a922bf50cef8ac3240bb",
+                "beam_best_candidate_segments": [
+                  "f",
+                  "e",
+                  "f",
+                  "e",
+                  "+",
+                  "\u0294",
+                  "a",
+                  "k",
+                  "i"
+                ],
+                "beam_best_edit_distance": 6,
+                "beam_best_normalized_edit_distance": 0.6666666666666666,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.6666666666666666,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "f",
+                      "e",
+                      "f",
+                      "e"
+                    ],
+                    [
+                      "\u0294",
+                      "a",
+                      "k",
+                      "i"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "p",
+                        "e"
+                      ],
+                      [
+                        "f",
+                        "e",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1248",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-45_eye-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "m",
+                    "a",
+                    "t",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1248:27eb814782c6:cdce27251fec7a33c6f00d6b",
+                "top_candidate_segments": [
+                  "m",
+                  "a",
+                  "t",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "m",
+                  "a",
+                  "t",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1248:27eb814782c6:cdce27251fec7a33c6f00d6b",
+                "beam_best_candidate_segments": [
+                  "m",
+                  "a",
+                  "t",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "m",
+                      "a",
+                      "t",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "m",
+                        "a",
+                        "t",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1252",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-61_house-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "f",
+                    "a",
+                    "l",
+                    "e"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1252:92102e424e55:87562810927b76663701a58f",
+                "top_candidate_segments": [
+                  "f",
+                  "a",
+                  "l",
+                  "e"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "f",
+                  "a",
+                  "l",
+                  "e"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1252:92102e424e55:87562810927b76663701a58f",
+                "beam_best_candidate_segments": [
+                  "f",
+                  "a",
+                  "l",
+                  "e"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "f",
+                      "a",
+                      "l",
+                      "e"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "f",
+                        "a",
+                        "l",
+                        "e"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1336",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-37_toeat-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "k",
+                    "a",
+                    "i"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1336:d35542b5bce0:51bd947eccc61f6a89ab6be3",
+                "top_candidate_segments": [
+                  "k",
+                  "a",
+                  "i"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "k",
+                  "a",
+                  "i"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1336:d35542b5bce0:51bd947eccc61f6a89ab6be3",
+                "beam_best_candidate_segments": [
+                  "k",
+                  "a",
+                  "i"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "k",
+                      "a",
+                      "i"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "k",
+                        "a",
+                        "i"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1355",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-33_tolaugh-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "k",
+                    "a",
+                    "t",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1355:b8dfca63a77f:d23696f37f91395ac0485299",
+                "top_candidate_segments": [
+                  "k",
+                  "a",
+                  "t",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "k",
+                  "a",
+                  "t",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1355:b8dfca63a77f:d23696f37f91395ac0485299",
+                "beam_best_candidate_segments": [
+                  "k",
+                  "a",
+                  "t",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "k",
+                      "a",
+                      "t",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "k",
+                        "a",
+                        "t",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1380",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-31_tooth-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "n",
+                    "i",
+                    "f",
+                    "o"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1380:c61a4981f004:113b4d4891cd14057541ef18",
+                "top_candidate_segments": [
+                  "n",
+                  "i",
+                  "f",
+                  "o"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "n",
+                  "i",
+                  "f",
+                  "o"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1380:c61a4981f004:113b4d4891cd14057541ef18",
+                "beam_best_candidate_segments": [
+                  "n",
+                  "i",
+                  "f",
+                  "o"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "n",
+                      "i",
+                      "f",
+                      "o"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "n",
+                        "i",
+                        "f",
+                        "o"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1392",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-108_louse-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "k",
+                    "u",
+                    "t",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1392:733472cecd0d:5019194c7793a6fe07463d16",
+                "top_candidate_segments": [
+                  "k",
+                  "u",
+                  "t",
+                  "u"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "k",
+                  "u",
+                  "t",
+                  "u"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1392:733472cecd0d:5019194c7793a6fe07463d16",
+                "beam_best_candidate_segments": [
+                  "k",
+                  "u",
+                  "t",
+                  "u"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "k",
+                      "u",
+                      "t",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "k",
+                        "u",
+                        "t",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1394",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-15_bone-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "h",
+                    "u",
+                    "i"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1394:173bb966a983:ec3951da1b395f86d56fac17",
+                "top_candidate_segments": [
+                  "h",
+                  "i",
+                  "v",
+                  "i"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "h",
+                  "u",
+                  "i"
+                ],
+                "top_edit_distance": 2,
+                "top_normalized_edit_distance": 0.5,
+                "top_bcubed_precision": 0.75,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 0.8571428571428571,
+                "beam_best_candidate_id": "proto_polynesian:1394:173bb966a983:ec3951da1b395f86d56fac17",
+                "beam_best_candidate_segments": [
+                  "h",
+                  "i",
+                  "v",
+                  "i"
+                ],
+                "beam_best_edit_distance": 2,
+                "beam_best_normalized_edit_distance": 0.5,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.5,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "h",
+                      "i",
+                      "v",
+                      "i"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "h",
+                        "u",
+                        "i"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1401",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-40_todrink-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "i",
+                    "n",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1401:387b7cfa9c75:84b8fcdab7beb1f37db38e77",
+                "top_candidate_segments": [
+                  "i",
+                  "n",
+                  "u"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "i",
+                  "n",
+                  "u"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1401:387b7cfa9c75:84b8fcdab7beb1f37db38e77",
+                "beam_best_candidate_segments": [
+                  "i",
+                  "n",
+                  "u"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "i",
+                      "n",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "i",
+                        "n",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1405",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-63_name-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "h",
+                    "i",
+                    "\u014b",
+                    "o",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1405:3901acfbd542:d654838c0e9c86169dc3dbd0",
+                "top_candidate_segments": [
+                  "h",
+                  "i",
+                  "\u014b",
+                  "o",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "h",
+                  "i",
+                  "\u014b",
+                  "o",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1405:3901acfbd542:d654838c0e9c86169dc3dbd0",
+                "beam_best_candidate_segments": [
+                  "h",
+                  "i",
+                  "\u014b",
+                  "o",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "h",
+                      "i",
+                      "\u014b",
+                      "o",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "h",
+                        "i",
+                        "\u014b",
+                        "o",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1408",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-44_tohear-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "r",
+                    "o",
+                    "\u014b",
+                    "o"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1408:0442efe1c3b5:754dac6793d7a4e2b4bdfc43",
+                "top_candidate_segments": [
+                  "l",
+                  "o",
+                  "\u014b",
+                  "o"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "r",
+                  "o",
+                  "\u014b",
+                  "o"
+                ],
+                "top_edit_distance": 1,
+                "top_normalized_edit_distance": 0.25,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1408:0442efe1c3b5:754dac6793d7a4e2b4bdfc43",
+                "beam_best_candidate_segments": [
+                  "l",
+                  "o",
+                  "\u014b",
+                  "o"
+                ],
+                "beam_best_edit_distance": 1,
+                "beam_best_normalized_edit_distance": 0.25,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.25,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "l",
+                      "o",
+                      "\u014b",
+                      "o"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "r",
+                        "o",
+                        "\u014b",
+                        "o"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1430",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-130_star-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "f",
+                    "e",
+                    "t",
+                    "u",
+                    "\u0294",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1430:3135cbf32a86:650dc825a98f4cb1a94a55b3",
+                "top_candidate_segments": [
+                  "f",
+                  "e",
+                  "t",
+                  "u",
+                  "\u0294",
+                  "u"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "f",
+                  "e",
+                  "t",
+                  "u",
+                  "\u0294",
+                  "u"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1430:3135cbf32a86:650dc825a98f4cb1a94a55b3",
+                "beam_best_candidate_segments": [
+                  "f",
+                  "e",
+                  "t",
+                  "u",
+                  "\u0294",
+                  "u"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "f",
+                      "e",
+                      "t",
+                      "u",
+                      "\u0294",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "f",
+                        "e",
+                        "t",
+                        "u",
+                        "\u0294",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1439",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-9_toswim-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "k",
+                    "a",
+                    "u",
+                    "+",
+                    "k",
+                    "a",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1439:f54d400408ee:c8100b1966af62befa86ea74",
+                "top_candidate_segments": [
+                  "k",
+                  "a",
+                  "u"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "k",
+                  "a",
+                  "u",
+                  "+",
+                  "k",
+                  "a",
+                  "u"
+                ],
+                "top_edit_distance": 4,
+                "top_normalized_edit_distance": 0.5714285714285714,
+                "top_bcubed_precision": 0.5714285714285714,
+                "top_bcubed_recall": 0.5714285714285714,
+                "top_bcubed_f1": 0.5714285714285714,
+                "beam_best_candidate_id": "proto_polynesian:1439:f54d400408ee:c8100b1966af62befa86ea74",
+                "beam_best_candidate_segments": [
+                  "k",
+                  "a",
+                  "u"
+                ],
+                "beam_best_edit_distance": 4,
+                "beam_best_normalized_edit_distance": 0.5714285714285714,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.5714285714285714,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "k",
+                      "a",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "k",
+                        "a",
+                        "u"
+                      ],
+                      [
+                        "k",
+                        "a",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1443",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-5_towalk-1",
+                  "walworthpolynesian:Polynesian-5_towalk-2",
+                  "walworthpolynesian:Polynesian-5_towalk-3",
+                  "walworthpolynesian:Polynesian-5_towalk-4"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "r",
+                    "o\u02d0"
+                  ],
+                  [
+                    "\u0294",
+                    "a",
+                    "l",
+                    "u"
+                  ],
+                  [
+                    "s",
+                    "a",
+                    "\u0294",
+                    "e",
+                    "l",
+                    "e"
+                  ],
+                  [
+                    "f",
+                    "a",
+                    "n",
+                    "o"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1443:dbdb4a88089c:42d1a347dc23d163a5b9bd83",
+                "top_candidate_segments": [
+                  "s",
+                  "a",
+                  "\u0294",
+                  "e",
+                  "l",
+                  "e"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "s",
+                  "a",
+                  "\u0294",
+                  "e",
+                  "l",
+                  "e"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1443:dbdb4a88089c:42d1a347dc23d163a5b9bd83",
+                "beam_best_candidate_segments": [
+                  "s",
+                  "a",
+                  "\u0294",
+                  "e",
+                  "l",
+                  "e"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    },
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    },
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    },
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    [],
+                    [],
+                    [],
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "s",
+                      "a",
+                      "\u0294",
+                      "e",
+                      "l",
+                      "e"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "r",
+                        "o\u02d0"
+                      ]
+                    ],
+                    [
+                      [
+                        "\u0294",
+                        "a",
+                        "l",
+                        "u"
+                      ]
+                    ],
+                    [
+                      [
+                        "s",
+                        "a",
+                        "\u0294",
+                        "e",
+                        "l",
+                        "e"
+                      ]
+                    ],
+                    [
+                      [
+                        "f",
+                        "a",
+                        "n",
+                        "o"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1485",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-176_below-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "l",
+                    "a",
+                    "l",
+                    "o"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1485:795fdb3a3962:9a652867172a7f32f434b74b",
+                "top_candidate_segments": [
+                  "l",
+                  "a",
+                  "l",
+                  "o"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "l",
+                  "a",
+                  "l",
+                  "o"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1485:795fdb3a3962:9a652867172a7f32f434b74b",
+                "beam_best_candidate_segments": [
+                  "l",
+                  "a",
+                  "l",
+                  "o"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "l",
+                      "a",
+                      "l",
+                      "o"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "l",
+                        "a",
+                        "l",
+                        "o"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1500",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-200_four-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "f",
+                    "a\u02d0"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1500:1e908087381e:3bd72daab3749103b2b35518",
+                "top_candidate_segments": [
+                  "f",
+                  "a\u02d0"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "f",
+                  "a\u02d0"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1500:1e908087381e:3bd72daab3749103b2b35518",
+                "beam_best_candidate_segments": [
+                  "f",
+                  "a\u02d0"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "f",
+                      "a\u02d0"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "f",
+                        "a\u02d0"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1654",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-135_lightning-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "\u0294",
+                    "u",
+                    "h",
+                    "i",
+                    "l",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1654:5af2539faf45:9d6c11dfbbeb8137552267ca",
+                "top_candidate_segments": [
+                  "\u0294",
+                  "u",
+                  "h",
+                  "i",
+                  "l",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "\u0294",
+                  "u",
+                  "h",
+                  "i",
+                  "l",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1654:5af2539faf45:9d6c11dfbbeb8137552267ca",
+                "beam_best_candidate_segments": [
+                  "\u0294",
+                  "u",
+                  "h",
+                  "i",
+                  "l",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "\u0294",
+                      "u",
+                      "h",
+                      "i",
+                      "l",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "\u0294",
+                        "u",
+                        "h",
+                        "i",
+                        "l",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1741",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-175_above-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "i",
+                    "+",
+                    "l",
+                    "u",
+                    "\u014b",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1741:a0ce289b27bc:6366ece6b040c44f7406fb87",
+                "top_candidate_segments": [
+                  "l",
+                  "u",
+                  "\u014b",
+                  "a"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "i",
+                  "+",
+                  "l",
+                  "u",
+                  "\u014b",
+                  "a"
+                ],
+                "top_edit_distance": 2,
+                "top_normalized_edit_distance": 0.3333333333333333,
+                "top_bcubed_precision": 0.8333333333333334,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 0.9090909090909091,
+                "beam_best_candidate_id": "proto_polynesian:1741:a0ce289b27bc:6366ece6b040c44f7406fb87",
+                "beam_best_candidate_segments": [
+                  "l",
+                  "u",
+                  "\u014b",
+                  "a"
+                ],
+                "beam_best_edit_distance": 2,
+                "beam_best_normalized_edit_distance": 0.3333333333333333,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.3333333333333333,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "l",
+                      "u",
+                      "\u014b",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "i"
+                      ],
+                      [
+                        "l",
+                        "u",
+                        "\u014b",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "1920",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-50_todream-1",
+                  "walworthpolynesian:Polynesian-50_todream-2"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "m",
+                    "o",
+                    "h",
+                    "e",
+                    "+",
+                    "m",
+                    "i",
+                    "t",
+                    "i"
+                  ],
+                  [
+                    "m",
+                    "i",
+                    "t",
+                    "i"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:1920:93fa38cb7454:0bc8b07bc85c8dbf4b8fb771",
+                "top_candidate_segments": [
+                  "m",
+                  "o",
+                  "e",
+                  "+",
+                  "m",
+                  "i",
+                  "t",
+                  "i"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "m",
+                  "o",
+                  "h",
+                  "e",
+                  "+",
+                  "m",
+                  "i",
+                  "t",
+                  "i"
+                ],
+                "top_edit_distance": 1,
+                "top_normalized_edit_distance": 0.1111111111111111,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:1920:93fa38cb7454:0bc8b07bc85c8dbf4b8fb771",
+                "beam_best_candidate_segments": [
+                  "m",
+                  "o",
+                  "e",
+                  "+",
+                  "m",
+                  "i",
+                  "t",
+                  "i"
+                ],
+                "beam_best_edit_distance": 1,
+                "beam_best_normalized_edit_distance": 0.1111111111111111,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    },
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.1111111111111111,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    [],
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "m",
+                      "o",
+                      "e"
+                    ],
+                    [
+                      "m",
+                      "i",
+                      "t",
+                      "i"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "m",
+                        "o",
+                        "h",
+                        "e"
+                      ],
+                      [
+                        "m",
+                        "i",
+                        "t",
+                        "i"
+                      ]
+                    ],
+                    [
+                      [
+                        "m",
+                        "i",
+                        "t",
+                        "i"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "2098",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-4_legfoot-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "w",
+                    "a",
+                    "\u0294",
+                    "e"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:2098:d31e43c5f3ef:1e684d5b1791292ecd8ffdae",
+                "top_candidate_segments": [
+                  "v",
+                  "a",
+                  "\u0294",
+                  "e"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "w",
+                  "a",
+                  "\u0294",
+                  "e"
+                ],
+                "top_edit_distance": 1,
+                "top_normalized_edit_distance": 0.25,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:2098:d31e43c5f3ef:1e684d5b1791292ecd8ffdae",
+                "beam_best_candidate_segments": [
+                  "v",
+                  "a",
+                  "\u0294",
+                  "e"
+                ],
+                "beam_best_edit_distance": 1,
+                "beam_best_normalized_edit_distance": 0.25,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.25,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "v",
+                      "a",
+                      "\u0294",
+                      "e"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "w",
+                        "a",
+                        "\u0294",
+                        "e"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "2105",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-55_womanfemale-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "f",
+                    "a",
+                    "+",
+                    "f",
+                    "i",
+                    "n",
+                    "e"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:2105:83e1e2144d65:4b06804eaf9febe7bdad57f1",
+                "top_candidate_segments": [
+                  "f",
+                  "i",
+                  "n",
+                  "e"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "f",
+                  "a",
+                  "+",
+                  "f",
+                  "i",
+                  "n",
+                  "e"
+                ],
+                "top_edit_distance": 3,
+                "top_normalized_edit_distance": 0.42857142857142855,
+                "top_bcubed_precision": 0.7142857142857143,
+                "top_bcubed_recall": 0.8571428571428571,
+                "top_bcubed_f1": 0.7792207792207793,
+                "beam_best_candidate_id": "proto_polynesian:2105:83e1e2144d65:4b06804eaf9febe7bdad57f1",
+                "beam_best_candidate_segments": [
+                  "f",
+                  "i",
+                  "n",
+                  "e"
+                ],
+                "beam_best_edit_distance": 3,
+                "beam_best_normalized_edit_distance": 0.42857142857142855,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.42857142857142855,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "f",
+                      "i",
+                      "n",
+                      "e"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "f",
+                        "a"
+                      ],
+                      [
+                        "f",
+                        "i",
+                        "n",
+                        "e"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "221",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-143_fire-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "a",
+                    "f",
+                    "i"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:221:7e688717c39a:22394a33e19670a88f279a55",
+                "top_candidate_segments": [
+                  "a",
+                  "f",
+                  "i"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "a",
+                  "f",
+                  "i"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:221:7e688717c39a:22394a33e19670a88f279a55",
+                "beam_best_candidate_segments": [
+                  "a",
+                  "f",
+                  "i"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "a",
+                      "f",
+                      "i"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "a",
+                        "f",
+                        "i"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "227",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-111_fish-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "i",
+                    "k",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:227:5096a9715386:c84f1c362e7fc13f28ac4dbf",
+                "top_candidate_segments": [
+                  "i",
+                  "k",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "i",
+                  "k",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:227:5096a9715386:c84f1c362e7fc13f28ac4dbf",
+                "beam_best_candidate_segments": [
+                  "i",
+                  "k",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "i",
+                      "k",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "i",
+                        "k",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "492",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-199_three-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "t",
+                    "o",
+                    "l",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:492:b36e75cbbc56:9752d8802c1f3800bc1e0b5b",
+                "top_candidate_segments": [
+                  "t",
+                  "o",
+                  "l",
+                  "u"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "t",
+                  "o",
+                  "l",
+                  "u"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:492:b36e75cbbc56:9752d8802c1f3800bc1e0b5b",
+                "beam_best_candidate_segments": [
+                  "t",
+                  "o",
+                  "l",
+                  "u"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "t",
+                      "o",
+                      "l",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "t",
+                        "o",
+                        "l",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "493",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-201_five-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "l",
+                    "i",
+                    "m",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:493:992ad09ad078:df78ed9e0bd783acac951177",
+                "top_candidate_segments": [
+                  "l",
+                  "i",
+                  "m",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "l",
+                  "i",
+                  "m",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:493:992ad09ad078:df78ed9e0bd783acac951177",
+                "beam_best_candidate_segments": [
+                  "l",
+                  "i",
+                  "m",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "l",
+                      "i",
+                      "m",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "l",
+                        "i",
+                        "m",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "628",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-114_leaf-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "l",
+                    "a",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:628:1a97a3f65e99:6654e8ff3b0ff4f08e76d2e1",
+                "top_candidate_segments": [
+                  "l",
+                  "a",
+                  "u"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "l",
+                  "a",
+                  "u"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:628:1a97a3f65e99:6654e8ff3b0ff4f08e76d2e1",
+                "beam_best_candidate_segments": [
+                  "l",
+                  "a",
+                  "u"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "l",
+                      "a",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "l",
+                        "a",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "646",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-146_ashes-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "r",
+                    "e",
+                    "f",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:646:a97faff51876:f47d4cabc98d700973ff4631",
+                "top_candidate_segments": [
+                  "l",
+                  "e",
+                  "f",
+                  "u"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "r",
+                  "e",
+                  "f",
+                  "u"
+                ],
+                "top_edit_distance": 1,
+                "top_normalized_edit_distance": 0.25,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:646:a97faff51876:f47d4cabc98d700973ff4631",
+                "beam_best_candidate_segments": [
+                  "l",
+                  "e",
+                  "f",
+                  "u"
+                ],
+                "beam_best_edit_distance": 1,
+                "beam_best_normalized_edit_distance": 0.25,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.25,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "l",
+                      "e",
+                      "f",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "r",
+                        "e",
+                        "f",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "658",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-133_rain-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "\u0294",
+                    "u",
+                    "h",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:658:1842a9b1e203:8eb47cf6652fcb9139961549",
+                "top_candidate_segments": [
+                  "\u0294",
+                  "u",
+                  "h",
+                  "a",
+                  "+",
+                  "i",
+                  "n",
+                  "a"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "\u0294",
+                  "u",
+                  "h",
+                  "a"
+                ],
+                "top_edit_distance": 4,
+                "top_normalized_edit_distance": 0.5,
+                "top_bcubed_precision": 0.875,
+                "top_bcubed_recall": 0.625,
+                "top_bcubed_f1": 0.7291666666666666,
+                "beam_best_candidate_id": "proto_polynesian:658:1842a9b1e203:8eb47cf6652fcb9139961549",
+                "beam_best_candidate_segments": [
+                  "\u0294",
+                  "u",
+                  "h",
+                  "a",
+                  "+",
+                  "i",
+                  "n",
+                  "a"
+                ],
+                "beam_best_edit_distance": 4,
+                "beam_best_normalized_edit_distance": 0.5,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.5,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "\u0294",
+                      "u",
+                      "h",
+                      "a"
+                    ],
+                    [
+                      "i",
+                      "n",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "\u0294",
+                        "u",
+                        "h",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "670",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-115_root-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "a",
+                    "k",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:670:213f34334a53:4fe1921d3f5eee3af0d980d1",
+                "top_candidate_segments": [
+                  "a",
+                  "k",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "a",
+                  "k",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:670:213f34334a53:4fe1921d3f5eee3af0d980d1",
+                "beam_best_candidate_segments": [
+                  "a",
+                  "k",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "a",
+                      "k",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "a",
+                        "k",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "671",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-121_sand-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "\u0294",
+                    "o",
+                    "n",
+                    "e"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:671:505952316d13:e3d72bdb87ca62a5b4481a55",
+                "top_candidate_segments": [
+                  "\u0294",
+                  "o",
+                  "n",
+                  "e"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "\u0294",
+                  "o",
+                  "n",
+                  "e"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:671:505952316d13:e3d72bdb87ca62a5b4481a55",
+                "beam_best_candidate_segments": [
+                  "\u0294",
+                  "o",
+                  "n",
+                  "e"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "\u0294",
+                      "o",
+                      "n",
+                      "e"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "\u0294",
+                        "o",
+                        "n",
+                        "e"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "683",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-53_personhumanbeing-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "t",
+                    "a",
+                    "\u014b",
+                    "a",
+                    "t",
+                    "a"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:683:279798f9cd6b:0756807055fa144ae59f5dc1",
+                "top_candidate_segments": [
+                  "t",
+                  "a",
+                  "\u014b",
+                  "a",
+                  "t",
+                  "a"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "t",
+                  "a",
+                  "\u014b",
+                  "a",
+                  "t",
+                  "a"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:683:279798f9cd6b:0756807055fa144ae59f5dc1",
+                "beam_best_candidate_segments": [
+                  "t",
+                  "a",
+                  "\u014b",
+                  "a",
+                  "t",
+                  "a"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "t",
+                      "a",
+                      "\u014b",
+                      "a",
+                      "t",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "t",
+                        "a",
+                        "\u014b",
+                        "a",
+                        "t",
+                        "a"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "763",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-12_skin-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "k",
+                    "i",
+                    "l",
+                    "i"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:763:07ba7c740a1f:320838cdfab15cbc0a33c58f",
+                "top_candidate_segments": [
+                  "k",
+                  "i",
+                  "l",
+                  "i"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "k",
+                  "i",
+                  "l",
+                  "i"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:763:07ba7c740a1f:320838cdfab15cbc0a33c58f",
+                "beam_best_candidate_segments": [
+                  "k",
+                  "i",
+                  "l",
+                  "i"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "k",
+                      "i",
+                      "l",
+                      "i"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "k",
+                        "i",
+                        "l",
+                        "i"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "778",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-145_smoke-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "\u0294",
+                    "a",
+                    "h",
+                    "u",
+                    "+",
+                    "a",
+                    "f",
+                    "i"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:778:0e320a6c39f9:4d8b19da37ef2d9d62c48db5",
+                "top_candidate_segments": [
+                  "a\u02d0",
+                  "u",
+                  "+",
+                  "s",
+                  "i",
+                  "h",
+                  "a"
+                ],
+                "top_exact_match": false,
+                "beam_exact_match": false,
+                "nearest_target_segments": [
+                  "\u0294",
+                  "a",
+                  "h",
+                  "u",
+                  "+",
+                  "a",
+                  "f",
+                  "i"
+                ],
+                "top_edit_distance": 7,
+                "top_normalized_edit_distance": 0.875,
+                "top_bcubed_precision": 0.8888888888888888,
+                "top_bcubed_recall": 0.8888888888888888,
+                "top_bcubed_f1": 0.8888888888888888,
+                "beam_best_candidate_id": "proto_polynesian:778:0e320a6c39f9:4d8b19da37ef2d9d62c48db5",
+                "beam_best_candidate_segments": [
+                  "a\u02d0",
+                  "u",
+                  "+",
+                  "s",
+                  "i",
+                  "h",
+                  "a"
+                ],
+                "beam_best_edit_distance": 7,
+                "beam_best_normalized_edit_distance": 0.875,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": false,
+                  "segment_only_ned": 0.875,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "a\u02d0",
+                      "u"
+                    ],
+                    [
+                      "s",
+                      "i",
+                      "h",
+                      "a"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "\u0294",
+                        "a",
+                        "h",
+                        "u"
+                      ],
+                      [
+                        "a",
+                        "f",
+                        "i"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "937",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-97_bird-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "m",
+                    "a",
+                    "n",
+                    "u"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:937:294b6312cc82:53f3ad82a76b240b3ddaf8d7",
+                "top_candidate_segments": [
+                  "m",
+                  "a",
+                  "n",
+                  "u"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "m",
+                  "a",
+                  "n",
+                  "u"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:937:294b6312cc82:53f3ad82a76b240b3ddaf8d7",
+                "beam_best_candidate_segments": [
+                  "m",
+                  "a",
+                  "n",
+                  "u"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "m",
+                      "a",
+                      "n",
+                      "u"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "m",
+                        "a",
+                        "n",
+                        "u"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              },
+              {
+                "concept_id": "946",
+                "target_form_ids": [
+                  "walworthpolynesian:Polynesian-23_blood-1"
+                ],
+                "target_segment_alternatives": [
+                  [
+                    "t",
+                    "o",
+                    "t",
+                    "o"
+                  ]
+                ],
+                "top_candidate_id": "proto_polynesian:946:81cd7324106a:e3c945e9a7bbe142eac96d6b",
+                "top_candidate_segments": [
+                  "t",
+                  "o",
+                  "t",
+                  "o"
+                ],
+                "top_exact_match": true,
+                "beam_exact_match": true,
+                "nearest_target_segments": [
+                  "t",
+                  "o",
+                  "t",
+                  "o"
+                ],
+                "top_edit_distance": 0,
+                "top_normalized_edit_distance": 0.0,
+                "top_bcubed_precision": 1.0,
+                "top_bcubed_recall": 1.0,
+                "top_bcubed_f1": 1.0,
+                "beam_best_candidate_id": "proto_polynesian:946:81cd7324106a:e3c945e9a7bbe142eac96d6b",
+                "beam_best_candidate_segments": [
+                  "t",
+                  "o",
+                  "t",
+                  "o"
+                ],
+                "beam_best_edit_distance": 0,
+                "beam_best_normalized_edit_distance": 0.0,
+                "token_diagnostics": {
+                  "unit_evaluator_version": "task04-units-v1",
+                  "cognate_unit_comparisons": [
+                    {
+                      "status": "missing_analysis",
+                      "unit_exact_rate": null
+                    }
+                  ],
+                  "normalization_version": "task01-v1",
+                  "analysis_status": "superscript_token_partition_only",
+                  "segment_only_exact": true,
+                  "segment_only_ned": 0.0,
+                  "predicted_tone_tokens": [],
+                  "target_tone_alternatives": [
+                    []
+                  ],
+                  "tone_status": "both_unmarked",
+                  "tone_token_exact": null,
+                  "morphology_status": "explicit_output_units_target_unknown",
+                  "predicted_pieces": [
+                    [
+                      "t",
+                      "o",
+                      "t",
+                      "o"
+                    ]
+                  ],
+                  "target_piece_alternatives": [
+                    [
+                      [
+                        "t",
+                        "o",
+                        "t",
+                        "o"
+                      ]
+                    ]
+                  ],
+                  "cognate_unit_exact": null
+                }
+              }
+            ],
+            "gold_evidence_kind": "reconstructed",
+            "evaluator_version": "task02-v1",
+            "target_validity": null,
+            "target_validity_note": null,
+            "model_committed": true,
+            "descendant_fallback_node_ids": [],
+            "selection": {
+              "eligible_concept_ids": [
+                "1028",
+                "1203",
+                "1205",
+                "1209",
+                "1212",
+                "1215",
+                "1217",
+                "1221",
+                "1233",
+                "1235",
+                "1237",
+                "1239",
+                "1248",
+                "1252",
+                "1336",
+                "1355",
+                "1380",
+                "1392",
+                "1394",
+                "1401",
+                "1405",
+                "1408",
+                "1430",
+                "1439",
+                "1443",
+                "1485",
+                "1500",
+                "1654",
+                "1741",
+                "1920",
+                "2098",
+                "2105",
+                "221",
+                "227",
+                "492",
+                "493",
+                "628",
+                "646",
+                "658",
+                "670",
+                "671",
+                "683",
+                "763",
+                "778",
+                "937",
+                "946"
+              ],
+              "oracle_reachable_concept_ids": [
+                "1203",
+                "1205",
+                "1209",
+                "1215",
+                "1221",
+                "1233",
+                "1235",
+                "1237",
+                "1248",
+                "1252",
+                "1336",
+                "1355",
+                "1380",
+                "1392",
+                "1394",
+                "1401",
+                "1405",
+                "1408",
+                "1430",
+                "1443",
+                "1485",
+                "1500",
+                "1654",
+                "1741",
+                "1920",
+                "2105",
+                "221",
+                "227",
+                "492",
+                "493",
+                "628",
+                "658",
+                "670",
+                "671",
+                "683",
+                "763",
+                "937",
+                "946"
+              ],
+              "outside_selection_top_hit_ids": [],
+              "outside_selection_beam_hit_ids": [],
+              "eligible_concepts": 46,
+              "oracle_reachable_concepts": 38,
+              "outside_selection_top_hits": 0,
+              "outside_selection_beam_hits": 0,
+              "observation_scope": "observed_descendant_leaves",
+              "gold_assisted": true
+            },
+            "failure_fallback": false,
+            "graded": {
+              "top_edit_distance": {
+                "count": 46,
+                "mean": 1.1521739130434783,
+                "standard_deviation": 2.04360673868909,
+                "minimum": 0.0,
+                "p25": 0.0,
+                "median": 0.0,
+                "p75": 1.75,
+                "maximum": 8.0
+              },
+              "top_normalized_edit_distance": {
+                "count": 46,
+                "mean": 0.16731366459627328,
+                "standard_deviation": 0.26504452979367094,
+                "minimum": 0.0,
+                "p25": 0.0,
+                "median": 0.0,
+                "p75": 0.3125,
+                "maximum": 0.8888888888888888
+              },
+              "beam_best_normalized_edit_distance": {
+                "count": 46,
+                "mean": 0.16248274672187715,
+                "standard_deviation": 0.253368252149055,
+                "minimum": 0.0,
+                "p25": 0.0,
+                "median": 0.0,
+                "p75": 0.3125,
+                "maximum": 0.875
+              },
+              "top_bcubed_f1": {
+                "count": 46,
+                "mean": 0.9384376231314261,
+                "standard_deviation": 0.12324705616042735,
+                "minimum": 0.5348837209302325,
+                "p25": 0.9318181818181818,
+                "median": 1.0,
+                "p75": 1.0,
+                "maximum": 1.0
+              },
+              "normalized_edit_distance_selection_gap": 0.004830917874396101
+            }
+          }
+        }
+      ],
+      "raw_target_summary": {
+        "planned_concepts": 46,
+        "available_outputs": 46,
+        "missing_outputs": 0,
+        "committed_node_concepts": 46,
+        "committed_outputs": 46,
+        "fallback_outputs": 0,
+        "unknown_commitment_outputs": 0,
+        "committed_top_hits": 30,
+        "output_top_hits": 30,
+        "fallback_top_hits": 0,
+        "conditional_committed_top_exact_rate": 0.6521739130434783,
+        "conditional_committed_mean_ned": 0.16731366459627325,
+        "conditional_committed_ned_count": 46,
+        "end_to_end_model_top_exact_rate": 0.6521739130434783,
+        "end_to_end_output_top_exact_rate": 0.6521739130434783,
+        "denominator_note": "Exact conditional: planned concepts at committed nodes, missing is a miss. NED conditional: available committed outputs only. End-to-end: all planned target concepts. Model hits exclude direct fallbacks and unknown commitments."
+      },
+      "validated_target_summary": {
+        "planned_concepts": 0,
+        "available_outputs": 0,
+        "missing_outputs": 0,
+        "committed_node_concepts": 0,
+        "committed_outputs": 0,
+        "fallback_outputs": 0,
+        "unknown_commitment_outputs": 0,
+        "committed_top_hits": 0,
+        "output_top_hits": 0,
+        "fallback_top_hits": 0,
+        "conditional_committed_top_exact_rate": null,
+        "conditional_committed_mean_ned": null,
+        "conditional_committed_ned_count": 0,
+        "end_to_end_model_top_exact_rate": null,
+        "end_to_end_output_top_exact_rate": null,
+        "denominator_note": "Exact conditional: planned concepts at committed nodes, missing is a miss. NED conditional: available committed outputs only. End-to-end: all planned target concepts. Model hits exclude direct fallbacks and unknown commitments."
+      },
+      "excluded_from_validated_node_ids": [
+        "proto_polynesian"
+      ],
+      "operational_nodes": [
+        {
+          "node_id": "central_eastern",
+          "status": "committed",
+          "failure_kind": null,
+          "failure_error_type": null
+        },
+        {
+          "node_id": "futunic",
+          "status": "committed",
+          "failure_kind": null,
+          "failure_error_type": null
+        },
+        {
+          "node_id": "marquesic",
+          "status": "committed",
+          "failure_kind": null,
+          "failure_error_type": null
+        },
+        {
+          "node_id": "nuclear_polynesian",
+          "status": "committed",
+          "failure_kind": null,
+          "failure_error_type": null
+        },
+        {
+          "node_id": "proto_polynesian",
+          "status": "committed",
+          "failure_kind": null,
+          "failure_error_type": null
+        },
+        {
+          "node_id": "tahitic",
+          "status": "committed",
+          "failure_kind": null,
+          "failure_error_type": null
+        },
+        {
+          "node_id": "tongic",
+          "status": "committed",
+          "failure_kind": null,
+          "failure_error_type": null
+        }
+      ],
+      "selection_provenance": null,
+      "notes": [],
+      "attempted_node_ids": [
+        "central_eastern",
+        "futunic",
+        "marquesic",
+        "nuclear_polynesian",
+        "proto_polynesian",
+        "tahitic",
+        "tongic"
+      ],
+      "completed_node_ids": [
+        "central_eastern",
+        "futunic",
+        "marquesic",
+        "nuclear_polynesian",
+        "proto_polynesian",
+        "tahitic",
+        "tongic"
+      ],
+      "interruption_reason": null,
+      "linguistic_exclusion_reason": null
+    },
+    "r06_corpus_contrast_equivalence": {
+      "proto_polynesian": {
+        "target_validity": null,
+        "output_kind": "committed",
+        "evaluated_concept_count": 46,
+        "corpus_bcubed_precision": 0.7592511805360104,
+        "corpus_bcubed_recall": 0.7508400891682735,
+        "corpus_bcubed_f1": 0.7550222102885359,
+        "is_bijective_relabelling": false,
+        "tone_tokens_in_reference": false,
+        "tone_tokens_in_inferred": false
+      }
+    },
+    "critic_audit": {
+      "evaluator_version": "r07-critic-v1",
+      "audit_mode": "real_run_provenance_v1",
+      "run_dir": "/Users/acraev/Work/cognate-reconstruction/runs/experiments/b06b-polynesian-gemini-b05-benchmark/runs/polynesian-gemini",
+      "run_id": "b06b-polynesian-gemini",
+      "run_status": "completed",
+      "root_node_id": "proto_polynesian",
+      "nodes_audited": [
+        "tongic",
+        "futunic",
+        "marquesic",
+        "tahitic",
+        "central_eastern",
+        "nuclear_polynesian",
+        "proto_polynesian"
+      ],
+      "unattempted_nodes": [],
+      "fallback_node_ids": [],
+      "total_defect_count": 1,
+      "defect_counts_by_category": {
+        "silent_residue_drop_truncation": 0,
+        "uninspected_outgroup_citation": 1,
+        "unit_provenance_loss": 0,
+        "identity_confidence_length_bias": 0,
+        "upstream_tie_collapse_majority": 0
+      },
+      "nodes": {
+        "tongic": {
+          "node_id": "tongic",
+          "is_root": false,
+          "committed": true,
+          "failure_fallback": false,
+          "inventory_source": "committed",
+          "residue_policy": "retain_from_witness",
+          "unaccounted_column_count": 65,
+          "assembled_column_count": 235,
+          "unaccounted_column_rate": 0.2765957446808511,
+          "uncovered_set_count": 127,
+          "uncovered_concept_count": 18,
+          "defect_count": 0,
+          "defects": []
+        },
+        "futunic": {
+          "node_id": "futunic",
+          "is_root": false,
+          "committed": true,
+          "failure_fallback": false,
+          "inventory_source": "committed",
+          "residue_policy": "retain_from_witness",
+          "unaccounted_column_count": 54,
+          "assembled_column_count": 215,
+          "unaccounted_column_rate": 0.25116279069767444,
+          "uncovered_set_count": 139,
+          "uncovered_concept_count": 13,
+          "defect_count": 0,
+          "defects": []
+        },
+        "marquesic": {
+          "node_id": "marquesic",
+          "is_root": false,
+          "committed": true,
+          "failure_fallback": false,
+          "inventory_source": "committed",
+          "residue_policy": "retain_from_witness",
+          "unaccounted_column_count": 32,
+          "assembled_column_count": 205,
+          "unaccounted_column_rate": 0.15609756097560976,
+          "uncovered_set_count": 85,
+          "uncovered_concept_count": 12,
+          "defect_count": 0,
+          "defects": []
+        },
+        "tahitic": {
+          "node_id": "tahitic",
+          "is_root": false,
+          "committed": true,
+          "failure_fallback": false,
+          "inventory_source": "committed",
+          "residue_policy": "retain_from_witness",
+          "unaccounted_column_count": 94,
+          "assembled_column_count": 262,
+          "unaccounted_column_rate": 0.35877862595419846,
+          "uncovered_set_count": 249,
+          "uncovered_concept_count": 22,
+          "defect_count": 0,
+          "defects": []
+        },
+        "central_eastern": {
+          "node_id": "central_eastern",
+          "is_root": false,
+          "committed": true,
+          "failure_fallback": false,
+          "inventory_source": "committed",
+          "residue_policy": "retain_from_witness",
+          "unaccounted_column_count": 40,
+          "assembled_column_count": 219,
+          "unaccounted_column_rate": 0.182648401826484,
+          "uncovered_set_count": 98,
+          "uncovered_concept_count": 12,
+          "defect_count": 1,
+          "defects": [
+            {
+              "category": "uninspected_outgroup_citation",
+              "node_id": "central_eastern",
+              "inventory_source": "committed",
+              "summary": "Claim 'csu-dd6ffe1586db44a7eefa36f3' on non-root node 'central_eastern' cites external outgroup corroboration (['outgroup']), but trajectory navigation (search_forms, get_alignments, polarize) never inspected outgroup forms for its concept(s) ['1920'].",
+              "call_ids": [
+                "call_4074d70cedd64feeb53142593f38"
+              ],
+              "set_ids": [
+                "csu-dd6ffe1586db44a7eefa36f3"
+              ],
+              "concept_ids": [
+                "1920"
+              ],
+              "source_ids": [
+                "marquesic:1920:1aeef7273b88:4b2ad4cdf0f3a81fd5b17235",
+                "marquesic:1920:95ec5eef9d28:4b2ad4cdf0f3a81fd5b17235",
+                "tahitic:1920:1aeef7273b88:4b2ad4cdf0f3a81fd5b17235",
+                "walworthpolynesian:EastFutuna-50_todream-1",
+                "walworthpolynesian:EastUvea-50_todream-1",
+                "walworthpolynesian:Niuean-50_todream-1",
+                "walworthpolynesian:Samoan-50_todream-1",
+                "walworthpolynesian:Tongan-50_todream-1"
+              ],
+              "column_indices": []
+            }
+          ]
+        },
+        "nuclear_polynesian": {
+          "node_id": "nuclear_polynesian",
+          "is_root": false,
+          "committed": true,
+          "failure_fallback": false,
+          "inventory_source": "committed",
+          "residue_policy": "retain_from_witness",
+          "unaccounted_column_count": 137,
+          "assembled_column_count": 286,
+          "unaccounted_column_rate": 0.479020979020979,
+          "uncovered_set_count": 249,
+          "uncovered_concept_count": 29,
+          "defect_count": 0,
+          "defects": []
+        },
+        "proto_polynesian": {
+          "node_id": "proto_polynesian",
+          "is_root": true,
+          "committed": true,
+          "failure_fallback": false,
+          "inventory_source": "committed",
+          "residue_policy": "retain_from_witness",
+          "unaccounted_column_count": 104,
+          "assembled_column_count": 254,
+          "unaccounted_column_rate": 0.4094488188976378,
+          "uncovered_set_count": 162,
+          "uncovered_concept_count": 21,
+          "defect_count": 0,
+          "defects": []
+        }
+      },
+      "defects": [
+        {
+          "category": "uninspected_outgroup_citation",
+          "node_id": "central_eastern",
+          "inventory_source": "committed",
+          "summary": "Claim 'csu-dd6ffe1586db44a7eefa36f3' on non-root node 'central_eastern' cites external outgroup corroboration (['outgroup']), but trajectory navigation (search_forms, get_alignments, polarize) never inspected outgroup forms for its concept(s) ['1920'].",
+          "call_ids": [
+            "call_4074d70cedd64feeb53142593f38"
+          ],
+          "set_ids": [
+            "csu-dd6ffe1586db44a7eefa36f3"
+          ],
+          "concept_ids": [
+            "1920"
+          ],
+          "source_ids": [
+            "marquesic:1920:1aeef7273b88:4b2ad4cdf0f3a81fd5b17235",
+            "marquesic:1920:95ec5eef9d28:4b2ad4cdf0f3a81fd5b17235",
+            "tahitic:1920:1aeef7273b88:4b2ad4cdf0f3a81fd5b17235",
+            "walworthpolynesian:EastFutuna-50_todream-1",
+            "walworthpolynesian:EastUvea-50_todream-1",
+            "walworthpolynesian:Niuean-50_todream-1",
+            "walworthpolynesian:Samoan-50_todream-1",
+            "walworthpolynesian:Tongan-50_todream-1"
+          ],
+          "column_indices": []
+        }
+      ]
+    },
+    "counterfactual_tied_beam_replay": {
+      "replay_cost_usd": 0.0,
+      "regimes": {
+        "single_winner_none": {
+          "nodes_replayed": [
+            "central_eastern",
+            "futunic",
+            "marquesic",
+            "nuclear_polynesian",
+            "proto_polynesian",
+            "tahitic",
+            "tongic"
+          ],
+          "rebound_nodes": {},
+          "validated_target_summary": {
+            "planned_concepts": 0,
+            "available_outputs": 0,
+            "missing_outputs": 0,
+            "committed_node_concepts": 0,
+            "committed_outputs": 0,
+            "fallback_outputs": 0,
+            "unknown_commitment_outputs": 0,
+            "committed_top_hits": 0,
+            "output_top_hits": 0,
+            "fallback_top_hits": 0,
+            "conditional_committed_top_exact_rate": null,
+            "conditional_committed_mean_ned": null,
+            "conditional_committed_ned_count": 0,
+            "end_to_end_model_top_exact_rate": null,
+            "end_to_end_output_top_exact_rate": null,
+            "denominator_note": "Exact conditional: planned concepts at committed nodes, missing is a miss. NED conditional: available committed outputs only. End-to-end: all planned target concepts. Model hits exclude direct fallbacks and unknown commitments."
+          },
+          "raw_target_summary": {
+            "planned_concepts": 46,
+            "available_outputs": 46,
+            "missing_outputs": 0,
+            "committed_node_concepts": 0,
+            "committed_outputs": 0,
+            "fallback_outputs": 0,
+            "unknown_commitment_outputs": 46,
+            "committed_top_hits": 0,
+            "output_top_hits": 30,
+            "fallback_top_hits": 0,
+            "conditional_committed_top_exact_rate": null,
+            "conditional_committed_mean_ned": null,
+            "conditional_committed_ned_count": 0,
+            "end_to_end_model_top_exact_rate": 0.0,
+            "end_to_end_output_top_exact_rate": 0.6521739130434783,
+            "denominator_note": "Exact conditional: planned concepts at committed nodes, missing is a miss. NED conditional: available committed outputs only. End-to-end: all planned target concepts. Model hits exclude direct fallbacks and unknown commitments."
+          },
+          "targets": {
+            "proto_polynesian": {
+              "top_exact_matches": 30,
+              "beam_exact_matches": 30,
+              "evaluated_concepts": 46,
+              "top_exact_rate": 0.6521739130434783,
+              "beam_exact_rate": 0.6521739130434783,
+              "mean_top_ned": 0.16731366459627328,
+              "r06_contrast": {
+                "target_validity": null,
+                "output_kind": "unknown_commitment",
+                "evaluated_concept_count": 46,
+                "corpus_bcubed_precision": 0.7592511805360104,
+                "corpus_bcubed_recall": 0.7508400891682735,
+                "corpus_bcubed_f1": 0.7550222102885359,
+                "is_bijective_relabelling": false,
+                "tone_tokens_in_reference": false,
+                "tone_tokens_in_inferred": false
+              }
+            }
+          },
+          "multi_candidate_concept_counts": {
+            "tongic": 2,
+            "futunic": 8,
+            "marquesic": 8,
+            "tahitic": 7,
+            "central_eastern": 8,
+            "nuclear_polynesian": 8,
+            "proto_polynesian": 8
+          }
+        },
+        "tied_beam_0_5": {
+          "nodes_replayed": [
+            "central_eastern",
+            "futunic",
+            "marquesic",
+            "nuclear_polynesian",
+            "proto_polynesian",
+            "tahitic",
+            "tongic"
+          ],
+          "rebound_nodes": {},
+          "validated_target_summary": {
+            "planned_concepts": 0,
+            "available_outputs": 0,
+            "missing_outputs": 0,
+            "committed_node_concepts": 0,
+            "committed_outputs": 0,
+            "fallback_outputs": 0,
+            "unknown_commitment_outputs": 0,
+            "committed_top_hits": 0,
+            "output_top_hits": 0,
+            "fallback_top_hits": 0,
+            "conditional_committed_top_exact_rate": null,
+            "conditional_committed_mean_ned": null,
+            "conditional_committed_ned_count": 0,
+            "end_to_end_model_top_exact_rate": null,
+            "end_to_end_output_top_exact_rate": null,
+            "denominator_note": "Exact conditional: planned concepts at committed nodes, missing is a miss. NED conditional: available committed outputs only. End-to-end: all planned target concepts. Model hits exclude direct fallbacks and unknown commitments."
+          },
+          "raw_target_summary": {
+            "planned_concepts": 46,
+            "available_outputs": 46,
+            "missing_outputs": 0,
+            "committed_node_concepts": 0,
+            "committed_outputs": 0,
+            "fallback_outputs": 0,
+            "unknown_commitment_outputs": 46,
+            "committed_top_hits": 0,
+            "output_top_hits": 30,
+            "fallback_top_hits": 0,
+            "conditional_committed_top_exact_rate": null,
+            "conditional_committed_mean_ned": null,
+            "conditional_committed_ned_count": 0,
+            "end_to_end_model_top_exact_rate": 0.0,
+            "end_to_end_output_top_exact_rate": 0.6521739130434783,
+            "denominator_note": "Exact conditional: planned concepts at committed nodes, missing is a miss. NED conditional: available committed outputs only. End-to-end: all planned target concepts. Model hits exclude direct fallbacks and unknown commitments."
+          },
+          "targets": {
+            "proto_polynesian": {
+              "top_exact_matches": 30,
+              "beam_exact_matches": 30,
+              "evaluated_concepts": 46,
+              "top_exact_rate": 0.6521739130434783,
+              "beam_exact_rate": 0.6521739130434783,
+              "mean_top_ned": 0.16731366459627328,
+              "r06_contrast": {
+                "target_validity": null,
+                "output_kind": "unknown_commitment",
+                "evaluated_concept_count": 46,
+                "corpus_bcubed_precision": 0.7592511805360104,
+                "corpus_bcubed_recall": 0.7508400891682735,
+                "corpus_bcubed_f1": 0.7550222102885359,
+                "is_bijective_relabelling": false,
+                "tone_tokens_in_reference": false,
+                "tone_tokens_in_inferred": false
+              }
+            }
+          },
+          "multi_candidate_concept_counts": {
+            "tongic": 2,
+            "futunic": 8,
+            "marquesic": 8,
+            "tahitic": 7,
+            "central_eastern": 8,
+            "nuclear_polynesian": 8,
+            "proto_polynesian": 8
+          }
+        }
+      },
+      "node_deltas": {
+        "central_eastern": {
+          "low_confidence_le_0_5_commitments": 0,
+          "top_candidate_changed_concepts": [],
+          "beam_candidates_changed_concepts": [],
+          "live_beam_matches_tied_0_5_replay": true
+        },
+        "futunic": {
+          "low_confidence_le_0_5_commitments": 0,
+          "top_candidate_changed_concepts": [],
+          "beam_candidates_changed_concepts": [],
+          "live_beam_matches_tied_0_5_replay": true
+        },
+        "marquesic": {
+          "low_confidence_le_0_5_commitments": 0,
+          "top_candidate_changed_concepts": [],
+          "beam_candidates_changed_concepts": [],
+          "live_beam_matches_tied_0_5_replay": true
+        },
+        "nuclear_polynesian": {
+          "low_confidence_le_0_5_commitments": 0,
+          "top_candidate_changed_concepts": [],
+          "beam_candidates_changed_concepts": [],
+          "live_beam_matches_tied_0_5_replay": true
+        },
+        "proto_polynesian": {
+          "low_confidence_le_0_5_commitments": 0,
+          "top_candidate_changed_concepts": [],
+          "beam_candidates_changed_concepts": [],
+          "live_beam_matches_tied_0_5_replay": true
+        },
+        "tahitic": {
+          "low_confidence_le_0_5_commitments": 0,
+          "top_candidate_changed_concepts": [],
+          "beam_candidates_changed_concepts": [],
+          "live_beam_matches_tied_0_5_replay": true
+        },
+        "tongic": {
+          "low_confidence_le_0_5_commitments": 0,
+          "top_candidate_changed_concepts": [],
+          "beam_candidates_changed_concepts": [],
+          "live_beam_matches_tied_0_5_replay": true
+        }
+      }
+    },
+    "compaction": {
+      "compaction_watermark_tokens": 256000,
+      "effective_low_watermark_tokens": 166400,
+      "watermark_trigger_count": 7,
+      "deferred_compaction_count": 0,
+      "compacted_preview_results": 1,
+      "compacted_read_only_results": 39,
+      "compacted_tool_results": 40,
+      "repeat_guard_hits": 0,
+      "peak_prompt_tokens": 256170,
+      "per_node": {
+        "central_eastern": {
+          "watermark_trigger_count": 1,
+          "deferred_compaction_count": 0,
+          "compacted_preview_results": 0,
+          "compacted_read_only_results": 9,
+          "compacted_tool_results": 9,
+          "repeat_guard_hits": 0,
+          "latest_prompt_tokens": 151760,
+          "peak_prompt_tokens": 256170
+        },
+        "futunic": {
+          "watermark_trigger_count": 0,
+          "deferred_compaction_count": 0,
+          "compacted_preview_results": 0,
+          "compacted_read_only_results": 0,
+          "compacted_tool_results": 0,
+          "repeat_guard_hits": 0,
+          "latest_prompt_tokens": 218578,
+          "peak_prompt_tokens": 218578
+        },
+        "marquesic": {
+          "watermark_trigger_count": 1,
+          "deferred_compaction_count": 0,
+          "compacted_preview_results": 0,
+          "compacted_read_only_results": 8,
+          "compacted_tool_results": 8,
+          "repeat_guard_hits": 0,
+          "latest_prompt_tokens": 132312,
+          "peak_prompt_tokens": 247949
+        },
+        "nuclear_polynesian": {
+          "watermark_trigger_count": 1,
+          "deferred_compaction_count": 0,
+          "compacted_preview_results": 0,
+          "compacted_read_only_results": 5,
+          "compacted_tool_results": 5,
+          "repeat_guard_hits": 0,
+          "latest_prompt_tokens": 249913,
+          "peak_prompt_tokens": 255702
+        },
+        "proto_polynesian": {
+          "watermark_trigger_count": 2,
+          "deferred_compaction_count": 0,
+          "compacted_preview_results": 0,
+          "compacted_read_only_results": 9,
+          "compacted_tool_results": 9,
+          "repeat_guard_hits": 0,
+          "latest_prompt_tokens": 208915,
+          "peak_prompt_tokens": 254012
+        },
+        "tahitic": {
+          "watermark_trigger_count": 2,
+          "deferred_compaction_count": 0,
+          "compacted_preview_results": 1,
+          "compacted_read_only_results": 8,
+          "compacted_tool_results": 9,
+          "repeat_guard_hits": 0,
+          "latest_prompt_tokens": 214404,
+          "peak_prompt_tokens": 242727
+        },
+        "tongic": {
+          "watermark_trigger_count": 0,
+          "deferred_compaction_count": 0,
+          "compacted_preview_results": 0,
+          "compacted_read_only_results": 0,
+          "compacted_tool_results": 0,
+          "repeat_guard_hits": 0,
+          "latest_prompt_tokens": 210011,
+          "peak_prompt_tokens": 210011
+        }
+      }
+    }
+  }
+}
