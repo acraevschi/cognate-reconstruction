@@ -611,6 +611,15 @@ def _require_rationales_on_multi_set_commits(
     )
 
 
+def _is_unanimous_identity_retention(item: CorrespondenceCommitment) -> bool:
+    """True when every active child preserves the reconstructed proto_segment unchanged."""
+    return (
+        item.proto_segment is not None
+        and bool(item.reflexes)
+        and all(reflex == item.proto_segment for reflex in item.reflexes)
+    )
+
+
 def _require_directionality_on_reducing_sets(
     commitments: tuple[CorrespondenceCommitment, ...],
     reductions: tuple[ContrastReducingSet, ...],
@@ -619,9 +628,10 @@ def _require_directionality_on_reducing_sets(
 
     Detected mechanically off the inventory — a non-null reflex against a null
     `proto_segment` is a deletion, distinct reflex tuples sharing one `proto_segment` without
-    complementary conditioning is a detected reduction — and rejected on *absence* only. The
-    harness never evaluates whether the stated reason is good; the whole point of
-    demanding the sentence is that a human reviewer can read it later.
+    complementary conditioning is a detected reduction — and rejected on *absence* only.
+    Strict unanimous identity retentions (`[x, x, ...] -> *x`) are exempted when paired
+    with an innovating merger set, since no active child innovated in the unanimous half;
+    the innovating partner still carries the directionality obligation.
     """
     if not reductions:
         return
@@ -629,7 +639,9 @@ def _require_directionality_on_reducing_sets(
     missing = [
         item.set_id
         for item in commitments
-        if item.set_id in notes and item.directionality_rationale is None
+        if item.set_id in notes
+        and item.directionality_rationale is None
+        and not _is_unanimous_identity_retention(item)
     ]
     if not missing:
         return

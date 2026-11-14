@@ -56,6 +56,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
     if stored_v2:
         from cognate_reconstruction.agent.tools.stored_hypothesis import (
             StoredAssemblyV2Args,
+            commit_stored_hypothesis_v2,
             describe_inventory_input_v2,
             test_stored_assembly_v2,
         )
@@ -201,10 +202,27 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="commit_reconstruction",
             description=(
-                ('Commit the exact inspected hypothesis with node_id, summary and anomalies. Both inventory and ordered rules are supported. Nonempty choices require same-session validation; multi-choice reasoning and mechanically detected loss/merger explanations are required. Unexplained residue is reported, not rejected. Full inventory/rule payloads remain supported; never submit both shapes.' + (" A commit_ready hypothesis_id commits its immutable inventory without payload or overlays; edits need a new preview." if stored else ""))
+                (
+                    "Commit the exact inspected hypothesis with node_id, summary and anomalies. Both inventory and ordered rules are supported. Nonempty choices require same-session validation; multi-choice reasoning and mechanically detected loss/merger explanations are required. "
+                    + (
+                        "Unacknowledged >5% drop residue or concept erasure requires retain_from_witness, coverage, or allow_high_drop_residue=true. "
+                        if stored_v2
+                        else "Unexplained residue is reported, not rejected. "
+                    )
+                    + "Full inventory/rule payloads remain supported; never submit both shapes."
+                    + (
+                        " A commit_ready hypothesis_id commits its immutable inventory without payload or overlays; edits need a new preview."
+                        if stored
+                        else ""
+                    )
+                )
             ),
             args_model=StoredCommitArgs if stored else CommitReconstructionArgs,
-            handler=commit_stored_hypothesis if stored else commit_reconstruction,
+            handler=(
+                commit_stored_hypothesis_v2
+                if stored_v2
+                else (commit_stored_hypothesis if stored else commit_reconstruction)
+            ),
             remediation=describe_session_validations,
         )
     )

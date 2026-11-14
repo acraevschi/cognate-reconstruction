@@ -6,11 +6,15 @@ import json
 from pydantic import Field, ValidationError, model_validator
 
 from cognate_reconstruction.agent.schemas import (
-    CommitReconstructionArgs, TestProtoAssemblyArgs,
+    CommitReconstructionArgs,
+    TestProtoAssemblyArgs,
+    ToolError,
 )
 from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.agent.tools.inventory_evidence import (
-    expand_shared_claims, node_inventory,
+    column_bindings,
+    expand_shared_claims,
+    node_inventory,
 )
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.evidence import digest
@@ -69,6 +73,7 @@ class StoredInventoryHypothesis(WorkbenchModel):
     validation_call_id: NonEmptyStr
     commit_ready: bool
     witness_evidence_digest: NonEmptyStr
+    allow_high_drop_residue: bool = False
 
 
 def describe_inventory_input(context):
@@ -154,6 +159,9 @@ def commit_stored_hypothesis(raw_arguments, context, call_id):
     return commit_reconstruction(CommitReconstructionArgs(**data), context, call_id)
 
 
+MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE: float = 0.05
+
+
 def _conditioning_key(environment: RuleEnvironment | None) -> str | None:
     return environment.model_dump_json() if environment is not None else None
 
@@ -190,6 +198,15 @@ class StoredAssemblyV2Args(StoredAssemblyArgs):
             "Policy for unaccounted columns; required when base_hypothesis_id "
             "is omitted, otherwise inherited from base_hypothesis_id unless "
             "overridden. retain_from_witness also needs an active witness."
+        ),
+    )
+    allow_high_drop_residue: bool = Field(
+        default=False,
+        description=(
+            "Set true only when deliberately deleting >5% unaccounted columns "
+            "or whole concepts as non-inherited innovations under "
+            "residue_policy='drop'; otherwise prefer "
+            "residue_policy='retain_from_witness' or cover the remaining sets."
         ),
     )
 
@@ -229,8 +246,277 @@ def describe_inventory_input_v2(context):
         "without re-emitting unchanged claims, pass base_hypothesis_id with "
         "delta choices, shared_claims, drop_set_ids (local csu-* IDs), "
         "drop_pattern_ids (recurrence csp-* IDs), or policy/scope overrides "
-        "under the same evidence_revision."
+        "under the same evidence_revision. Under residue_policy='drop', "
+        "leaving >5% unaccounted columns or erasing concepts marks "
+        "commit_ready=false unless allow_high_drop_residue=true is explicitly set."
     )
+
+
+def _prior_witness_hypothesis(
+    context,
+) -> tuple[str, str | None] | None:
+    """Return the most recent same-node hypothesis handle that used retain_from_witness."""
+    found: tuple[str, str | None] | None = None
+    for handle, snap in context.inventory_hypotheses.items():
+        if snap.node_id != context.node_id:
+            continue
+        try:
+            prior_spec = ProtoInventorySpec.model_validate_json(snap.spec_json)
+        except Exception:
+            continue
+        if prior_spec.residue_policy is ResiduePolicy.RETAIN_FROM_WITNESS:
+            found = (handle, prior_spec.residue_witness_child_id)
+    return found
+
+
+def _drop_residue_commit_issue(
+    context,
+    spec: ProtoInventorySpec,
+    *,
+    segmentation_overlay_id: str | None,
+    scoped_result=None,
+    allow_high_drop_residue: bool = False,
+    prior_witness: tuple[str, str | None] | None = None,
+) -> ToolError | None:
+    """Return an excessive-unaccounted-residue-drop issue when drop silently amputates >5% columns or concepts."""
+    from cognate_reconstruction.agent.tools.proto_assembly import assemble_node
+
+    asserts_anything = bool(
+        spec.commitments
+        or spec.shared_claims
+        or spec.residue_dispositions
+        or spec.restorations
+        or spec.unit_orders
+    )
+    if (
+        not asserts_anything
+        or spec.residue_policy is not ResiduePolicy.DROP
+        or allow_high_drop_residue
+    ):
+        return None
+
+    if scoped_result is not None:
+        reports = scoped_result.concepts
+        total_cols = sum(r.column_count for r in reports)
+        unacc_cols = sum(r.unaccounted_column_count for r in reports)
+        unacc_rate = float(scoped_result.unaccounted_column_rate or 0.0)
+        surviving = {r.concept_id for r in reports if r.assembled_segments}
+        covered_sets = set(scoped_result.covered_set_ids)
+    else:
+        full_step, committed_inv = assemble_node(
+            context,
+            spec,
+            node_id=context.node_id,
+            segmentation_overlay_id=segmentation_overlay_id,
+            concept_ids=(),
+            summary="full-node drop residue check",
+        )
+        reports = full_step.assembly_reports
+        total_cols = sum(r.column_count for r in reports)
+        unacc_cols = sum(r.unaccounted_column_count for r in reports)
+        unacc_rate = float(full_step.diagnostics.unaccounted_column_rate or 0.0)
+        surviving = {d.concept_id for d in full_step.output_beam.distributions}
+        covered_sets = {c.set_id for c in committed_inv.request.commitments}
+
+    if context.child_beams:
+        available_concepts = {
+            d.concept_id for b in context.child_beams for d in b.distributions
+        }
+    else:
+        available_concepts = {
+            f.concept_id for lex in context.child_lexicons for f in lex.forms
+        }
+    missing_concepts = available_concepts - surviving
+    erased_concepts: list[str] = []
+    if missing_concepts:
+        from cognate_reconstruction.traversal.assembler import (
+            AssemblyPlan,
+            resolve_columns,
+        )
+
+        inv_sets, alignment_map = node_inventory(
+            context,
+            segmentation_overlay_id=segmentation_overlay_id,
+            alignment_overlay_id=spec.alignment_overlay_id,
+            unit_orders=spec.unit_orders,
+        )
+        expanded = expand_shared_claims(spec, inv_sets)
+        bindings = column_bindings(alignment_map, context.child_ids)
+        by_reflexes: dict[
+            tuple[str | None, ...], list[CorrespondenceCommitment]
+        ] = {}
+        for item in expanded.commitments:
+            by_reflexes.setdefault(tuple(item.reflexes), []).append(item)
+        plan = AssemblyPlan(
+            child_node_ids=context.child_ids,
+            commitments=expanded.commitments,
+            residue_policy=spec.residue_policy,
+            residue_witness_index=None,
+            dispositions={
+                (item.concept_id, item.evidence_column_id or item.column_index): item
+                for item in spec.residue_dispositions
+            },
+            restorations={},
+            overrides={},
+            by_reflexes={k: tuple(v) for k, v in by_reflexes.items()},
+            column_bindings={b.column_id: b for b in bindings},
+            unit_orders=spec.unit_orders,
+            overlay_ids=(segmentation_overlay_id, spec.alignment_overlay_id),
+            contract_version="units-v2",
+        )
+        alns_by_concept: dict[str, list] = {}
+        for aln in alignment_map.alignments:
+            if aln.concept_id in missing_concepts:
+                alns_by_concept.setdefault(aln.concept_id, []).append(aln)
+        for cid in sorted(missing_concepts):
+            alns = alns_by_concept.get(cid, ())
+            if not alns:
+                erased_concepts.append(cid)
+                continue
+            has_unaccounted_col = False
+            for aln in alns:
+                by_var = {
+                    m.variety_id: m.aligned_segments
+                    for m in aln.members
+                    if not m.is_anchor
+                }
+                width = max((len(r) for r in by_var.values()), default=0)
+                rows = tuple(
+                    by_var.get(ch_id, (None,) * width)
+                    for ch_id in context.child_ids
+                )
+                _, col_stats = resolve_columns(
+                    rows,
+                    cid,
+                    plan,
+                    evidence_columns=aln.evidence_columns,
+                )
+                if col_stats.unaccounted > 0:
+                    has_unaccounted_col = True
+                    break
+            if has_unaccounted_col:
+                erased_concepts.append(cid)
+
+    truncated_concepts = sorted(
+        {r.concept_id for r in reports if r.unaccounted_column_count > 0}
+        | set(erased_concepts)
+    )
+    if (
+        unacc_rate <= MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE
+        and not erased_concepts
+    ):
+        return None
+
+    reversion_note = ""
+    if prior_witness is not None:
+        prior_handle, prior_child = prior_witness
+        reversion_note = (
+            f" Warning: earlier preview {prior_handle!r} at this node used "
+            f"residue_policy='retain_from_witness' "
+            f"(residue_witness_child_id={prior_child!r}), and this call "
+            "reverted to residue_policy='drop'."
+        )
+    if unacc_rate > MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE:
+        erased_note = (
+            f" and completely erases {len(erased_concepts)} concept(s) ({erased_concepts[:8]})"
+            if erased_concepts
+            else ""
+        )
+        msg = (
+            f"residue_policy='drop' leaves {unacc_cols}/{total_cols} assembled "
+            f"column(s) ({unacc_rate:.1%}) unaccounted across "
+            f"{len(truncated_concepts)} concept(s){erased_note}, exceeding the "
+            f"{MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE:.0%} unacknowledged drop "
+            f"threshold and truncating assembled proto-forms.{reversion_note}"
+        )
+    else:
+        msg = (
+            f"residue_policy='drop' completely erases {len(erased_concepts)} "
+            f"concept(s) ({erased_concepts[:8]}) whose columns fell through "
+            "to residue_policy='drop' without explicit acknowledgement, "
+            f"truncating the proto-lexicon.{reversion_note}"
+        )
+    remediation = (
+        "Patch this hypothesis via base_hypothesis_id with "
+        "residue_policy='retain_from_witness' and an active "
+        f"residue_witness_child_id ({list(context.child_ids)}), add "
+        "shared_claims / choices / residue_dispositions so unaccounted "
+        f"columns are <= {MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE:.0%} with 0 "
+        "erased concepts, or set allow_high_drop_residue=true only if "
+        "deleting all unexplained columns is deliberate."
+    )
+    return ToolError(
+        error_type="ToolInputError",
+        message=msg,
+        code="excessive-unaccounted-residue-drop",
+        remediation=remediation,
+    )
+
+
+def _finalize_v2_assembly_result(
+    full: TestProtoAssemblyArgs,
+    context,
+    call_id: str,
+    *,
+    allow_high_drop_residue: bool,
+    prior_witness: tuple[str, str | None] | None,
+):
+    from cognate_reconstruction.agent.tools.proto_assembly import test_proto_assembly
+
+    result = test_proto_assembly(full, context, call_id)
+    spec = ProtoInventorySpec(
+        child_node_ids=context.child_ids,
+        **{
+            k: v
+            for k, v in dict(full).items()
+            if k not in {"concept_ids", "detail", "segmentation_overlay_id"}
+        },
+    )
+    drop_issue = _drop_residue_commit_issue(
+        context,
+        spec,
+        segmentation_overlay_id=full.segmentation_overlay_id,
+        scoped_result=(result if not full.concept_ids else None),
+        allow_high_drop_residue=allow_high_drop_residue,
+        prior_witness=prior_witness,
+    )
+    if drop_issue is not None:
+        result = result.model_copy(
+            update={
+                "commit_ready": False,
+                "missing_commit_requirements": (
+                    *result.missing_commit_requirements,
+                    drop_issue,
+                ),
+            }
+        )
+    snapshot = StoredInventoryHypothesis(
+        node_id=context.node_id,
+        spec_json=spec.model_dump_json(),
+        segmentation_overlay_id=full.segmentation_overlay_id,
+        evidence_revision=result.evidence_revision,
+        hypothesis_digest=result.hypothesis_digest,
+        validation_call_id=call_id,
+        commit_ready=result.commit_ready,
+        witness_evidence_digest=result.witness_evidence_digest,
+        allow_high_drop_residue=allow_high_drop_residue,
+    )
+    handle_material = [
+        context.node_id,
+        context.child_ids,
+        snapshot.hypothesis_digest,
+        snapshot.evidence_revision,
+        snapshot.witness_evidence_digest,
+    ]
+    if allow_high_drop_residue:
+        handle_material.append(True)
+    handle = "hyp-" + digest(handle_material)
+    existing = context.inventory_hypotheses.get(handle)
+    if existing is None or (snapshot.commit_ready and not existing.commit_ready):
+        context.inventory_hypotheses[handle] = snapshot
+    result = result.model_copy(update={"hypothesis_id": handle})
+    context.assembly_validations[call_id] = result
+    return result
 
 
 def _validate_v2_args(raw_arguments) -> StoredAssemblyV2Args:
@@ -250,10 +536,12 @@ def _validate_v2_args(raw_arguments) -> StoredAssemblyV2Args:
 
 def test_stored_assembly_v2(raw_arguments, context, call_id):
     from cognate_reconstruction.agent.tools.proto_assembly import (
-        context_evidence_digest, hypothesis_digest, test_proto_assembly,
+        context_evidence_digest,
+        hypothesis_digest,
     )
 
     args = _validate_v2_args(raw_arguments)
+    prior_witness = _prior_witness_hypothesis(context)
     if args.base_hypothesis_id is None:
         if args.drop_set_ids or args.drop_pattern_ids:
             raise ToolInputError(
@@ -269,9 +557,50 @@ def test_stored_assembly_v2(raw_arguments, context, call_id):
         fresh_fields = {
             k: getattr(args, k)
             for k in args.model_fields_set
-            if k not in {"base_hypothesis_id", "drop_set_ids", "drop_pattern_ids"}
+            if k
+            not in {
+                "base_hypothesis_id",
+                "drop_set_ids",
+                "drop_pattern_ids",
+                "allow_high_drop_residue",
+            }
         }
-        return test_stored_assembly(StoredAssemblyArgs(**fresh_fields), context, call_id)
+        v1_args = StoredAssemblyArgs(**fresh_fields)
+        sets, _ = node_inventory(
+            context,
+            segmentation_overlay_id=v1_args.segmentation_overlay_id,
+            alignment_overlay_id=v1_args.alignment_overlay_id,
+            unit_orders=v1_args.unit_orders,
+        )
+        by_id = {s.set_id: s for s in sets.sets}
+        resolved = list(v1_args.commitments)
+        for choice in v1_args.choices:
+            item = by_id.get(choice.set_id)
+            if item is None:
+                raise ToolInputError(
+                    "choice names an unknown or nonlocal correspondence set",
+                    code="unknown-correspondence-set",
+                    remediation=(
+                        "Survey under these exact overlays/orders. Use local "
+                        "csu-* IDs for choices; csp-* patterns need "
+                        "shared_claims with explicit members."
+                    ),
+                )
+            resolved.append(
+                CorrespondenceCommitment(
+                    reflexes=item.segments, support=item.support, **dict(choice)
+                )
+            )
+        data = dict(v1_args)
+        data.pop("choices")
+        data["commitments"] = tuple(resolved)
+        return _finalize_v2_assembly_result(
+            TestProtoAssemblyArgs(**data),
+            context,
+            call_id,
+            allow_high_drop_residue=args.allow_high_drop_residue,
+            prior_witness=prior_witness,
+        )
 
     base_snapshot = context.inventory_hypotheses.get(args.base_hypothesis_id)
     if base_snapshot is None:
@@ -332,6 +661,15 @@ def test_stored_assembly_v2(raw_arguments, context, call_id):
     restorations = (
         args.restorations if "restorations" in explicit else base_spec.restorations
     )
+    if "allow_high_drop_residue" in explicit:
+        allow_high_drop_residue = args.allow_high_drop_residue
+    elif (
+        residue_policy is ResiduePolicy.DROP
+        and base_spec.residue_policy is ResiduePolicy.DROP
+    ):
+        allow_high_drop_residue = base_snapshot.allow_high_drop_residue
+    else:
+        allow_high_drop_residue = False
 
     sets, current_reading = node_inventory(
         context,
@@ -506,35 +844,78 @@ def test_stored_assembly_v2(raw_arguments, context, call_id):
         alignment_overlay_id=alignment_overlay_id,
         detail=args.detail,
     )
-    result = test_proto_assembly(full, context, call_id)
-    spec = ProtoInventorySpec(
-        child_node_ids=context.child_ids,
-        **{
-            k: v
-            for k, v in dict(full).items()
-            if k not in {"concept_ids", "detail", "segmentation_overlay_id"}
-        },
+    return _finalize_v2_assembly_result(
+        full,
+        context,
+        call_id,
+        allow_high_drop_residue=allow_high_drop_residue,
+        prior_witness=prior_witness,
     )
-    snapshot = StoredInventoryHypothesis(
-        node_id=context.node_id,
-        spec_json=spec.model_dump_json(),
-        segmentation_overlay_id=full.segmentation_overlay_id,
-        evidence_revision=result.evidence_revision,
-        hypothesis_digest=result.hypothesis_digest,
-        validation_call_id=call_id,
-        commit_ready=result.commit_ready,
-        witness_evidence_digest=result.witness_evidence_digest,
+
+
+def commit_stored_hypothesis_v2(raw_arguments, context, call_id):
+    from cognate_reconstruction.agent.tools.proto_assembly import (
+        context_evidence_digest,
+        hypothesis_digest,
     )
-    handle = "hyp-" + digest(
-        [
-            context.node_id,
-            context.child_ids,
-            snapshot.hypothesis_digest,
-            snapshot.evidence_revision,
-            snapshot.witness_evidence_digest,
-        ]
-    )
-    context.inventory_hypotheses.setdefault(handle, snapshot)
-    result = result.model_copy(update={"hypothesis_id": handle})
-    context.assembly_validations[call_id] = result
-    return result
+
+    args = StoredCommitArgs.model_validate(raw_arguments)
+    if args.hypothesis_id is not None:
+        snapshot = context.inventory_hypotheses.get(args.hypothesis_id)
+        if snapshot is not None and not snapshot.commit_ready:
+            prior_preview = context.assembly_validations.get(
+                snapshot.validation_call_id
+            )
+            drop_reqs = [
+                req
+                for req in (
+                    prior_preview.missing_commit_requirements
+                    if prior_preview is not None
+                    else ()
+                )
+                if req.code == "excessive-unaccounted-residue-drop"
+            ]
+            if drop_reqs:
+                raise ToolInputError(
+                    "stored hypothesis is not commit_ready: "
+                    + drop_reqs[0].message,
+                    code="hypothesis-not-ready",
+                    remediation=drop_reqs[0].remediation,
+                )
+        return commit_stored_hypothesis(raw_arguments, context, call_id)
+    if (
+        args.inventory is not None
+        and context.commit is None
+        and args.node_id == context.node_id
+        and tuple(args.inventory.child_node_ids) == tuple(context.child_ids)
+    ):
+        spec = args.inventory
+        expected = hypothesis_digest(spec, args.segmentation_overlay_id)
+        witnesses = context_evidence_digest(context)
+        has_matching_preview = any(
+            preview.hypothesis_digest == expected
+            and preview.witness_evidence_digest == witnesses
+            for preview in context.assembly_validations.values()
+        )
+        acknowledged = any(
+            snap.node_id == context.node_id
+            and snap.hypothesis_digest == expected
+            and snap.witness_evidence_digest == witnesses
+            and snap.allow_high_drop_residue
+            for snap in context.inventory_hypotheses.values()
+        )
+        if has_matching_preview and not acknowledged:
+            drop_issue = _drop_residue_commit_issue(
+                context,
+                spec,
+                segmentation_overlay_id=args.segmentation_overlay_id,
+                allow_high_drop_residue=False,
+                prior_witness=_prior_witness_hypothesis(context),
+            )
+            if drop_issue is not None:
+                raise ToolInputError(
+                    drop_issue.message,
+                    code=drop_issue.code,
+                    remediation=drop_issue.remediation,
+                )
+    return commit_stored_hypothesis(raw_arguments, context, call_id)

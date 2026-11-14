@@ -680,5 +680,6 @@ def test_b02_maruic_turn15_to_turn21_replay_supersedes_and_eliminates_false_merg
 
     missing_reqs = inventory_commit_requirements(expanded.commitments)
     assert [req.code for req in missing_reqs] == ["missing-directionality-rationale"]
-    # Down from 346 false-positive missing-directionality sets to the 35 genuine unexplained merger sets!
-    assert "35 committed set(s)" in missing_reqs[0].message
+    # Down from 346 false-positive missing-directionality sets (and 35 in B03 before
+    # exempting the 7 unanimous ('⁵⁵','⁵⁵','⁵⁵','⁵⁵') identity retentions in B05) to 28!
+    assert "28 committed set(s)" in missing_reqs[0].message
