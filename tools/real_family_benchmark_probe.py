@@ -97,7 +97,7 @@ LOCAL_ONLY = (
     "tests/fixtures/failure_audit/",
 )
 
-SUPPORTED_STAGES = ("B02", "B04")
+SUPPORTED_STAGES = ("B02", "B04", "B06")
 SUPPORTED_FAMILIES = ("burmish", "polynesian")
 SUPPORTED_PROTOCOLS = ("stored-hypothesis", "stored-hypothesis-v2")
 B02_DEFAULT_PROTOCOL = "stored-hypothesis"
@@ -174,6 +174,22 @@ POLYNESIAN_STAGE2_CUMULATIVE_CAPS = {
     "max_tool_calls": MAX_TOOL_CALLS,
     "max_run_seconds": 3600.0,
     "max_total_cost_usd": 6.00,
+}
+
+B06_POLYNESIAN_STAGE1_CAPS = {
+    "stop_after_node": POLYNESIAN_GATE_NODE_ID,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 1500.0,
+    "max_total_cost_usd": 2.50,
+}
+
+B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS = {
+    "stop_after_node": None,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 3750.0,
+    "max_total_cost_usd": 8.50,
 }
 
 HARD_COST_CEILING_USD = 10.00
@@ -742,6 +758,8 @@ def resolve_benchmark_profile(
         resolved_stage = stage.upper()
     elif isinstance(manifest, Mapping) and str(manifest.get("stage", "")).upper() in SUPPORTED_STAGES:
         resolved_stage = str(manifest["stage"]).upper()
+    elif experiment_dir.name.lower().startswith("b06"):
+        resolved_stage = "B06"
     elif experiment_dir.name.lower().startswith("b04-"):
         resolved_stage = "B04"
     else:
@@ -772,7 +790,7 @@ def resolve_benchmark_profile(
         resolved_protocol = protocol
     elif isinstance(manifest, Mapping) and manifest.get("native_profile") in SUPPORTED_PROTOCOLS:
         resolved_protocol = str(manifest["native_profile"])
-    elif resolved_stage == "B04":
+    elif resolved_stage in {"B04", "B06"}:
         resolved_protocol = B04_DEFAULT_PROTOCOL
     else:
         resolved_protocol = B02_DEFAULT_PROTOCOL
@@ -789,34 +807,45 @@ def resolve_benchmark_profile(
         resolved_max_output = int(max_output_tokens)
     elif isinstance(manifest_arm, Mapping) and isinstance(manifest_arm.get("max_output_tokens"), int):
         resolved_max_output = int(manifest_arm["max_output_tokens"])
-    elif resolved_stage == "B04":
+    elif resolved_stage in {"B04", "B06"}:
         resolved_max_output = B04_MAX_OUTPUT_TOKENS
     else:
         resolved_max_output = MAX_OUTPUT_TOKENS
     if resolved_max_output <= 0:
         raise ValueError(f"max_output_tokens must be positive, got {resolved_max_output}")
 
+    default_run_prefix = (
+        "b06b"
+        if resolved_stage == "B06" and experiment_dir.name.lower().startswith("b06b-")
+        else resolved_stage.lower()
+    )
     run_id = (
         str(manifest_arm["run_id"])
         if isinstance(manifest_arm, Mapping) and isinstance(manifest_arm.get("run_id"), str)
-        else f"{resolved_stage.lower()}-{resolved_family}-gemini"
+        else f"{default_run_prefix}-{resolved_family}-gemini"
     )
     if resolved_family == "polynesian":
         gate_node_id = POLYNESIAN_GATE_NODE_ID
         payload_filename = "polynesian.payload.json"
         default_definition = POLYNESIAN_DEFINITION
         max_total_turns = POLYNESIAN_MAX_TOTAL_TURNS
-        stage1_caps = dict(POLYNESIAN_STAGE1_CAPS)
-        stage2_caps = dict(POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
-        expected_s1_range = (0.35, 0.90)
-        expected_s2_range = (1.50, 3.50)
+        if resolved_stage == "B06":
+            stage1_caps = dict(B06_POLYNESIAN_STAGE1_CAPS)
+            stage2_caps = dict(B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
+            expected_s1_range = (0.35, 0.90)
+            expected_s2_range = (3.50, 5.50)
+        else:
+            stage1_caps = dict(POLYNESIAN_STAGE1_CAPS)
+            stage2_caps = dict(POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
+            expected_s1_range = (0.35, 0.90)
+            expected_s2_range = (1.50, 3.50)
         tones_required = False
     else:
         gate_node_id = BURMISH_GATE_NODE_ID
         payload_filename = "burmish.payload.json"
         default_definition = BURMISH_DEFINITION
         max_total_turns = MAX_TOTAL_TURNS
-        if resolved_stage == "B04":
+        if resolved_stage in {"B04", "B06"}:
             stage1_caps = dict(B04_BURMISH_STAGE1_CAPS)
             stage2_caps = dict(B04_BURMISH_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.60, 1.50)

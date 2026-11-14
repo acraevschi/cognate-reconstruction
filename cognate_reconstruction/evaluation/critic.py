@@ -3099,8 +3099,9 @@ def _collect_navigation_evidence(
     dict[str, set[str]],
     dict[str, tuple[str | None, ...]],
     set[str],
+    dict[str, set[str]],
 ]:
-    """Extract inspected outgroup sightings, polarized sets/correspondences, and surveyed local sets."""
+    """Extract inspected outgroup sightings, polarized sets/correspondences, surveyed local sets, and survey outgroup profiles."""
     from cognate_reconstruction.evaluation.judgment import _form_sightings
     from cognate_reconstruction.evaluation.usability import tool_exchanges
     from cognate_reconstruction.schemas.inventory import normalize_written_gaps
@@ -3112,6 +3113,7 @@ def _collect_navigation_evidence(
     survey_set_to_concepts: dict[str, set[str]] = {}
     survey_set_to_reflexes: dict[str, tuple[str | None, ...]] = {}
     surveyed_local_set_ids: set[str] = set()
+    survey_outgroup_nodes_by_set: dict[str, set[str]] = {}
 
     if trajectory is None:
         return (
@@ -3122,6 +3124,7 @@ def _collect_navigation_evidence(
             survey_set_to_concepts,
             survey_set_to_reflexes,
             surveyed_local_set_ids,
+            survey_outgroup_nodes_by_set,
         )
 
     non_survey_inspection_tools = frozenset(
@@ -3182,6 +3185,27 @@ def _collect_navigation_evidence(
                         survey_set_to_concepts.setdefault(sid, set()).update(
                             ex_cids
                         )
+            for prof in res.get("outgroup_reflexes") or ():
+                if not isinstance(prof, Mapping):
+                    continue
+                prof_sid = prof.get("set_id")
+                if not isinstance(prof_sid, str) or not prof_sid:
+                    continue
+                prof_ext_nodes = {
+                    str(nid)
+                    for ref_entry in (prof.get("reflexes") or ())
+                    if isinstance(ref_entry, Mapping)
+                    for nid in (ref_entry.get("node_ids") or ())
+                    if str(nid) in external_node_ids
+                }
+                if prof_ext_nodes:
+                    survey_outgroup_nodes_by_set.setdefault(
+                        prof_sid, set()
+                    ).update(prof_ext_nodes)
+                    for m in pattern_members.get(prof_sid, ()):
+                        survey_outgroup_nodes_by_set.setdefault(
+                            m, set()
+                        ).update(prof_ext_nodes)
             continue
 
         if name in non_survey_inspection_tools:
@@ -3264,6 +3288,7 @@ def _collect_navigation_evidence(
         survey_set_to_concepts,
         survey_set_to_reflexes,
         surveyed_local_set_ids,
+        survey_outgroup_nodes_by_set,
     )
 
 
@@ -3637,6 +3662,7 @@ def audit_run_directory(
             survey_set_to_concepts,
             survey_set_to_reflexes,
             surveyed_local_set_ids,
+            survey_outgroup_nodes_by_set,
         ) = _collect_navigation_evidence(traj, ext_all_nodes)
 
         exchanges = tool_exchanges(traj) if traj is not None else []
@@ -4358,6 +4384,21 @@ def audit_run_directory(
                 ):
                     continue
 
+                surveyed_ogs = set(survey_outgroup_nodes_by_set.get(sid, ()))
+                if pat_id:
+                    surveyed_ogs.update(
+                        survey_outgroup_nodes_by_set.get(pat_id, ())
+                    )
+                if surveyed_ogs and all(
+                    ext_nid in surveyed_ogs
+                    or bool(
+                        topology.clade_leaves_by_node.get(ext_nid, frozenset())
+                        & surveyed_ogs
+                    )
+                    for ext_nid in named_ext
+                ):
+                    continue
+
                 cids = sorted(set_to_concepts.get(sid, set()))
                 cids_with_og = [
                     cid for cid in cids if _outgroups_attesting_concept(cid)
@@ -4422,6 +4463,7 @@ def audit_run_directory(
                 and node_summary_text
                 and len(seen_outgroup_forms) == 0
                 and len(polarized_correspondences) == 0
+                and len(survey_outgroup_nodes_by_set) == 0
             ):
                 cites_og, named_ext = _text_cites_external_outgroup(
                     node_summary_text,
