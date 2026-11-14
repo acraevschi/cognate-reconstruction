@@ -533,9 +533,23 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
         return self
 
 
+DEFAULT_V2_CORRESPONDENCE_LIMIT = 25
+MAX_V2_CORRESPONDENCE_LIMIT = 50
+
+
 class SummarizeCorrespondencesV2Args(SummarizeCorrespondencesArgs):
     """Request the correspondence-set inventory over the whole evidence set."""
 
+    limit: int = Field(
+        default=DEFAULT_V2_CORRESPONDENCE_LIMIT,
+        ge=1,
+        le=MAX_V2_CORRESPONDENCE_LIMIT,
+        description=(
+            "Maximum correspondence rows returned per page (default 25, at most 50). "
+            "Paginate with offset/next_offset or narrow with segment, min_support, "
+            "or min_attested_children."
+        ),
+    )
     min_attested_children: int = Field(
         default=1,
         ge=1,
@@ -544,6 +558,14 @@ class SummarizeCorrespondencesV2Args(SummarizeCorrespondencesArgs):
             "correspondence row (default 1; set >=2 with min_support=1 to inspect "
             "multi-daughter singleton correspondences while excluding 1-daughter "
             "compound/affix singletons)."
+        ),
+    )
+    exclude_singleton_boundaries: bool = Field(
+        default=True,
+        description=(
+            "Exclude 1-daughter morphological boundary rows (+ or - attested in "
+            "only one compared child against gaps) unless segment explicitly "
+            "filters for a boundary token or set false."
         ),
     )
 

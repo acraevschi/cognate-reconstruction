@@ -353,13 +353,18 @@ def test_min_attested_children_synthetic_recurrence_local_and_bounds_error() -> 
 
     for reading in ("recurrence", "local"):
         base = summarize_correspondences(
-            SummarizeCorrespondencesArgs(reading=reading, min_support=1, limit=200),
+            SummarizeCorrespondencesArgs(reading=reading, min_support=1, limit=40),
             ctx,
             f"base-{reading}",
         )
+        assert base.next_offset is None  # synthetic concept_count=10 fits within limit=40
         v2_att1 = summarize_correspondences(
             SummarizeCorrespondencesV2Args(
-                reading=reading, min_support=1, min_attested_children=1, limit=200
+                reading=reading,
+                min_support=1,
+                min_attested_children=1,
+                exclude_singleton_boundaries=False,
+                limit=40,
             ),
             ctx,
             f"v2-att1-{reading}",
@@ -376,14 +381,14 @@ def test_min_attested_children_synthetic_recurrence_local_and_bounds_error() -> 
 
         v2_att2_sup2 = summarize_correspondences(
             SummarizeCorrespondencesV2Args(
-                reading=reading, min_support=2, min_attested_children=2, limit=200
+                reading=reading, min_support=2, min_attested_children=2, limit=40
             ),
             ctx,
             f"v2-att2-sup2-{reading}",
         )
         v2_att2_sup1 = summarize_correspondences(
             SummarizeCorrespondencesV2Args(
-                reading=reading, min_support=1, min_attested_children=2, limit=200
+                reading=reading, min_support=1, min_attested_children=2, limit=40
             ),
             ctx,
             f"v2-att2-sup1-{reading}",
@@ -409,7 +414,7 @@ def test_min_attested_children_synthetic_recurrence_local_and_bounds_error() -> 
         # `min_attested_children=3` drops 2-daughter rows and keeps 3+ daughter rows:
         v2_att3 = summarize_correspondences(
             SummarizeCorrespondencesV2Args(
-                reading=reading, min_support=1, min_attested_children=3, limit=200
+                reading=reading, min_support=1, min_attested_children=3, limit=40
             ),
             ctx,
             f"v2-att3-{reading}",
@@ -477,16 +482,28 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
     )
 
     # 1) Default `min_support=2` (`min_attested_children=1` vs `2`):
-    rec_sup2_att1 = summarize_correspondences(
+    rec_sup2_att1_raw = summarize_correspondences(
+        SummarizeCorrespondencesV2Args(
+            reading="recurrence",
+            min_support=2,
+            min_attested_children=1,
+            exclude_singleton_boundaries=False,
+            include_outgroup=False,
+            limit=40,
+        ),
+        ctx,
+        "maruic-sup2-att1-raw",
+    )
+    rec_sup2_att1_default = summarize_correspondences(
         SummarizeCorrespondencesV2Args(
             reading="recurrence",
             min_support=2,
             min_attested_children=1,
             include_outgroup=False,
-            limit=200,
+            limit=40,
         ),
         ctx,
-        "maruic-sup2-att1",
+        "maruic-sup2-att1-default",
     )
     rec_sup2_att2 = summarize_correspondences(
         SummarizeCorrespondencesV2Args(
@@ -494,19 +511,21 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
             min_support=2,
             min_attested_children=2,
             include_outgroup=False,
-            limit=200,
+            limit=40,
         ),
         ctx,
         "maruic-sup2-att2",
     )
-    assert rec_sup2_att1.total_set_count == 320
-    assert rec_sup2_att1.matched_set_count == 113
-    # Excludes all 67 1-daughter compound/affix patterns (`113 -> 46`)!
+    assert rec_sup2_att1_raw.total_set_count == 320
+    assert rec_sup2_att1_raw.matched_set_count == 113
+    # B05 default `exclude_singleton_boundaries=True` drops the 4 1-daughter `+` patterns (`113 -> 109`):
+    assert rec_sup2_att1_default.matched_set_count == 109
+    # `min_attested_children=2` excludes all 67 1-daughter compound/affix patterns (`113 -> 46`)!
     assert rec_sup2_att2.matched_set_count == 46
-    assert rec_sup2_att1.matched_set_count - rec_sup2_att2.matched_set_count == 67
+    assert rec_sup2_att1_raw.matched_set_count - rec_sup2_att2.matched_set_count == 67
     assert rec_sup2_att2.suppressed_below_min_support == 150
 
-    # 2) `reading="recurrence", min_support=1, min_attested_children=2` across all pages:
+    # 2) `reading="recurrence", min_support=1, min_attested_children=2` across all pages (`limit=40`):
     all_att2_sup1 = []
     offset = 0
     while True:
@@ -516,7 +535,7 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
                 min_support=1,
                 min_attested_children=2,
                 include_outgroup=False,
-                limit=200,
+                limit=40,
                 offset=offset,
             ),
             ctx,
@@ -547,8 +566,9 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
             reading="local",
             min_support=1,
             min_attested_children=1,
+            exclude_singleton_boundaries=False,
             include_outgroup=False,
-            limit=200,
+            limit=40,
         ),
         ctx,
         "maruic-loc-att1",
@@ -559,7 +579,7 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
             min_support=1,
             min_attested_children=2,
             include_outgroup=False,
-            limit=200,
+            limit=40,
         ),
         ctx,
         "maruic-loc-att2",

@@ -42,9 +42,17 @@ from cognate_reconstruction.schemas.alignment import (
     CorrespondenceDetail,
     CorrespondenceSet,
 )
-from cognate_reconstruction.schemas.common import WorkbenchModel
+from cognate_reconstruction.schemas.common import (
+    MORPHOLOGICAL_BOUNDARY_TOKENS,
+    WorkbenchModel,
+)
 from cognate_reconstruction.schemas.traversal import EvidenceRelation
 from cognate_reconstruction.alignment.units import evidence_map
+
+
+def _is_singleton_boundary(item: CorrespondenceSet) -> bool:
+    non_null = [seg for seg in item.segments if seg is not None]
+    return len(non_null) == 1 and non_null[0] in MORPHOLOGICAL_BOUNDARY_TOKENS
 
 
 def _matches_segment(
@@ -72,6 +80,7 @@ def _outgroup_profiles(
     local_reading=None,
     reading_kind="local",
     work_summary=None,
+    include_witnesses: bool = True,
 ):
     """What every node outside the active children shows in each set's columns.
 
@@ -119,10 +128,26 @@ def _outgroup_profiles(
             by_segment = {}
             for w in local:
                 by_segment.setdefault(w.segment, []).append(w)
-            profiles.append(SetOutgroupProfile(set_id=item.set_id, reading=reading_kind, scope_id=item.scope_id,
-                witnesses=local[:8], witness_count=len(local), witnesses_truncated=len(local)>8, reflexes=tuple(OutgroupReflex(segment=segment,
-                    node_ids=tuple(sorted({w.node_id for w in rows})), columns=len(rows))
-                    for segment, rows in sorted(by_segment.items()))))
+            profiles.append(
+                SetOutgroupProfile(
+                    set_id=item.set_id,
+                    reading=reading_kind,
+                    scope_id=item.scope_id,
+                    witnesses=local[:8] if include_witnesses else (),
+                    witness_count=len(local),
+                    witnesses_truncated=(
+                        len(local) > 8 if include_witnesses else bool(local)
+                    ),
+                    reflexes=tuple(
+                        OutgroupReflex(
+                            segment=segment,
+                            node_ids=tuple(sorted({w.node_id for w in rows})),
+                            columns=len(rows),
+                        )
+                        for segment, rows in sorted(by_segment.items())
+                    ),
+                )
+            )
         return tuple(profiles), _outgroup_note(outside)
     lexicons = [
         restrict(
@@ -281,11 +306,18 @@ def summarize_correspondences(
 ) -> SummarizeCorrespondencesResult:
     if isinstance(raw_arguments, SummarizeCorrespondencesArgs):
         arguments = type(raw_arguments).model_validate(raw_arguments)
-    elif isinstance(raw_arguments, Mapping) and "min_attested_children" in raw_arguments:
+    elif isinstance(raw_arguments, Mapping) and (
+        "min_attested_children" in raw_arguments
+        or "exclude_singleton_boundaries" in raw_arguments
+    ):
         arguments = SummarizeCorrespondencesV2Args.model_validate(raw_arguments)
     else:
         arguments = SummarizeCorrespondencesArgs.model_validate(raw_arguments)
     min_attested = getattr(arguments, "min_attested_children", 1)
+    exclude_singleton_boundaries = (
+        bool(getattr(arguments, "exclude_singleton_boundaries", False))
+        and arguments.segment not in MORPHOLOGICAL_BOUNDARY_TOKENS
+    )
     evidence = selected_evidence(context, arguments.scope, arguments.node_ids)
     # The requested order is the column order of every returned set, so an
     # explicit selection keeps its own order rather than the tree's.
@@ -366,6 +398,7 @@ def summarize_correspondences(
             item, node_ids, arguments.segment, arguments.segment_node_id
         )
         and sum(1 for seg in item.segments if seg is not None) >= min_attested
+        and not (exclude_singleton_boundaries and _is_singleton_boundary(item))
     )
     matched = tuple(item for item in filtered if item.support >= arguments.min_support)
     page = matched[arguments.offset : arguments.offset + arguments.limit]
@@ -389,6 +422,7 @@ def summarize_correspondences(
             local_reading=alignment_map if alignment_map.evidence_revision else None,
             reading_kind=arguments.reading,
             work_summary=outgroup_work,
+            include_witnesses=not isinstance(arguments, SummarizeCorrespondencesV2Args),
         )
     return SummarizeCorrespondencesResult(
         evidence_revision=alignment_map.evidence_revision,
