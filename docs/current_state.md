@@ -1044,3 +1044,21 @@ benchmarking**:
    `max_tokens = 32768` within `131,072`-token context window, starting with an
    optional `tongic` Stage 1 local gate to benchmark local throughput before a
    full 7-node overnight run).
+8. **Phase B — In-place 13-tool documentation, `search_forms` expressiveness, `filter_note`, & `v2` summary preview slimming (offline — completed 2026-11-20):**
+   Completed 100% top-level and `$defs` schema documentation across `full-payload`,
+   `stored-hypothesis`, and `stored-hypothesis-v2`; upgraded `SearchFormsArgs` /
+   `search_forms` in place (`token_match="exact"|"contains"` with NFC/NFD
+   diacritic matching, `"*"` single-token wildcards, auto-boundaries, auto-scope,
+   and pre-pagination summary handles `total_match_count`, `match_counts_by_node`,
+   `matched_concept_ids`, `matched_concept_ids_truncated`); added batched
+   outgroup `search_forms` guidance in `v2` instructions and `filter_note` on
+   `summarize_correspondences` when `matched_set_count == 0` with
+   `suppressed_below_min_support > 0`; and added `TestProtoAssemblyPreview`
+   `detail="summary"` preview slimming (`-69.7%` on `B04 Burmish`, `-55.4%` on
+   `B06b Polynesian`, preserving `ConceptAssemblyReport`, `ColumnResolution`,
+   and full commit handles). Updated digests: `v1` `tool_schema_sha256`
+   `947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2` (`v1`
+   `instruction_sha256` unchanged at `0b9d91cf…`), `v2` `tool_schema_sha256`
+   `068ddc84bebee95265fbcb0c20fabfc45a183fbbf5242e3433ba71decb3f4dbb`, `v2`
+   `instruction_sha256`
+   `c22613ddb5abd7e5f9a0563488e1d47444d9865e86af2cb70f838c0fca07eaea`.
