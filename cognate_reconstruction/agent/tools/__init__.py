@@ -1,5 +1,6 @@
 """Default deterministic tool registry."""
 
+from cognate_reconstruction.agent.instructions import normalize_inventory_protocol
 from cognate_reconstruction.agent.schemas import (
     CommitReconstructionArgs,
     GetAlignmentsArgs,
@@ -11,7 +12,6 @@ from cognate_reconstruction.agent.schemas import (
     SearchFormsArgs,
     SegmentMorphemesArgs,
     SummarizeCorrespondencesArgs,
-    SummarizeCorrespondencesV2Args,
     TestProtoAssemblyArgs,
     TestRuleCascadeArgs,
     TestSoundLawArgs,
@@ -45,34 +45,23 @@ from cognate_reconstruction.agent.tools.test_rule_cascade import test_rule_casca
 
 
 def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> ToolRegistry:
-    if inventory_protocol not in {"full-payload", "stored-hypothesis", "stored-hypothesis-v2"}:
-        raise ValueError("unknown inventory protocol")
+    canonical = normalize_inventory_protocol(inventory_protocol)
     from cognate_reconstruction.agent.tools.stored_hypothesis import (
-        StoredAssemblyArgs, StoredCommitArgs, test_stored_assembly, commit_stored_hypothesis,
+        StoredAssemblyArgs,
+        StoredCommitArgs,
+        commit_stored_hypothesis,
         describe_inventory_input,
+        test_stored_assembly,
     )
-    stored = inventory_protocol in {"stored-hypothesis", "stored-hypothesis-v2"}
-    stored_v2 = inventory_protocol == "stored-hypothesis-v2"
-    if stored_v2:
-        from cognate_reconstruction.agent.tools.stored_hypothesis import (
-            StoredAssemblyV2Args,
-            commit_stored_hypothesis_v2,
-            describe_inventory_input_v2,
-            test_stored_assembly_v2,
-        )
+    stored = canonical == "stored-hypothesis"
     registry = ToolRegistry()
     registry.register(
         ToolSpec(
             name="summarize_correspondences",
             description=(
-                'Survey descriptive recurrence (csp-*), or exact local sets (csu-*). Start here; inspect filters/pagination. support counts supplied etyma plus unresolved units; alternatives/source columns are separate. min_support=2 is a filter, not a sparse-value prohibition; use 1 to inspect singleton material. shared_claims must explicitly select local pattern members.'
-                + (
-                    " Use min_attested_children>=2 with min_support=1 to inspect multi-daughter singleton correspondences without 1-daughter compound noise."
-                    if stored_v2
-                    else ""
-                )
+                "Survey descriptive recurrence (csp-*), or exact local sets (csu-*). Start here; inspect filters/pagination. support counts supplied etyma plus unresolved units; alternatives/source columns are separate. min_support=2 is a filter, not a sparse-value prohibition; use 1 to inspect singleton material. shared_claims must explicitly select local pattern members. Use min_attested_children>=2 with min_support=1 to inspect multi-daughter singleton correspondences without 1-daughter compound noise."
             ),
-            args_model=SummarizeCorrespondencesV2Args if stored_v2 else SummarizeCorrespondencesArgs,
+            args_model=SummarizeCorrespondencesArgs,
             handler=summarize_correspondences,
         )
     )
@@ -160,25 +149,17 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="test_proto_assembly",
             description=(
-                'Execute the exact inventory and report forms, unit/column traces, residue and commit readiness. Executable is distinct from commit_ready: supply missing rationales/directionality in a new preview. Changed decisions, member selections, policy, orders, overlays or evidence need exact revalidation; identical evidence reinspection is safe. Full commitments copy reflexes/support exactly; explicit null/value and confidence are always required. Shared claims select pattern members explicitly.'
-                + (" The choices field resolves local reflexes/support from IDs. A returned hypothesis_id freezes the preview for commit without retranscription." if stored else "")
-                + (" Pass base_hypothesis_id to patch an earlier same-session preview incrementally via choices, shared_claims, drop_set_ids, or drop_pattern_ids." if stored_v2 else "")
+                "Execute the exact inventory and report forms, unit/column traces, residue and commit readiness. Executable is distinct from commit_ready: supply missing rationales/directionality in a new preview. Changed decisions, member selections, policy, orders, overlays or evidence need exact revalidation; identical evidence reinspection is safe. Full commitments copy reflexes/support exactly; explicit null/value and confidence are always required. Shared claims select pattern members explicitly."
+                + (
+                    " The choices field resolves local reflexes/support from IDs. A returned hypothesis_id freezes the preview for commit without retranscription."
+                    " Pass base_hypothesis_id to patch an earlier same-session preview incrementally via choices, shared_claims, drop_set_ids, or drop_pattern_ids."
+                    if stored
+                    else ""
+                )
             ),
-            args_model=(
-                StoredAssemblyV2Args
-                if stored_v2
-                else (StoredAssemblyArgs if stored else TestProtoAssemblyArgs)
-            ),
-            handler=(
-                test_stored_assembly_v2
-                if stored_v2
-                else (test_stored_assembly if stored else test_proto_assembly)
-            ),
-            remediation=(
-                describe_inventory_input_v2
-                if stored_v2
-                else (describe_inventory_input if stored else None)
-            ),
+            args_model=StoredAssemblyArgs if stored else TestProtoAssemblyArgs,
+            handler=test_stored_assembly if stored else test_proto_assembly,
+            remediation=describe_inventory_input if stored else None,
         )
     )
     registry.register(
@@ -209,7 +190,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
                     "Commit the exact inspected hypothesis with node_id, summary and anomalies. Both inventory and ordered rules are supported. Nonempty choices require same-session validation; multi-choice reasoning and mechanically detected loss/merger explanations are required. "
                     + (
                         "Unacknowledged >5% drop residue or concept erasure requires retain_from_witness, coverage, or allow_high_drop_residue=true. "
-                        if stored_v2
+                        if stored
                         else "Unexplained residue is reported, not rejected. "
                     )
                     + "Full inventory/rule payloads remain supported; never submit both shapes."
@@ -221,11 +202,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
                 )
             ),
             args_model=StoredCommitArgs if stored else CommitReconstructionArgs,
-            handler=(
-                commit_stored_hypothesis_v2
-                if stored_v2
-                else (commit_stored_hypothesis if stored else commit_reconstruction)
-            ),
+            handler=commit_stored_hypothesis if stored else commit_reconstruction,
             remediation=describe_session_validations,
         )
     )

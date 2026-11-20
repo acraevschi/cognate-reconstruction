@@ -172,7 +172,7 @@ def test_navigation_shows_which_outgroup_forms_a_session_read(tmp_path):
                 return _identity(node)
             if not results:
                 return "summarize_correspondences", {"reading": "local", "min_support": 1,
-                                                      "limit": 200, "include_outgroup": True}
+                                                      "segment": "Ø", "limit": 50, "include_outgroup": True}
             if self.sets is None:
                 self.sets = [s for s in results[0]["sets"] if None in s["segments"]]
             if self.index < len(self.sets):
@@ -239,7 +239,8 @@ def test_operator_fields_and_targets_never_reach_a_request():
     for opportunity in CASE_C["opportunities"]:
         assert opportunity["opportunity_id"] not in joined
         assert f'"{opportunity["design_id"]}"' not in joined
-    for key in ("outgroup_states", "shallow_rule_errors", *CASE_C["shallow_rules"], CASE_C["generated_history"],
+    for key in ("outgroup_states", "shallow_rule_errors", "outgroup-witness", "majority-of-three",
+                "spelling-majority", *CASE_C["shallow_rules"].values(), CASE_C["generated_history"],
                 CASE_C["independent_evidence"], CASE_C["question"]):
         assert key not in joined
     plain = Recording(CASE_C, "identification")
@@ -328,8 +329,7 @@ def test_frozen_arm_sends_the_32k_cap_and_reserves_for_it(tmp_path):
                           str(plan_path), "--dry-run"], capture_output=True, text=True, cwd=repo)
     assert dry.returncode == 0 and "would_launch" in dry.stdout, dry.stdout + dry.stderr
     manifest = json.loads((batch / "manifest.stage-c.json").read_text())
-    # Updated for in-place 13-tool schema documentation & SearchFormsArgs upgrade.
-    assert manifest["model_visible"]["the tool schemas"].startswith("947d7bb1")
+    assert manifest["model_visible"]["the tool schemas"].startswith("4cd54b3f")
 
 
 FAKE_INFER = r'''

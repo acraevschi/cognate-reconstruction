@@ -96,12 +96,17 @@ B04_BURM_RUN = (
     ROOT / "runs/experiments/b04-burmish-gemini-b03-benchmark/runs/burmish-gemini"
 )
 
-PINNED_V1_INSTRUCTIONS_SHA256 = (
+PINNED_FULL_PAYLOAD_INSTRUCTIONS_SHA256 = (
     "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
 )
-# Updated for in-place 13-tool schema documentation & SearchFormsArgs upgrade.
-PINNED_V1_TOOL_SCHEMA_SHA256 = (
-    "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
+PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
+    "809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74"
+)
+PINNED_STORED_HYPOTHESIS_INSTRUCTIONS_SHA256 = (
+    "5d6b7593a649a81d74a260cf050ae35bd1ec4b88cf20870ce2fc2cbe0f97cc07"
+)
+PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
+    "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
 )
 
 
@@ -201,27 +206,51 @@ def _build_banked_node_contexts(
 
 
 def test_b05_preserves_v1_digests_and_registers_b06_probe_stage() -> None:
-    v1_prompt = load_agent_instructions(inventory_protocol="stored-hypothesis")
+    full_prompt = load_agent_instructions(inventory_protocol="full-payload")
     assert (
-        hashlib.sha256(v1_prompt.encode("utf-8")).hexdigest()
-        == PINNED_V1_INSTRUCTIONS_SHA256
+        hashlib.sha256(full_prompt.encode("utf-8")).hexdigest()
+        == PINNED_FULL_PAYLOAD_INSTRUCTIONS_SHA256
     )
 
-    v1_reg = default_tool_registry(inventory_protocol="stored-hypothesis")
-    v1_schema_bytes = json.dumps(
-        [d.model_dump(mode="json") for d in v1_reg.definitions()],
+    full_reg = default_tool_registry(inventory_protocol="full-payload")
+    full_schema_bytes = json.dumps(
+        [d.model_dump(mode="json") for d in full_reg.definitions()],
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
     assert (
-        hashlib.sha256(v1_schema_bytes).hexdigest()
-        == PINNED_V1_TOOL_SCHEMA_SHA256
+        hashlib.sha256(full_schema_bytes).hexdigest()
+        == PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256
     )
 
+    sh_prompt = load_agent_instructions(inventory_protocol="stored-hypothesis")
     v2_prompt = load_agent_instructions(inventory_protocol="stored-hypothesis-v2")
-    assert "limit <= 25" in v2_prompt
-    assert "retain_from_witness" in v2_prompt
-    assert "confidence=1.0" in v2_prompt
+    assert sh_prompt == v2_prompt
+    assert (
+        hashlib.sha256(sh_prompt.encode("utf-8")).hexdigest()
+        == PINNED_STORED_HYPOTHESIS_INSTRUCTIONS_SHA256
+    )
+    assert "limit <= 25" in sh_prompt
+    assert "retain_from_witness" in sh_prompt
+    assert "confidence=1.0" in sh_prompt
+
+    sh_reg = default_tool_registry(inventory_protocol="stored-hypothesis")
+    v2_reg = default_tool_registry(inventory_protocol="stored-hypothesis-v2")
+    sh_schema_bytes = json.dumps(
+        [d.model_dump(mode="json") for d in sh_reg.definitions()],
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    v2_schema_bytes = json.dumps(
+        [d.model_dump(mode="json") for d in v2_reg.definitions()],
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    assert sh_schema_bytes == v2_schema_bytes
+    assert (
+        hashlib.sha256(sh_schema_bytes).hexdigest()
+        == PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256
+    )
 
     assert "B06" in probe_mod.SUPPORTED_STAGES
 
@@ -232,15 +261,16 @@ def test_b05_preserves_v1_digests_and_registers_b06_probe_stage() -> None:
 
 
 def test_b05_1_outgroup_witnesses_stripped_polarize_preserved_and_v2_bounds() -> None:
-    # V2 schema defaults limit=25, caps at 50, enables exclude_singleton_boundaries=True:
-    v2_default = SummarizeCorrespondencesV2Args()
+    # Unified schema defaults limit=25, caps at 50, enables exclude_singleton_boundaries=True:
+    assert SummarizeCorrespondencesV2Args is SummarizeCorrespondencesArgs
+    v2_default = SummarizeCorrespondencesArgs()
     assert v2_default.limit == 25
     assert v2_default.exclude_singleton_boundaries is True
-    assert SummarizeCorrespondencesV2Args(limit=50).limit == 50
+    assert SummarizeCorrespondencesArgs(limit=50).limit == 50
     with pytest.raises(ValidationError):
-        SummarizeCorrespondencesV2Args(limit=51)
-    # V1 schema still allows limit=200:
-    assert SummarizeCorrespondencesArgs(limit=200).limit == 200
+        SummarizeCorrespondencesArgs(limit=51)
+    with pytest.raises(ValidationError):
+        SummarizeCorrespondencesArgs(limit=200)
 
     # Synthetic context with outgroups AND 1-daughter '+' boundary vs 2-daughter ('+', '+') vs 1-daughter ('ʔ', None):
     c_a = LanguageLexicon(
@@ -356,17 +386,13 @@ def test_b05_1_real_tahitic_turn13_and_tongic_glottal_replay() -> None:
     call_args = tah_traj["messages"][msg_idx - 1]["tool_calls"][0]["arguments"]
     b04_parsed = json.loads(tool_msg["content"])["result"]
 
-    # V1 preserves full local outgroup witnesses (up to 8 per set) bit-for-bit:
-    v1_res = summarize_correspondences(
-        SummarizeCorrespondencesArgs(**call_args),
-        tah_ctx,
-        "tahitic-t13-v1",
-    )
-    assert any(len(p.witnesses) > 0 for p in v1_res.outgroup_reflexes)
+    # Historical B04 call_args had limit=100, which unified SummarizeCorrespondencesArgs now rejects (le=50):
+    with pytest.raises(ValidationError):
+        SummarizeCorrespondencesArgs(**call_args)
 
-    # V2 strips `SetOutgroupProfile.witnesses == ()` while keeping 100% of `OutgroupReflex` entries!
+    # Unified `summarize_correspondences` strips `SetOutgroupProfile.witnesses == ()` while keeping 100% of `OutgroupReflex` entries!
     v2_res_50 = summarize_correspondences(
-        SummarizeCorrespondencesV2Args(
+        SummarizeCorrespondencesArgs(
             reading=call_args["reading"],
             min_support=call_args["min_support"],
             offset=call_args["offset"],
@@ -1138,7 +1164,7 @@ def test_b05_3_drop_residue_guard_erased_concepts_escape_hatch_and_v1_invariance
     )
     assert p_scoped.ok and p_scoped.result["commit_ready"] is False
 
-    # V1 (`stored-hypothesis`) remains untouched (`commit_ready=True` on the same spec):
+    # Unified `stored-hypothesis` enforces the exact same >5% drop-residue guard (`commit_ready=False`):
     ctx_v1 = AgentContext(
         node_id="PROTO",
         child_lexicons=(lex("A", *forms_a), lex("B", *forms_b)),
@@ -1151,7 +1177,11 @@ def test_b05_3_drop_residue_guard_erased_concepts_escape_hatch_and_v1_invariance
         shared_claims=shared_pf_aa,
         residue_policy="drop",
     )
-    assert p_v1.ok and p_v1.result["commit_ready"] is True
+    assert p_v1.ok and p_v1.result["commit_ready"] is False
+    assert any(
+        req.get("code") == "excessive-unaccounted-residue-drop"
+        for req in p_v1.result["missing_commit_requirements"]
+    )
 
     # Explicit `allow_high_drop_residue=True` escape hatch unlocks `commit_ready=True` under a distinct handle:
     p_ack = _exec_v2(

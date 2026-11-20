@@ -222,7 +222,7 @@ def test_boundary_and_analysis_overlays_invalidate_sets_and_previews():
     assert not stale.ok and stale.error.code == "unknown-correspondence-set"
     assert "Re-run summarize_correspondences" in stale.error.remediation
     survey = call(ctx, "summarize_correspondences", "survey", segmentation_overlay_id=overlay,
-                  min_support=1, include_outgroup=False)
+                  min_support=1, exclude_singleton_boundaries=False, include_outgroup=False)
     assert survey.ok, survey.error
     current = spec.model_copy(update={"commitments": tuple(CorrespondenceCommitment(
         set_id=s["set_id"], reflexes=tuple(s["segments"]), proto_segment=s["segments"][0],

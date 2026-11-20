@@ -42,18 +42,17 @@ ROOT = Path(__file__).resolve().parents[2]
 POLYNESIAN_BENCHMARK_PATH = ROOT / "runs/benchmarks/polynesian.json"
 BURMISH_BENCHMARK_PATH = ROOT / "runs/benchmarks/burmish.json"
 
-PINNED_V1_INSTRUCTION_SHA256 = (
+PINNED_FULL_PAYLOAD_INSTRUCTION_SHA256 = (
     "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
 )
-# Updated for in-place 13-tool schema documentation, SearchFormsArgs upgrade, & v2 batched search addendum.
-PINNED_V1_TOOL_SCHEMA_SHA256 = (
-    "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
+PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
+    "809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74"
 )
-PINNED_V2_INSTRUCTION_SHA256 = (
-    "c22613ddb5abd7e5f9a0563488e1d47444d9865e86af2cb70f838c0fca07eaea"
+PINNED_STORED_HYPOTHESIS_INSTRUCTION_SHA256 = (
+    "5d6b7593a649a81d74a260cf050ae35bd1ec4b88cf20870ce2fc2cbe0f97cc07"
 )
-PINNED_V2_TOOL_SCHEMA_SHA256 = (
-    "068ddc84bebee95265fbcb0c20fabfc45a183fbbf5242e3433ba71decb3f4dbb"
+PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
+    "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
 )
 
 
@@ -288,11 +287,13 @@ def test_noisy_split_and_off_page_discovery_across_recurrence_and_local() -> Non
     assert "context_association_pairs" not in baseline.result
     assert "context_association_pair_count" not in baseline.result
 
-    # 2. V1 and V2 tool schema and instruction SHA-256 digests stay unchanged
-    assert _sha256_text(load_agent_instructions(inventory_protocol="stored-hypothesis")) == PINNED_V1_INSTRUCTION_SHA256
-    assert _tool_schema_sha256("stored-hypothesis") == PINNED_V1_TOOL_SCHEMA_SHA256
-    assert _sha256_text(load_agent_instructions(inventory_protocol="stored-hypothesis-v2")) == PINNED_V2_INSTRUCTION_SHA256
-    assert _tool_schema_sha256("stored-hypothesis-v2") == PINNED_V2_TOOL_SCHEMA_SHA256
+    # 2. Canonical stored-hypothesis (and stored-hypothesis-v2 alias) and full-payload SHA-256 digests stay pinned
+    assert _sha256_text(load_agent_instructions(inventory_protocol="full-payload")) == PINNED_FULL_PAYLOAD_INSTRUCTION_SHA256
+    assert _tool_schema_sha256("full-payload") == PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256
+    assert _sha256_text(load_agent_instructions(inventory_protocol="stored-hypothesis")) == PINNED_STORED_HYPOTHESIS_INSTRUCTION_SHA256
+    assert _tool_schema_sha256("stored-hypothesis") == PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256
+    assert _sha256_text(load_agent_instructions(inventory_protocol="stored-hypothesis-v2")) == PINNED_STORED_HYPOTHESIS_INSTRUCTION_SHA256
+    assert _tool_schema_sha256("stored-hypothesis-v2") == PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256
 
     # 3. With extension enabled and limit=4 pushing ('p','f') and ('p','v') off the page:
     #    complementary_candidates (page-scoped) misses them, while context_association_pairs catches them.

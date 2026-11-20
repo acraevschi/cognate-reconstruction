@@ -40,7 +40,10 @@ try:
 except ModuleNotFoundError:
     from tools import _bootstrap  # noqa: F401
 
-from cognate_reconstruction.agent.instructions import load_agent_instructions
+from cognate_reconstruction.agent.instructions import (
+    load_agent_instructions,
+    normalize_inventory_protocol,
+)
 from cognate_reconstruction.agent.orchestrator import AgentOrchestrator
 from cognate_reconstruction.agent.providers.pricing import (
     load_price_table,
@@ -102,7 +105,7 @@ SUPPORTED_STAGES = ("B02", "B04", "B06")
 SUPPORTED_FAMILIES = ("burmish", "polynesian")
 SUPPORTED_PROTOCOLS = ("stored-hypothesis", "stored-hypothesis-v2")
 B02_DEFAULT_PROTOCOL = "stored-hypothesis"
-B04_DEFAULT_PROTOCOL = "stored-hypothesis-v2"
+B04_DEFAULT_PROTOCOL = "stored-hypothesis"
 
 ARM_NAME = "burmish-gemini"
 POLYNESIAN_ARM_NAME = "polynesian-gemini"
@@ -797,6 +800,7 @@ def resolve_benchmark_profile(
         resolved_protocol = B02_DEFAULT_PROTOCOL
     if resolved_protocol not in SUPPORTED_PROTOCOLS:
         raise ValueError(f"Unsupported protocol {protocol!r}; expected one of {SUPPORTED_PROTOCOLS}")
+    resolved_protocol = normalize_inventory_protocol(resolved_protocol)
 
     arm_name = POLYNESIAN_ARM_NAME if resolved_family == "polynesian" else ARM_NAME
     manifest_arm = (
@@ -2807,7 +2811,7 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
         subparser.add_argument(
             "--protocol",
             choices=SUPPORTED_PROTOCOLS,
-            help="Inventory protocol override (defaults to stored-hypothesis for B02, stored-hypothesis-v2 for B04)",
+            help="Inventory protocol override (defaults to stored-hypothesis; stored-hypothesis-v2 accepted as an alias)",
         )
         subparser.add_argument(
             "--max-output-tokens",

@@ -120,18 +120,17 @@ def _make_lexicon(variety_id: str, forms_by_concept: dict[str, tuple[str, ...]])
 
 
 def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
-    v1_ins = hashlib.sha256(
+    sh_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis").encode("utf-8")
     ).hexdigest()
-    v1_tools = _sha256_json(
+    sh_tools = _sha256_json(
         [
             d.model_dump(mode="json")
             for d in default_tool_registry(inventory_protocol="stored-hypothesis").definitions()
         ]
     )
-    # Updated for in-place 13-tool schema documentation, SearchFormsArgs upgrade, & v2 batched search addendum.
-    assert v1_ins == "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
-    assert v1_tools == "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
+    assert sh_ins == "5d6b7593a649a81d74a260cf050ae35bd1ec4b88cf20870ce2fc2cbe0f97cc07"
+    assert sh_tools == "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -142,9 +141,21 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="stored-hypothesis-v2").definitions()
         ]
     )
-    assert v2_ins == "c22613ddb5abd7e5f9a0563488e1d47444d9865e86af2cb70f838c0fca07eaea"
-    assert v2_tools == "068ddc84bebee95265fbcb0c20fabfc45a183fbbf5242e3433ba71decb3f4dbb"
-    assert v2_tools != v1_tools
+    assert v2_ins == sh_ins
+    assert v2_tools == sh_tools
+
+    full_ins = hashlib.sha256(
+        load_agent_instructions(inventory_protocol="full-payload").encode("utf-8")
+    ).hexdigest()
+    full_tools = _sha256_json(
+        [
+            d.model_dump(mode="json")
+            for d in default_tool_registry(inventory_protocol="full-payload").definitions()
+        ]
+    )
+    assert full_ins == "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
+    assert full_tools == "809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74"
+    assert full_tools != sh_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.
     traj_schema = AgentTrajectory.model_json_schema()

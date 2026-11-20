@@ -159,6 +159,8 @@ def measure_saved_payloads():
         c.update(set_id=ids[c["set_id"]],
             rationale="operator transcription control; no historical endorsement",
             directionality_rationale="operator control; available observations do not establish unique polarity")
+    if ready.get("residue_policy") == "drop":
+        ready["allow_high_drop_residue"] = True
     registry = default_tool_registry()
     preview = registry.execute(LLMToolCall(call_id="cost-preview", name="test_proto_assembly", arguments=ready), ctx)
     assert preview.ok and preview.result["commit_ready"], preview.error

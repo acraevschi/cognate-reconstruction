@@ -189,6 +189,8 @@ def test_deliberate_choice_edits_need_a_new_preview(change):
         inventory=spec, anomalies=[], summary="edited spec")
     assert not rejected.ok and rejected.error.code == "missing-assembly-validation"
     args = {k: v for k, v in spec.items() if k not in {"child_node_ids", "assembly_validation_call_id"}}
+    if args.get("residue_policy") == "drop":
+        args["allow_high_drop_residue"] = True
     new = execute(ctx, "test_proto_assembly", "changed", **args)
     assert new.ok and new.result["hypothesis_id"] != old["hypothesis_id"]
     assert commit(ctx, new.result["hypothesis_id"]).ok

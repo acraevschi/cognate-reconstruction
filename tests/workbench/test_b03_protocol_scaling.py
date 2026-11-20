@@ -120,17 +120,25 @@ def _three_concept_context() -> AgentContext:
 def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    v1_instructions = load_agent_instructions()
-    assert v1_instructions == load_agent_instructions(
+    sh_instructions = load_agent_instructions()
+    assert sh_instructions == load_agent_instructions(
         inventory_protocol="stored-hypothesis"
     )
-    assert v1_instructions == load_agent_instructions(inventory_protocol="full-payload")
+    assert sh_instructions == load_agent_instructions(
+        inventory_protocol="stored-hypothesis-v2"
+    )
     assert (
-        _sha256_text(v1_instructions)
+        _sha256_text(sh_instructions)
+        == "5d6b7593a649a81d74a260cf050ae35bd1ec4b88cf20870ce2fc2cbe0f97cc07"
+    )
+    full_instructions = load_agent_instructions(inventory_protocol="full-payload")
+    assert sh_instructions != full_instructions
+    assert (
+        _sha256_text(full_instructions)
         == "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
     )
 
-    digests_v1 = cli._behavioural_input_digests(
+    digests_sh = cli._behavioural_input_digests(
         SimpleNamespace(
             inventory_protocol="stored-hypothesis",
             agent_instructions=None,
@@ -138,13 +146,28 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
         )
     )
     assert (
-        digests_v1["the agent instructions"]
+        digests_sh["the agent instructions"]
+        == "5d6b7593a649a81d74a260cf050ae35bd1ec4b88cf20870ce2fc2cbe0f97cc07"
+    )
+    assert (
+        digests_sh["the tool schemas"]
+        == "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
+    )
+
+    digests_full = cli._behavioural_input_digests(
+        SimpleNamespace(
+            inventory_protocol="full-payload",
+            agent_instructions=None,
+            anchors=None,
+        )
+    )
+    assert (
+        digests_full["the agent instructions"]
         == "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
     )
-    # Updated for in-place 13-tool schema documentation & SearchFormsArgs upgrade.
     assert (
-        digests_v1["the tool schemas"]
-        == "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
+        digests_full["the tool schemas"]
+        == "809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74"
     )
 
     r04_manifest_path = (
@@ -160,7 +183,7 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
         )
         assert (
             recomputed_sha
-            == "c3650e1cd777308d16b66993d54af3f272db6bcc8383ee1a0d1347cfd42461c5"
+            == "b1953fc03ca6000cc141b2ba1e9b686322af4142837b05726963f4c7dc4202cc"
         )
 
 
@@ -168,9 +191,13 @@ def test_v2_instructions_cli_and_gemini_tool_schema_wire(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     v2_instructions = load_agent_instructions(inventory_protocol="stored-hypothesis-v2")
-    assert v2_instructions.startswith(load_agent_instructions().rstrip("\n"))
+    full_instructions = load_agent_instructions(inventory_protocol="full-payload")
+    assert v2_instructions == load_agent_instructions(
+        inventory_protocol="stored-hypothesis"
+    )
+    assert v2_instructions.startswith(full_instructions.rstrip("\n"))
     assert (
-        "## Incremental Hypothesis Patching & Multi-Daughter Survey (stored-hypothesis-v2)"
+        "## Incremental Hypothesis Patching & Multi-Daughter Survey (stored-hypothesis)"
         in v2_instructions
     )
     assert "base_hypothesis_id" in v2_instructions
@@ -193,13 +220,19 @@ def test_v2_instructions_cli_and_gemini_tool_schema_wire(
     )
     assert parsed.inventory_protocol == "stored-hypothesis-v2"
     digests_v2 = cli._behavioural_input_digests(parsed)
-    assert digests_v2["the agent instructions"] == _sha256_text(v2_instructions)
-    assert digests_v2["the agent instructions"] != _sha256_text(
-        load_agent_instructions()
+    digests_sh = cli._behavioural_input_digests(
+        SimpleNamespace(
+            inventory_protocol="stored-hypothesis",
+            agent_instructions=None,
+            anchors=None,
+        )
     )
+    assert digests_v2 == digests_sh
+    assert digests_v2["the agent instructions"] == _sha256_text(v2_instructions)
+    assert digests_v2["the agent instructions"] != _sha256_text(full_instructions)
     assert (
         digests_v2["the tool schemas"]
-        != "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
+        == "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
     )
 
     # Zero-arg monkeypatches of cli.load_agent_instructions remain compatible across all protocols.
@@ -212,7 +245,7 @@ def test_v2_instructions_cli_and_gemini_tool_schema_wire(
             assert cli._selected_instructions(stub_args) == "Zero-arg stub."
 
     remediation = describe_inventory_input_v2(None)
-    assert remediation.startswith(describe_inventory_input(None))
+    assert remediation == describe_inventory_input(None)
     for field_name in ("base_hypothesis_id", "drop_set_ids", "drop_pattern_ids"):
         assert field_name in remediation
 

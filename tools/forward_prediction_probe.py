@@ -312,7 +312,7 @@ def _verify_masked_three_child_context(
         ("get_alignments", {"node_ids": ["a", "b", "c"], "concept_ids": all_concept_ids, "detail": "summary"}),
         ("search_forms", {"scope": "available_tree", "limit": 200}),
         ("list_available_nodes", {}),
-        ("summarize_correspondences", {"reading": "local", "min_support": 1, "limit": 100, "offset": 0}),
+        ("summarize_correspondences", {"reading": "local", "min_support": 1, "limit": 50, "offset": 0}),
     ):
         res = _exec_tool(registry, agent_ctx, f"masked-3child-{tool_name}", tool_name, args)
         exchanges.append({"tool": tool_name, "result": res})

@@ -632,6 +632,12 @@ Suppressed rows remain counted and can be inspected with min_support=1.
 """
 
 
+DEFAULT_CORRESPONDENCE_LIMIT = 25
+MAX_CORRESPONDENCE_LIMIT = 50
+DEFAULT_V2_CORRESPONDENCE_LIMIT = DEFAULT_CORRESPONDENCE_LIMIT
+MAX_V2_CORRESPONDENCE_LIMIT = MAX_CORRESPONDENCE_LIMIT
+
+
 class SummarizeCorrespondencesArgs(WorkbenchModel):
     """Request the correspondence-set inventory over the whole evidence set."""
 
@@ -735,10 +741,32 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
         description="Zero-based pagination offset into the matched correspondence rows.",
     )
     limit: int = Field(
-        default=30,
+        default=DEFAULT_CORRESPONDENCE_LIMIT,
         ge=1,
-        le=200,
-        description="Maximum correspondence rows returned per page (1 to 200, default 30).",
+        le=MAX_CORRESPONDENCE_LIMIT,
+        description=(
+            "Maximum correspondence rows returned per page (default 25, at most 50). "
+            "Paginate with offset/next_offset or narrow with segment, min_support, "
+            "or min_attested_children."
+        ),
+    )
+    min_attested_children: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Minimum number of selected child nodes with a non-null segment in the "
+            "correspondence row (default 1; set >=2 with min_support=1 to inspect "
+            "multi-daughter singleton correspondences while excluding 1-daughter "
+            "compound/affix singletons)."
+        ),
+    )
+    exclude_singleton_boundaries: bool = Field(
+        default=True,
+        description=(
+            "Exclude 1-daughter morphological boundary rows (+ or - attested in "
+            "only one compared child against gaps) unless segment explicitly "
+            "filters for a boundary token or set false."
+        ),
     )
     # There is deliberately no include_anchors. An anchor is a form attached to
     # the parent, not one of the compared nodes, so it can never be a column of a
@@ -751,8 +779,7 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
     def _coerce_legacy_reading(cls, value: Any, info: ValidationInfo) -> Any:
         """Accept `reading="legacy"` pointers emitted by `ContextAssociationQuery`.
 
-        Runs before field validation without altering `model_json_schema()`, so
-        pinned v1/v2 `tool_schema_sha256` digests stay bit-for-bit invariant.
+        Runs before field validation without altering `model_json_schema()`.
         Under `strict=True`, a `mode="before"` validator receives decoded Python
         objects in `model_validate_json`, so re-coerce JSON array/enum fields
         (`node_ids`, `concept_ids`, `unit_orders`, `scope`) when `info.mode ==
@@ -802,41 +829,7 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
         return self
 
 
-DEFAULT_V2_CORRESPONDENCE_LIMIT = 25
-MAX_V2_CORRESPONDENCE_LIMIT = 50
-
-
-class SummarizeCorrespondencesV2Args(SummarizeCorrespondencesArgs):
-    """Request the correspondence-set inventory over the whole evidence set."""
-
-    limit: int = Field(
-        default=DEFAULT_V2_CORRESPONDENCE_LIMIT,
-        ge=1,
-        le=MAX_V2_CORRESPONDENCE_LIMIT,
-        description=(
-            "Maximum correspondence rows returned per page (default 25, at most 50). "
-            "Paginate with offset/next_offset or narrow with segment, min_support, "
-            "or min_attested_children."
-        ),
-    )
-    min_attested_children: int = Field(
-        default=1,
-        ge=1,
-        description=(
-            "Minimum number of selected child nodes with a non-null segment in the "
-            "correspondence row (default 1; set >=2 with min_support=1 to inspect "
-            "multi-daughter singleton correspondences while excluding 1-daughter "
-            "compound/affix singletons)."
-        ),
-    )
-    exclude_singleton_boundaries: bool = Field(
-        default=True,
-        description=(
-            "Exclude 1-daughter morphological boundary rows (+ or - attested in "
-            "only one compared child against gaps) unless segment explicitly "
-            "filters for a boundary token or set false."
-        ),
-    )
+SummarizeCorrespondencesV2Args = SummarizeCorrespondencesArgs
 
 
 class OutgroupReflex(WorkbenchModel):

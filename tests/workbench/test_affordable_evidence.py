@@ -419,7 +419,7 @@ def test_min_support_one_returns_the_residue_it_otherwise_counts() -> None:
     context = _context("A", "B", "C")
     default = _call("summarize_correspondences", context=context).result
     everything = _call(
-        "summarize_correspondences", context=context, min_support=1, limit=200
+        "summarize_correspondences", context=context, min_support=1, limit=50
     ).result
     assert everything["matched_set_count"] == everything["total_set_count"]
     assert everything["suppressed_below_min_support"] == 0
@@ -472,7 +472,7 @@ def test_a_gap_is_askable_with_the_same_marker_the_dsl_uses() -> None:
 def test_the_inventory_is_paginated_rather_than_batched() -> None:
     context = _context("A", "B", "C")
     whole = _call(
-        "summarize_correspondences", context=context, min_support=1, limit=200
+        "summarize_correspondences", context=context, min_support=1, limit=50
     ).result
     first = _call(
         "summarize_correspondences", context=context, min_support=1, limit=2
@@ -484,7 +484,7 @@ def test_the_inventory_is_paginated_rather_than_batched() -> None:
         "summarize_correspondences",
         context=context,
         min_support=1,
-        limit=200,
+        limit=50,
         offset=first["next_offset"],
     ).result
     assert rest["next_offset"] is None
@@ -516,7 +516,7 @@ def test_selected_nodes_fix_the_column_order() -> None:
         context=context,
         node_ids=["C", "A"],
         min_support=1,
-        limit=200,
+        limit=50,
     ).result
     assert reversed_selection["node_ids"] == ["C", "A"]
     rows = {tuple(item["segments"]) for item in reversed_selection["sets"]}

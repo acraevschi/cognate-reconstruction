@@ -359,6 +359,7 @@ def test_a_set_that_reconstructs_nothing_needs_a_directionality_rationale() -> N
         "preview",
         commitments=commitments,
         residue_policy="drop",
+        allow_high_drop_residue=True,
     )
     assert preview.ok, preview.error
     commit = _call(
@@ -886,7 +887,8 @@ def test_every_set_the_survey_names_is_one_the_assembler_matches() -> None:
             "summarize_correspondences",
             f"survey-{offset}",
             min_support=1, reading="local",
-            limit=200,
+            exclude_singleton_boundaries=False,
+            limit=50,
             offset=offset,
         )
         assert page.ok, page.error
@@ -935,11 +937,11 @@ def test_every_set_the_survey_names_is_one_the_assembler_matches() -> None:
     header = {
         key: value
         for key, value in result.items()
-        if key not in ("concepts", "derived_rules")
+        if key not in ("concepts", "derived_rules", "derived_rules_compact")
     }
     header_size = len(json.dumps(header, ensure_ascii=False).encode())
     assert payload_size < 200 * 1024
-    assert header_size < 8 * 1024
+    assert header_size < 12 * 1024
 
 
 # --------------------------------------------------------------------------
@@ -1156,7 +1158,7 @@ def test_a_rationale_rejection_counts_the_sets_it_is_waiting_on() -> None:
     commitments[0]["rationale"] = "Tongan keeps the glottal stop."
     result = _call(
         registry, context, "test_proto_assembly", "preview",
-        commitments=commitments, residue_policy="drop",
+        commitments=commitments, residue_policy="drop", allow_high_drop_residue=True,
     )
     assert result.ok, result.error
 

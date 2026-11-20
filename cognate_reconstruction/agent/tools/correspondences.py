@@ -19,7 +19,6 @@ from cognate_reconstruction.agent.schemas import (
     SetOutgroupProfile,
     SummarizeCorrespondencesArgs,
     SummarizeCorrespondencesResult,
-    SummarizeCorrespondencesV2Args,
 )
 from cognate_reconstruction.agent.tools.errors import ToolInputError
 # The same definitions polarize uses, imported rather than reimplemented: a
@@ -317,18 +316,12 @@ def summarize_correspondences(
         if normalized.get("reading") == "legacy":
             normalized["reading"] = "recurrence"
             normalized["respect_cognate_sets"] = False
-        if (
-            "min_attested_children" in normalized
-            or "exclude_singleton_boundaries" in normalized
-        ):
-            arguments = SummarizeCorrespondencesV2Args.model_validate(normalized)
-        else:
-            arguments = SummarizeCorrespondencesArgs.model_validate(normalized)
+        arguments = SummarizeCorrespondencesArgs.model_validate(normalized)
     else:
         arguments = SummarizeCorrespondencesArgs.model_validate(raw_arguments)
-    min_attested = getattr(arguments, "min_attested_children", 1)
+    min_attested = arguments.min_attested_children
     exclude_singleton_boundaries = (
-        bool(getattr(arguments, "exclude_singleton_boundaries", False))
+        arguments.exclude_singleton_boundaries
         and arguments.segment not in MORPHOLOGICAL_BOUNDARY_TOKENS
     )
     evidence = selected_evidence(context, arguments.scope, arguments.node_ids)
@@ -463,7 +456,7 @@ def summarize_correspondences(
             local_reading=alignment_map if alignment_map.evidence_revision else None,
             reading_kind=arguments.reading,
             work_summary=outgroup_work,
-            include_witnesses=not isinstance(arguments, SummarizeCorrespondencesV2Args),
+            include_witnesses=False,
         )
     suppressed = len(filtered) - len(matched)
     filter_note: str | None = None
@@ -472,7 +465,7 @@ def summarize_correspondences(
             sum(1 for seg in item.segments if seg is not None) >= 2
             for item in filtered
         )
-        if getattr(arguments, "min_attested_children", 2) < 2 and has_multi_daughter:
+        if arguments.min_attested_children < 2 and has_multi_daughter:
             min_support_hint = (
                 "min_support=1 (add min_attested_children=2 to skip 1-daughter "
                 "boundary/compound slices)"

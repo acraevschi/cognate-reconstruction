@@ -73,9 +73,12 @@ ROOT = Path(__file__).resolve().parents[2]
 BURMISH_PAYLOAD_PATH = (
     ROOT / "runs/experiments/b02-burmish-gemini-benchmark/inputs/burmish.payload.json"
 )
-# Updated for in-place 13-tool schema documentation & SearchFormsArgs upgrade.
+# Canonical 13-tool schema SHA-256 after collapsing stored-hypothesis-v2 into stored-hypothesis.
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
+    "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
+)
+PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
+    "809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74"
 )
 
 
@@ -263,25 +266,40 @@ def _build_synthetic_four_daughter_payload(concept_count: int = 18) -> Workbench
 
 
 def test_stored_hypothesis_v1_preserves_pinned_tool_schema_digest() -> None:
-    """`stored-hypothesis` v1 tool schemas must remain bit-for-bit identical to `947d7bb1…`."""
+    """`stored-hypothesis` (and its `stored-hypothesis-v2` alias) preserve pinned tool schema digest."""
     assert (
         _tool_schema_sha256("stored-hypothesis")
         == PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256
     )
+    assert (
+        _tool_schema_sha256("stored-hypothesis-v2")
+        == PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256
+    )
+    assert (
+        _tool_schema_sha256("full-payload")
+        == PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256
+    )
 
-    v1_reg = default_tool_registry(inventory_protocol="stored-hypothesis")
-    v1_defs = {d.name: d for d in v1_reg.definitions()}
+    sh_reg = default_tool_registry(inventory_protocol="stored-hypothesis")
+    sh_defs = {d.name: d for d in sh_reg.definitions()}
     assert (
         "min_attested_children"
-        not in v1_defs["summarize_correspondences"].parameters["properties"]
+        in sh_defs["summarize_correspondences"].parameters["properties"]
     )
-    assert "min_attested_children" not in v1_defs["summarize_correspondences"].description
+    assert (
+        "base_hypothesis_id"
+        in sh_defs["test_proto_assembly"].parameters["properties"]
+    )
 
     full_reg = default_tool_registry(inventory_protocol="full-payload")
     full_defs = {d.name: d for d in full_reg.definitions()}
     assert (
         "min_attested_children"
-        not in full_defs["summarize_correspondences"].parameters["properties"]
+        in full_defs["summarize_correspondences"].parameters["properties"]
+    )
+    assert (
+        "base_hypothesis_id"
+        not in full_defs["test_proto_assembly"].parameters["properties"]
     )
 
     with pytest.raises(ValueError, match="unknown inventory protocol"):
@@ -877,7 +895,11 @@ def test_watermark_read_only_compaction_keeps_newest_two_skips_tiny_allows_recal
                     LLMToolCall(
                         call_id="prev-2",
                         name="test_proto_assembly",
-                        arguments={"choices": prev2_choices, "residue_policy": "drop"},
+                        arguments={
+                            "choices": prev2_choices,
+                            "residue_policy": "drop",
+                            "allow_high_drop_residue": True,
+                        },
                     ),
                 )
             elif turn == 5:

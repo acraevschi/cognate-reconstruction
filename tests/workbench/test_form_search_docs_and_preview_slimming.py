@@ -689,7 +689,7 @@ def test_batched_outgroup_search_forms_credits_all_pairs_in_critic(
 @pytest.mark.parametrize(
     ("args_cls", "expect_v2_clause"),
     [
-        (SummarizeCorrespondencesArgs, False),
+        (SummarizeCorrespondencesArgs, True),
         (SummarizeCorrespondencesV2Args, True),
     ],
 )

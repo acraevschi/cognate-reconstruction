@@ -41,7 +41,11 @@ from cognate_reconstruction.agent.providers.chat_template import (
     analyze_template, locate_lm_studio_template, probe_reasoning_consumption,
 )
 from cognate_reconstruction.agent.providers.litellm_provider import ReasoningHistory
-from cognate_reconstruction.agent.instructions import load_agent_instructions
+from cognate_reconstruction.agent.instructions import (
+    INVENTORY_PROTOCOLS,
+    load_agent_instructions,
+    normalize_inventory_protocol,
+)
 from cognate_reconstruction.agent.request_journal import (
     REQUEST_JOURNAL_VERSION,
     USAGE_RECORDED_EVENT,
@@ -614,7 +618,10 @@ def _behavioural_input_digests(args: argparse.Namespace) -> dict[str, str]:
 
     Keys are the human-readable phrases used in the refused-resume message.
     """
-    definitions = default_tool_registry(inventory_protocol=getattr(args, "inventory_protocol", "stored-hypothesis")).definitions()
+    protocol = normalize_inventory_protocol(
+        getattr(args, "inventory_protocol", "stored-hypothesis")
+    )
+    definitions = default_tool_registry(inventory_protocol=protocol).definitions()
     return {
         "the evidence/assembly contract": _hash_json(alignment_identity(LingPyAligner())),
         "the agent instructions": _hash_text(_selected_instructions(args)),
@@ -636,9 +643,9 @@ def _selected_instructions(args: argparse.Namespace) -> str:
     path = getattr(args, "agent_instructions", None)
     if path:
         return Path(path).expanduser().read_text(encoding="utf-8")
-    protocol = getattr(args, "inventory_protocol", "stored-hypothesis")
-    if protocol in {"full-payload", "stored-hypothesis"}:
-        return load_agent_instructions()
+    protocol = normalize_inventory_protocol(
+        getattr(args, "inventory_protocol", "stored-hypothesis")
+    )
     try:
         return load_agent_instructions(inventory_protocol=protocol)
     except TypeError:
@@ -864,7 +871,9 @@ def _provider_and_configuration(
     else:
         provider = LiteLLMProvider(model, completion_kwargs=options, reasoning_history=reasoning_history)
     settings = {
-        "inventory_protocol": getattr(args, "inventory_protocol", "stored-hypothesis"),
+        "inventory_protocol": normalize_inventory_protocol(
+            getattr(args, "inventory_protocol", "stored-hypothesis")
+        ),
         "model": model,
         "preset": preset,
         "api_base": api_base,
@@ -1405,7 +1414,11 @@ def _command_infer(args: argparse.Namespace) -> None:
     orchestrator = AgentOrchestrator(
         provider,
         instructions=_selected_instructions(args),
-        registry=default_tool_registry(inventory_protocol=getattr(args, "inventory_protocol", "stored-hypothesis")),
+        registry=default_tool_registry(
+            inventory_protocol=normalize_inventory_protocol(
+                getattr(args, "inventory_protocol", "stored-hypothesis")
+            )
+        ),
         max_turns=args.max_turns,
         max_tool_calls=args.max_tool_calls,
         max_retries=args.max_retries,
@@ -2325,9 +2338,9 @@ def _parser() -> argparse.ArgumentParser:
     infer.add_argument("--agent-instructions", help="Explicit system-text arm; content is hashed. Default: packaged corrected instructions.")
     infer.add_argument(
         "--inventory-protocol",
-        choices=("full-payload", "stored-hypothesis", "stored-hypothesis-v2"),
+        choices=(*INVENTORY_PROTOCOLS, "stored-hypothesis-v2"),
         default="stored-hypothesis",
-        help="Independently select compact choices/immutable handles (v1 or incremental v2) or full inventory payloads; both commit shapes remain supported.",
+        help="Select compact choices/immutable handles with incremental patching (stored-hypothesis, default; stored-hypothesis-v2 accepted as a backwards-compatible alias) or full inventory payloads (full-payload); both commit shapes remain supported.",
     )
     infer.add_argument("--max-tool-calls", type=int, default=64)
     infer.add_argument("--max-retries", type=int, default=6)

@@ -61,7 +61,7 @@ class LocalCorrespondenceChoice(WorkbenchModel):
 
 
 class StoredAssemblyArgs(TestProtoAssemblyArgs):
-    """Preview flat local choices or compatible full commitments; explicitly state a claim list, including [] for identity."""
+    """Preview flat choices, full commitments, or an incremental patch over base_hypothesis_id."""
     # The one-of rule lives only in `explicit_claim_collection`: LiteLLM's
     # Gemini conversion keeps nothing but a top-level `anyOf`, which dropped
     # every argument of this tool from Gemini requests.
@@ -69,9 +69,10 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
         default=(),
         description=(
             "Optional exact full local commitments (with reflexes and harness "
-            "support). You must explicitly pass at least one of choices, "
-            "commitments, or shared_claims (e.g. choices=[] for deliberate "
-            "identity)."
+            "support). When base_hypothesis_id is omitted, explicitly pass at "
+            "least one of choices, commitments, or shared_claims (e.g. "
+            "choices=[] for identity); when patching base_hypothesis_id, omit "
+            "unless adding or replacing local commitments."
         ),
     )
     choices: tuple[LocalCorrespondenceChoice, ...] = Field(
@@ -82,143 +83,6 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
             "inside commitments. Resolves only reflexes/support. Explicitly "
             "pass choices=[] for deliberate identity when omitting commitments "
             "and shared_claims; overlapping claims are rejected."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def explicit_claim_collection(self):
-        if not self.model_fields_set & {"choices", "commitments", "shared_claims"}:
-            raise ValueError("state choices, commitments or shared_claims explicitly; [] is deliberate identity, omission is not a decision")
-        return self
-
-
-class StoredCommitArgs(CommitReconstructionArgs):
-    """Reference the exact inspected inventory; final reporting remains explicit."""
-    hypothesis_id: NonEmptyStr | None = Field(default=None, description="Same-session test_proto_assembly handle with commit_ready=true. Commit it with node_id, summary and anomalies; omit inventory, rules and overlays. To change any choice or explanation, preview a new hypothesis.")
-
-    @model_validator(mode="after")
-    def exclusive_reference(self):
-        if self.hypothesis_id is not None and self.model_fields_set & {
-            "inventory", "rules", "segmentation_overlay_id", "cascade_validation_call_id"
-        }:
-            raise ValueError("hypothesis_id commits an immutable inventory; omit payload/overlay fields and preview any edits first")
-        return self
-
-
-class StoredInventoryHypothesis(WorkbenchModel):
-    """Serialized snapshot avoids mutable nested mappings or unvalidated model_copy edits."""
-    node_id: NonEmptyStr
-    spec_json: NonEmptyStr
-    segmentation_overlay_id: NonEmptyStr | None
-    evidence_revision: NonEmptyStr
-    hypothesis_digest: NonEmptyStr
-    validation_call_id: NonEmptyStr
-    commit_ready: bool
-    witness_evidence_digest: NonEmptyStr
-    allow_high_drop_residue: bool = False
-
-
-def describe_inventory_input(context):
-    """Shape guidance only; never flatten a rejected claim or supply linguistic values."""
-    return (
-        "test_proto_assembly takes a top-level flat choices list: each item names one exact local "
-        "csu-* token-correspondence row, not a whole concept/form. Supply set_id, explicit "
-        "proto_segment (value or null), confidence, and the required explanations. Do not nest "
-        "choices inside commitments or group them by concept. Full commitments instead require "
-        "one exact reflex per active child (including nulls), harness support and the same "
-        "linguistic decisions. Shared claims explicitly select csp-* pattern members. "
-        "Use the current local survey IDs under the same orders/overlays; inventing IDs or support "
-        "does not select evidence. To abstain, explicitly supply choices=[] or commitments=[] "
-        "with the intended residue policy. No missing values, IDs or explanations are inferred."
-    )
-
-
-def test_stored_assembly(raw_arguments, context, call_id):
-    from cognate_reconstruction.agent.tools.proto_assembly import test_proto_assembly
-    args = StoredAssemblyArgs.model_validate(raw_arguments)
-    sets, _ = node_inventory(context, segmentation_overlay_id=args.segmentation_overlay_id,
-        alignment_overlay_id=args.alignment_overlay_id, unit_orders=args.unit_orders)
-    by_id = {s.set_id: s for s in sets.sets}
-    resolved = list(args.commitments)
-    for choice in args.choices:
-        item = by_id.get(choice.set_id)
-        if item is None:
-            raise ToolInputError("choice names an unknown or nonlocal correspondence set",
-                code="unknown-correspondence-set",
-                remediation="Survey under these exact overlays/orders. Use local csu-* IDs for choices; csp-* patterns need shared_claims with explicit members.")
-        resolved.append(CorrespondenceCommitment(reflexes=item.segments, support=item.support,
-            **dict(choice)))
-    data = dict(args)
-    data.pop("choices")
-    data["commitments"] = tuple(resolved)
-    full = TestProtoAssemblyArgs(**data)
-    result = test_proto_assembly(full, context, call_id)
-    spec = ProtoInventorySpec(child_node_ids=context.child_ids,
-        **{k: v for k, v in dict(full).items() if k not in {
-            "concept_ids", "detail", "segmentation_overlay_id"}})
-    snapshot = StoredInventoryHypothesis(node_id=context.node_id,
-        spec_json=spec.model_dump_json(), segmentation_overlay_id=full.segmentation_overlay_id,
-        evidence_revision=result.evidence_revision, hypothesis_digest=result.hypothesis_digest,
-        validation_call_id=call_id, commit_ready=result.commit_ready,
-        witness_evidence_digest=result.witness_evidence_digest)
-    handle = "hyp-" + digest([context.node_id, context.child_ids,
-        snapshot.hypothesis_digest, snapshot.evidence_revision, snapshot.witness_evidence_digest])
-    # Identical reinspection is safe. The hypothesis bytes never change under a handle;
-    # the latest exact validation is used, as on the existing full-payload path.
-    context.inventory_hypotheses.setdefault(handle, snapshot)
-    result = result.model_copy(update={"hypothesis_id": handle})
-    context.assembly_validations[call_id] = result
-    return result
-
-
-def commit_stored_hypothesis(raw_arguments, context, call_id):
-    from cognate_reconstruction.agent.tools.commit_reconstruction import commit_reconstruction
-    from cognate_reconstruction.agent.tools.proto_assembly import hypothesis_digest, context_evidence_digest
-    args = StoredCommitArgs.model_validate(raw_arguments)
-    data = dict(args)
-    handle = data.pop("hypothesis_id")
-    if handle is not None:
-        snapshot = context.inventory_hypotheses.get(handle)
-        if snapshot is None:
-            raise ToolInputError("unknown same-session inventory hypothesis", code="hypothesis-unknown",
-                remediation="Use hypothesis_id returned by this node's successful test_proto_assembly; handles do not cross sessions or resumes.")
-        spec = ProtoInventorySpec.model_validate_json(snapshot.spec_json)
-        _, reading = node_inventory(context, segmentation_overlay_id=snapshot.segmentation_overlay_id,
-            alignment_overlay_id=spec.alignment_overlay_id, unit_orders=spec.unit_orders)
-        if (snapshot.node_id != context.node_id or spec.child_node_ids != context.child_ids
-            or reading.evidence_revision != snapshot.evidence_revision
-            or context_evidence_digest(context) != snapshot.witness_evidence_digest
-            or hypothesis_digest(spec, snapshot.segmentation_overlay_id) != snapshot.hypothesis_digest):
-            raise ToolInputError("stored hypothesis no longer matches the current evidence", code="hypothesis-stale",
-                remediation="Re-survey and preview the exact decisions under current evidence; no linguistic values are inferred or migrated.")
-        if not snapshot.commit_ready:
-            raise ToolInputError("stored hypothesis is executable but missing commit explanations", code="hypothesis-not-ready",
-                remediation="Read missing_commit_requirements in its preview. Supply the explanations in a new preview; summary alone cannot fill per-set reasoning.")
-        # Reuse ordinary checks, including exact validation coverage, rationale,
-        # directionality, restoration, anomaly references and evidence bindings.
-        data["inventory"] = spec.model_copy(update={"assembly_validation_call_id": snapshot.validation_call_id})
-        data["segmentation_overlay_id"] = snapshot.segmentation_overlay_id
-    return commit_reconstruction(CommitReconstructionArgs(**data), context, call_id)
-
-
-MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE: float = 0.05
-
-
-def _conditioning_key(environment: RuleEnvironment | None) -> str | None:
-    return environment.model_dump_json() if environment is not None else None
-
-
-class StoredAssemblyV2Args(StoredAssemblyArgs):
-    """Preview flat choices, full commitments, or an incremental patch over base_hypothesis_id."""
-
-    commitments: tuple[CorrespondenceCommitment, ...] = Field(
-        default=(),
-        description=(
-            "Optional exact full local commitments (with reflexes and harness "
-            "support). When base_hypothesis_id is omitted, explicitly pass at "
-            "least one of choices, commitments, or shared_claims (e.g. "
-            "choices=[] for identity); when patching base_hypothesis_id, omit "
-            "unless adding or replacing local commitments."
         ),
     )
     base_hypothesis_id: NonEmptyStr | None = Field(
@@ -290,11 +154,48 @@ class StoredAssemblyV2Args(StoredAssemblyArgs):
         return self
 
 
-def describe_inventory_input_v2(context):
-    """Shape guidance for stored-hypothesis-v2, including incremental hypothesis patching."""
+StoredAssemblyV2Args = StoredAssemblyArgs
+
+
+class StoredCommitArgs(CommitReconstructionArgs):
+    """Reference the exact inspected inventory; final reporting remains explicit."""
+    hypothesis_id: NonEmptyStr | None = Field(default=None, description="Same-session test_proto_assembly handle with commit_ready=true. Commit it with node_id, summary and anomalies; omit inventory, rules and overlays. To change any choice or explanation, preview a new hypothesis.")
+
+    @model_validator(mode="after")
+    def exclusive_reference(self):
+        if self.hypothesis_id is not None and self.model_fields_set & {
+            "inventory", "rules", "segmentation_overlay_id", "cascade_validation_call_id"
+        }:
+            raise ValueError("hypothesis_id commits an immutable inventory; omit payload/overlay fields and preview any edits first")
+        return self
+
+
+class StoredInventoryHypothesis(WorkbenchModel):
+    """Serialized snapshot avoids mutable nested mappings or unvalidated model_copy edits."""
+    node_id: NonEmptyStr
+    spec_json: NonEmptyStr
+    segmentation_overlay_id: NonEmptyStr | None
+    evidence_revision: NonEmptyStr
+    hypothesis_digest: NonEmptyStr
+    validation_call_id: NonEmptyStr
+    commit_ready: bool
+    witness_evidence_digest: NonEmptyStr
+    allow_high_drop_residue: bool = False
+
+
+def describe_inventory_input(context):
+    """Shape guidance for stored-hypothesis, including incremental hypothesis patching."""
     return (
-        describe_inventory_input(context)
-        + " To revise or extend an earlier same-session preview incrementally "
+        "test_proto_assembly takes a top-level flat choices list: each item names one exact local "
+        "csu-* token-correspondence row, not a whole concept/form. Supply set_id, explicit "
+        "proto_segment (value or null), confidence, and the required explanations. Do not nest "
+        "choices inside commitments or group them by concept. Full commitments instead require "
+        "one exact reflex per active child (including nulls), harness support and the same "
+        "linguistic decisions. Shared claims explicitly select csp-* pattern members. "
+        "Use the current local survey IDs under the same orders/overlays; inventing IDs or support "
+        "does not select evidence. To abstain, explicitly supply choices=[] or commitments=[] "
+        "with the intended residue policy. No missing values, IDs or explanations are inferred."
+        " To revise or extend an earlier same-session preview incrementally "
         "without re-emitting unchanged claims, pass base_hypothesis_id with "
         "delta choices, shared_claims, drop_set_ids (local csu-* IDs), "
         "drop_pattern_ids (recurrence csp-* IDs), or policy/scope overrides "
@@ -302,6 +203,16 @@ def describe_inventory_input_v2(context):
         "leaving >5% unaccounted columns or erasing concepts marks "
         "commit_ready=false unless allow_high_drop_residue=true is explicitly set."
     )
+
+
+describe_inventory_input_v2 = describe_inventory_input
+
+
+MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE: float = 0.05
+
+
+def _conditioning_key(environment: RuleEnvironment | None) -> str | None:
+    return environment.model_dump_json() if environment is not None else None
 
 
 def _prior_witness_hypothesis(
@@ -505,7 +416,7 @@ def _drop_residue_commit_issue(
     )
 
 
-def _finalize_v2_assembly_result(
+def _finalize_stored_assembly_result(
     full: TestProtoAssemblyArgs,
     context,
     call_id: str,
@@ -578,28 +489,34 @@ def _finalize_v2_assembly_result(
     return result
 
 
-def _validate_v2_args(raw_arguments) -> StoredAssemblyV2Args:
-    if isinstance(raw_arguments, StoredAssemblyV2Args):
+_finalize_v2_assembly_result = _finalize_stored_assembly_result
+
+
+def _validate_stored_assembly_args(raw_arguments) -> StoredAssemblyArgs:
+    if isinstance(raw_arguments, StoredAssemblyArgs):
         return raw_arguments
     if isinstance(raw_arguments, dict):
         try:
-            return StoredAssemblyV2Args.model_validate(raw_arguments)
+            return StoredAssemblyArgs.model_validate(raw_arguments)
         except ValidationError:
             try:
                 payload = json.dumps(raw_arguments)
             except TypeError:
                 raise
-            return StoredAssemblyV2Args.model_validate_json(payload)
-    return StoredAssemblyV2Args.model_validate(raw_arguments)
+            return StoredAssemblyArgs.model_validate_json(payload)
+    return StoredAssemblyArgs.model_validate(raw_arguments)
 
 
-def test_stored_assembly_v2(raw_arguments, context, call_id):
+_validate_v2_args = _validate_stored_assembly_args
+
+
+def test_stored_assembly(raw_arguments, context, call_id):
     from cognate_reconstruction.agent.tools.proto_assembly import (
         context_evidence_digest,
         hypothesis_digest,
     )
 
-    args = _validate_v2_args(raw_arguments)
+    args = _validate_stored_assembly_args(raw_arguments)
     prior_witness = _prior_witness_hypothesis(context)
     if args.base_hypothesis_id is None:
         if args.drop_set_ids or args.drop_pattern_ids:
@@ -613,27 +530,16 @@ def test_stored_assembly_v2(raw_arguments, context, call_id):
                     "when starting a fresh hypothesis."
                 ),
             )
-        fresh_fields = {
-            k: getattr(args, k)
-            for k in args.model_fields_set
-            if k
-            not in {
-                "base_hypothesis_id",
-                "drop_set_ids",
-                "drop_pattern_ids",
-                "allow_high_drop_residue",
-            }
-        }
-        v1_args = StoredAssemblyArgs(**fresh_fields)
+        assert args.residue_policy is not None
         sets, _ = node_inventory(
             context,
-            segmentation_overlay_id=v1_args.segmentation_overlay_id,
-            alignment_overlay_id=v1_args.alignment_overlay_id,
-            unit_orders=v1_args.unit_orders,
+            segmentation_overlay_id=args.segmentation_overlay_id,
+            alignment_overlay_id=args.alignment_overlay_id,
+            unit_orders=args.unit_orders,
         )
         by_id = {s.set_id: s for s in sets.sets}
-        resolved = list(v1_args.commitments)
-        for choice in v1_args.choices:
+        resolved = list(args.commitments)
+        for choice in args.choices:
             item = by_id.get(choice.set_id)
             if item is None:
                 raise ToolInputError(
@@ -650,11 +556,21 @@ def test_stored_assembly_v2(raw_arguments, context, call_id):
                     reflexes=item.segments, support=item.support, **dict(choice)
                 )
             )
-        data = dict(v1_args)
-        data.pop("choices")
-        data["commitments"] = tuple(resolved)
-        return _finalize_v2_assembly_result(
-            TestProtoAssemblyArgs(**data),
+        full = TestProtoAssemblyArgs(
+            unit_orders=args.unit_orders,
+            shared_claims=args.shared_claims,
+            commitments=tuple(resolved),
+            restorations=args.restorations,
+            residue_policy=args.residue_policy,
+            residue_witness_child_id=args.residue_witness_child_id,
+            residue_dispositions=args.residue_dispositions,
+            concept_ids=args.concept_ids,
+            segmentation_overlay_id=args.segmentation_overlay_id,
+            alignment_overlay_id=args.alignment_overlay_id,
+            detail=args.detail,
+        )
+        return _finalize_stored_assembly_result(
+            full,
             context,
             call_id,
             allow_high_drop_residue=args.allow_high_drop_residue,
@@ -903,7 +819,7 @@ def test_stored_assembly_v2(raw_arguments, context, call_id):
         alignment_overlay_id=alignment_overlay_id,
         detail=args.detail,
     )
-    return _finalize_v2_assembly_result(
+    return _finalize_stored_assembly_result(
         full,
         context,
         call_id,
@@ -912,16 +828,56 @@ def test_stored_assembly_v2(raw_arguments, context, call_id):
     )
 
 
-def commit_stored_hypothesis_v2(raw_arguments, context, call_id):
+test_stored_assembly_v2 = test_stored_assembly
+
+
+def commit_stored_hypothesis(raw_arguments, context, call_id):
+    from cognate_reconstruction.agent.tools.commit_reconstruction import (
+        commit_reconstruction,
+    )
     from cognate_reconstruction.agent.tools.proto_assembly import (
         context_evidence_digest,
         hypothesis_digest,
     )
 
     args = StoredCommitArgs.model_validate(raw_arguments)
-    if args.hypothesis_id is not None:
-        snapshot = context.inventory_hypotheses.get(args.hypothesis_id)
-        if snapshot is not None and not snapshot.commit_ready:
+    data = dict(args)
+    handle = data.pop("hypothesis_id")
+    if handle is not None:
+        snapshot = context.inventory_hypotheses.get(handle)
+        if snapshot is None:
+            raise ToolInputError(
+                "unknown same-session inventory hypothesis",
+                code="hypothesis-unknown",
+                remediation=(
+                    "Use hypothesis_id returned by this node's successful "
+                    "test_proto_assembly; handles do not cross sessions or resumes."
+                ),
+            )
+        spec = ProtoInventorySpec.model_validate_json(snapshot.spec_json)
+        _, reading = node_inventory(
+            context,
+            segmentation_overlay_id=snapshot.segmentation_overlay_id,
+            alignment_overlay_id=spec.alignment_overlay_id,
+            unit_orders=spec.unit_orders,
+        )
+        if (
+            snapshot.node_id != context.node_id
+            or spec.child_node_ids != context.child_ids
+            or reading.evidence_revision != snapshot.evidence_revision
+            or context_evidence_digest(context) != snapshot.witness_evidence_digest
+            or hypothesis_digest(spec, snapshot.segmentation_overlay_id)
+            != snapshot.hypothesis_digest
+        ):
+            raise ToolInputError(
+                "stored hypothesis no longer matches the current evidence",
+                code="hypothesis-stale",
+                remediation=(
+                    "Re-survey and preview the exact decisions under current "
+                    "evidence; no linguistic values are inferred or migrated."
+                ),
+            )
+        if not snapshot.commit_ready:
             prior_preview = context.assembly_validations.get(
                 snapshot.validation_call_id
             )
@@ -936,12 +892,27 @@ def commit_stored_hypothesis_v2(raw_arguments, context, call_id):
             ]
             if drop_reqs:
                 raise ToolInputError(
-                    "stored hypothesis is not commit_ready: "
-                    + drop_reqs[0].message,
+                    "stored hypothesis is not commit_ready: " + drop_reqs[0].message,
                     code="hypothesis-not-ready",
                     remediation=drop_reqs[0].remediation,
                 )
-        return commit_stored_hypothesis(raw_arguments, context, call_id)
+            raise ToolInputError(
+                "stored hypothesis is executable but missing commit explanations",
+                code="hypothesis-not-ready",
+                remediation=(
+                    "Read missing_commit_requirements in its preview. Supply the "
+                    "explanations in a new preview; summary alone cannot fill "
+                    "per-set reasoning."
+                ),
+            )
+        # Reuse ordinary checks, including exact validation coverage, rationale,
+        # directionality, restoration, anomaly references and evidence bindings.
+        data["inventory"] = spec.model_copy(
+            update={"assembly_validation_call_id": snapshot.validation_call_id}
+        )
+        data["segmentation_overlay_id"] = snapshot.segmentation_overlay_id
+        return commit_reconstruction(CommitReconstructionArgs(**data), context, call_id)
+
     if (
         args.inventory is not None
         and context.commit is None
@@ -977,4 +948,7 @@ def commit_stored_hypothesis_v2(raw_arguments, context, call_id):
                     code=drop_issue.code,
                     remediation=drop_issue.remediation,
                 )
-    return commit_stored_hypothesis(raw_arguments, context, call_id)
+    return commit_reconstruction(CommitReconstructionArgs(**data), context, call_id)
+
+
+commit_stored_hypothesis_v2 = commit_stored_hypothesis

@@ -569,7 +569,7 @@ def _extract_read_only_summary(
     record: _ToolResultRecord,
     live_content: str,
     *,
-    default_survey_limit: int = 30,
+    default_survey_limit: int = 25,
 ) -> dict[str, Any]:
     payload: Mapping[str, Any] = {}
     try:
@@ -683,7 +683,7 @@ def _build_read_only_compaction_stub(
     live_content: str,
     argument_sha256: str,
     *,
-    default_survey_limit: int = 30,
+    default_survey_limit: int = 25,
 ) -> dict[str, Any]:
     return {
         "ok": True,
@@ -1897,7 +1897,7 @@ class AgentOrchestrator:
             default_val = getattr(field_info, "default", None)
             if isinstance(default_val, int) and not isinstance(default_val, bool):
                 return default_val
-        return 30
+        return 25
 
     def _effective_bytes_per_token(
         self, state: _RunState, messages: _MessageLog
