@@ -1062,3 +1062,28 @@ benchmarking**:
    `068ddc84bebee95265fbcb0c20fabfc45a183fbbf5242e3433ba71decb3f4dbb`, `v2`
    `instruction_sha256`
    `c22613ddb5abd7e5f9a0563488e1d47444d9865e86af2cb70f838c0fca07eaea`.
+9. **Phase C — Prompt markdown extraction & `stored-hypothesis` protocol consolidation (offline — completed 2026-11-20):**
+   Extracted the three runtime prompt texts into packaged markdown files
+   ([`cognate_reconstruction/agent/prompts/system_prompt.md`](../cognate_reconstruction/agent/prompts/system_prompt.md),
+   [`cognate_reconstruction/agent/prompts/stored_hypothesis.md`](../cognate_reconstruction/agent/prompts/stored_hypothesis.md),
+   [`cognate_reconstruction/evaluation/prompts/critic_system.md`](../cognate_reconstruction/evaluation/prompts/critic_system.md))
+   via `pyproject.toml` `**/prompts/*.md` package data, removed legacy
+   `cognate_reconstruction/agent/system_prompt.md` and inline
+   `_STORED_HYPOTHESIS_V2_ADDENDUM`, and collapsed `stored-hypothesis-v2` into the
+   canonical `stored-hypothesis` protocol (`INVENTORY_PROTOCOLS = ("stored-hypothesis", "full-payload")`,
+   un-subclassed `SummarizeCorrespondencesArgs` and `StoredAssemblyArgs` with
+   `SummarizeCorrespondencesV2Args` / `StoredAssemblyV2Args` aliases, while
+   preserving `"stored-hypothesis-v2"` everywhere via `normalize_inventory_protocol()`
+   as a backwards-compatible alias). Updated canonical digests:
+   - `stored-hypothesis` (and alias `stored-hypothesis-v2`): `instruction_sha256`
+     `5d6b7593a649a81d74a260cf050ae35bd1ec4b88cf20870ce2fc2cbe0f97cc07`,
+     `tool_schema_sha256` (`cli._hash_json`)
+     `4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8`,
+     `r04` baseline `configuration_sha256`
+     `b1953fc03ca6000cc141b2ba1e9b686322af4142837b05726963f4c7dc4202cc`,
+     `b02` baseline `configuration_sha256`
+     `61004a12a4c073c6cb3f095857255b79bbe98886f284140c3fe372f7fba534d3`.
+   - `full-payload`: `instruction_sha256`
+     `0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d`,
+     `tool_schema_sha256` (`cli._hash_json`)
+     `809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74`.
