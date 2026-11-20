@@ -99,7 +99,10 @@ from cognate_reconstruction.schemas.traversal import (
     ReconstructionStep,
 )
 from cognate_reconstruction.traversal.beam import (
+    BeamPolicy,
     RawCandidate,
+    TIE_BREAK_EPSILON,
+    _logsumexp,
     decided_by_tie_break,
     normalize_and_prune,
 )
@@ -120,6 +123,14 @@ posteriors", exactly as the rule confidences it replaces were.
 """
 
 RESIDUE_COLUMN_LOG_MASS = math.log(RESIDUE_COLUMN_CONFIDENCE)
+RESIDUE_TIE_SECONDARY_PENALTY = 1e-6
+"""Tiny deterministic margin (> TIE_BREAK_EPSILON) keeping witness top-1 on residue ties.
+
+Secondary non-witness daughter reflexes emitted by `expand_single_unit_residue_ties`
+carry `RESIDUE_COLUMN_LOG_MASS - RESIDUE_TIE_SECONDARY_PENALTY` so top-1 always
+honors `residue_witness_child_id` while beam slots 2..beam_width retain competing
+daughter reflexes at effectively identical probability (~0.50).
+"""
 
 RESTORATION_LOG_MASS = 0.0
 """Mass a restored segment carries: none, and deliberately.
@@ -924,71 +935,464 @@ def _column_tied_alternatives(
     return tuple(choices)
 
 
+@dataclass(frozen=True)
+class _ColumnChoice:
+    """One candidate proto-segment emission, its log-mass, and provenance for a column."""
+
+    proto_segment: str | None
+    log_mass: float
+    set_id: str | None = None
+    is_committed: bool = False
+
+
+def _residue_tie_choices(outcome: ColumnOutcome) -> tuple[_ColumnChoice, ...]:
+    """Expand a single-unit `retain_from_witness` residue column with >= 2 reflexes.
+
+    Starts with `resolution.proto_segment` (choice 0, the declared witness reflex)
+    at `RESIDUE_COLUMN_LOG_MASS`, and appends every other distinct reflex attested
+    across children at `RESIDUE_COLUMN_LOG_MASS - RESIDUE_TIE_SECONDARY_PENALTY`
+    (never divided by K, and strictly below choice 0 by `> TIE_BREAK_EPSILON` so
+    lexicographic tie-breaking never overthrows `residue_witness_child_id` in top-1).
+    """
+    resolution = outcome.resolution
+    if len(set(resolution.reflexes)) <= 1:
+        return (_ColumnChoice(resolution.proto_segment, outcome.log_mass),)
+    is_boundary_unit = (resolution.unit_id or "").startswith("boundary:")
+    ordered: list[str | None] = [resolution.proto_segment]
+    for reflex in sorted(
+        set(resolution.reflexes),
+        key=lambda token: (token is not None, token or ""),
+    ):
+        if reflex in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_boundary_unit:
+            continue
+        if reflex not in ordered:
+            ordered.append(reflex)
+    if len(ordered) <= 1:
+        return (_ColumnChoice(resolution.proto_segment, outcome.log_mass),)
+    return tuple(
+        _ColumnChoice(
+            segment,
+            RESIDUE_COLUMN_LOG_MASS
+            if idx == 0
+            else RESIDUE_COLUMN_LOG_MASS - RESIDUE_TIE_SECONDARY_PENALTY,
+            set_id=None,
+            is_committed=False,
+        )
+        for idx, segment in enumerate(ordered)
+    )
+
+
+def _committed_choices(
+    outcome: ColumnOutcome,
+    *,
+    policy: BeamPolicy,
+) -> tuple[_ColumnChoice, ...]:
+    """Build per-column outcome choices for a committed (`set`/`conditioned_set`) column.
+
+    Order of operations (Guard #1):
+      1. Base winner was already resolved on raw confidence in `resolve_columns`.
+      2. Expand competing choices on raw confidence (`soft_unequal_alternatives`
+         or legacy `tied_confidence_threshold`).
+      3. Optionally normalize committed column log-masses so `sum(p_i) = 1.0`.
+    """
+    resolution = outcome.resolution
+    raw_c = math.exp(outcome.log_mass)
+    if not policy.soft_unequal_alternatives:
+        if policy.tied_confidence_threshold is None:
+            choices: tuple[_ColumnChoice, ...] = (
+                _ColumnChoice(
+                    resolution.proto_segment,
+                    outcome.log_mass,
+                    set_id=resolution.set_id,
+                    is_committed=True,
+                ),
+            )
+        else:
+            rival_set_by_seg: dict[str | None, str] = {}
+            for rival in resolution.competing_choices:
+                rival_set_by_seg.setdefault(rival.proto_segment, rival.set_id)
+            segments = _column_tied_alternatives(
+                outcome, policy.tied_confidence_threshold
+            )
+            legacy_entries: list[_ColumnChoice] = []
+            for idx, segment in enumerate(segments):
+                if idx == 0:
+                    legacy_entries.append(
+                        _ColumnChoice(
+                            segment,
+                            outcome.log_mass,
+                            set_id=resolution.set_id,
+                            is_committed=True,
+                        )
+                    )
+                elif segment in rival_set_by_seg:
+                    legacy_entries.append(
+                        _ColumnChoice(
+                            segment,
+                            outcome.log_mass,
+                            set_id=rival_set_by_seg[segment],
+                            is_committed=True,
+                        )
+                    )
+                else:
+                    legacy_entries.append(
+                        _ColumnChoice(
+                            segment,
+                            outcome.log_mass,
+                            set_id=None,
+                            is_committed=False,
+                        )
+                    )
+            choices = tuple(legacy_entries)
+    else:
+        soft_qualifies = raw_c < 1.0 - 1e-12 and (
+            policy.tied_confidence_threshold is None
+            or raw_c <= policy.tied_confidence_threshold + 1e-12
+        )
+        seen: set[str | None] = {resolution.proto_segment}
+        equal_committed_rivals: list[tuple[str | None, str]] = []
+        unequal_committed_rivals: list[tuple[str | None, str, float]] = []
+        if resolution.decided_by_equal_confidence:
+            for rival in resolution.competing_choices:
+                if (
+                    math.isclose(rival.confidence, raw_c, abs_tol=1e-12)
+                    and rival.proto_segment not in seen
+                ):
+                    seen.add(rival.proto_segment)
+                    equal_committed_rivals.append((rival.proto_segment, rival.set_id))
+        if soft_qualifies:
+            for rival in resolution.competing_choices:
+                if rival.proto_segment not in seen:
+                    seen.add(rival.proto_segment)
+                    if math.isclose(rival.confidence, raw_c, abs_tol=1e-12):
+                        equal_committed_rivals.append(
+                            (rival.proto_segment, rival.set_id)
+                        )
+                    else:
+                        unequal_committed_rivals.append(
+                            (rival.proto_segment, rival.set_id, min(rival.confidence, raw_c))
+                        )
+        reflex_rivals: list[str | None] = []
+        if soft_qualifies and len(set(resolution.reflexes)) > 1:
+            is_boundary_unit = (resolution.unit_id or "").startswith("boundary:")
+            for reflex in sorted(
+                set(resolution.reflexes),
+                key=lambda token: (token is not None, token or ""),
+            ):
+                if reflex in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_boundary_unit:
+                    continue
+                if reflex not in seen:
+                    seen.add(reflex)
+                    reflex_rivals.append(reflex)
+
+        total_rivals = (
+            len(equal_committed_rivals)
+            + len(unequal_committed_rivals)
+            + len(reflex_rivals)
+        )
+        if total_rivals == 0:
+            choices = (
+                _ColumnChoice(
+                    resolution.proto_segment,
+                    outcome.log_mass,
+                    set_id=resolution.set_id,
+                    is_committed=True,
+                ),
+            )
+        else:
+            entries: list[_ColumnChoice] = [
+                _ColumnChoice(
+                    resolution.proto_segment,
+                    math.log(max(1e-12, raw_c)),
+                    set_id=resolution.set_id,
+                    is_committed=True,
+                )
+            ]
+            for seg, rival_set_id in equal_committed_rivals:
+                entries.append(
+                    _ColumnChoice(
+                        seg,
+                        math.log(max(1e-12, raw_c)),
+                        set_id=rival_set_id,
+                        is_committed=True,
+                    )
+                )
+
+            n_unequal = len(unequal_committed_rivals) + len(reflex_rivals)
+            residual = max(0.0, 1.0 - raw_c)
+            share = residual / n_unequal if n_unequal > 0 else 0.0
+            strict_below_winner = raw_c * (1.0 - 1e-6)
+
+            committed_masses: list[float] = []
+            if unequal_committed_rivals:
+                # Allocate unequal committed rivals within their share of the
+                # `(1 - raw_c)` residual budget, proportional to each rival's
+                # raw confidence and strictly below `raw_c`.
+                committed_budget = residual * (
+                    len(unequal_committed_rivals) / n_unequal
+                )
+                conf_sum = sum(conf for _, _, conf in unequal_committed_rivals)
+                for seg, rival_set_id, rival_conf in unequal_committed_rivals:
+                    alloc = (
+                        committed_budget * (rival_conf / conf_sum)
+                        if conf_sum > 0.0
+                        else share
+                    )
+                    mass = max(1e-12, min(alloc, rival_conf, strict_below_winner))
+                    committed_masses.append(mass)
+                    entries.append(
+                        _ColumnChoice(
+                            seg,
+                            math.log(mass),
+                            set_id=rival_set_id,
+                            is_committed=True,
+                        )
+                    )
+
+            # Unconditional Guard #3 cap: uncommitted daughter reflexes never
+            # tie or outrank an explicit commitment or a committed rival, and
+            # never exceed RESIDUE_COLUMN_CONFIDENCE.
+            reflex_cap = min(share, RESIDUE_COLUMN_CONFIDENCE, strict_below_winner)
+            if committed_masses:
+                reflex_cap = min(reflex_cap, min(committed_masses) * (1.0 - 1e-6))
+            reflex_mass = max(1e-12, reflex_cap)
+            reflex_log_mass = math.log(reflex_mass)
+            for seg in reflex_rivals:
+                entries.append(
+                    _ColumnChoice(
+                        seg,
+                        reflex_log_mass,
+                        set_id=None,
+                        is_committed=False,
+                    )
+                )
+            choices = tuple(entries)
+
+    if policy.normalize_column_outcomes:
+        normalizer = _logsumexp(choice.log_mass for choice in choices)
+        choices = tuple(
+            _ColumnChoice(
+                choice.proto_segment,
+                choice.log_mass - normalizer,
+                set_id=choice.set_id,
+                is_committed=choice.is_committed,
+            )
+            for choice in choices
+        )
+    return choices
+
+
+def _gapped_presence_toggle_signature(
+    outcome: ColumnOutcome,
+    choices: tuple[_ColumnChoice, ...],
+) -> tuple[str | None, tuple[bool, ...], tuple[bool, ...], bool] | None:
+    """Signature for contiguous lock-step grouping of gapped presence/absence columns.
+
+    Returns `None` for any full-witness (gapless) column or any non-binary /
+    non-presence-toggle column so full-witness columns and reversed-polarity
+    gapped columns always vary independently. Includes `resolved_by ==
+    "residue_policy"` so committed gapped columns never lock-step with adjacent
+    uncommitted `residue_policy` gapped columns.
+    """
+    gap_pattern = tuple(reflex is None for reflex in outcome.resolution.reflexes)
+    if not any(gap_pattern):
+        return None
+    if len(choices) != 2:
+        return None
+    polarity = tuple(choice.proto_segment is None for choice in choices)
+    if polarity not in ((False, True), (True, False)):
+        return None
+    return (
+        outcome.resolution.unit_id,
+        gap_pattern,
+        polarity,
+        outcome.resolution.resolved_by == "residue_policy",
+    )
+
+
 def _expand_tied_outcomes(
     outcomes: tuple[ColumnOutcome, ...],
     threshold: float | None,
+    *,
+    policy: BeamPolicy | None = None,
+    residue_policy: ResiduePolicy | None = None,
+    truncation_counter: list[int] | None = None,
 ) -> tuple[tuple[ColumnOutcome, ...], ...]:
     """Expand tied/low-confidence columns into competing outcome tuples when enabled.
 
-    Contiguous tied columns within the same unit that share the same child gap
-    pattern vary together so a multi-segment one-sided morpheme toggles as one
-    piece rather than generating partial-morpheme chimeras.
+    Contiguous gapped presence/absence columns within the same unit that share
+    both child gap pattern and toggle polarity vary together so a multi-segment
+    one-sided morpheme toggles as one piece without lock-stepping full-witness
+    columns. When combinations exceed `MAX_UNIT_TUPLES`, prefix expansion prunes
+    best-first by accumulated log-mass so early columns are never starved.
     """
-    if threshold is None or not outcomes:
-        return (outcomes,)
-    per_column = [_column_tied_alternatives(outcome, threshold) for outcome in outcomes]
-    if all(len(choices) <= 1 for choices in per_column):
+    active_policy = (
+        policy
+        if policy is not None
+        else BeamPolicy(tied_confidence_threshold=threshold)
+    )
+    if active_policy.is_default or not outcomes:
         return (outcomes,)
 
-    groups: list[tuple[list[int], int]] = []
+    distinct_units = {
+        outcome.resolution.unit_id
+        for outcome in outcomes
+        if outcome.resolution.unit_id is not None
+    }
+    allow_residue_tie = (
+        active_policy.expand_single_unit_residue_ties
+        and len(distinct_units) <= 1
+        and residue_policy is not ResiduePolicy.DROP
+    )
+
+    per_column: list[tuple[_ColumnChoice, ...]] = []
+    for outcome in outcomes:
+        resolved_by = outcome.resolution.resolved_by
+        if resolved_by in {"set", "conditioned_set"}:
+            per_column.append(_committed_choices(outcome, policy=active_policy))
+        elif allow_residue_tie and resolved_by == "residue_policy":
+            per_column.append(_residue_tie_choices(outcome))
+        else:
+            # Guard #5: never normalize residue_policy, residue_disposition, or restoration.
+            per_column.append(
+                (
+                    _ColumnChoice(
+                        outcome.resolution.proto_segment,
+                        outcome.log_mass,
+                        set_id=outcome.resolution.set_id,
+                        is_committed=False,
+                    ),
+                )
+            )
+
+    base_variant: list[ColumnOutcome] = []
+    for outcome, choices in zip(outcomes, per_column, strict=True):
+        choice0 = choices[0]
+        if (
+            choice0.proto_segment != outcome.resolution.proto_segment
+            or abs(choice0.log_mass - outcome.log_mass) > 1e-15
+        ):
+            resolution = (
+                outcome.resolution.model_copy(
+                    update={"proto_segment": choice0.proto_segment}
+                )
+                if choice0.proto_segment != outcome.resolution.proto_segment
+                else outcome.resolution
+            )
+            reading = (
+                frozenset()
+                if choice0.proto_segment is None
+                else frozenset({choice0.proto_segment})
+            )
+            base_variant.append(
+                ColumnOutcome(
+                    resolution=resolution,
+                    log_mass=choice0.log_mass,
+                    reading=reading,
+                )
+            )
+        else:
+            base_variant.append(outcome)
+
+    if all(len(choices) <= 1 for choices in per_column):
+        return (tuple(base_variant),)
+
+    groups: list[
+        tuple[
+            list[int],
+            int,
+            tuple[str | None, tuple[bool, ...], tuple[bool, ...], bool] | None,
+        ]
+    ] = []
     for idx, (outcome, choices) in enumerate(zip(outcomes, per_column, strict=True)):
         if len(choices) <= 1:
             continue
-        gap_sig = (
-            outcome.resolution.unit_id,
-            tuple(reflex is None for reflex in outcome.resolution.reflexes),
-            len(choices),
-        )
+        group_sig = _gapped_presence_toggle_signature(outcome, choices)
         if (
-            groups
+            group_sig is not None
+            and groups
+            and groups[-1][2] == group_sig
             and groups[-1][0][-1] == idx - 1
-            and (
-                outcomes[groups[-1][0][-1]].resolution.unit_id,
-                tuple(
-                    reflex is None
-                    for reflex in outcomes[groups[-1][0][-1]].resolution.reflexes
-                ),
-                groups[-1][1],
-            )
-            == gap_sig
         ):
             groups[-1][0].append(idx)
         else:
-            groups.append(([idx], len(choices)))
+            groups.append(([idx], len(choices), group_sig))
 
-    from itertools import product
+    # Best-first beam-pruned prefix expansion by accumulated log-mass so early
+    # columns are never starved when combinations exceed MAX_UNIT_TUPLES.
+    frontier: list[tuple[tuple[int, ...], float]] = [((), 0.0)]
+    truncated = False
+    for indices, choice_count, _sig in groups:
+        group_masses = [
+            sum(per_column[col_idx][choice_idx].log_mass for col_idx in indices)
+            for choice_idx in range(choice_count)
+        ]
+        expanded = [
+            ((*partial, choice_idx), score + group_masses[choice_idx])
+            for partial, score in frontier
+            for choice_idx in range(choice_count)
+        ]
+        if len(expanded) > MAX_UNIT_TUPLES:
+            truncated = True
+            expanded.sort(key=lambda item: (-item[1], item[0]))
+            frontier = expanded[:MAX_UNIT_TUPLES]
+        else:
+            frontier = expanded
+    if truncated and truncation_counter is not None:
+        truncation_counter[0] += 1
+
+    # Always keep the base variant (choice_index == 0 everywhere) at index 0.
+    frontier.sort(key=lambda item: (any(choice != 0 for choice in item[0]), -item[1], item[0]))
 
     variants: list[tuple[ColumnOutcome, ...]] = []
-    choice_ranges = [range(choice_count) for _indices, choice_count in groups]
-    for combo in product(*choice_ranges):
-        if len(variants) >= MAX_UNIT_TUPLES:
-            break
-        current = list(outcomes)
-        for (indices, _count), choice_index in zip(groups, combo, strict=True):
+    for combo, _score in frontier:
+        current = list(base_variant)
+        for (indices, _count, _sig), choice_index in zip(groups, combo, strict=True):
             if choice_index == 0:
                 continue
             for col_idx in indices:
                 base = outcomes[col_idx]
-                alt_proto = per_column[col_idx][choice_index]
+                best_log_mass = per_column[col_idx][0].log_mass
+                chosen = per_column[col_idx][choice_index]
+                base_resolved_by = base.resolution.resolved_by
+                # Guard #4 + [MED-3] + [R2-LOW-3]: never mark
+                # decided_by_equal_confidence on residue_policy or non-equal
+                # variants, and clear set_id / set truthful resolved_by on
+                # uncommitted soft-mode reflex substitutions.
+                is_equal_mass = abs(chosen.log_mass - best_log_mass) < TIE_BREAK_EPSILON
+                if base_resolved_by == "residue_policy":
+                    equal_flag = False
+                    resolved_by = "residue_policy"
+                    set_id = None
+                elif chosen.is_committed:
+                    equal_flag = is_equal_mass
+                    resolved_by = base_resolved_by
+                    set_id = chosen.set_id
+                else:
+                    equal_flag = (
+                        is_equal_mass and not active_policy.soft_unequal_alternatives
+                    )
+                    resolved_by = (
+                        "residue_policy"
+                        if active_policy.soft_unequal_alternatives
+                        else base_resolved_by
+                    )
+                    set_id = None
                 current[col_idx] = ColumnOutcome(
                     resolution=base.resolution.model_copy(
                         update={
-                            "proto_segment": alt_proto,
-                            "decided_by_equal_confidence": True,
+                            "proto_segment": chosen.proto_segment,
+                            "set_id": set_id,
+                            "resolved_by": resolved_by,
+                            "decided_by_equal_confidence": equal_flag,
                         }
                     ),
-                    log_mass=base.log_mass,
-                    reading=frozenset() if alt_proto is None else frozenset({alt_proto}),
+                    log_mass=chosen.log_mass,
+                    reading=(
+                        frozenset()
+                        if chosen.proto_segment is None
+                        else frozenset({chosen.proto_segment})
+                    ),
                 )
         variants.append(tuple(current))
     return tuple(variants)
@@ -1029,6 +1433,10 @@ class ProtoInventoryAssembler:
         max_candidate_tuples: int | None = None,
         semantic_cache: dict | None = None,
         tied_confidence_threshold: float | None = None,
+        beam_policy: BeamPolicy | None = None,
+        normalize_column_outcomes: bool | None = None,
+        soft_unequal_alternatives: bool | None = None,
+        expand_single_unit_residue_ties: bool | None = None,
     ) -> None:
         if beam_width < 1:
             raise ValueError("beam_width must be positive")
@@ -1036,10 +1444,53 @@ class ProtoInventoryAssembler:
             raise ValueError("anchor_match_factor must be finite and at least 1")
         if max_candidate_tuples is not None and max_candidate_tuples < 1:
             raise ValueError("max_candidate_tuples must be positive")
-        if tied_confidence_threshold is not None and not (
-            0.0 < tied_confidence_threshold <= 1.0
+        if tied_confidence_threshold is not None and (
+            isinstance(tied_confidence_threshold, bool)
+            or not isinstance(tied_confidence_threshold, (int, float))
+            or not math.isfinite(tied_confidence_threshold)
+            or not (0.0 < tied_confidence_threshold <= 1.0)
         ):
             raise ValueError("tied_confidence_threshold must be in (0, 1]")
+        if beam_policy is not None:
+            if not isinstance(beam_policy, BeamPolicy):
+                raise ValueError("beam_policy must be a BeamPolicy instance")
+            if (
+                normalize_column_outcomes is not None
+                and normalize_column_outcomes != beam_policy.normalize_column_outcomes
+            ):
+                raise ValueError(
+                    "normalize_column_outcomes disagrees with supplied beam_policy"
+                )
+            if (
+                soft_unequal_alternatives is not None
+                and soft_unequal_alternatives != beam_policy.soft_unequal_alternatives
+            ):
+                raise ValueError(
+                    "soft_unequal_alternatives disagrees with supplied beam_policy"
+                )
+            if (
+                expand_single_unit_residue_ties is not None
+                and expand_single_unit_residue_ties
+                != beam_policy.expand_single_unit_residue_ties
+            ):
+                raise ValueError(
+                    "expand_single_unit_residue_ties disagrees with supplied beam_policy"
+                )
+            if (
+                tied_confidence_threshold is not None
+                and tied_confidence_threshold != beam_policy.tied_confidence_threshold
+            ):
+                raise ValueError(
+                    "tied_confidence_threshold disagrees with supplied beam_policy"
+                )
+            resolved_policy = beam_policy
+        else:
+            resolved_policy = BeamPolicy(
+                normalize_column_outcomes=bool(normalize_column_outcomes),
+                soft_unequal_alternatives=bool(soft_unequal_alternatives),
+                expand_single_unit_residue_ties=bool(expand_single_unit_residue_ties),
+                tied_confidence_threshold=tied_confidence_threshold,
+            )
         self.beam_width = beam_width
         self.aligner = aligner or LingPyAligner()
         self.engine = engine or RuleEngine()
@@ -1052,7 +1503,15 @@ class ProtoInventoryAssembler:
         )
         self.max_candidate_tuples = max_candidate_tuples or _tuple_budget(beam_width)
         self.semantic_cache = semantic_cache
-        self.tied_confidence_threshold = tied_confidence_threshold
+        self.beam_policy = resolved_policy
+        self.tied_confidence_threshold = resolved_policy.tied_confidence_threshold
+        self.normalize_column_outcomes = resolved_policy.normalize_column_outcomes
+        self.soft_unequal_alternatives = resolved_policy.soft_unequal_alternatives
+        self.expand_single_unit_residue_ties = (
+            resolved_policy.expand_single_unit_residue_ties
+        )
+        self.last_variant_truncation_count: int = 0
+        self.last_truncated_concept_ids: tuple[str, ...] = ()
         # Identity is not assembly. An inventory that asserts nothing is walked
         # through the existing rule path with no rules, which is what keeps the
         # empty commit and the node-failure fallback bit-for-bit identical to
@@ -1273,9 +1732,21 @@ class ProtoInventoryAssembler:
                     rows = self.align_candidate_tuple(concept_id, segments_by_child, plan, cache)
                 base_outcomes, stats = resolve_columns(rows, concept_id, plan, evidence_columns=evidence_columns)
                 active_restorations = _restorations_for(plan, concept_id, evidence_columns)
+                truncation_counter = [0]
                 outcome_variants = _expand_tied_outcomes(
-                    base_outcomes, self.tied_confidence_threshold
+                    base_outcomes,
+                    self.tied_confidence_threshold,
+                    policy=self.beam_policy,
+                    residue_policy=plan.residue_policy,
+                    truncation_counter=truncation_counter,
                 )
+                if truncation_counter[0]:
+                    self.last_variant_truncation_count += truncation_counter[0]
+                    if concept_id not in self.last_truncated_concept_ids:
+                        self.last_truncated_concept_ids = (
+                            *self.last_truncated_concept_ids,
+                            concept_id,
+                        )
             for variant_index, outcomes in enumerate(outcome_variants):
                 analysis = None
                 if pass_through:
@@ -1297,9 +1768,12 @@ class ProtoInventoryAssembler:
                             "model_claim" if any(c.concept_id == concept_id for c in plan.unit_orders)
                             else "unresolved" if len(analysis.pieces) > 1 else "source"})
                 if not assembled:
-                    # Every column reconstructed nothing. The concept has no parent
-                    # form under this reading; it is dropped rather than emitted as
-                    # an empty candidate, which `normalize_and_prune` refuses.
+                    # Every column reconstructed nothing. When the base variant
+                    # (variant 0) explicitly deletes the entire concept, stop so
+                    # secondary soft/tied variants never resurrect a deleted
+                    # concept at 100% mass.
+                    if variant_index == 0:
+                        break
                     continue
                 matched_anchors = tuple(
                     sorted(
@@ -1363,6 +1837,19 @@ class ProtoInventoryAssembler:
                         for outcome in outcomes
                     )
                 )
+                variant_unaccounted = (
+                    stats.unaccounted
+                    if variant_index == 0
+                    else sum(
+                        outcome.resolution.resolved_by == "residue_policy"
+                        for outcome in outcomes
+                    )
+                )
+                variant_residue_policy = (
+                    stats.residue_policy_decided
+                    if variant_index == 0
+                    else variant_unaccounted
+                )
                 report = ConceptAssemblyReport(
                     unit_ids=tuple(dict.fromkeys(c.unit_id for c in evidence_columns)),
                     unmatched_columns=tuple(o.resolution for o in outcomes
@@ -1373,11 +1860,15 @@ class ProtoInventoryAssembler:
                     ),
                     assembled_segments=assembled,
                     columns=tuple(outcome.resolution for outcome in outcomes),
-                    unaccounted_column_count=stats.unaccounted,
+                    unaccounted_column_count=variant_unaccounted,
                     column_count=len(outcomes),
                     matched_anchor_ids=matched_anchors,
                     cross_branch_assembled=(
                         not pass_through
+                        and not (
+                            variant_index > 0
+                            and assembled in segments_by_child.values()
+                        )
                         and _no_child_reproduces(
                             assembled, segments_by_child, derived, self.engine
                         )
@@ -1387,7 +1878,7 @@ class ProtoInventoryAssembler:
                     log_score,
                     ConceptAssembly(
                         report=report,
-                        residue_policy_columns=stats.residue_policy_decided,
+                        residue_policy_columns=variant_residue_policy,
                         tie_broken_columns=stats.tie_broken,
                         equal_confidence_columns=variant_equal_confidence,
                         competing_choice_columns=stats.competing,
@@ -1446,6 +1937,8 @@ class ProtoInventoryAssembler:
         )
         self.work_counts = {"projected_columns": verification_work.projected_columns, "candidate_tuples": 0, "alignment_calls": verification_work.alignment_calls,
                             "cache_hits": verification_work.cache_hits}
+        self.last_variant_truncation_count = 0
+        self.last_truncated_concept_ids = ()
         pruned_candidates = 0
         if plan.asserts_nothing:
             return self._identity_step(
@@ -1788,6 +2281,7 @@ __all__ = [
     "RESIDUE_COLUMN_LOG_MASS",
     "RESTORATION_LOG_MASS",
     "AssemblyPlan",
+    "BeamPolicy",
     "ColumnOutcome",
     "ContrastReducingSet",
     "DerivedBranchRules",

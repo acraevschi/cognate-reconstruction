@@ -6,6 +6,8 @@ import hashlib
 import math
 from collections import defaultdict
 from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
 
 from cognate_reconstruction.schemas.beam import (
     CandidateDerivation,
@@ -18,6 +20,75 @@ from cognate_reconstruction.alignment.units import source_analyses
 from cognate_reconstruction.schemas.evidence import digest, merge_compatible_analyses
 
 RawCandidate = tuple[tuple[str, ...], float, CandidateDerivation]
+
+
+@dataclass(frozen=True)
+class BeamPolicy:
+    """Opt-in column scoring and tie/residue expansion policy for proto-assembly.
+
+    All options default to off/None so existing assembly trajectories and
+    configuration digests stay bit-for-bit identical unless opted in.
+    """
+
+    normalize_column_outcomes: bool = False
+    soft_unequal_alternatives: bool = False
+    expand_single_unit_residue_ties: bool = False
+    tied_confidence_threshold: float | None = None
+
+    def __post_init__(self) -> None:
+        for flag_name in (
+            "normalize_column_outcomes",
+            "soft_unequal_alternatives",
+            "expand_single_unit_residue_ties",
+        ):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise ValueError(f"{flag_name} must be a bool")
+        threshold = self.tied_confidence_threshold
+        if threshold is not None:
+            if (
+                isinstance(threshold, bool)
+                or not isinstance(threshold, (int, float))
+                or not math.isfinite(threshold)
+                or not (0.0 <= threshold <= 1.0)
+            ):
+                raise ValueError(
+                    "tied_confidence_threshold must be finite and in (0, 1] (or 0.0/None)"
+                )
+            if threshold == 0.0:
+                object.__setattr__(self, "tied_confidence_threshold", None)
+            else:
+                object.__setattr__(self, "tied_confidence_threshold", float(threshold))
+
+    @property
+    def is_default(self) -> bool:
+        return (
+            not self.normalize_column_outcomes
+            and not self.soft_unequal_alternatives
+            and not self.expand_single_unit_residue_ties
+            and self.tied_confidence_threshold is None
+        )
+
+    def settings_dict(self) -> dict[str, Any]:
+        """Return only non-default entries for configuration hashing and metadata."""
+        settings: dict[str, Any] = {}
+        if self.normalize_column_outcomes:
+            settings["normalize_column_outcomes"] = True
+        if self.soft_unequal_alternatives:
+            settings["soft_unequal_alternatives"] = True
+        if self.expand_single_unit_residue_ties:
+            settings["expand_single_unit_residue_ties"] = True
+        if self.tied_confidence_threshold is not None:
+            settings["tied_confidence_threshold"] = self.tied_confidence_threshold
+        return settings
+
+    def assembler_kwargs(self) -> dict[str, Any]:
+        """Return keyword arguments matching `ProtoInventoryAssembler.__init__`."""
+        return {
+            "normalize_column_outcomes": self.normalize_column_outcomes,
+            "soft_unequal_alternatives": self.soft_unequal_alternatives,
+            "expand_single_unit_residue_ties": self.expand_single_unit_residue_ties,
+            "tied_confidence_threshold": self.tied_confidence_threshold,
+        }
 
 TIE_BREAK_POLICY = "segment-lexicographic"
 """How equal-mass candidates are ordered, chosen rather than inherited.
