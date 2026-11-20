@@ -52,10 +52,13 @@ from __future__ import annotations
 
 import argparse
 import collections
+import functools
+import hashlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Literal
 
 import _bootstrap  # noqa: F401  (bind to this checkout; see module)
 
@@ -65,6 +68,7 @@ from cognate_reconstruction.alignment.environments import (
     environment_matches,
     readings_from,
 )
+from cognate_reconstruction.evaluation.forward import build_etymon_cluster_split
 from cognate_reconstruction.evaluation.metrics import compare_to_nearest
 from cognate_reconstruction.rules.engine import RuleEngine
 from cognate_reconstruction.rules.parser import parse_rule, NoOpRuleError
@@ -104,18 +108,43 @@ correspondence set at a node, which is not a property of any single branch.
 
 ORACLES = (*BRANCH_ORACLES, ASSEMBLY)
 
+CYCLE_BREAKING_DROP = "drop"
+CYCLE_BREAKING_GREEDY = "greedy"
+CYCLE_BREAKING_MODES = (CYCLE_BREAKING_DROP, CYCLE_BREAKING_GREEDY)
 
-def align_pair(left: tuple[str, ...], right: tuple[str, ...]):
-    """SCA-align two token sequences, returning both rows with None for gaps."""
+CV_RULE_FILTERS = ("none", "majority_min3", "ge2hit")
+
+ORACLE_CEILING_VERSION_V1 = "ceiling-v1"
+ORACLE_CEILING_VERSION_V2_GREEDY = "ceiling-v2-greedy"
+
+
+def _oracle_ceiling_version(cycle_breaking: str) -> str:
+    return (
+        ORACLE_CEILING_VERSION_V2_GREEDY
+        if cycle_breaking == CYCLE_BREAKING_GREEDY
+        else ORACLE_CEILING_VERSION_V1
+    )
+
+
+@functools.lru_cache(maxsize=16384)
+def _align_pair_cached(
+    left: tuple[str, ...], right: tuple[str, ...]
+) -> tuple[tuple[str | None, ...], tuple[str | None, ...]]:
     from lingpy import Multiple
 
     multiple = Multiple([list(left), list(right)])
     multiple.prog_align(model="sca", mode="global")
     rows = [
-        [None if token == "-" else str(token) for token in row]
+        tuple(None if token == "-" else str(token) for token in row)
         for row in multiple.alm_matrix
     ]
     return rows[0], rows[1]
+
+
+def align_pair(left: tuple[str, ...], right: tuple[str, ...]):
+    """SCA-align two token sequences, returning both rows with None for gaps."""
+    row0, row1 = _align_pair_cached(tuple(left), tuple(right))
+    return list(row0), list(row1)
 
 
 def oracle_map(forms: dict[str, tuple[str, ...]], gold: dict[str, tuple[str, ...]]):
@@ -135,16 +164,113 @@ def oracle_map(forms: dict[str, tuple[str, ...]], gold: dict[str, tuple[str, ...
     }
 
 
-def _order_sources(produced: dict[str, set[str | None]]) -> list[str]:
-    """Order rule sources so no source's output is consumed by a later rule.
+def _tarjan_scc(graph: Mapping[str, set[str]]) -> list[list[str]]:
+    """Return strongly connected components of a directed graph deterministically."""
+    index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[list[str]] = []
 
-    The general form of `order_rules`, taking every replacement a source's rules
-    emit rather than a single one, because the contextual oracle writes several
-    rules per source. A source is free to be emitted once nothing it produces is
-    still a pending source.
-    """
-    remaining = dict(produced)
-    ordered: list[str] = []
+    def strongconnect(vertex: str) -> None:
+        nonlocal index
+        indices[vertex] = index
+        lowlink[vertex] = index
+        index += 1
+        stack.append(vertex)
+        on_stack.add(vertex)
+
+        for neighbor in sorted(graph.get(vertex, ())):
+            if neighbor not in graph:
+                continue
+            if neighbor not in indices:
+                strongconnect(neighbor)
+                lowlink[vertex] = min(lowlink[vertex], lowlink[neighbor])
+            elif neighbor in on_stack:
+                lowlink[vertex] = min(lowlink[vertex], indices[neighbor])
+
+        if lowlink[vertex] == indices[vertex]:
+            scc: list[str] = []
+            while True:
+                member = stack.pop()
+                on_stack.remove(member)
+                scc.append(member)
+                if member == vertex:
+                    break
+            sccs.append(sorted(scc))
+
+    for vertex in sorted(graph):
+        if vertex not in indices:
+            strongconnect(vertex)
+    return sccs
+
+
+def _order_sources_with_dropped(
+    produced: dict[str, set[str | None]],
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    source_support: Mapping[str, int] | None = None,
+) -> tuple[list[str], tuple[str, ...]]:
+    """Order rule sources and return `(ordered_sources, dropped_sources)`."""
+    if cycle_breaking not in CYCLE_BREAKING_MODES:
+        raise ValueError(
+            f"unknown cycle_breaking {cycle_breaking!r}; choose from {CYCLE_BREAKING_MODES}"
+        )
+
+    if cycle_breaking == CYCLE_BREAKING_DROP:
+        remaining = dict(produced)
+        ordered: list[str] = []
+        dropped: tuple[str, ...] = ()
+        while remaining:
+            free = [
+                source
+                for source, targets in remaining.items()
+                if not ((targets - {source}) & remaining.keys())
+            ]
+            if not free:
+                # Cycle: drop all remaining sources rather than emitting an arbitrary
+                # order, and let the caller see the damage rather than silently
+                # pretending the oracle was clean.
+                dropped = tuple(sorted(remaining))
+                print(
+                    f"  [cycle] unorderable rules dropped: {list(dropped)}",
+                    file=sys.stderr,
+                )
+                break
+            for source in sorted(free):
+                ordered.append(source)
+                remaining.pop(source)
+        return ordered, dropped
+
+    # Greedy Tarjan-SCC cycle breaking: iteratively drop the minimum-support
+    # source inside any non-trivial SCC until the dependency graph is a DAG,
+    # preserving upstream non-cyclic feeders and surviving cycle members.
+    active = set(produced)
+    dropped_list: list[str] = []
+    support_map = source_support or {}
+    while True:
+        adj = {
+            source: {
+                target
+                for target in produced[source]
+                if target is not None and target != source and target in active
+            }
+            for source in active
+        }
+        nontrivial = [scc for scc in _tarjan_scc(adj) if len(scc) >= 2]
+        if not nontrivial:
+            break
+        _, victim = min(
+            (support_map.get(source, 0), source)
+            for scc in nontrivial
+            for source in scc
+        )
+        active.remove(victim)
+        dropped_list.append(victim)
+
+    remaining = {source: set(produced[source]) for source in active}
+    ordered = []
     while remaining:
         free = [
             source
@@ -152,26 +278,49 @@ def _order_sources(produced: dict[str, set[str | None]]) -> list[str]:
             if not ((targets - {source}) & remaining.keys())
         ]
         if not free:
-            # Cycle: emit the rest in a stable order and let the caller see the
-            # damage rather than silently pretending the oracle was clean.
-            print(
-                f"  [cycle] unorderable rules dropped: {sorted(remaining)}",
-                file=sys.stderr,
+            raise RuntimeError(
+                f"unexpected cycle remaining after SCC breaking: {sorted(remaining)}"
             )
-            break
         for source in sorted(free):
             ordered.append(source)
             remaining.pop(source)
+    return ordered, tuple(sorted(dropped_list))
+
+
+def _order_sources(
+    produced: dict[str, set[str | None]],
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    source_support: Mapping[str, int] | None = None,
+) -> list[str]:
+    """Order rule sources so no source's output is consumed by a later rule.
+
+    The general form of `order_rules`, taking every replacement a source's rules
+    emit rather than a single one, because the contextual oracle writes several
+    rules per source. A source is free to be emitted once nothing it produces is
+    still a pending source.
+    """
+    ordered, _ = _order_sources_with_dropped(
+        produced,
+        cycle_breaking=cycle_breaking,
+        source_support=source_support,
+    )
     return ordered
 
 
-def order_rules(mapping: dict[str, str | None]) -> list[tuple[str, str | None]]:
+def order_rules(
+    mapping: dict[str, str | None],
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    source_support: Mapping[str, int] | None = None,
+) -> list[tuple[str, str | None]]:
     """Order x>y rules so no rule consumes another rule's output.
 
     Rules are an ordered cascade, so a rule mapping k>t placed before one
     mapping t>s would turn every original k into s. A rule whose target is
     another rule's replacement must therefore run first. Cycles (a true swap)
-    cannot be expressed without a scratch symbol and are dropped.
+    cannot be expressed without a scratch symbol and are broken according to
+    ``cycle_breaking`` (``"drop"`` by default, or ``"greedy"`` via Tarjan SCC).
 
     So the documented example orders the chain shift from its far end:
 
@@ -187,7 +336,11 @@ def order_rules(mapping: dict[str, str | None]) -> list[tuple[str, str | None]]:
     changing = {
         source: target for source, target in mapping.items() if source != target
     }
-    order = _order_sources({source: {target} for source, target in changing.items()})
+    order = _order_sources(
+        {source: {target} for source, target in changing.items()},
+        cycle_breaking=cycle_breaking,
+        source_support=source_support,
+    )
     return [(source, changing[source]) for source in order]
 
 
@@ -228,13 +381,82 @@ def _writable(mapping: dict[str, str | None]) -> dict[str, str | None]:
     }
 
 
-def build_rules(child_id: str, mapping: dict[str, str]) -> list[ReconstructionRule]:
-    """The context-free cascade: one rule per changed source segment."""
-    rules = []
-    for source, target in order_rules(_writable(mapping)):
-        rule = _rule(child_id, _render(source, target, None))
+def _oracle_map_by_etymon(
+    observations: Mapping[str, Sequence["Occurrence"]],
+) -> dict[str, str | None]:
+    """Select the modal target per source by distinct-etymon clean support."""
+    result: dict[str, str | None] = {}
+    for source, occs in observations.items():
+        if not occs:
+            continue
+        raw_counts = collections.Counter(occ.target for occ in occs)
+        best_target = max(
+            raw_counts,
+            key=lambda target: (
+                _etymon_rule_support(occs, target)[0],
+                raw_counts[target],
+                target == source,
+                target is not None,
+                target or "",
+            ),
+        )
+        result[source] = best_target
+    return result
+
+
+def _build_context_free_rules_with_meta(
+    child_id: str,
+    mapping: dict[str, str | None],
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    source_support: Mapping[str, int] | None = None,
+    observations: Mapping[str, Sequence["Occurrence"]] | None = None,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+) -> tuple[list[ReconstructionRule], tuple[str, ...], set[str]]:
+    if cv_rule_filter != "none" and observations is not None:
+        writable = _writable(_oracle_map_by_etymon(observations))
+    else:
+        writable = _writable(mapping)
+    filtered_sources: set[str] = set()
+    if cv_rule_filter != "none":
+        obs = observations or {}
+        for source, target in list(writable.items()):
+            if source == target:
+                continue
+            hits, total = _etymon_rule_support(obs.get(source, ()), target)
+            if not _passes_cv_rule_filter(hits, total, cv_rule_filter):
+                filtered_sources.add(source)
+                del writable[source]
+    changing = {
+        source: target for source, target in writable.items() if source != target
+    }
+    ordered, dropped = _order_sources_with_dropped(
+        {source: {target} for source, target in changing.items()},
+        cycle_breaking=cycle_breaking,
+        source_support=source_support,
+    )
+    rules: list[ReconstructionRule] = []
+    for source in ordered:
+        rule = _rule(child_id, _render(source, changing[source], None))
         if rule is not None:
             rules.append(rule)
+    return rules, dropped, filtered_sources
+
+
+def build_rules(
+    child_id: str,
+    mapping: dict[str, str],
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    source_support: Mapping[str, int] | None = None,
+) -> list[ReconstructionRule]:
+    """The context-free cascade: one rule per changed source segment."""
+    rules, _, _ = _build_context_free_rules_with_meta(
+        child_id,
+        mapping,
+        cycle_breaking=cycle_breaking,
+        source_support=source_support,
+    )
     return rules
 
 
@@ -279,6 +501,7 @@ class Occurrence:
     right: str | None
     word_initial: bool
     word_final: bool
+    etymon_id: str | None = None
 
     def matches(self, environment: Environment) -> bool:
         if environment.word_initial and not self.word_initial:
@@ -292,8 +515,44 @@ class Occurrence:
         return True
 
 
+def _passes_cv_rule_filter(
+    hits: int,
+    total: int,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"],
+) -> bool:
+    if cv_rule_filter == "none":
+        return True
+    if cv_rule_filter == "majority_min3":
+        return total >= 3 and (2 * hits) > total
+    if cv_rule_filter == "ge2hit":
+        return hits >= 2 and (2 * hits) > total
+    raise ValueError(
+        f"unknown cv_rule_filter {cv_rule_filter!r}; choose from {CV_RULE_FILTERS}"
+    )
+
+
+def _etymon_rule_support(
+    occurrences: Sequence[Occurrence], target: str | None
+) -> tuple[int, int]:
+    """Count `(x, n)` in distinct etyma for `source -> target` over `occurrences`."""
+    if not occurrences:
+        return 0, 0
+    by_etymon: dict[str, list[str | None]] = collections.defaultdict(list)
+    for index, item in enumerate(occurrences):
+        key = item.etymon_id if item.etymon_id is not None else f"__occ_{index}"
+        by_etymon[key].append(item.target)
+    total = len(by_etymon)
+    hits = sum(
+        1 for targets in by_etymon.values() if all(value == target for value in targets)
+    )
+    return hits, total
+
+
 def observe(
-    forms: dict[str, tuple[str, ...]], gold: dict[str, tuple[str, ...]]
+    forms: dict[str, tuple[str, ...]],
+    gold: dict[str, tuple[str, ...]],
+    *,
+    etymon_ids: Mapping[str, str] | None = None,
 ) -> dict[str, list[Occurrence]]:
     """Every source segment's aligned gold target, with its child-side context.
 
@@ -306,6 +565,11 @@ def observe(
         if concept_id not in gold:
             continue
         source_row, gold_row = align_pair(segments, gold[concept_id])
+        etymon_id = (
+            etymon_ids.get(concept_id, concept_id)
+            if etymon_ids is not None
+            else concept_id
+        )
         index = -1
         for source, target in zip(source_row, gold_row, strict=True):
             if source is None:
@@ -322,6 +586,7 @@ def observe(
                     ),
                     word_initial=index == 0,
                     word_final=index + 1 == len(segments),
+                    etymon_id=etymon_id,
                 )
             )
     return dict(occurrences)
@@ -354,22 +619,16 @@ def candidate_environments(occurrences: list[Occurrence]) -> list[Environment]:
     return environments
 
 
-def conditioned_rules(
-    source: str, occurrences: list[Occurrence]
-) -> tuple[list[tuple[str | None, Environment]], str | None]:
-    """Conditioned splits of one source segment, plus its unconditioned default.
-
-    An environment is usable only if it is *pure*: every occurrence it matches
-    shares one gold target. A mixed environment would be a rule that is wrong
-    somewhere it fires, and the point of an oracle is to be right wherever it
-    can be, not to guess.
-    """
-    default = collections.Counter(
-        item.target for item in occurrences
-    ).most_common(1)[0][0]
+def _select_conditioned_splits(
+    source: str,
+    occurrences: list[Occurrence],
+    default: str | None,
+    *,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+) -> list[tuple[str | None, Environment]]:
     exceptions = [item for item in occurrences if item.target != default]
     if not exceptions:
-        return [], default
+        return []
 
     usable: list[tuple[int, int, str, str | None, Environment]] = []
     for environment in candidate_environments(occurrences):
@@ -382,6 +641,12 @@ def conditioned_rules(
         target = targets.pop()
         if target == default:
             continue
+        if cv_rule_filter != "none":
+            if target == source or target in BOUNDARIES:
+                continue
+            hits, total = _etymon_rule_support(matched, target)
+            if not _passes_cv_rule_filter(hits, total, cv_rule_filter):
+                continue
         usable.append(
             (-len(matched), -environment.parts, _render(source, target, environment),
              target, environment)
@@ -404,20 +669,118 @@ def conditioned_rules(
     # data, but two of them can still overlap on a token the cascade produces
     # later, and the narrower statement is the one that should win there.
     selected.sort(key=lambda item: -item[1].parts)
+    return selected
+
+
+def _conditioned_rules_with_stats(
+    source: str,
+    occurrences: list[Occurrence],
+    *,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+) -> tuple[list[tuple[str | None, Environment]], str | None, bool, tuple[Environment, ...]]:
+    if cv_rule_filter not in CV_RULE_FILTERS:
+        raise ValueError(
+            f"unknown cv_rule_filter {cv_rule_filter!r}; choose from {CV_RULE_FILTERS}"
+        )
+    if cv_rule_filter == "none":
+        default = collections.Counter(
+            item.target for item in occurrences
+        ).most_common(1)[0][0]
+    else:
+        raw_counts = collections.Counter(item.target for item in occurrences)
+        default = max(
+            enumerate(raw_counts),
+            key=lambda item: (raw_counts[item[1]], item[1] == source, -item[0]),
+        )[1]
+    default_filtered = False
+    selected = _select_conditioned_splits(
+        source, occurrences, default, cv_rule_filter=cv_rule_filter
+    )
+
+    if cv_rule_filter != "none" and default != source:
+        remaining = [
+            item
+            for item in occurrences
+            if not any(item.matches(environment) for _, environment in selected)
+        ]
+        if not remaining or not _passes_cv_rule_filter(
+            *_etymon_rule_support(remaining, default), cv_rule_filter
+        ):
+            default = source
+            default_filtered = True
+            # Re-run conditioned selection against default=source so pure,
+            # filter-passing conditioned rules for the former plurality target
+            # are preserved rather than silently discarded.
+            selected = _select_conditioned_splits(
+                source, occurrences, source, cv_rule_filter=cv_rule_filter
+            )
+
+    rejected_envs: tuple[Environment, ...] = ()
+    if cv_rule_filter != "none" and not default_filtered:
+        unfiltered = _select_conditioned_splits(
+            source, occurrences, default, cv_rule_filter="none"
+        )
+        selected_set = {(target, env) for target, env in selected}
+        rejected_envs = tuple(
+            env
+            for target, env in unfiltered
+            if target not in BOUNDARIES and (target, env) not in selected_set
+        )
+
+    return selected, default, default_filtered, rejected_envs
+
+
+def conditioned_rules(
+    source: str,
+    occurrences: list[Occurrence],
+    *,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+) -> tuple[list[tuple[str | None, Environment]], str | None]:
+    """Conditioned splits of one source segment, plus its unconditioned default.
+
+    An environment is usable only if it is *pure*: every occurrence it matches
+    shares one gold target. A mixed environment would be a rule that is wrong
+    somewhere it fires, and the point of an oracle is to be right wherever it
+    can be, not to guess.
+    """
+    selected, default, _, _ = _conditioned_rules_with_stats(
+        source, occurrences, cv_rule_filter=cv_rule_filter
+    )
     return selected, default
 
 
-def build_contextual_rules(
-    child_id: str, forms: dict[str, tuple[str, ...]], gold: dict[str, tuple[str, ...]]
-) -> list[ReconstructionRule]:
-    """A cascade using the DSL's environments, ordered by the same feeding rule."""
-    observations = observe(forms, gold)
+def _build_contextual_rules_with_meta(
+    child_id: str,
+    forms: dict[str, tuple[str, ...]],
+    gold: dict[str, tuple[str, ...]],
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+    etymon_ids: Mapping[str, str] | None = None,
+) -> tuple[
+    list[ReconstructionRule],
+    tuple[str, ...],
+    set[str],
+    set[str],
+    dict[str, tuple[Environment, ...]],
+    dict[str, tuple[Environment, ...]],
+    dict[str, bool],
+]:
+    observations = observe(forms, gold, etymon_ids=etymon_ids)
     conditioned: dict[str, list[tuple[str | None, Environment]]] = {}
     defaults: dict[str, str | None] = {}
+    filtered_sources: set[str] = set()
+    rejected_envs_by_source: dict[str, tuple[Environment, ...]] = {}
     for source, occurrences in observations.items():
         if source in BOUNDARIES:
             continue
-        splits, default = conditioned_rules(source, occurrences)
+        splits, default, default_filtered, rejected_envs = _conditioned_rules_with_stats(
+            source, occurrences, cv_rule_filter=cv_rule_filter
+        )
+        if default_filtered:
+            filtered_sources.add(source)
+        if rejected_envs:
+            rejected_envs_by_source[source] = rejected_envs
         # A boundary cannot be a replacement, though it may still condition one.
         splits = [item for item in splits if item[0] not in BOUNDARIES]
         if default in BOUNDARIES:
@@ -430,15 +793,61 @@ def build_contextual_rules(
         for source in defaults
         if defaults[source] != source or conditioned[source]
     }
+    source_support = {
+        source: sum(1 for occ in occurrences if occ.target != source)
+        for source, occurrences in observations.items()
+    }
+    ordered, dropped = _order_sources_with_dropped(
+        produced,
+        cycle_breaking=cycle_breaking,
+        source_support=source_support,
+    )
     rules: list[ReconstructionRule] = []
-    for source in _order_sources(produced):
+    active_conditioned_envs: dict[str, tuple[Environment, ...]] = {}
+    has_active_default: dict[str, bool] = {}
+    for source in ordered:
+        cond_envs: list[Environment] = []
         for target, environment in conditioned[source]:
             rule = _rule(child_id, _render(source, target, environment))
             if rule is not None:
                 rules.append(rule)
+                cond_envs.append(environment)
+        if cond_envs:
+            active_conditioned_envs[source] = tuple(cond_envs)
         rule = _rule(child_id, _render(source, defaults[source], None))
         if rule is not None:
             rules.append(rule)
+            has_active_default[source] = True
+    seen_sources = {source for source in observations if source not in BOUNDARIES}
+    return (
+        rules,
+        dropped,
+        seen_sources,
+        filtered_sources,
+        rejected_envs_by_source,
+        active_conditioned_envs,
+        has_active_default,
+    )
+
+
+def build_contextual_rules(
+    child_id: str,
+    forms: dict[str, tuple[str, ...]],
+    gold: dict[str, tuple[str, ...]],
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+    etymon_ids: Mapping[str, str] | None = None,
+) -> list[ReconstructionRule]:
+    """A cascade using the DSL's environments, ordered by the same feeding rule."""
+    rules, _, _, _, _, _, _ = _build_contextual_rules_with_meta(
+        child_id,
+        forms,
+        gold,
+        cycle_breaking=cycle_breaking,
+        cv_rule_filter=cv_rule_filter,
+        etymon_ids=etymon_ids,
+    )
     return rules
 
 
@@ -469,12 +878,140 @@ def _exact(
     )
 
 
+def _branch_rules_with_meta(
+    child_id: str,
+    forms: dict[str, tuple[str, ...]],
+    gold: dict[str, tuple[str, ...]],
+    gold_alternatives: dict[str, tuple[tuple[str, ...], ...]],
+    oracle: str,
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+    etymon_ids: Mapping[str, str] | None = None,
+) -> tuple[
+    list[ReconstructionRule],
+    bool,
+    tuple[str, ...],
+    set[str],
+    set[str],
+    dict[str, tuple[Environment, ...]],
+    dict[str, tuple[Environment, ...]],
+    dict[str, bool],
+]:
+    if oracle == ASSEMBLY:
+        raise SystemExit(
+            "the assembly oracle commits one value per correspondence set at a "
+            "node and writes no per-branch cascade; ask it of a node, not of a "
+            f"branch. Per-branch oracles: {BRANCH_ORACLES}"
+        )
+    if cycle_breaking not in CYCLE_BREAKING_MODES:
+        raise ValueError(
+            f"unknown cycle_breaking {cycle_breaking!r}; choose from {CYCLE_BREAKING_MODES}"
+        )
+    if cv_rule_filter not in CV_RULE_FILTERS:
+        raise ValueError(
+            f"unknown cv_rule_filter {cv_rule_filter!r}; choose from {CV_RULE_FILTERS}"
+        )
+
+    observations = (
+        observe(forms, gold, etymon_ids=etymon_ids)
+        if (cycle_breaking == CYCLE_BREAKING_GREEDY or cv_rule_filter != "none")
+        else None
+    )
+    source_support = (
+        {
+            source: sum(1 for occ in occs if occ.target != source)
+            for source, occs in observations.items()
+        }
+        if observations is not None
+        else None
+    )
+    seen_sources = (
+        {source for source in observations if source not in BOUNDARIES}
+        if observations is not None
+        else {
+            token
+            for concept_id, segments in forms.items()
+            if concept_id in gold
+            for token in segments
+            if token not in BOUNDARIES
+        }
+    )
+    context_free, cf_dropped, cf_filtered = _build_context_free_rules_with_meta(
+        child_id,
+        oracle_map(forms, gold),
+        cycle_breaking=cycle_breaking,
+        source_support=source_support,
+        observations=observations,
+        cv_rule_filter=cv_rule_filter,
+    )
+    cf_has_default = {
+        rule.rule.target.tokens[0]: True
+        for rule in context_free
+        if rule.rule.target.tokens
+    }
+    if oracle == CONTEXT_FREE:
+        return (
+            context_free,
+            False,
+            cf_dropped,
+            seen_sources,
+            cf_filtered,
+            {},
+            {},
+            cf_has_default,
+        )
+    (
+        contextual,
+        ctx_dropped,
+        ctx_seen,
+        ctx_filtered,
+        ctx_rejected_envs,
+        ctx_active_envs,
+        ctx_has_default,
+    ) = _build_contextual_rules_with_meta(
+        child_id,
+        forms,
+        gold,
+        cycle_breaking=cycle_breaking,
+        cv_rule_filter=cv_rule_filter,
+        etymon_ids=etymon_ids,
+    )
+    if _exact(_apply(contextual, forms), gold_alternatives) < _exact(
+        _apply(context_free, forms), gold_alternatives
+    ):
+        return (
+            context_free,
+            True,
+            cf_dropped,
+            seen_sources,
+            cf_filtered,
+            {},
+            {},
+            cf_has_default,
+        )
+    return (
+        contextual,
+        False,
+        ctx_dropped,
+        ctx_seen,
+        ctx_filtered,
+        ctx_rejected_envs,
+        ctx_active_envs,
+        ctx_has_default,
+    )
+
+
 def branch_rules(
     child_id: str,
     forms: dict[str, tuple[str, ...]],
     gold: dict[str, tuple[str, ...]],
     gold_alternatives: dict[str, tuple[tuple[str, ...], ...]],
     oracle: str,
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+    etymon_ids: Mapping[str, str] | None = None,
 ) -> tuple[list[ReconstructionRule], bool]:
     """This branch's cascade, and whether the contextual builder fell back.
 
@@ -484,21 +1021,17 @@ def branch_rules(
     measure that claimed to be a superset and was not would be worse than no
     measure.
     """
-    if oracle == ASSEMBLY:
-        raise SystemExit(
-            "the assembly oracle commits one value per correspondence set at a "
-            "node and writes no per-branch cascade; ask it of a node, not of a "
-            f"branch. Per-branch oracles: {BRANCH_ORACLES}"
-        )
-    context_free = build_rules(child_id, oracle_map(forms, gold))
-    if oracle == CONTEXT_FREE:
-        return context_free, False
-    contextual = build_contextual_rules(child_id, forms, gold)
-    if _exact(_apply(contextual, forms), gold_alternatives) < _exact(
-        _apply(context_free, forms), gold_alternatives
-    ):
-        return context_free, True
-    return contextual, False
+    rules, fell_back, _, _, _, _, _, _ = _branch_rules_with_meta(
+        child_id,
+        forms,
+        gold,
+        gold_alternatives,
+        oracle,
+        cycle_breaking=cycle_breaking,
+        cv_rule_filter=cv_rule_filter,
+        etymon_ids=etymon_ids,
+    )
+    return rules, fell_back
 
 
 # --- the assembly oracle -------------------------------------------------
@@ -1115,6 +1648,10 @@ class OracleMeasurement:
     # because an oracle can match the selection bar's count while getting a
     # different set of concepts right.
     top_exact_concept_ids: tuple[str, ...] = ()
+    cycle_breaking: str = CYCLE_BREAKING_DROP
+    oracle_ceiling_version: str = ORACLE_CEILING_VERSION_V1
+    dropped_cycle_sources_count: int = 0
+    dropped_cycle_sources_by_branch: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def top_exact_rate(self) -> float:
@@ -1145,6 +1682,8 @@ class OracleMeasurement:
             # that is exactly what happened.
             "gold_node_id": self.gold_node_id,
             "oracle": self.oracle,
+            "oracle_ceiling_version": self.oracle_ceiling_version,
+            "cycle_breaking": self.cycle_breaking,
             "beam_width": self.beam_width,
             "evaluated_concepts": self.evaluated,
             "top_exact": self.top_exact,
@@ -1165,6 +1704,13 @@ class OracleMeasurement:
             "rules_written": self.rules_written,
             "branches": self.branches,
             "fallback_branches": self.fallback_branches,
+            "dropped_cycle_sources": {
+                "total": self.dropped_cycle_sources_count,
+                "by_branch": {
+                    branch: list(sources)
+                    for branch, sources in self.dropped_cycle_sources_by_branch
+                },
+            },
             "commitments_written": self.commitments_written,
             "residue_policy_choices": list(self.residue_policy_choices),
             "mean_unaccounted_column_rate": self.mean_unaccounted_column_rate,
@@ -1245,10 +1791,19 @@ def measure(
     *,
     oracle: str = CONTEXT_FREE,
     gold_node_id: str | None = None,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
 ) -> OracleMeasurement:
     """Run the real reconstructor with a perfect rule set on every branch."""
     if oracle not in ORACLES:
         raise SystemExit(f"unknown oracle {oracle!r}; choose from {ORACLES}")
+    if cycle_breaking not in CYCLE_BREAKING_MODES:
+        raise ValueError(
+            f"unknown cycle_breaking {cycle_breaking!r}; choose from {CYCLE_BREAKING_MODES}"
+        )
+    if oracle == ASSEMBLY and cycle_breaking != CYCLE_BREAKING_DROP:
+        raise ValueError(
+            f"cycle_breaking={cycle_breaking!r} is only supported for branch oracles {BRANCH_ORACLES}"
+        )
     root = parse_newick(payload.newick)
     node_ids = assign_node_ids(root)
     root_id = node_ids[id(root)]
@@ -1309,6 +1864,8 @@ def measure(
     residue_choices: list[str] = []
     unaccounted_rates: list[float] = []
     cross_branch_rates: list[float] = []
+    dropped_by_branch: list[tuple[str, tuple[str, ...]]] = []
+    dropped_total = 0
     for children, parent in postorder_groups(root):
         parent_id = node_ids[id(parent)]
         child_ids = [node_ids[id(child)] for child in children]
@@ -1334,13 +1891,21 @@ def measure(
         else:
             rules: list[ReconstructionRule] = []
             for child_id in child_ids:
-                built, fell_back = branch_rules(
-                    child_id, forms_by_node[child_id], gold, gold_alternatives, oracle
+                built, fell_back, dropped_sources, _, _, _, _, _ = _branch_rules_with_meta(
+                    child_id,
+                    forms_by_node[child_id],
+                    gold,
+                    gold_alternatives,
+                    oracle,
+                    cycle_breaking=cycle_breaking,
                 )
                 rules.extend(built)
                 rules_written += len(built)
                 branches += 1
                 fallbacks += fell_back
+                if dropped_sources:
+                    dropped_by_branch.append((child_id, dropped_sources))
+                    dropped_total += len(dropped_sources)
             step = reconstructor.reconstruct(parent_id, child_beams, rules=rules)
         beams[id(parent)] = step.output_beam
         forms_by_node[parent_id] = {
@@ -1428,7 +1993,420 @@ def measure(
         ),
         misses=tuple(misses),
         top_exact_concept_ids=tuple(hit_ids),
+        cycle_breaking=cycle_breaking,
+        oracle_ceiling_version=_oracle_ceiling_version(cycle_breaking),
+        dropped_cycle_sources_count=dropped_total,
+        dropped_cycle_sources_by_branch=tuple(dropped_by_branch),
     )
+
+
+def _form_cognate_unit_ids(form: LexicalForm) -> set[str]:
+    """Return all `cog:*` cluster identifiers carried by `form`."""
+    units = {f"cog:{cog_id}" for cog_id in form.cognate_set_ids}
+    if form.analysis is not None:
+        for piece in form.analysis.pieces:
+            if piece.cognate_set_id is not None:
+                units.add(f"cog:{piece.cognate_set_id}")
+            elif piece.unit_id.startswith("cog:"):
+                units.add(piece.unit_id)
+    return units
+
+
+def build_etymon_clusters(
+    payload: WorkbenchPayload,
+    concept_ids: Sequence[str],
+    *,
+    allowed_shared_affix_units: Collection[str] = (),
+) -> tuple[tuple[str, ...], ...]:
+    """Group `concept_ids` into etymon-disjoint clusters via union-find over `cog:*`."""
+    allowed = {
+        unit if unit.startswith("cog:") else f"cog:{unit}"
+        for unit in allowed_shared_affix_units
+    }
+    target_set = set(concept_ids)
+    all_concepts = target_set | {
+        form.concept_id for lexicon in payload.lexicons for form in lexicon.forms
+    }
+    parent = {cid: cid for cid in all_concepts}
+
+    def find(node: str) -> str:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(left: str, right: str) -> None:
+        root_l, root_r = find(left), find(right)
+        if root_l != root_r:
+            if root_l < root_r:
+                parent[root_r] = root_l
+            else:
+                parent[root_l] = root_r
+
+    cog_to_concepts: dict[str, set[str]] = collections.defaultdict(set)
+    for lexicon in payload.lexicons:
+        for form in lexicon.forms:
+            for unit_id in _form_cognate_unit_ids(form):
+                if unit_id in allowed:
+                    continue
+                cog_to_concepts[unit_id].add(form.concept_id)
+
+    for linked in cog_to_concepts.values():
+        ordered = sorted(linked)
+        if len(ordered) >= 2:
+            head = ordered[0]
+            for other in ordered[1:]:
+                union(head, other)
+
+    grouped: dict[str, list[str]] = collections.defaultdict(list)
+    for cid in sorted(target_set):
+        grouped[find(cid)].append(cid)
+    return tuple(sorted(tuple(sorted(group)) for group in grouped.values()))
+
+
+def assign_etymon_folds(
+    clusters: Sequence[tuple[str, ...]],
+    *,
+    cv_folds: int,
+    seed: str = "cv-v1",
+) -> tuple[tuple[str, ...], ...]:
+    """Deterministically assign etymon clusters to balanced folds via SHA-256."""
+    if cv_folds < 2:
+        raise ValueError(f"cv_folds must be >= 2, got {cv_folds}")
+    if cv_folds > len(clusters):
+        raise ValueError(
+            f"cv_folds ({cv_folds}) cannot exceed etymon cluster count ({len(clusters)})"
+        )
+
+    canonical_clusters = [tuple(sorted(cluster)) for cluster in clusters if cluster]
+    if cv_folds > len(canonical_clusters):
+        raise ValueError(
+            f"cv_folds ({cv_folds}) cannot exceed non-empty etymon cluster count ({len(canonical_clusters)})"
+        )
+
+    def _shuffle_key(cluster: tuple[str, ...]) -> tuple[str, str]:
+        cluster_key = "|".join(cluster)
+        digest = hashlib.sha256(f"{seed}:{cluster_key}".encode("utf-8")).hexdigest()
+        return digest, cluster_key
+
+    shuffled = sorted(canonical_clusters, key=_shuffle_key)
+    folds: list[list[str]] = [[] for _ in range(cv_folds)]
+    fold_sizes = [0] * cv_folds
+    for cluster in shuffled:
+        target_fold = min(range(cv_folds), key=lambda idx: (fold_sizes[idx], idx))
+        folds[target_fold].extend(cluster)
+        fold_sizes[target_fold] += len(cluster)
+    return tuple(tuple(sorted(fold)) for fold in folds)
+
+
+def count_identity_fallbacks(
+    test_forms: Mapping[str, Sequence[str]],
+    *,
+    seen_train_sources: set[str],
+    filtered_sources: set[str],
+    active_rule_sources: set[str],
+    rejected_conditioned_envs: Mapping[str, Sequence[Environment]] | None = None,
+    active_conditioned_envs: Mapping[str, Sequence[Environment]] | None = None,
+    has_active_default: Mapping[str, bool] | None = None,
+) -> int:
+    """Count non-boundary test tokens falling back to identity because unseen or filtered."""
+    rejected_map = rejected_conditioned_envs or {}
+    active_cond_map = active_conditioned_envs or {}
+    default_map = has_active_default
+    count = 0
+    for segments in test_forms.values():
+        seq = tuple(segments)
+        length = len(seq)
+        for index, token in enumerate(seq):
+            if token in BOUNDARIES:
+                continue
+            if token not in seen_train_sources:
+                count += 1
+                continue
+            occ = Occurrence(
+                target=None,
+                left=seq[index - 1] if index > 0 else None,
+                right=seq[index + 1] if index + 1 < length else None,
+                word_initial=index == 0,
+                word_final=index + 1 == length,
+            )
+            if any(occ.matches(env) for env in active_cond_map.get(token, ())):
+                continue
+            has_default = (
+                default_map.get(token, False)
+                if default_map is not None
+                else token in active_rule_sources
+            )
+            if has_default:
+                continue
+            if token in filtered_sources or any(
+                occ.matches(env) for env in rejected_map.get(token, ())
+            ):
+                count += 1
+    return count
+
+
+def _find_tree_node(root, node_ids: dict[int, str], target_node_id: str):
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node_ids[id(node)] == target_node_id:
+            return node
+        stack.extend(node.children)
+    return None
+
+
+def measure_cv(
+    payload: WorkbenchPayload,
+    *,
+    beam_width: int = 5,
+    oracle: str = CONTEXT_FREE,
+    gold_node_id: str | None = None,
+    cv_folds: int = 5,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_GREEDY,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+    seed: str = "cv-v1",
+    allowed_shared_affix_units: Collection[str] = (),
+) -> dict[str, Any]:
+    """Etymon-cluster-disjoint K-fold cross-validation for branch-cascade oracles."""
+    if oracle == ASSEMBLY or oracle not in BRANCH_ORACLES:
+        raise ValueError(
+            f"--cv-folds is only supported for branch oracles {BRANCH_ORACLES}, got {oracle!r}"
+        )
+    if cycle_breaking not in CYCLE_BREAKING_MODES:
+        raise ValueError(
+            f"unknown cycle_breaking {cycle_breaking!r}; choose from {CYCLE_BREAKING_MODES}"
+        )
+    if cv_rule_filter not in CV_RULE_FILTERS:
+        raise ValueError(
+            f"unknown cv_rule_filter {cv_rule_filter!r}; choose from {CV_RULE_FILTERS}"
+        )
+
+    root = parse_newick(payload.newick)
+    node_ids = assign_node_ids(root)
+    root_id = node_ids[id(root)]
+    binding = select_binding(payload, root_id, gold_node_id)
+    target_node = _find_tree_node(root, node_ids, binding.node_id)
+    if target_node is None or not target_node.children:
+        raise SystemExit(
+            f"gold node {binding.node_id!r} is not an internal node of this tree"
+        )
+
+    gold = {form.concept_id: form.segments for form in binding.forms}
+    alternatives: dict[str, list[tuple[str, ...]]] = collections.defaultdict(list)
+    for form in binding.forms:
+        alternatives[form.concept_id].append(form.segments)
+    gold_alternatives = {
+        concept_id: tuple(dict.fromkeys(forms))
+        for concept_id, forms in alternatives.items()
+    }
+
+    lexicons = {lexicon.variety_id: lexicon for lexicon in payload.lexicons}
+    target_leaves = tuple(target_node.get_leaves())
+    attested_under_target = {
+        form.concept_id
+        for leaf in target_leaves
+        for form in lexicons[leaf.label].forms
+    }
+    evaluatable_concepts = sorted(set(gold_alternatives) & attested_under_target)
+    if not evaluatable_concepts:
+        raise ValueError("no evaluatable gold concepts found under target node")
+
+    clusters = build_etymon_clusters(
+        payload,
+        evaluatable_concepts,
+        allowed_shared_affix_units=allowed_shared_affix_units,
+    )
+    folds = assign_etymon_folds(clusters, cv_folds=cv_folds, seed=seed)
+    concept_to_etymon = {
+        cid: f"etymon_cluster:{idx}"
+        for idx, cluster in enumerate(clusters)
+        for cid in cluster
+    }
+    raw_allowed_affixes = tuple(
+        unit[4:] if unit.startswith("cog:") else unit
+        for unit in allowed_shared_affix_units
+    )
+
+    reconstructor = RuleBasedReconstructor(beam_width=beam_width)
+    per_concept_by_id: dict[str, dict[str, Any]] = {}
+    total_rules_written = 0
+    total_branches = 0
+    total_fallbacks = 0
+    total_dropped_sources = 0
+    total_identity_fallbacks = 0
+
+    for fold_index, test_tuple in enumerate(folds):
+        test_cids = set(test_tuple)
+        train_cids = set(evaluatable_concepts) - test_cids
+        assert not (train_cids & test_cids), "train and test concepts must be disjoint"
+        assert train_cids and test_cids, "each CV fold must have non-empty train and test sets"
+
+        # Verify etymon-cluster and cognate-unit disjointness against evaluation.forward.
+        held_out_etymons = sorted({concept_to_etymon[cid] for cid in test_cids})
+        split_check = build_etymon_cluster_split(
+            concept_to_etymon,
+            held_out_etymons,
+            payload=payload,
+            allowed_shared_affix_units=raw_allowed_affixes,
+        )
+        assert not split_check.shared_cognate_units_across_split
+
+        train_gold = {cid: segs for cid, segs in gold.items() if cid in train_cids}
+        train_gold_alt = {
+            cid: alts for cid, alts in gold_alternatives.items() if cid in train_cids
+        }
+        assert not (set(train_gold) & test_cids)
+        assert not (set(train_gold_alt) & test_cids)
+
+        beams = {}
+        forms_by_node: dict[str, dict[str, tuple[str, ...]]] = {}
+        for leaf in target_leaves:
+            leaf_beam = make_leaf_beam(
+                lexicons[leaf.label], beam_width=beam_width, carry_analysis=False
+            )
+            beams[id(leaf)] = leaf_beam.model_copy(
+                update={
+                    "distributions": tuple(
+                        dist
+                        for dist in leaf_beam.distributions
+                        if dist.concept_id in (train_cids | test_cids)
+                    )
+                }
+            )
+            forms_by_node[leaf.label] = {
+                form.concept_id: form.segments
+                for form in lexicons[leaf.label].forms
+                if form.concept_id in (train_cids | test_cids)
+            }
+
+        scored_node = None
+        for children, parent in postorder_groups(target_node):
+            parent_id = node_ids[id(parent)]
+            child_ids = [node_ids[id(child)] for child in children]
+            child_beams = tuple(beams[id(child)] for child in children)
+            rules: list[ReconstructionRule] = []
+            for child_id in child_ids:
+                train_child_forms = {
+                    cid: segs
+                    for cid, segs in forms_by_node[child_id].items()
+                    if cid in train_cids
+                }
+                assert not (set(train_child_forms) & test_cids), (
+                    "test-concept forms must never enter train branch rule fitting"
+                )
+                (
+                    built,
+                    fell_back,
+                    dropped_sources,
+                    seen_sources,
+                    filtered_sources,
+                    rejected_cond_envs,
+                    active_cond_envs,
+                    has_active_default,
+                ) = _branch_rules_with_meta(
+                    child_id,
+                    train_child_forms,
+                    train_gold,
+                    train_gold_alt,
+                    oracle,
+                    cycle_breaking=cycle_breaking,
+                    cv_rule_filter=cv_rule_filter,
+                    etymon_ids=concept_to_etymon,
+                )
+                rules.extend(built)
+                total_rules_written += len(built)
+                total_branches += 1
+                total_fallbacks += int(fell_back)
+                total_dropped_sources += len(dropped_sources)
+
+                test_child_forms = {
+                    cid: segs
+                    for cid, segs in forms_by_node[child_id].items()
+                    if cid in test_cids
+                }
+                active_rule_sources = {
+                    token for rule in built for token in rule.rule.target.tokens
+                }
+                total_identity_fallbacks += count_identity_fallbacks(
+                    test_child_forms,
+                    seen_train_sources=seen_sources,
+                    filtered_sources=filtered_sources,
+                    active_rule_sources=active_rule_sources,
+                    rejected_conditioned_envs=rejected_cond_envs,
+                    active_conditioned_envs=active_cond_envs,
+                    has_active_default=has_active_default,
+                )
+
+            step = reconstructor.reconstruct(parent_id, child_beams, rules=rules)
+            beams[id(parent)] = step.output_beam
+            forms_by_node[parent_id] = {
+                distribution.concept_id: distribution.candidates[0].segments
+                for distribution in step.output_beam.distributions
+            }
+            if parent_id == binding.node_id:
+                scored_node = beams[id(parent)]
+
+        assert scored_node is not None
+        for distribution in scored_node.distributions:
+            if distribution.concept_id not in test_cids:
+                continue
+            targets = gold_alternatives[distribution.concept_id]
+            candidates = [candidate.segments for candidate in distribution.candidates]
+            top = compare_to_nearest(candidates[0], targets)
+            beam_ned = min(
+                compare_to_nearest(segments, targets).normalized_edit_distance
+                for segments in candidates
+            )
+            per_concept_by_id[distribution.concept_id] = {
+                "concept_id": distribution.concept_id,
+                "fold_index": fold_index,
+                "top_exact": candidates[0] in targets,
+                "beam_exact": any(target in candidates for target in targets),
+                "top_ned": top.normalized_edit_distance,
+                "beam_ned": beam_ned,
+            }
+
+    per_concept = [per_concept_by_id[cid] for cid in sorted(per_concept_by_id)]
+    evaluated_concepts = len(per_concept)
+    top_exact = sum(1 for item in per_concept if item["top_exact"])
+    beam_exact = sum(1 for item in per_concept if item["beam_exact"])
+    mean_top_ned = (
+        sum(item["top_ned"] for item in per_concept) / evaluated_concepts
+        if evaluated_concepts
+        else 0.0
+    )
+    mean_beam_ned = (
+        sum(item["beam_ned"] for item in per_concept) / evaluated_concepts
+        if evaluated_concepts
+        else 0.0
+    )
+
+    return {
+        "root_node_id": root_id,
+        "gold_node_id": binding.node_id,
+        "oracle": oracle,
+        "oracle_ceiling_version": _oracle_ceiling_version(cycle_breaking),
+        "beam_width": beam_width,
+        "cv_folds": cv_folds,
+        "cluster_count": len(clusters),
+        "seed": seed,
+        "cycle_breaking": cycle_breaking,
+        "cv_rule_filter": cv_rule_filter,
+        "evaluated_concepts": evaluated_concepts,
+        "top_exact": top_exact,
+        "beam_exact": beam_exact,
+        "top_exact_rate": top_exact / evaluated_concepts if evaluated_concepts else 0.0,
+        "beam_exact_rate": beam_exact / evaluated_concepts if evaluated_concepts else 0.0,
+        "mean_top_ned": mean_top_ned,
+        "mean_beam_ned": mean_beam_ned,
+        "identity_fallback_count": total_identity_fallbacks,
+        "rules_written": total_rules_written,
+        "branches": total_branches,
+        "fallback_branches": total_fallbacks,
+        "dropped_cycle_sources_total": total_dropped_sources,
+        "per_concept": per_concept,
+    }
 
 
 def run(
@@ -1439,13 +2417,77 @@ def run(
     oracle: str = CONTEXT_FREE,
     gold_node_id: str | None = None,
     selection_overlap: bool = False,
+    cycle_breaking: Literal["drop", "greedy"] | None = None,
+    cv_folds: int | None = None,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
 ) -> int:
+    resolved_cycle_breaking: Literal["drop", "greedy"] = (
+        (CYCLE_BREAKING_GREEDY if cv_folds is not None else CYCLE_BREAKING_DROP)
+        if cycle_breaking is None
+        else cycle_breaking
+    )
+    if cv_folds is not None and selection_overlap:
+        raise SystemExit("--selection-overlap cannot be used with --cv-folds")
     payload = WorkbenchPayload.model_validate_json(
         payload_path.read_text(encoding="utf-8")
     )
-    result = measure(
-        payload, beam_width, oracle=oracle, gold_node_id=gold_node_id
-    )
+    if cv_folds is not None:
+        try:
+            cv_result = measure_cv(
+                payload,
+                beam_width=beam_width,
+                oracle=oracle,
+                gold_node_id=gold_node_id,
+                cv_folds=cv_folds,
+                cycle_breaking=resolved_cycle_breaking,
+                cv_rule_filter=cv_rule_filter,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        if as_json:
+            _bootstrap.emit_json(
+                {
+                    **_bootstrap.measurement_envelope(payload_path),
+                    "measurement": "oracle_ceiling_cv",
+                    "evidence_contract": "legacy_whole_string",
+                    **cv_result,
+                }
+            )
+            return 0
+        print(f"benchmark: {payload_path}")
+        print(f"measuring: {_bootstrap.loaded_package_path()}")
+        print(
+            f"root node: {cv_result['root_node_id']}   gold node: {cv_result['gold_node_id']}   "
+            f"oracle: {cv_result['oracle']}   cycle_breaking: {cv_result['cycle_breaking']}   "
+            f"version: {cv_result['oracle_ceiling_version']}"
+        )
+        print(
+            f"cv_folds: {cv_result['cv_folds']}   clusters: {cv_result['cluster_count']}   "
+            f"rule_filter: {cv_result['cv_rule_filter']}   "
+            f"identity_fallbacks: {cv_result['identity_fallback_count']}"
+        )
+        print(
+            f"  top  exact  {cv_result['top_exact']:>3}/{cv_result['evaluated_concepts']}  "
+            f"{cv_result['top_exact_rate']:6.1%}"
+        )
+        print(
+            f"  beam exact  {cv_result['beam_exact']:>3}/{cv_result['evaluated_concepts']}  "
+            f"{cv_result['beam_exact_rate']:6.1%}"
+        )
+        print(f"  top  NED    {cv_result['mean_top_ned']:6.3f}")
+        print(f"  beam NED    {cv_result['mean_beam_ned']:6.3f}")
+        return 0
+
+    try:
+        result = measure(
+            payload,
+            beam_width,
+            oracle=oracle,
+            gold_node_id=gold_node_id,
+            cycle_breaking=resolved_cycle_breaking,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     overlap = None
     if selection_overlap:
         binding = select_binding(
@@ -1485,7 +2527,8 @@ def run(
     print(f"measuring: {_bootstrap.loaded_package_path()}")
     print(
         f"root node: {result.root_node_id}   gold node: {result.gold_node_id}   "
-        f"oracle: {result.oracle}"
+        f"oracle: {result.oracle}   cycle_breaking: {result.cycle_breaking}   "
+        f"version: {result.oracle_ceiling_version}"
     )
     if result.oracle == ASSEMBLY:
         print(
@@ -1499,6 +2542,11 @@ def run(
             + (
                 f"   ({result.fallback_branches} fell back to context-free)"
                 if result.fallback_branches
+                else ""
+            )
+            + (
+                f"   (dropped_cycle_sources: {result.dropped_cycle_sources_count})"
+                if result.dropped_cycle_sources_count
                 else ""
             )
         )
@@ -1617,11 +2665,53 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--cycle-breaking",
+        choices=CYCLE_BREAKING_MODES,
+        default=None,
+        help=(
+            "How to handle ordering cycles: 'drop' (legacy ceiling-v1, default for "
+            "in-sample) drops all remaining unorderable rules; 'greedy' (default "
+            "for --cv-folds, ceiling-v2-greedy) iteratively drops the min-support "
+            "source in each Tarjan SCC until acyclic."
+        ),
+    )
+    parser.add_argument(
+        "--cv-folds",
+        type=int,
+        default=None,
+        help=(
+            "Run K-fold etymon-cluster-disjoint cross-validation for branch "
+            "oracles (context_free or contextual; rejected for assembly)."
+        ),
+    )
+    parser.add_argument(
+        "--cv-rule-filter",
+        choices=CV_RULE_FILTERS,
+        default="none",
+        help=(
+            "Etymon-support filter applied during CV training: 'none' (default), "
+            "'majority_min3' (n >= 3 and x/n > 0.5), or 'ge2hit' (x >= 2 and x/n > 0.5)."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit one machine-readable object, including the measured source.",
     )
     args = parser.parse_args()
+    if args.cv_folds is not None and args.oracle == ASSEMBLY:
+        parser.error("--cv-folds cannot be used with --oracle assembly")
+    if args.cv_folds is None and args.cv_rule_filter != "none":
+        parser.error("--cv-rule-filter requires --cv-folds")
+    if args.cv_folds is not None and args.selection_overlap:
+        parser.error("--selection-overlap cannot be used with --cv-folds")
+    cycle_breaking = (
+        (CYCLE_BREAKING_GREEDY if args.cv_folds is not None else CYCLE_BREAKING_DROP)
+        if args.cycle_breaking is None
+        else args.cycle_breaking
+    )
+    if args.oracle == ASSEMBLY and cycle_breaking != CYCLE_BREAKING_DROP:
+        parser.error("--cycle-breaking greedy cannot be used with --oracle assembly")
     return run(
         _bootstrap.resolve_benchmark(args.input),
         args.beam_width,
@@ -1629,6 +2719,9 @@ def main() -> int:
         oracle=args.oracle,
         gold_node_id=args.gold_node,
         selection_overlap=args.selection_overlap,
+        cycle_breaking=cycle_breaking,
+        cv_folds=args.cv_folds,
+        cv_rule_filter=args.cv_rule_filter,
     )
 
 
