@@ -40,6 +40,7 @@ from cognate_reconstruction.agent.schemas import (
     CommittedHypothesis,
     CommittedReconstruction,
     ConceptHoldout,
+    EvidenceScope,
     GetAlignmentsArgs,
     GetNodeReconstructionArgs,
     LLMMessage,
@@ -68,7 +69,10 @@ from cognate_reconstruction.agent.trajectory import (
     AgentTrajectory,
     TrajectorySink,
 )
-from cognate_reconstruction.schemas.common import WorkbenchModel
+from cognate_reconstruction.schemas.common import (
+    MORPHOLOGICAL_BOUNDARY_TOKENS,
+    WorkbenchModel,
+)
 from cognate_reconstruction.schemas.inventory import CommittedProtoInventory
 from cognate_reconstruction.schemas.traversal import ReconstructionStep
 
@@ -296,7 +300,16 @@ def _normalize_tool_arguments(
         validated = args_model.model_validate_json(json.dumps(dict(arguments)))
     except Exception:
         return dict(arguments)
-    return validated.model_dump(mode="json")
+    dumped = validated.model_dump(mode="json")
+    if issubclass(args_model, SearchFormsArgs):
+        if dumped.get("include_boundaries") is None:
+            pattern = dumped.get("segment_pattern") or ()
+            dumped["include_boundaries"] = any(
+                tok in MORPHOLOGICAL_BOUNDARY_TOKENS for tok in pattern
+            )
+        if dumped.get("scope") is None and not (dumped.get("node_ids") or ()):
+            dumped["scope"] = EvidenceScope.ACTIVE_CHILDREN.value
+    return dumped
 
 
 def _pagination_bounds(arguments: Mapping[str, object]) -> tuple[int, int] | None:
@@ -592,6 +605,8 @@ def _extract_read_only_summary(
             summary["min_attested_children"] = args["min_attested_children"]
         if args.get("segment") is not None:
             summary["segment"] = args.get("segment")
+        if payload.get("filter_note") is not None:
+            summary["filter_note"] = payload["filter_note"]
         return summary
 
     if record.name == "get_alignments":
@@ -625,15 +640,40 @@ def _extract_read_only_summary(
             else 0
         )
         next_offset = payload.get("next_offset")
-        total_matches = offset + len(hit_list) if next_offset is None else None
-        return {
-            "scope": args.get("scope", "active_children"),
+        raw_total = payload.get("total_match_count")
+        total_matches = (
+            raw_total
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+            else (offset + len(hit_list) if next_offset is None else None)
+        )
+        summary: dict[str, Any] = {
+            "scope": args.get("scope") or (
+                "auto" if args.get("node_ids") else "active_children"
+            ),
             "offset": offset,
             "limit": args.get("limit", 50),
             "hit_count": len(hit_list),
             "total_matches": total_matches,
             "next_offset": next_offset,
         }
+        if isinstance(payload.get("matched_concept_ids"), list):
+            summary["matched_concept_ids"] = payload["matched_concept_ids"]
+        if payload.get("matched_concept_ids_truncated") is True:
+            summary["matched_concept_ids_truncated"] = True
+        if isinstance(payload.get("match_counts_by_node"), Mapping):
+            summary["match_counts_by_node"] = dict(payload["match_counts_by_node"])
+        for filter_key in (
+            "segment_pattern",
+            "node_ids",
+            "concept_ids",
+            "concept_query",
+            "position",
+            "token_match",
+        ):
+            val = args.get(filter_key)
+            if val:
+                summary[filter_key] = val
+        return summary
 
     return {"arguments": dict(args)}
 

@@ -8,6 +8,8 @@ from pydantic import Field, ValidationError, model_validator
 from cognate_reconstruction.agent.schemas import (
     CommitReconstructionArgs,
     TestProtoAssemblyArgs,
+    TestProtoAssemblyPreview,
+    TestProtoAssemblyResult,
     ToolError,
 )
 from cognate_reconstruction.agent.tools.errors import ToolInputError
@@ -19,7 +21,11 @@ from cognate_reconstruction.agent.tools.inventory_evidence import (
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.evidence import digest
 from cognate_reconstruction.schemas.inventory import (
-    CorrespondenceCommitment, ProtoInventorySpec, ResiduePolicy, SharedCorrespondenceClaim,
+    AssemblyDetail,
+    CorrespondenceCommitment,
+    ProtoInventorySpec,
+    ResiduePolicy,
+    SharedCorrespondenceClaim,
 )
 from cognate_reconstruction.schemas.rules import RuleEnvironment
 
@@ -29,10 +35,29 @@ class LocalCorrespondenceChoice(WorkbenchModel):
     set_id: NonEmptyStr = Field(description="Exact local csu-* ID under the selected evidence/overlays; csp-* requires shared_claims.")
     proto_segment: NonEmptyStr | None = Field(description="Required value, including explicit null. Never inferred from evidence.")
     confidence: float = Field(gt=0.0, le=1.0, description="Required confidence in (0, 1]; never defaulted.")
-    rationale: NonEmptyStr | None = None
-    directionality_rationale: NonEmptyStr | None = None
-    conditioning: RuleEnvironment | None = None
-    merges_with_set_id: NonEmptyStr | None = None
+    rationale: NonEmptyStr | None = Field(
+        default=None,
+        description="Required on every choice when multiple expanded sets are committed; explains why this correspondence supports proto_segment.",
+    )
+    directionality_rationale: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Required when this choice deletes material (proto_segment=null) "
+            "or participates in an unconditioned cross-set merger (two or more "
+            "sets with differing child reflexes assigned the same "
+            "proto_segment); state proposed direction, available outgroup or "
+            "structural evidence (noting when at the root without outgroups), "
+            "and uncertainty."
+        ),
+    )
+    conditioning: RuleEnvironment | None = Field(
+        default=None,
+        description="Optional RuleEnvironment restricting this choice to specific reconstructed proto-neighbour contexts (left, right, word_initial, word_final).",
+    )
+    merges_with_set_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional other committed set_id in complementary distribution with this set (requires conditioning; cannot equal set_id).",
+    )
 
 
 class StoredAssemblyArgs(TestProtoAssemblyArgs):
@@ -40,8 +65,25 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
     # The one-of rule lives only in `explicit_claim_collection`: LiteLLM's
     # Gemini conversion keeps nothing but a top-level `anyOf`, which dropped
     # every argument of this tool from Gemini requests.
-    commitments: tuple[CorrespondenceCommitment, ...] = ()
-    choices: tuple[LocalCorrespondenceChoice, ...] = Field(default=(), description="Top-level flat list: one local set_id/value/confidence/explanation per item, not per concept or whole form. Do not nest choices inside commitments. Resolves only reflexes/support. Explicit [] means identity; overlapping claims are rejected.")
+    commitments: tuple[CorrespondenceCommitment, ...] = Field(
+        default=(),
+        description=(
+            "Optional exact full local commitments (with reflexes and harness "
+            "support). You must explicitly pass at least one of choices, "
+            "commitments, or shared_claims (e.g. choices=[] for deliberate "
+            "identity)."
+        ),
+    )
+    choices: tuple[LocalCorrespondenceChoice, ...] = Field(
+        default=(),
+        description=(
+            "Top-level flat list: one local set_id/value/confidence/explanation "
+            "per item, not per concept or whole form. Do not nest choices "
+            "inside commitments. Resolves only reflexes/support. Explicitly "
+            "pass choices=[] for deliberate identity when omitting commitments "
+            "and shared_claims; overlapping claims are rejected."
+        ),
+    )
 
     @model_validator(mode="after")
     def explicit_claim_collection(self):
@@ -169,6 +211,16 @@ def _conditioning_key(environment: RuleEnvironment | None) -> str | None:
 class StoredAssemblyV2Args(StoredAssemblyArgs):
     """Preview flat choices, full commitments, or an incremental patch over base_hypothesis_id."""
 
+    commitments: tuple[CorrespondenceCommitment, ...] = Field(
+        default=(),
+        description=(
+            "Optional exact full local commitments (with reflexes and harness "
+            "support). When base_hypothesis_id is omitted, explicitly pass at "
+            "least one of choices, commitments, or shared_claims (e.g. "
+            "choices=[] for identity); when patching base_hypothesis_id, omit "
+            "unless adding or replacing local commitments."
+        ),
+    )
     base_hypothesis_id: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -516,6 +568,13 @@ def _finalize_v2_assembly_result(
         context.inventory_hypotheses[handle] = snapshot
     result = result.model_copy(update={"hypothesis_id": handle})
     context.assembly_validations[call_id] = result
+    if full.detail is AssemblyDetail.SUMMARY:
+        return TestProtoAssemblyPreview.model_construct(
+            **{
+                field_name: getattr(result, field_name)
+                for field_name in TestProtoAssemblyResult.model_fields
+            }
+        )
     return result
 
 

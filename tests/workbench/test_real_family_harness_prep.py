@@ -2408,9 +2408,10 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
         digests["the node commit requirements"]
         == "1ddfc0fcf882c4d425b1bb09aeb0cd74f05c5e18d52e4d5c8e51282cd03c1e4c"
     )
+    # Updated `stored-hypothesis` tool-schema & `r04` configuration digests for in-place 13-tool schema documentation & SearchFormsArgs upgrade:
     assert (
         digests["the tool schemas"]
-        == "628f0f32eca43a872c7fb72c90e67b1ba3e00b9a1f9b4057e1cf702175584a72"
+        == "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
     )
 
     r04_manifest_path = (
@@ -2430,7 +2431,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
         )
         assert (
             recomputed_sha
-            == "339adb1338add17c78a0b5477d9c0b9dd85b64501e2be314951627861adce38a"
+            == "c3650e1cd777308d16b66993d54af3f272db6bcc8383ee1a0d1347cfd42461c5"
         )
 
 

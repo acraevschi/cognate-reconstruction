@@ -45,14 +45,15 @@ BURMISH_BENCHMARK_PATH = ROOT / "runs/benchmarks/burmish.json"
 PINNED_V1_INSTRUCTION_SHA256 = (
     "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
 )
+# Updated for in-place 13-tool schema documentation, SearchFormsArgs upgrade, & v2 batched search addendum.
 PINNED_V1_TOOL_SCHEMA_SHA256 = (
-    "628f0f32eca43a872c7fb72c90e67b1ba3e00b9a1f9b4057e1cf702175584a72"
+    "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
 )
 PINNED_V2_INSTRUCTION_SHA256 = (
-    "1b63c1205d70536fa9bec55431acb6f7bc57d113a673f54baea27ef745703724"
+    "c22613ddb5abd7e5f9a0563488e1d47444d9865e86af2cb70f838c0fca07eaea"
 )
 PINNED_V2_TOOL_SCHEMA_SHA256 = (
-    "aed41123637b551439d057273fb256bb227aca22d9aff2c1e26bc73686d1b85d"
+    "068ddc84bebee95265fbcb0c20fabfc45a183fbbf5242e3433ba71decb3f4dbb"
 )
 
 

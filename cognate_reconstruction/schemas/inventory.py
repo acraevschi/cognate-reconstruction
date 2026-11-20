@@ -261,36 +261,73 @@ class ResiduePolicy(StrEnum):
 class ResidueDisposition(WorkbenchModel):
     """One named exception to the residue policy, for a column looked at."""
 
-    concept_id: NonEmptyStr
-    column_index: int = Field(ge=0)
-    evidence_column_id: NonEmptyStr | None = None
-    proto_segment: NonEmptyStr | None
-    explanation: NonEmptyStr
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID containing the residue column to resolve or override.",
+    )
+    column_index: int = Field(
+        ge=0,
+        description="0-based column index in the alignment under the active overlays and unit_orders.",
+    )
+    evidence_column_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional exact evidence_column_id; required to disambiguate when "
+            "multiple candidate analyses share column_index."
+        ),
+    )
+    proto_segment: NonEmptyStr | None = Field(
+        description=(
+            "Explicit proto-segment for this column, or null to drop the column "
+            "instead of applying residue_policy."
+        ),
+    )
+    explanation: NonEmptyStr = Field(
+        description="Required rationale explaining why this column overrides the node's residue_policy.",
+    )
 
 
 class SegmentRestoration(WorkbenchModel):
     """A segment every active child lost, restored on cited out-group evidence."""
 
-    concept_id: NonEmptyStr
-    before_evidence_column_id: NonEmptyStr | None = None
-    unit_id: NonEmptyStr | None = None
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID into whose assembled proto-form this lost segment is restored.",
+    )
+    before_evidence_column_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional exact evidence_column_id before which to insert; required "
+            "when before_column_index is ambiguous across candidate analyses."
+        ),
+    )
+    unit_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Unit ID scoping the restoration; required on multi-unit or "
+            "partial-evidence concepts (optional only on single-unit whole-form concepts)."
+        ),
+    )
     before_column_index: int = Field(
         ge=0,
         description=(
             "Insert before this column of the alignment under the committed "
-            "overlays. Indices are into that alignment and are unaffected by "
-            "other restorations, so they stay stable however many are "
-            "committed. At most one restoration per (concept_id, "
-            "before_column_index)."
+            "overlays (use before_column_index == len(columns) to append at word end). "
+            "Indices are into that alignment and are unaffected by other restorations, "
+            "so they stay stable however many are committed. At most one restoration "
+            "per (concept_id, before_column_index)."
         ),
     )
-    proto_segment: NonEmptyStr
+    proto_segment: NonEmptyStr = Field(
+        description=(
+            "Non-null proto-segment to restore; must be attested in the form/unit "
+            "of at least one non-descendant node cited in restored_from_node_ids."
+        ),
+    )
     restored_from_node_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=1,
         description=(
-            "Out-group nodes whose evidence licenses this. Verified: each must "
-            "genuinely attest the segment in the corresponding position, and "
-            "must be an out-group rather than a descendant. The root has no "
+            "Non-descendant out-group nodes whose evidence licenses this. Verified: "
+            "none may be a descendant or unknown node, and at least one cited node "
+            "must attest proto_segment in this concept's form/unit. The root has no "
             "out-group, so nothing licenses a restoration there."
         ),
     )
@@ -309,13 +346,47 @@ class SharedCorrespondenceClaim(WorkbenchModel):
     Exclude local exceptions or provide different conditioned values. Counts and
     reflexes are re-derived for each member, rather than retranscribed.
     """
-    pattern_id: NonEmptyStr
-    member_set_ids: tuple[NonEmptyStr, ...] = Field(min_length=1)
-    proto_segment: NonEmptyStr | None
-    confidence: float = Field(gt=0.0, le=1.0)
-    rationale: NonEmptyStr
-    directionality_rationale: NonEmptyStr | None = None
-    conditioning: RuleEnvironment | None = None
+    pattern_id: NonEmptyStr = Field(
+        description=(
+            "Active recurrence pattern ID (csp-*) from summarize_correspondences(reading='recurrence') "
+            "under current overlays."
+        ),
+    )
+    member_set_ids: tuple[NonEmptyStr, ...] = Field(
+        min_length=1,
+        description=(
+            "Non-empty sequence of unique local csu-* IDs; must be a subset of "
+            "pattern_id's member_set_ids and must not overlap choices or commitments "
+            "under the same conditioning."
+        ),
+    )
+    proto_segment: NonEmptyStr | None = Field(
+        description="Required proto value for every named member set, or explicit null to delete them.",
+    )
+    confidence: float = Field(
+        gt=0.0,
+        le=1.0,
+        description="Required explicit confidence in (0, 1] applied to every expanded member commitment.",
+    )
+    rationale: NonEmptyStr = Field(
+        description="Required explanation of why these member sets reconstruct to proto_segment.",
+    )
+    directionality_rationale: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Required when proto_segment is null or when distinct reflex tuples "
+            "merge to the same proto_segment without complementary conditioning "
+            "across claims; explain proposed innovation and cite outgroup evidence "
+            "when external outgroups exist at non-root nodes."
+        ),
+    )
+    conditioning: RuleEnvironment | None = Field(
+        default=None,
+        description=(
+            "Optional conditioning environment evaluated on reconstructed proto-neighbours; "
+            "applies to every member set in this claim."
+        ),
+    )
 
     @model_validator(mode="after")
     def unique_members(self):
@@ -327,7 +398,13 @@ class SharedCorrespondenceClaim(WorkbenchModel):
 class ProtoInventorySpec(WorkbenchModel):
     """The inventory a `commit_reconstruction` call carries, as the model sends it."""
 
-    unit_orders: tuple[UnitOrderClaim, ...] = ()
+    unit_orders: tuple[UnitOrderClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional explicit left-to-right morpheme unit orderings for multi-unit "
+            "concepts; changing unit_orders changes evidence_revision."
+        ),
+    )
 
     child_node_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=2,
@@ -349,7 +426,13 @@ class ProtoInventorySpec(WorkbenchModel):
             'Optional exact same-session preview ID; omitted IDs resolve from previews of identical hypotheses/evidence. Nonempty/structural claims require validation.'
         ),
     )
-    shared_claims: tuple[SharedCorrespondenceClaim, ...] = ()
+    shared_claims: tuple[SharedCorrespondenceClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional shared correspondence claims over active csp-* patterns and "
+            "their member csu-* sets."
+        ),
+    )
     commitments: tuple[CorrespondenceCommitment, ...] = Field(
         description=(
             'Local commitments; order has no meaning. Shared claims, structural decisions and residue policy also form part of the exact hypothesis.'
@@ -367,8 +450,20 @@ class ProtoInventorySpec(WorkbenchModel):
             "whose material is carried through where nothing explains it."
         ),
     )
-    residue_dispositions: tuple[ResidueDisposition, ...] = ()
-    restorations: tuple[SegmentRestoration, ...] = ()
+    residue_dispositions: tuple[ResidueDisposition, ...] = Field(
+        default=(),
+        description=(
+            "Optional per-column exceptions overriding residue_policy (at most one "
+            "per concept column)."
+        ),
+    )
+    restorations: tuple[SegmentRestoration, ...] = Field(
+        default=(),
+        description=(
+            "Optional segment restorations where every active child lost a segment "
+            "attested by out-groups (at most one per concept position)."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_inventory(self) -> ProtoInventorySpec:
@@ -625,29 +720,41 @@ class ConceptAssemblyReport(WorkbenchModel):
 class AlignmentOverride(WorkbenchModel):
     """One concept's alignment, re-laid by the model."""
 
-    analysis_ids: tuple[str | None, ...] = ()
+    analysis_ids: tuple[str | None, ...] = Field(
+        default=(),
+        description=(
+            "Optional form analysis IDs, one per child row in child_node_ids order "
+            "(or empty); must have len(analysis_ids) == len(rows) when provided."
+        ),
+    )
     unit_id: NonEmptyStr | None = Field(default=None, description="Exact evidence unit to realign; required for partial evidence. Whole-form legacy edits omit this.")
 
-    concept_id: NonEmptyStr
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID whose alignment is being overridden.",
+    )
     rows: tuple[tuple[str | None, ...], ...] = Field(
         min_length=2,
         description=(
             "The re-laid alignment, one row per child, positional against "
-            "child_node_ids, with null for a gap. Dropping the nulls from each "
-            "row must reproduce that child's form exactly."
+            "child_node_ids, with null for a gap; all rows must have equal width. "
+            "Dropping the nulls from each row must reproduce that unit's token slice "
+            "when unit_id is set (or the child's whole form when unit_id is null), "
+            "with an all-null row for any unattested child."
         ),
     )
     joins_set_id: NonEmptyStr | None = Field(
         default=None,
         description=(
             "The correspondence set this realignment claims the moved column "
-            "joins. Naming one turns an edit into a claim the harness can "
-            "verify: the named set must gain support by exactly the number of "
-            "columns claimed for it. Null selects new_set mode, which is legal, "
-            "is counted separately, and is the mode that bypasses that check."
+            "joins. Naming one turns an edit into a claim the harness verifies: "
+            "under units-v2 the named set must gain >= 1 aligned source column "
+            "(source_gained > 0). Null selects new_set mode, which is legal, "
+            "is counted separately, and bypasses that check."
         ),
     )
-    rationale: NonEmptyStr
+    rationale: NonEmptyStr = Field(
+        description="Required linguistic rationale explaining why this realignment is proposed.",
+    )
 
     @model_validator(mode="before")
     @classmethod

@@ -129,8 +129,9 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="stored-hypothesis").definitions()
         ]
     )
+    # Updated for in-place 13-tool schema documentation, SearchFormsArgs upgrade, & v2 batched search addendum.
     assert v1_ins == "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
-    assert v1_tools == "628f0f32eca43a872c7fb72c90e67b1ba3e00b9a1f9b4057e1cf702175584a72"
+    assert v1_tools == "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -141,8 +142,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="stored-hypothesis-v2").definitions()
         ]
     )
-    assert v2_ins == "1b63c1205d70536fa9bec55431acb6f7bc57d113a673f54baea27ef745703724"
-    assert v2_tools == "aed41123637b551439d057273fb256bb227aca22d9aff2c1e26bc73686d1b85d"
+    assert v2_ins == "c22613ddb5abd7e5f9a0563488e1d47444d9865e86af2cb70f838c0fca07eaea"
+    assert v2_tools == "068ddc84bebee95265fbcb0c20fabfc45a183fbbf5242e3433ba71decb3f4dbb"
     assert v2_tools != v1_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.

@@ -17,8 +17,17 @@ from cognate_reconstruction.schemas.common import (
 class SegmentExpression(WorkbenchModel):
     """Literal token expression with explicit structural-boundary vocabulary."""
 
-    tokens: tuple[NonEmptyStr, ...]
-    morphological_boundary_tokens: frozenset[str] = MORPHOLOGICAL_BOUNDARY_TOKENS
+    tokens: tuple[NonEmptyStr, ...] = Field(
+        description=(
+            "Ordered literal segment tokens (non-empty in RuleEnvironment and rule "
+            "targets, without '#'; empty only for Ø rule replacements). Represent "
+            "word edges via RuleEnvironment.word_initial/word_final, never '#'."
+        ),
+    )
+    morphological_boundary_tokens: frozenset[str] = Field(
+        default=MORPHOLOGICAL_BOUNDARY_TOKENS,
+        description="Allowed morphological boundary symbols in this expression; only '+' and '-' are supported.",
+    )
 
     @field_serializer("morphological_boundary_tokens", when_used="json")
     def serialize_boundary_tokens(self, value: frozenset[str]) -> list[str]:
@@ -32,10 +41,40 @@ class SegmentExpression(WorkbenchModel):
 
 
 class RuleEnvironment(WorkbenchModel):
-    left: SegmentExpression | None = None
-    right: SegmentExpression | None = None
-    word_initial: bool = False
-    word_final: bool = False
+    """Conditioning environment evaluated on reconstructed proto-neighbours (skipping null/dropped columns)."""
+
+    left: SegmentExpression | None = Field(
+        default=None,
+        description=(
+            "Reconstructed proto-segment sequence immediately preceding the focus "
+            "(skipping null/dropped columns); omit or null if unconstrained. Must "
+            "be null when word_initial=True (word_initial anchors the focus itself at '#_')."
+        ),
+    )
+    right: SegmentExpression | None = Field(
+        default=None,
+        description=(
+            "Reconstructed proto-segment sequence immediately following the focus "
+            "(skipping null/dropped columns); omit or null if unconstrained. Must "
+            "be null when word_final=True (word_final anchors the focus itself at '_#')."
+        ),
+    )
+    word_initial: bool = Field(
+        default=False,
+        description=(
+            "True to require the focus itself to stand at the start of the "
+            "reconstructed proto-form ('#_'); leave left=null, because combining "
+            "word_initial=True with non-empty left cannot match."
+        ),
+    )
+    word_final: bool = Field(
+        default=False,
+        description=(
+            "True to require the focus itself to stand at the end of the "
+            "reconstructed proto-form ('_#'); leave right=null, because combining "
+            "word_final=True with non-empty right cannot match."
+        ),
+    )
 
 
 class ParsedSoundRule(WorkbenchModel):
@@ -183,7 +222,7 @@ class AnomalyType(StrEnum):
 
 
 class AnomalyReport(WorkbenchModel):
-    """One irregularity a session could not resolve, and what it is about."""
+    """One irregularity a session could not resolve; must specify at least one of form_id or concept_id."""
 
     anomaly_type: AnomalyType = Field(
         description=(

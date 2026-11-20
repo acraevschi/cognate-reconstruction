@@ -465,6 +465,33 @@ def summarize_correspondences(
             work_summary=outgroup_work,
             include_witnesses=not isinstance(arguments, SummarizeCorrespondencesV2Args),
         )
+    suppressed = len(filtered) - len(matched)
+    filter_note: str | None = None
+    if len(matched) == 0 and suppressed > 0:
+        has_multi_daughter = any(
+            sum(1 for seg in item.segments if seg is not None) >= 2
+            for item in filtered
+        )
+        if getattr(arguments, "min_attested_children", 2) < 2 and has_multi_daughter:
+            min_support_hint = (
+                "min_support=1 (add min_attested_children=2 to skip 1-daughter "
+                "boundary/compound slices)"
+            )
+        else:
+            min_support_hint = "min_support=1"
+        recurrence_hint = (
+            ", or use reading='recurrence', which pools exact local "
+            "csu-* etymon scopes into recurring csp-* patterns"
+            if arguments.reading == "local"
+            and alignment_map.evidence_revision is not None
+            else ""
+        )
+        filter_note = (
+            f"All {suppressed} rows matching the filters have "
+            f"support < min_support={arguments.min_support}: hidden by the support "
+            f"threshold, not absent from the data. Re-call with {min_support_hint}"
+            f"{recurrence_hint}."
+        )
     return SummarizeCorrespondencesResult(
         evidence_revision=alignment_map.evidence_revision,
         work=work,
@@ -478,7 +505,7 @@ def summarize_correspondences(
         recurrence_pattern_count=len(inventory.recurrence_patterns),
         reading=arguments.reading if alignment_map.evidence_revision else "legacy",
         count_semantics="independent-etyma-v1" if alignment_map.evidence_revision else None,
-        suppressed_below_min_support=len(filtered) - len(matched),
+        suppressed_below_min_support=suppressed,
         matched_set_count=len(matched),
         min_support=arguments.min_support,
         sets=page,
@@ -489,4 +516,5 @@ def summarize_correspondences(
         complementary_candidate_count=candidate_count,
         context_association_pairs=assoc_pairs,
         context_association_pair_count=assoc_pair_count,
+        filter_note=filter_note,
     )

@@ -16,11 +16,15 @@ from cognate_reconstruction.schemas.rules import AnomalyReport, RuleApplicationR
 
 
 class EvidenceKind(StrEnum):
+    """Whether an available node's lexicon is 'observed' (leaf variety) or 'reconstructed' (completed internal node)."""
+
     OBSERVED = "observed"
     RECONSTRUCTED = "reconstructed"
 
 
 class EvidenceRelation(StrEnum):
+    """Relation of an available node to the current node: 'active_child' (direct child), 'descendant' (deeper inside current node's clade), or 'outgroup' (outside current node's clade)."""
+
     ACTIVE_CHILD = "active_child"
     DESCENDANT = "descendant"
     OUTGROUP = "outgroup"

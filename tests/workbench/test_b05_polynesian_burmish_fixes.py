@@ -2,7 +2,7 @@
 
 Covers:
   - Historical `stored-hypothesis` (v1) SHA-256 digest invariance (`0b9d91cf…` instructions,
-    `628f0f32…` tool schemas) and `B06` stage support in `real_family_benchmark_probe.py`.
+    `947d7bb1…` tool schemas) and `B06` stage support in `real_family_benchmark_probe.py`.
   - B05-1: `SetOutgroupProfile.witnesses` stripping (`witnesses == ()`, `OutgroupReflex`
     100% preserved, `polarize` witnesses intact), `SummarizeCorrespondencesV2Args`
     (`limit=25, le=50`, `exclude_singleton_boundaries=True`), `tahitic` Turn 13 byte
@@ -99,8 +99,9 @@ B04_BURM_RUN = (
 PINNED_V1_INSTRUCTIONS_SHA256 = (
     "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
 )
+# Updated for in-place 13-tool schema documentation & SearchFormsArgs upgrade.
 PINNED_V1_TOOL_SCHEMA_SHA256 = (
-    "628f0f32eca43a872c7fb72c90e67b1ba3e00b9a1f9b4057e1cf702175584a72"
+    "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
 )
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
@@ -84,14 +84,47 @@ def merge_compatible_analyses(analyses):
 
 
 class PieceAnalysisClaim(WorkbenchModel):
-    unit_id: NonEmptyStr
-    cognate_set_id: NonEmptyStr | None = None
-    segment_indices: tuple[int, ...] = Field(min_length=1)
+    """One morphological or cognate piece slice partitioning part of a lexical form."""
+
+    unit_id: NonEmptyStr = Field(
+        description=(
+            "Stable occurrence identifier for this piece within the form; must be "
+            "unique across pieces in the same FormAnalysis."
+        ),
+    )
+    cognate_set_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional cognate set identifier linking this piece across varieties; "
+            "omit or set null if unknown."
+        ),
+    )
+    segment_indices: tuple[Annotated[int, Field(ge=0)], ...] = Field(
+        min_length=1,
+        description=(
+            "Ordered, non-negative 0-based segment indices for this piece; across "
+            "all pieces of a FormAnalysis, indices must form a contiguous "
+            "partition of 0..len(segments)-1 in surface order without gaps or overlaps."
+        ),
+    )
+
 
 class UnitOrderClaim(WorkbenchModel):
-    concept_id: NonEmptyStr
-    unit_ids: tuple[NonEmptyStr, ...] = Field(min_length=1)
-    rationale: NonEmptyStr
+    """Explicit left-to-right morpheme-unit ordering for a multi-unit concept."""
+
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID whose multi-unit morpheme order is being resolved.",
+    )
+    unit_ids: tuple[NonEmptyStr, ...] = Field(
+        min_length=1,
+        description=(
+            "Ordered sequence of unique unit_ids specifying left-to-right morpheme "
+            "order across children for this concept; changing this changes evidence_revision."
+        ),
+    )
+    rationale: NonEmptyStr = Field(
+        description="Required explanation of why this morpheme order resolves the conflict.",
+    )
 
     @model_validator(mode="after")
     def unique_units(self):

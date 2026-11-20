@@ -142,6 +142,7 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "unknown-correspondence-set": ToolErrorCategory.PROTOCOL,
         "invalid-shared-claim": ToolErrorCategory.PROTOCOL,
         "invalid-correspondence-filter": ToolErrorCategory.PROTOCOL,
+        "invalid-form-search": ToolErrorCategory.PROTOCOL,
         "invalid-hypothesis-patch": ToolErrorCategory.PROTOCOL,
         "excessive-unaccounted-residue-drop": ToolErrorCategory.PROTOCOL,
         # A commitment's `reflexes` differ from the cited set's own. Split

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from enum import StrEnum
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import (
@@ -288,35 +288,76 @@ class GetAlignmentsArgs(WorkbenchModel):
     the compact rendering; see `CorrespondenceDetail`.
     """
 
-    unit_orders: tuple[UnitOrderClaim, ...] = ()
-    reading: Literal["local", "recurrence"] = Field(default="recurrence",
-        description='Select the descriptive recurrence or exact local correspondence view; this does not assert historical equivalence.')
+    unit_orders: tuple[UnitOrderClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional explicit morpheme/unit orderings to resolve multi-unit "
+            "alignment conflicts; match the unit_orders used in survey and "
+            "assembly calls."
+        ),
+    )
+    reading: Literal["local", "recurrence"] = Field(
+        default="recurrence",
+        description=(
+            "Accepted for interface symmetry with summarize_correspondences "
+            "(default 'recurrence'); get_alignments returns n-way unit "
+            "alignments independent of reading."
+        ),
+    )
 
-    node_ids: tuple[NonEmptyStr, ...] = Field(min_length=2)
+    node_ids: tuple[NonEmptyStr, ...] = Field(
+        min_length=2,
+        description=(
+            "Distinct node IDs to align (at least 2, from active children or "
+            "available tree nodes)."
+        ),
+    )
     concept_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         max_length=MAX_ALIGNMENT_CONCEPTS,
         description=(
-            "Concept IDs to align, at most 24. Prefer far smaller batches: this "
-            "is a ceiling on one call, not a target. Use "
-            "summarize_correspondences to decide which concepts are worth "
-            "aligning."
+            "Distinct concept IDs to align (at most 24; required unless "
+            "form_ids is provided). Prefer small batches; select from "
+            "summarize_correspondences or search_forms.matched_concept_ids."
         ),
     )
     form_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         max_length=MAX_ALIGNMENT_FORMS,
-        description="Exact form IDs to align, at most 48.",
+        description=(
+            "Distinct exact form IDs to align (at most 48; required unless "
+            "concept_ids is provided)."
+        ),
     )
     detail: CorrespondenceDetail = Field(
         default=CorrespondenceDetail.SUMMARY,
         description=(
-            'Summary includes counts and column pointers; full adds occurrences and contexts.'
+            "Summary (default) returns n-way unit alignments without pairwise "
+            "correspondence tables; full adds pairwise_correspondences with "
+            "per-pair counts, column pointers, and observations."
         ),
     )
-    segmentation_overlay_id: NonEmptyStr | None = None
-    respect_cognate_sets: bool = True
-    include_anchors: bool = False
+    segmentation_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional segmentation_overlay_id returned by segment_morphemes "
+            "under which forms are read."
+        ),
+    )
+    respect_cognate_sets: bool = Field(
+        default=True,
+        description=(
+            "When true (default), align cognate units via the evidence map; "
+            "when false, align whole forms directly without cognate-unit grouping."
+        ),
+    )
+    include_anchors: bool = Field(
+        default=False,
+        description=(
+            "When true, include parent anchor forms in the alignment output "
+            "(bypasses cognate-unit alignment)."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_nodes(self) -> GetAlignmentsArgs:
@@ -340,11 +381,15 @@ class GetAlignmentsResult(WorkbenchModel):
 
 
 class EvidenceScope(StrEnum):
+    """Scope of tree nodes visible to a query: 'active_children' (direct children only) or 'available_tree' (active children, descendants, and outgroups)."""
+
     ACTIVE_CHILDREN = "active_children"
     AVAILABLE_TREE = "available_tree"
 
 
 class SegmentPosition(StrEnum):
+    """Where segment_pattern must sit in a form's token sequence: 'initial' (prefix), 'final' (suffix), 'contains' (contiguous slice anywhere), or 'exact' (entire sequence)."""
+
     INITIAL = "initial"
     FINAL = "final"
     CONTAINS = "contains"
@@ -352,11 +397,41 @@ class SegmentPosition(StrEnum):
 
 
 class ListConceptsArgs(WorkbenchModel):
-    query: str | None = None
-    scope: EvidenceScope = EvidenceScope.ACTIVE_CHILDREN
-    node_ids: tuple[NonEmptyStr, ...] = ()
-    offset: int = Field(default=0, ge=0)
-    limit: int = Field(default=50, ge=1, le=200)
+    """List searchable concept metadata and form counts across active children or the available tree."""
+
+    query: str | None = Field(
+        default=None,
+        description=(
+            "Optional plain-text case-insensitive substring filter (not regex) "
+            "matched against concept_id, gloss, concepticon_id, "
+            "semantic_field, and aliases."
+        ),
+    )
+    scope: EvidenceScope = Field(
+        default=EvidenceScope.ACTIVE_CHILDREN,
+        description=(
+            "Node scope to count forms across: 'active_children' (default) or "
+            "'available_tree'."
+        ),
+    )
+    node_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional node IDs to restrict concept counts to; every ID must "
+            "belong to the selected scope."
+        ),
+    )
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description="Zero-based pagination offset into the sorted concept list.",
+    )
+    limit: int = Field(
+        default=50,
+        ge=1,
+        le=200,
+        description="Maximum number of concepts to return per page (1 to 200, default 50).",
+    )
 
 
 class ConceptListing(WorkbenchModel):
@@ -371,16 +446,96 @@ class ListConceptsResult(WorkbenchModel):
 
 
 class SearchFormsArgs(WorkbenchModel):
-    scope: EvidenceScope = EvidenceScope.ACTIVE_CHILDREN
-    node_ids: tuple[NonEmptyStr, ...] = ()
-    concept_ids: tuple[NonEmptyStr, ...] = ()
-    concept_query: str | None = None
-    segment_pattern: tuple[NonEmptyStr, ...] = ()
-    position: SegmentPosition = SegmentPosition.CONTAINS
-    cognate_set_ids: tuple[NonEmptyStr, ...] = ()
-    include_boundaries: bool = False
-    offset: int = Field(default=0, ge=0)
-    limit: int = Field(default=50, ge=1, le=200)
+    """Search active-child or available-tree forms by concept, segment pattern, position, node, or cognate set."""
+
+    scope: EvidenceScope | None = Field(
+        default=None,
+        description=(
+            "Node scope: 'active_children' or 'available_tree'. Omit to "
+            "auto-resolve: searches 'active_children' by default, or "
+            "automatically widens to 'available_tree' when node_ids names any "
+            "available outgroup or descendant node."
+        ),
+    )
+    node_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional node IDs to restrict hits to (empty = all nodes in "
+            "scope). Naming any outgroup or descendant node automatically "
+            "widens scope when scope is omitted."
+        ),
+    )
+    concept_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional exact concept IDs to match (empty = all concepts). Batch "
+            "every concept you need to check into one call rather than "
+            "querying one concept per call."
+        ),
+    )
+    concept_query: str | None = Field(
+        default=None,
+        description=(
+            "Optional plain-text case-insensitive substring filter matched "
+            "against concept_id, gloss, concepticon_id, semantic_field, and "
+            "aliases."
+        ),
+    )
+    segment_pattern: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Ordered list of segment tokens to match (one token per element, "
+            "e.g. ['m', 'j'], ['³¹'], ['kʰ', '*', '⁵⁵']). '*' matches any "
+            "single token; a pattern containing only '*' tokens is rejected. "
+            "Do not include '#' word-edge markers — use position='initial'/"
+            "'final'/'exact' instead. Not a regex string."
+        ),
+    )
+    position: SegmentPosition = Field(
+        default=SegmentPosition.CONTAINS,
+        description=(
+            "Where segment_pattern must sit: 'initial' (prefix), 'final' "
+            "(suffix), 'exact' (whole form), or 'contains' (contiguous slice "
+            "anywhere; default)."
+        ),
+    )
+    token_match: Literal["exact", "contains"] = Field(
+        default="exact",
+        description=(
+            "Per-token matching mode: 'exact' (default, NFC-normalized token "
+            "equality) or 'contains' (NFD-normalized substring and "
+            "combining-mark cluster match per token, matching diacritics/"
+            "features such as creaky '\\u0331', voiceless '\\u0325', breve "
+            "'ă' even on stacked 'ă̱', aspiration 'ʰ', length 'ː', or tone digits)."
+        ),
+    )
+    cognate_set_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional cognate set IDs; matches forms belonging to any listed "
+            "cognate set."
+        ),
+    )
+    include_boundaries: bool | None = Field(
+        default=None,
+        description=(
+            "Whether '+'/'-' morphological boundary tokens remain visible "
+            "during pattern matching. Omit to auto-enable when "
+            "segment_pattern contains '+' or '-' and hide them otherwise. "
+            "Explicit false with '+' or '-' in segment_pattern is rejected."
+        ),
+    )
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description="Zero-based pagination offset into the sorted hits.",
+    )
+    limit: int = Field(
+        default=50,
+        ge=1,
+        le=200,
+        description="Maximum number of hits returned per page (1 to 200, default 50).",
+    )
 
 
 def _shorthand_describes(form: LexicalForm) -> bool:
@@ -442,6 +597,32 @@ class FormSearchHit(WorkbenchModel):
 class SearchFormsResult(WorkbenchModel):
     hits: tuple[FormSearchHit, ...]
     next_offset: int | None = Field(default=None, ge=0)
+    total_match_count: int = Field(
+        default=0,
+        ge=0,
+        description="Total matching forms across all pages before offset/limit slicing.",
+    )
+    match_counts_by_node: dict[str, int] = Field(
+        default_factory=dict,
+        description=(
+            "Matching form counts per node_id (for nodes with at least one "
+            "match) before pagination."
+        ),
+    )
+    matched_concept_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Sorted distinct concept IDs across all matching forms, capped at "
+            "24 so they can be passed directly to get_alignments."
+        ),
+    )
+    matched_concept_ids_truncated: bool = Field(
+        default=False,
+        description=(
+            "True when distinct matching concepts exceeded 24 and "
+            "matched_concept_ids was truncated."
+        ),
+    )
 
 
 DEFAULT_MIN_CORRESPONDENCE_SUPPORT = 2
@@ -454,24 +635,41 @@ Suppressed rows remain counted and can be inspected with min_support=1.
 class SummarizeCorrespondencesArgs(WorkbenchModel):
     """Request the correspondence-set inventory over the whole evidence set."""
 
-    unit_orders: tuple[UnitOrderClaim, ...] = ()
-    reading: Literal["local", "recurrence"] = Field(default="recurrence",
-        description='Default descriptive csp-* recurrence; local gives executable csu-* scopes. Shared choices require explicit pattern/member selection.')
+    unit_orders: tuple[UnitOrderClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional explicit morpheme/unit orderings to resolve multi-unit "
+            "alignment conflicts; enters every returned set_id."
+        ),
+    )
+    reading: Literal["local", "recurrence"] = Field(
+        default="recurrence",
+        description=(
+            "Default descriptive csp-* recurrence; local gives executable "
+            "csu-* scopes. Shared choices require explicit pattern/member selection."
+        ),
+    )
 
     node_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
-            "Nodes to compare, in the order their segments appear in every "
-            "returned set. Defaults to every node in scope, which for the "
-            "default scope is the active children."
+            "Distinct nodes to compare (empty = every node in scope; otherwise "
+            "at least 2), in the order their segments appear in every returned "
+            "set. Naming outgroups or descendants requires scope='available_tree'."
         ),
     )
-    scope: EvidenceScope = EvidenceScope.ACTIVE_CHILDREN
+    scope: EvidenceScope = Field(
+        default=EvidenceScope.ACTIVE_CHILDREN,
+        description=(
+            "Node scope: 'active_children' (default) or 'available_tree' "
+            "(required when node_ids includes outgroups or descendants)."
+        ),
+    )
     concept_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
-            "Optional narrowing to specific concepts. Omit it: the point of "
-            "this tool is the inventory over every concept at once."
+            "Optional distinct concept IDs to narrow the survey. Omit it: the "
+            "point of this tool is the inventory over every concept at once."
         ),
     )
     include_outgroup: bool = Field(
@@ -505,10 +703,17 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
         default=None,
         description=(
             "Restrict the 'segment' filter to one node, for example every set "
-            "in which Tongan shows 'ʔ'. Requires 'segment'."
+            "in which Tongan shows 'ʔ'. Requires 'segment' and must belong to "
+            "the selected nodes."
         ),
     )
-    segmentation_overlay_id: NonEmptyStr | None = None
+    segmentation_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional segmentation_overlay_id from segment_morphemes; enters "
+            "every returned set_id."
+        ),
+    )
     alignment_overlay_id: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -517,9 +722,24 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
             "so a commit must cite IDs derived under the overlay it names."
         ),
     )
-    respect_cognate_sets: bool = True
-    offset: int = Field(default=0, ge=0)
-    limit: int = Field(default=30, ge=1, le=200)
+    respect_cognate_sets: bool = Field(
+        default=True,
+        description=(
+            "When true (default), align cognate units separately; when false, "
+            "align whole forms ignoring cognate-set partitions."
+        ),
+    )
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description="Zero-based pagination offset into the matched correspondence rows.",
+    )
+    limit: int = Field(
+        default=30,
+        ge=1,
+        le=200,
+        description="Maximum correspondence rows returned per page (1 to 200, default 30).",
+    )
     # There is deliberately no include_anchors. An anchor is a form attached to
     # the parent, not one of the compared nodes, so it can never be a column of a
     # correspondence set; admitting one would only perturb how the columns align
@@ -778,6 +998,13 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
             "matching the context-association screen before truncation."
         ),
     )
+    filter_note: str | None = Field(
+        default=None,
+        description=(
+            "Deterministic note emitted when filters return zero rows while "
+            "rows were suppressed below min_support; omitted when absent."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_context_association_extension(self) -> SummarizeCorrespondencesResult:
@@ -807,12 +1034,28 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
                 data.pop("context_association_pairs", None)
             if data.get("context_association_pair_count") is None:
                 data.pop("context_association_pair_count", None)
+            if data.get("filter_note") is None:
+                data.pop("filter_note", None)
         return data
 
 
 class ListAvailableNodesArgs(WorkbenchModel):
-    kinds: tuple[EvidenceKind, ...] = ()
-    relations: tuple[EvidenceRelation, ...] = ()
+    """Filter observed leaves and completed reconstructed internal nodes available in this session."""
+
+    kinds: tuple[EvidenceKind, ...] = Field(
+        default=(),
+        description=(
+            "Optional node kind filter ('observed' or 'reconstructed'); empty "
+            "returns all kinds."
+        ),
+    )
+    relations: tuple[EvidenceRelation, ...] = Field(
+        default=(),
+        description=(
+            "Optional tree-relation filter ('active_child', 'descendant', or "
+            "'outgroup'); empty returns all relations."
+        ),
+    )
 
 
 class AvailableNodeSummary(WorkbenchModel):
@@ -826,7 +1069,8 @@ class AvailableNodeSummary(WorkbenchModel):
         default=False,
         description=(
             "True when this node was reconstructed earlier in this run and its "
-            "committed rules can be retrieved with get_node_reconstruction."
+            "committed inventory or rules can be retrieved with "
+            "get_node_reconstruction."
         ),
     )
 
@@ -844,9 +1088,6 @@ class ColumnPosition(StrEnum):
 
 
 class PolarizeArgs(WorkbenchModel):
-    set_id: NonEmptyStr | None = Field(default=None, description="Local set ID or descriptive recurrence pattern ID under these overlays and unit_orders. Omit for a labelled tuple aggregate.")
-    alignment_overlay_id: NonEmptyStr | None = None
-    unit_orders: tuple[UnitOrderClaim, ...] = ()
     """Ask what the rest of the tree shows where the active children disagree.
 
     Not a prior and not a verdict: this is data retrieval. The evidence that
@@ -862,11 +1103,37 @@ class PolarizeArgs(WorkbenchModel):
     means "columns where this child shows this segment".
     """
 
+    set_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Local csu-* set ID or descriptive csp-* recurrence pattern ID "
+            "under these overlays and unit_orders; omit for a labelled tuple "
+            "aggregate. Local set lookup applies when respect_cognate_sets=true "
+            "and len(child_ids)>=2 with child_ids and correspondence matching "
+            "the surveyed set."
+        ),
+    )
+    alignment_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional alignment_overlay_id from realign under which columns "
+            "and set_id are read."
+        ),
+    )
+    unit_orders: tuple[UnitOrderClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional morpheme/unit orderings matching the survey that "
+            "produced set_id."
+        ),
+    )
+
     child_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=1,
         description=(
-            "Active children whose segments define the correspondence, in the "
-            "order 'correspondence' gives them."
+            "Distinct active child node IDs whose segments define the "
+            "correspondence, in the exact order 'correspondence' gives them "
+            "(must equal len(correspondence))."
         ),
     )
     correspondence: tuple[NonEmptyStr | None, ...] = Field(
@@ -875,19 +1142,22 @@ class PolarizeArgs(WorkbenchModel):
             "One segment per entry of 'child_ids', positionally. A child that "
             "shows nothing in this column is null — which is what a "
             "summarize_correspondences row carries, so a row can be pasted "
-            "back unchanged. 'Ø', '∅', '' and 'null' are accepted and mean the "
-            "same as null."
+            "back unchanged. 'Ø', '∅' and 'null' are also accepted for null."
         ),
     )
     concept_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
-        description="Optional narrowing to specific concepts. Omit it to use every concept.",
+        description=(
+            "Optional distinct concept IDs to restrict polarization to. Omit "
+            "it to use every concept."
+        ),
     )
     node_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
-            "Optional narrowing to specific nodes outside the active children. "
-            "Omit it to consult every available node."
+            "Optional distinct non-active-child node IDs (outgroups or "
+            "descendants) to consult; passing an active child ID is rejected. "
+            "Omit it to consult every available outside node."
         ),
     )
     position: ColumnPosition = Field(
@@ -898,8 +1168,20 @@ class PolarizeArgs(WorkbenchModel):
             "polarized without pulling alignments."
         ),
     )
-    segmentation_overlay_id: NonEmptyStr | None = None
-    respect_cognate_sets: bool = True
+    segmentation_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional segmentation_overlay_id from segment_morphemes under "
+            "which forms are read."
+        ),
+    )
+    respect_cognate_sets: bool = Field(
+        default=True,
+        description=(
+            "When true (default), align cognate units via the evidence map; "
+            "when false, align whole forms and bypass local set_id lookup."
+        ),
+    )
 
     @field_validator("correspondence", mode="before")
     @classmethod
@@ -1103,6 +1385,8 @@ class PriorNodeInventory(WorkbenchModel):
 
 
 class GetNodeReconstructionArgs(WorkbenchModel):
+    """Retrieve one completed internal node's committed inventory or rule cascade (read-only)."""
+
     node_id: NonEmptyStr = Field(
         description=(
             "One already-reconstructed internal node ID, as reported by "
@@ -1275,10 +1559,41 @@ class ContrastReductionReport(WorkbenchModel):
 
 
 class TestSoundLawArgs(WorkbenchModel):
-    dsl: NonEmptyStr
-    source_child_ids: tuple[NonEmptyStr, ...] = Field(min_length=1)
-    concept_ids: tuple[NonEmptyStr, ...] = ()
-    segmentation_overlay_id: NonEmptyStr | None = None
+    """Parse and test one literal child-to-parent sound rule on active child forms."""
+
+    dsl: NonEmptyStr = Field(
+        description=(
+            "Child-to-parent sound-law DSL: 'target > replacement' or "
+            "'target > replacement / left _ right'. Space-separate multi-token "
+            "sequences; 'Ø'/'∅' is allowed only in replacement (forbidden in "
+            "target); '#' anchors the focus directly at word start ('#_' with "
+            "empty left context) or word end ('_#' with empty right context — "
+            "combining '#' with tokens on the same side of '_' never matches); "
+            "'+'/'-' boundaries are allowed in environment only; identity "
+            "rules (target == replacement) are rejected."
+        ),
+    )
+    source_child_ids: tuple[NonEmptyStr, ...] = Field(
+        min_length=1,
+        description=(
+            "Distinct active direct child node IDs of this node to apply the "
+            "rule to (descendant leaves are not accepted)."
+        ),
+    )
+    concept_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional concept IDs to evaluate; empty tests all forms of "
+            "source_child_ids."
+        ),
+    )
+    segmentation_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional segmentation_overlay_id from segment_morphemes under "
+            "which forms are read."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_scope(self) -> TestSoundLawArgs:
@@ -1303,31 +1618,33 @@ class TestSoundLawResult(WorkbenchModel):
 
 
 class CascadeRuleSpec(WorkbenchModel):
-    """One rule in an ordered cascade preview.
+    """One rule in an ordered cascade preview (accepts only rule_id, dsl, and source_child_ids).
 
-    A cascade spec carries no validation ID. This call *is* the test, so there
-    is nothing to reference yet; per-rule validation_call_id belongs to
-    commit_reconstruction, and sending one here is rejected.
+    A cascade spec carries no validation ID, confidence, rationale, or
+    directionality_rationale — those belong only to commit_reconstruction, and
+    sending any extra field here is rejected.
     """
 
     rule_id: NonEmptyStr | None = Field(
         default=None,
         description=(
-            "Optional stable label. When omitted, the harness deterministically "
-            "derives one from the exact DSL and child scope."
+            "Optional stable label (must be unique across the cascade). When "
+            "omitted, the harness deterministically derives one from the exact "
+            "DSL and child scope."
         ),
     )
     dsl: NonEmptyStr = Field(
         description=(
-            "One child-to-parent rule in the sound-law DSL, for example "
-            "'f > p / #_'. Rules run in the order given."
+            "One child-to-parent rule in the sound-law DSL ('target > repl' or "
+            "'target > repl / left _ right', e.g. 'f > p / #_'; empty target "
+            "and identity rules are rejected). Rules run in the order given."
         ),
     )
     source_child_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=1,
         description=(
-            "Active child node IDs this rule is applied to. Only active direct "
-            "children of the node being reconstructed are accepted."
+            "Distinct active direct child node IDs this rule is applied to "
+            "(descendant leaves are not accepted)."
         ),
     )
 
@@ -1359,9 +1676,28 @@ class CascadeRuleSpec(WorkbenchModel):
 
 
 class TestRuleCascadeArgs(WorkbenchModel):
-    rules: tuple[CascadeRuleSpec, ...] = Field(min_length=1)
-    concept_ids: tuple[NonEmptyStr, ...] = ()
-    segmentation_overlay_id: NonEmptyStr | None = None
+    """Preview an ordered cascade of child-to-parent sound rules on active child forms."""
+
+    rules: tuple[CascadeRuleSpec, ...] = Field(
+        min_length=1,
+        description=(
+            "Non-empty ordered list of CascadeRuleSpec objects (strictly dsl, "
+            "source_child_ids, and optional unique rule_id; confidence, "
+            "rationale, directionality_rationale, and validation_call_id are "
+            "forbidden here)."
+        ),
+    )
+    concept_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Optional concept IDs to evaluate; empty evaluates all concepts at this node.",
+    )
+    segmentation_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional segmentation_overlay_id from segment_morphemes under "
+            "which forms are read."
+        ),
+    )
     detail: AssemblyDetail = Field(
         default=AssemblyDetail.SUMMARY,
         description=(
@@ -1461,30 +1797,76 @@ class TestRuleCascadeResult(WorkbenchModel):
 class TestProtoAssemblyArgs(WorkbenchModel):
     """Preview what a proposed inventory assembles, before committing it."""
 
-    unit_orders: tuple[UnitOrderClaim, ...] = ()
+    unit_orders: tuple[UnitOrderClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional explicit morpheme/unit orderings to resolve multi-unit "
+            "alignment conflicts; changing unit_orders changes "
+            "evidence_revision and invalidates prior set_ids."
+        ),
+    )
 
-    shared_claims: tuple[SharedCorrespondenceClaim, ...] = ()
+    shared_claims: tuple[SharedCorrespondenceClaim, ...] = Field(
+        default=(),
+        description=(
+            "Descriptive recurrence csp-* pattern claims that explicitly "
+            "select member_set_ids to receive one shared proto_segment, "
+            "confidence, and rationale; must not overlap choices or "
+            "commitments under the same conditioning."
+        ),
+    )
     commitments: tuple[CorrespondenceCommitment, ...] = Field(
         description=(
             'Exact full local commitments to execute; shared_claims selects descriptive pattern members. Commitment order has no meaning.'
         ),
     )
-    restorations: tuple[SegmentRestoration, ...] = ()
+    restorations: tuple[SegmentRestoration, ...] = Field(
+        default=(),
+        description=(
+            "Optional outgroup-attested proto segments to insert before an "
+            "alignment column where all active children lost the segment."
+        ),
+    )
     residue_policy: ResiduePolicy = Field(
         description=(
             'Required policy for unaccounted columns; must equal the committed policy. retain_from_witness also needs an active witness.'
         ),
     )
-    residue_witness_child_id: NonEmptyStr | None = None
-    residue_dispositions: tuple[ResidueDisposition, ...] = ()
+    residue_witness_child_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Active child node ID whose reflexes fill unaccounted columns; "
+            "required when residue_policy='retain_from_witness' and forbidden "
+            "when residue_policy='drop'."
+        ),
+    )
+    residue_dispositions: tuple[ResidueDisposition, ...] = Field(
+        default=(),
+        description=(
+            "Optional per-column exceptions to residue_policy naming a "
+            "specific concept_id and column_index or evidence_column_id."
+        ),
+    )
     concept_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
             'Empty reports all concepts. Batches may combine only for identical hypotheses/evidence; changing reporting detail or selection does not change choices.'
         ),
     )
-    segmentation_overlay_id: NonEmptyStr | None = None
-    alignment_overlay_id: NonEmptyStr | None = None
+    segmentation_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional segmentation_overlay_id from segment_morphemes; must "
+            "match the overlay used when surveying set_ids."
+        ),
+    )
+    alignment_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional alignment_overlay_id from realign; must match the "
+            "overlay used when surveying set_ids."
+        ),
+    )
     detail: AssemblyDetail = Field(
         default=AssemblyDetail.SUMMARY,
         description=(
@@ -1602,6 +1984,250 @@ class TestProtoAssemblyResult(WorkbenchModel):
         return data
 
 
+DEFAULT_UNMATCHED_REASON = "no commitment for this exact evidence column"
+DEFAULT_UNMATCHED_RESOLVED_BY = "residue_policy"
+MAX_SINGLE_WITNESS_UNMATCHED_PATTERNS = 15
+MAX_SINGLE_WITNESS_EXAMPLE_CONCEPTS = 4
+
+_UNMATCHED_SEQUENCE_DEFAULT_KEYS: frozenset[str] = frozenset(
+    {"source_positions", "competing_set_ids", "competing_choices"}
+)
+_UNMATCHED_SCALAR_DEFAULTS: dict[str, Any] = {
+    "decided_by_equal_confidence": False,
+    "set_id": None,
+    "proto_segment": None,
+}
+_SUMMARY_ONLY_CONCEPT_KEYS: frozenset[str] = frozenset(
+    {"single_witness_unmatched_columns", "single_witness_emitted_columns"}
+)
+
+
+def _is_default_unmatched_value(key: str, value: Any) -> bool:
+    if key in _UNMATCHED_SEQUENCE_DEFAULT_KEYS:
+        return isinstance(value, (list, tuple)) and len(value) == 0
+    if key in _UNMATCHED_SCALAR_DEFAULTS:
+        return value == _UNMATCHED_SCALAR_DEFAULTS[key] and type(value) is type(
+            _UNMATCHED_SCALAR_DEFAULTS[key]
+        )
+    return False
+
+
+def model_facing_assembly_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """Slim a `detail='summary'` assembly preview for the model without altering stored validation state.
+
+    Pure dict transform applied only at serialization time by
+    `TestProtoAssemblyPreview`. Keeps `ConceptAssemblyReport`, `ColumnResolution`,
+    `assembly_provenance`, and all compaction-stub fields intact while removing
+    duplicated `derived_rules` payloads, constant unmatched-column boilerplate,
+    and per-concept single-witness unmatched column bloat.
+    """
+    out = dict(data)
+
+    if "derived_rules" in out:
+        raw_rules = out.pop("derived_rules", None) or ()
+        grouped_rules: dict[tuple[str, Any], list[str]] = {}
+        for entry in raw_rules:
+            if not isinstance(entry, dict):
+                continue
+            rule_obj = entry.get("rule")
+            source = (
+                rule_obj.get("source")
+                if isinstance(rule_obj, dict)
+                else entry.get("source")
+            )
+            confidence = entry.get("confidence")
+            if source is None:
+                continue
+            children = grouped_rules.setdefault((str(source), confidence), [])
+            for child_id in entry.get("source_child_ids") or ():
+                if child_id not in children:
+                    children.append(child_id)
+        out["derived_rules_compact"] = [
+            {
+                "source": source,
+                "confidence": confidence,
+                "source_child_ids": child_ids,
+            }
+            for (source, confidence), child_ids in grouped_rules.items()
+        ]
+        out["derived_rule_count"] = len(raw_rules)
+
+    if "concepts" not in out:
+        return out
+
+    pattern_counts: dict[tuple[str | None, ...], int] = {}
+    pattern_emitted: dict[tuple[str | None, ...], int] = {}
+    pattern_concepts: dict[tuple[str | None, ...], set[str]] = {}
+    any_multi_witness_unmatched = False
+    slimmed_concepts: list[dict[str, Any]] = []
+
+    for concept in out.get("concepts") or ():
+        if not isinstance(concept, dict):
+            slimmed_concepts.append(concept)
+            continue
+        concept_id = str(concept.get("concept_id", ""))
+        c2 = {
+            k: v
+            for k, v in concept.items()
+            if not (k in ("columns", "matched_anchor_ids") and not v)
+        }
+        slim_unmatched: list[dict[str, Any]] = []
+        single_witness_indices: list[int] = []
+        single_witness_emitted_indices: list[int] = []
+        for col in concept.get("unmatched_columns") or ():
+            if not isinstance(col, dict):
+                continue
+            reflexes = col.get("reflexes") or ()
+            non_null_count = sum(1 for r in reflexes if r is not None)
+            if non_null_count <= 1 and col.get("set_id") is None:
+                col_idx = col.get("column_index")
+                is_emitted = col.get("proto_segment") is not None
+                if isinstance(col_idx, int):
+                    single_witness_indices.append(col_idx)
+                    if is_emitted:
+                        single_witness_emitted_indices.append(col_idx)
+                key = tuple(reflexes)
+                pattern_counts[key] = pattern_counts.get(key, 0) + 1
+                if is_emitted:
+                    pattern_emitted[key] = pattern_emitted.get(key, 0) + 1
+                if concept_id:
+                    pattern_concepts.setdefault(key, set()).add(concept_id)
+                continue
+            any_multi_witness_unmatched = True
+            u2 = {
+                k: v
+                for k, v in col.items()
+                if not _is_default_unmatched_value(k, v)
+            }
+            if u2.get("unmatched_reason") == DEFAULT_UNMATCHED_REASON:
+                u2.pop("unmatched_reason", None)
+            if u2.get("resolved_by") == DEFAULT_UNMATCHED_RESOLVED_BY:
+                u2.pop("resolved_by", None)
+            slim_unmatched.append(u2)
+        c2["unmatched_columns"] = slim_unmatched
+        if single_witness_indices:
+            c2["single_witness_unmatched_columns"] = single_witness_indices
+        if single_witness_emitted_indices:
+            c2["single_witness_emitted_columns"] = single_witness_emitted_indices
+        slimmed_concepts.append(c2)
+
+    out["concepts"] = slimmed_concepts
+    if any_multi_witness_unmatched:
+        out["unmatched_column_legend"] = {
+            "default_unmatched_reason": DEFAULT_UNMATCHED_REASON,
+            "default_resolved_by": DEFAULT_UNMATCHED_RESOLVED_BY,
+            "omitted_defaults": {
+                "set_id": None,
+                "proto_segment": None,
+                "competing_set_ids": [],
+                "competing_choices": [],
+                "decided_by_equal_confidence": False,
+            },
+        }
+
+    ranked_patterns = sorted(
+        pattern_counts.items(),
+        key=lambda item: (
+            -pattern_emitted.get(item[0], 0),
+            -item[1],
+            tuple("" if r is None else r for r in item[0]),
+        ),
+    )
+    out["single_witness_unmatched_patterns"] = [
+        {
+            "reflexes": list(reflexes),
+            "column_count": count,
+            "emitted_column_count": pattern_emitted.get(reflexes, 0),
+            "example_concept_ids": sorted(pattern_concepts.get(reflexes, ()))[
+                :MAX_SINGLE_WITNESS_EXAMPLE_CONCEPTS
+            ],
+        }
+        for reflexes, count in ranked_patterns[:MAX_SINGLE_WITNESS_UNMATCHED_PATTERNS]
+    ]
+    out["single_witness_unmatched_pattern_total"] = len(ranked_patterns)
+    return out
+
+
+def rehydrate_assembly_summary(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Restore slimmed `TestProtoAssemblyPreview` concept dicts so `ConceptAssemblyReport` validates cleanly.
+
+    Idempotent on unslimmed (`v1` or `detail='full'`) assembly payloads. Strips
+    summary-only concept keys (`single_witness_unmatched_columns`,
+    `single_witness_emitted_columns`) and restores omitted `ColumnResolution`
+    defaults (including required `resolved_by` and hoisted `unmatched_reason`)
+    from `unmatched_column_legend`.
+    """
+    out = dict(data)
+    raw_concepts = out.get("concepts")
+    if not isinstance(raw_concepts, Sequence) or isinstance(raw_concepts, (str, bytes)):
+        return out
+    legend = out.get("unmatched_column_legend")
+    legend_map = legend if isinstance(legend, Mapping) else {}
+    default_reason = str(
+        legend_map.get("default_unmatched_reason") or DEFAULT_UNMATCHED_REASON
+    )
+    default_resolved_by = str(
+        legend_map.get("default_resolved_by") or DEFAULT_UNMATCHED_RESOLVED_BY
+    )
+    rehydrated_concepts: list[Any] = []
+    for concept in raw_concepts:
+        if not isinstance(concept, Mapping):
+            rehydrated_concepts.append(concept)
+            continue
+        c2 = {
+            k: v
+            for k, v in concept.items()
+            if k not in _SUMMARY_ONLY_CONCEPT_KEYS
+        }
+        c2.setdefault("columns", [])
+        c2.setdefault("matched_anchor_ids", [])
+        raw_unmatched = c2.get("unmatched_columns")
+        if isinstance(raw_unmatched, Sequence) and not isinstance(
+            raw_unmatched, (str, bytes)
+        ):
+            restored_cols: list[Any] = []
+            for col in raw_unmatched:
+                if not isinstance(col, Mapping):
+                    restored_cols.append(col)
+                    continue
+                u2 = dict(col)
+                u2.setdefault("resolved_by", default_resolved_by)
+                if (
+                    "unmatched_reason" not in u2
+                    and u2.get("resolved_by") == default_resolved_by
+                ):
+                    u2["unmatched_reason"] = default_reason
+                u2.setdefault("source_positions", [])
+                u2.setdefault("competing_set_ids", [])
+                u2.setdefault("competing_choices", [])
+                u2.setdefault("decided_by_equal_confidence", False)
+                u2.setdefault("set_id", None)
+                u2.setdefault("proto_segment", None)
+                restored_cols.append(u2)
+            c2["unmatched_columns"] = restored_cols
+        rehydrated_concepts.append(c2)
+    out["concepts"] = rehydrated_concepts
+    return out
+
+
+class TestProtoAssemblyPreview(TestProtoAssemblyResult):
+    """Model-facing `detail='summary'` preview view over a full `TestProtoAssemblyResult`.
+
+    Only serialized output is slimmed via `model_facing_assembly_summary`; all
+    Python attributes and the full object stored in `context.assembly_validations`
+    remain untouched.
+    """
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_extensions(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            if data.get("assembly_provenance") is None:
+                data.pop("assembly_provenance", None)
+            return model_facing_assembly_summary(data)
+        return data
+
+
 class RealignArgs(WorkbenchModel):
     """Re-lay the aligner's columns for concepts it got wrong.
 
@@ -1610,12 +2236,42 @@ class RealignArgs(WorkbenchModel):
     accept the aligner's output.
     """
 
-    unit_orders: tuple[UnitOrderClaim, ...] = ()
+    unit_orders: tuple[UnitOrderClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional explicit morpheme/unit orderings matching the current "
+            "evidence reading."
+        ),
+    )
 
-    overrides: tuple[AlignmentOverride, ...] = Field(min_length=1)
-    base_alignment_overlay_id: NonEmptyStr | None = None
-    segmentation_overlay_id: NonEmptyStr | None = None
-    rationale: NonEmptyStr
+    overrides: tuple[AlignmentOverride, ...] = Field(
+        min_length=1,
+        description=(
+            "Non-empty list of per-concept (or per-unit) alignment overrides "
+            "with rows in active child_node_ids order; (concept_id, unit_id) "
+            "pairs must be unique."
+        ),
+    )
+    base_alignment_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional earlier alignment_overlay_id from realign to stack these "
+            "overrides on top of."
+        ),
+    )
+    segmentation_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional segmentation_overlay_id from segment_morphemes under "
+            "which forms and units are read."
+        ),
+    )
+    rationale: NonEmptyStr = Field(
+        description=(
+            "Required linguistic justification explaining why the aligner's "
+            "columns are being overridden."
+        ),
+    )
 
 
 class RealignResult(WorkbenchModel):
@@ -1660,16 +2316,42 @@ class RealignResult(WorkbenchModel):
 
 
 class MorphemeSegmentation(WorkbenchModel):
-    analysis_claim: tuple[PieceAnalysisClaim, ...] | None = Field(default=None,
-        description="Optional explicit cognate-unit analysis in surface order covering every position. Null preserves known analysis. This is a recorded model claim; cognacy is never inferred from spelling.")
-    form_id: NonEmptyStr
-    segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
+    """Boundary-only segmentation edit for one form (add, move, or remove '+'/'-' boundaries while preserving every phonetic token identically in order)."""
+
+    analysis_claim: tuple[PieceAnalysisClaim, ...] | None = Field(
+        default=None,
+        description="Optional explicit cognate-unit analysis in surface order covering every position. Null preserves known analysis. This is a recorded model claim; cognacy is never inferred from spelling.",
+    )
+    form_id: NonEmptyStr = Field(
+        description="Exact form_id of the lexical form to re-segment (each form_id may appear at most once per call)."
+    )
+    segments: tuple[NonEmptyStr, ...] = Field(
+        min_length=1,
+        description=(
+            "Full updated token sequence for the form; non-boundary phonetic "
+            "tokens must match the base form identically in order, editing "
+            "only '+' or '-' morphological boundaries."
+        ),
+    )
 
 
 class SegmentMorphemesArgs(WorkbenchModel):
-    segmentations: tuple[MorphemeSegmentation, ...] = Field(min_length=1)
-    rationale: NonEmptyStr
-    base_overlay_id: NonEmptyStr | None = None
+    """Create a temporary boundary-only segmentation overlay over forms at this node."""
+
+    segmentations: tuple[MorphemeSegmentation, ...] = Field(
+        min_length=1,
+        description=(
+            "Non-empty list of MorphemeSegmentation edits (unique form_id per "
+            "entry; only '+' and '-' boundaries may be added, moved, or removed)."
+        ),
+    )
+    rationale: NonEmptyStr = Field(
+        description="Required linguistic justification for the proposed morpheme boundary edits."
+    )
+    base_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional prior segmentation_overlay_id to build incrementally upon.",
+    )
 
 
 class SegmentMorphemesResult(WorkbenchModel):
@@ -1691,6 +2373,7 @@ class ValidationKind(StrEnum):
 
 
 class CommittedSoundRule(WorkbenchModel):
+    """One validated child-to-parent sound rule in a rule-cascade commit."""
     rule_id: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -1788,6 +2471,8 @@ class CommittedSoundRule(WorkbenchModel):
 
 
 class CommitReconstructionArgs(WorkbenchModel):
+    """Commit the validated reconstruction hypothesis (inventory or ordered rules) for this node."""
+
     node_id: NonEmptyStr = Field(
         description=(
             "The node_id of the node being reconstructed, exactly as given in "
@@ -1797,7 +2482,8 @@ class CommitReconstructionArgs(WorkbenchModel):
     segmentation_overlay_id: NonEmptyStr | None = Field(
         default=None,
         description=(
-            'Exact segmentation overlay used by this hypothesis; omit if none. Handle commits freeze their overlay and refuse this field.'
+            "Exact segmentation overlay used by this hypothesis; omit if none "
+            "(or when committing via a stored hypothesis_id handle)."
         ),
     )
     cascade_validation_call_id: NonEmptyStr | None = Field(

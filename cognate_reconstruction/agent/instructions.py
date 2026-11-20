@@ -47,7 +47,12 @@ _STORED_HYPOTHESIS_V2_ADDENDUM = """
    unanimous sets without inspecting outgroups, call `polarize`, `search_forms`,
    or `get_alignments` before citing specific outgroup forms, and verify exact
    active child `variety_id` forms before attributing forms in
-   `commit_reconstruction` `anomalies`.
+   `commit_reconstruction` `anomalies`. Verify all cited outgroup or anomaly
+   forms in one batched `search_forms` call (passing all `concept_ids` together
+   with `scope="available_tree"`, restricting `node_ids` to the cited varieties
+   and/or setting `limit=200`, and paginating if `next_offset` is non-null so
+   `limit=50` never truncates returned hits) rather than issuing separate
+   single-concept calls.
 """
 
 

@@ -4482,8 +4482,13 @@ def audit_run_directory(
             if isinstance(raw_concepts, Sequence) and not prev_res.get(
                 "compacted"
             ):
+                from cognate_reconstruction.agent.schemas import (
+                    rehydrate_assembly_summary,
+                )
+
+                rehydrated_prev = rehydrate_assembly_summary(prev_res)
                 parsed_reports: list[Any] = []
-                for rc in raw_concepts:
+                for rc in rehydrated_prev.get("concepts") or ():
                     if isinstance(rc, Mapping):
                         parsed_reports.append(
                             ConceptAssemblyReport.model_validate_json(

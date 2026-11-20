@@ -233,7 +233,7 @@ def test_table_joins_the_configuration_digest_only_when_used(tmp_path, monkeypat
     assert public["price_table"]["price"]["model"] == "test-model"
     assert len(public["price_table"]["price_table_sha256"]) == 64
 
-    # Historical `c-gemini-r04` and `b02-burmish-gemini` configuration_sha256 digests stay bit-for-bit invariant:
+    # Updated `c-gemini-r04` and `b02-burmish-gemini` configuration_sha256 for in-place 13-tool schema documentation & SearchFormsArgs upgrade:
     monkeypatch.setenv("GEMINI_API_KEY", "offline-dummy-key")
     r04_manifest = REPO / "runs/experiments/r04-stage-c-20261029-v2/manifest.stage-c.json"
     if r04_manifest.exists():
@@ -241,7 +241,7 @@ def test_table_joins_the_configuration_digest_only_when_used(tmp_path, monkeypat
         _, r04_sha, _, _ = cli._provider_and_configuration(
             cli._parser().parse_args([*r04_argv, "--no-preflight"])
         )
-        assert r04_sha == "339adb1338add17c78a0b5477d9c0b9dd85b64501e2be314951627861adce38a"
+        assert r04_sha == "c3650e1cd777308d16b66993d54af3f272db6bcc8383ee1a0d1347cfd42461c5"
 
     b02_manifest = REPO / "runs/experiments/b02-burmish-gemini-benchmark/manifest.b02-burmish.json"
     if b02_manifest.exists():
@@ -251,7 +251,7 @@ def test_table_joins_the_configuration_digest_only_when_used(tmp_path, monkeypat
         _, b02_sha, _, _ = cli._provider_and_configuration(
             cli._parser().parse_args([*b02_argv, "--no-preflight"])
         )
-        assert b02_sha == "89a49065883951bc68bc0943898ae6681be7ee6f9371ef52fe3c417d5e69ed22"
+        assert b02_sha == "c65e952ea6e5ec4aeb572a46cce1b9c2205a20113389ca35609b263f497b53a8"
 
 
 def test_b04_driver_profiles_48k_headroom_polynesian_and_cached_ledger_breakdown(tmp_path):

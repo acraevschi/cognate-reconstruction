@@ -141,9 +141,10 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
         digests_v1["the agent instructions"]
         == "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
     )
+    # Updated for in-place 13-tool schema documentation & SearchFormsArgs upgrade.
     assert (
         digests_v1["the tool schemas"]
-        == "628f0f32eca43a872c7fb72c90e67b1ba3e00b9a1f9b4057e1cf702175584a72"
+        == "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
     )
 
     r04_manifest_path = (
@@ -159,7 +160,7 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
         )
         assert (
             recomputed_sha
-            == "339adb1338add17c78a0b5477d9c0b9dd85b64501e2be314951627861adce38a"
+            == "c3650e1cd777308d16b66993d54af3f272db6bcc8383ee1a0d1347cfd42461c5"
         )
 
 
@@ -198,7 +199,7 @@ def test_v2_instructions_cli_and_gemini_tool_schema_wire(
     )
     assert (
         digests_v2["the tool schemas"]
-        != "628f0f32eca43a872c7fb72c90e67b1ba3e00b9a1f9b4057e1cf702175584a72"
+        != "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
     )
 
     # Zero-arg monkeypatches of cli.load_agent_instructions remain compatible across all protocols.

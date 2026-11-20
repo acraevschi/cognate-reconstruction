@@ -1,7 +1,7 @@
 """Offline unit tests for B03 survey filtering and watermark read-only compaction (`$0`, 0 live calls).
 
 Covers:
-  1. Exact `stored-hypothesis` tool-schema SHA-256 invariance (`628f0f32…`) alongside
+  1. Exact `stored-hypothesis` tool-schema SHA-256 invariance (`947d7bb1…`) alongside
      `stored-hypothesis-v2` registration of `SummarizeCorrespondencesV2Args`.
   2. `SummarizeCorrespondencesV2Args` & `min_attested_children` filtering across both
      `reading="recurrence"` (`csp-*`) and `reading="local"` (`csu-*`) on synthetic
@@ -73,8 +73,9 @@ ROOT = Path(__file__).resolve().parents[2]
 BURMISH_PAYLOAD_PATH = (
     ROOT / "runs/experiments/b02-burmish-gemini-benchmark/inputs/burmish.payload.json"
 )
+# Updated for in-place 13-tool schema documentation & SearchFormsArgs upgrade.
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "628f0f32eca43a872c7fb72c90e67b1ba3e00b9a1f9b4057e1cf702175584a72"
+    "947d7bb1577eec2fc5c795dcc874bf592e5fc859c8b6f53b674c86b565aa7ce2"
 )
 
 
@@ -262,7 +263,7 @@ def _build_synthetic_four_daughter_payload(concept_count: int = 18) -> Workbench
 
 
 def test_stored_hypothesis_v1_preserves_pinned_tool_schema_digest() -> None:
-    """`stored-hypothesis` v1 tool schemas must remain bit-for-bit identical to `628f0f32…`."""
+    """`stored-hypothesis` v1 tool schemas must remain bit-for-bit identical to `947d7bb1…`."""
     assert (
         _tool_schema_sha256("stored-hypothesis")
         == PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256

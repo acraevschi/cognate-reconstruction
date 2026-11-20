@@ -328,7 +328,8 @@ def test_frozen_arm_sends_the_32k_cap_and_reserves_for_it(tmp_path):
                           str(plan_path), "--dry-run"], capture_output=True, text=True, cwd=repo)
     assert dry.returncode == 0 and "would_launch" in dry.stdout, dry.stdout + dry.stderr
     manifest = json.loads((batch / "manifest.stage-c.json").read_text())
-    assert manifest["model_visible"]["the tool schemas"].startswith("628f0f32")
+    # Updated for in-place 13-tool schema documentation & SearchFormsArgs upgrade.
+    assert manifest["model_visible"]["the tool schemas"].startswith("947d7bb1")
 
 
 FAKE_INFER = r'''

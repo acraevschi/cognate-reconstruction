@@ -80,7 +80,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="get_alignments",
             description=(
-                'Inspect unit alignments and source positions for at most 24 concepts or 48 forms. Summary gives counts and column pointers; full adds contexts and occurrences. Select concepts from the survey or a specific evidence question.'
+                "Inspect n-way unit alignments and source positions for at most 24 concepts or 48 forms. Summary (default) returns n-way alignments without pairwise tables; full adds pairwise_correspondences with per-pair counts and column pointers. Select concepts from summarize_correspondences, search_forms.matched_concept_ids, or a specific evidence question."
             ),
             args_model=GetAlignmentsArgs,
             handler=get_alignments,
@@ -89,7 +89,9 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
     registry.register(
         ToolSpec(
             name="list_concepts",
-            description="List searchable concept metadata and form counts.",
+            description=(
+                "List searchable concept metadata and form counts across active children or the available tree (plain-text case-insensitive substring query)."
+            ),
             args_model=ListConceptsArgs,
             handler=list_concepts,
         )
@@ -98,8 +100,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="search_forms",
             description=(
-                "Search active or available-tree forms by semantics, segments, "
-                "position, node, or cognate set."
+                "Search active children or available-tree forms by concept, segment pattern, position, node, or cognate set. Supports token_match='contains' (NFD per-token substring for diacritics/tones) and '*' single-token wildcards; auto-enables boundaries when '+'/'-' is queried and auto-widens scope when node_ids names outgroups/descendants. Batch all concepts to verify into one call; returns total_match_count, match_counts_by_node, and matched_concept_ids (capped at 24) ready for get_alignments."
             ),
             args_model=SearchFormsArgs,
             handler=search_forms,
@@ -119,7 +120,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="list_available_nodes",
             description=(
-                'List observed and completed reconstructed nodes, their relations and retrievable hypotheses.'
+                "List observed leaves and completed reconstructed internal nodes in the available tree, their subtree relations (active_child, descendant, outgroup), and whether a committed hypothesis can be retrieved via get_node_reconstruction."
             ),
             args_model=ListAvailableNodesArgs,
             handler=list_available_nodes,
@@ -193,7 +194,9 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
     registry.register(
         ToolSpec(
             name="segment_morphemes",
-            description="Create a temporary boundary-only segmentation overlay.",
+            description=(
+                "Create a temporary boundary-only segmentation overlay adding, moving, or removing '+'/'-' morpheme boundaries while preserving every phonetic token in order. Pass the returned segmentation_overlay_id consistently to subsequent survey, alignment, and assembly calls."
+            ),
             args_model=SegmentMorphemesArgs,
             handler=segment_morphemes,
         )
