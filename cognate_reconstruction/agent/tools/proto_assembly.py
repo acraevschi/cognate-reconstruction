@@ -32,11 +32,16 @@ against. Three constraints hold the line, and all three are design-time:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from cognate_reconstruction.agent.context import AgentContext
 from cognate_reconstruction.agent.schemas import (
     AssemblyDetail,
+    AssemblyProvenanceConceptSummary,
+    AssemblyProvenanceSummary,
     TestProtoAssemblyArgs,
     TestProtoAssemblyResult,
+    UncommittedPatternSummary,
 )
 from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.alignment.correspondence_sets import (
@@ -49,6 +54,7 @@ from cognate_reconstruction.agent.tools.inventory_evidence import (
     verify_restorations,
     column_bindings, expand_shared_claims,
 )
+from cognate_reconstruction.schemas.alignment import CorrespondenceSet
 from cognate_reconstruction.schemas.common import WorkbenchModel
 from cognate_reconstruction.schemas.inventory import (
     CommitProtoInventoryArgs,
@@ -61,8 +67,14 @@ from cognate_reconstruction.traversal.assembler import (
     ProtoInventoryAssembler,
     derive_branch_rules,
 )
+from cognate_reconstruction.traversal.assembly_provenance import (
+    summarize_assembly_provenance,
+)
 from cognate_reconstruction.traversal.beam import make_leaf_beam
 from cognate_reconstruction.schemas.evidence import digest, EVIDENCE_CONTRACT_VERSION
+
+MAX_PROVENANCE_CONCEPTS = 12
+MAX_PROVENANCE_PATTERNS = 15
 
 
 def _validate_residue_policy(
@@ -104,7 +116,7 @@ def _validate_residue_policy(
         )
 
 
-def assemble_node(
+def _assemble_node_with_inventory(
     context: AgentContext,
     spec: ProtoInventorySpec,
     *,
@@ -113,28 +125,14 @@ def assemble_node(
     concept_ids: tuple[str, ...] = (),
     summary: str = "assembly preview",
     anomalies: tuple = (),
-) -> tuple[ReconstructionStep, CommittedProtoInventory]:
-    """Run the assembler over this node's own forms under a proposed inventory.
-
-    Shared by the preview and the commit so the number a session reads before it
-    commits and the number the artifact records cannot disagree — the same
-    argument `traversal/convergence.py` makes for the measure it replaced.
-
-    The child beams here are the children's *reported* forms, one candidate each,
-    rather than their full reconstructed beams. That is the right evidence for a
-    preview — it answers "what does this inventory say about the lexicon in front
-    of me", which is the question a session is asking — and it has to be the same
-    reduction the survey applies, or the preview would align columns the set IDs
-    were not derived from and report residue that the real step will not see. The
-    real parent beam is built later by `agent/reconstructor.py` from the actual
-    child beams, where every retained candidate is a tuple to assemble.
-    """
+) -> tuple[ReconstructionStep, CommittedProtoInventory, tuple[CorrespondenceSet, ...]]:
     inventory_sets, alignment_map = node_inventory(
         context,
         segmentation_overlay_id=segmentation_overlay_id,
         alignment_overlay_id=spec.alignment_overlay_id,
         unit_orders=spec.unit_orders,
     )
+    recurrence_sets = tuple(inventory_sets.recurrence_patterns or inventory_sets.sets)
     submitted_shared = spec.shared_claims
     spec = expand_shared_claims(spec, inventory_sets)
     verify_commitments(context, spec.commitments, inventory_sets)
@@ -185,18 +183,13 @@ def assemble_node(
         from cognate_reconstruction.agent.reconstructor import _apply_overlay
         beams = [_apply_overlay(beam, context, segmentation_overlay_id)
                  for beam in context.child_beams]
-    effective_tied_threshold = (
-        None
-        if context.tied_confidence_threshold == 0.0
-        else context.tied_confidence_threshold
-    )
     assembler = ProtoInventoryAssembler(
         beam_width=max((beam.beam_width for beam in beams), default=1),
         anchor_policy=context.anchor_policy,
         aligner=context.aligner,
         engine=context.rule_engine,
         semantic_cache=context.unit_alignment_cache,
-        tied_confidence_threshold=effective_tied_threshold,
+        beam_policy=context.beam_policy,
     )
     step = assembler.reconstruct(
         node_id,
@@ -219,6 +212,43 @@ def assemble_node(
                 "concepts_available": len(selected),
                 "cross_branch_assembly_rate": sum(r.cross_branch_assembled for r in reports) / len(reports) if reports else 0.0}),
         })
+    return step, committed, recurrence_sets
+
+
+def assemble_node(
+    context: AgentContext,
+    spec: ProtoInventorySpec,
+    *,
+    node_id: str,
+    segmentation_overlay_id: str | None,
+    concept_ids: tuple[str, ...] = (),
+    summary: str = "assembly preview",
+    anomalies: tuple = (),
+) -> tuple[ReconstructionStep, CommittedProtoInventory]:
+    """Run the assembler over this node's own forms under a proposed inventory.
+
+    Shared by the preview and the commit so the number a session reads before it
+    commits and the number the artifact records cannot disagree — the same
+    argument `traversal/convergence.py` makes for the measure it replaced.
+
+    The child beams here are the children's *reported* forms, one candidate each,
+    rather than their full reconstructed beams. That is the right evidence for a
+    preview — it answers "what does this inventory say about the lexicon in front
+    of me", which is the question a session is asking — and it has to be the same
+    reduction the survey applies, or the preview would align columns the set IDs
+    were not derived from and report residue that the real step will not see. The
+    real parent beam is built later by `agent/reconstructor.py` from the actual
+    child beams, where every retained candidate is a tuple to assemble.
+    """
+    step, committed, _recurrence_sets = _assemble_node_with_inventory(
+        context,
+        spec,
+        node_id=node_id,
+        segmentation_overlay_id=segmentation_overlay_id,
+        concept_ids=concept_ids,
+        summary=summary,
+        anomalies=anomalies,
+    )
     return step, committed
 
 
@@ -259,10 +289,60 @@ def assembly_result(
     segmentation_overlay_id: str | None,
     detail: AssemblyDetail,
     context: AgentContext | None = None,
+    recurrence_sets: Sequence[CorrespondenceSet] = (),
 ) -> TestProtoAssemblyResult:
     from cognate_reconstruction.agent.tools.commit_reconstruction import inventory_commit_requirements
     missing = inventory_commit_requirements(committed.request.commitments)
     derived = derive_branch_rules(committed.request.commitments, tuple(spec.child_node_ids))
+
+    assembly_provenance: AssemblyProvenanceSummary | None = None
+    if context is not None and "assembly_provenance" in context.report_extensions:
+        resolved_recurrence = recurrence_sets
+        if not resolved_recurrence:
+            inventory_sets, _alignment_map = node_inventory(
+                context,
+                segmentation_overlay_id=segmentation_overlay_id,
+                alignment_overlay_id=spec.alignment_overlay_id,
+                unit_orders=spec.unit_orders,
+            )
+            resolved_recurrence = (
+                inventory_sets.recurrence_patterns or inventory_sets.sets
+            )
+        provenance = summarize_assembly_provenance(
+            step.assembly_reports,
+            tuple(spec.child_node_ids),
+            recurrence_sets=resolved_recurrence,
+            max_concepts=MAX_PROVENANCE_CONCEPTS,
+            max_patterns=MAX_PROVENANCE_PATTERNS,
+        )
+        assembly_provenance = AssemblyProvenanceSummary(
+            concepts=tuple(
+                AssemblyProvenanceConceptSummary(
+                    concept_id=item.concept_id,
+                    emitted_column_count=item.emitted_column_count,
+                    active_child_count=item.active_child_count,
+                    uncommitted_emitted_columns=item.uncommitted_emitted_columns,
+                    single_witness_columns=item.single_witness_columns,
+                    peripheral_single_witness_columns=item.peripheral_single_witness_columns,
+                    best_witness_coverage=item.best_witness_coverage,
+                )
+                for item in provenance.concepts
+            ),
+            concept_total=provenance.concept_total,
+            uncommitted_patterns=tuple(
+                UncommittedPatternSummary(
+                    reflexes=item.reflexes,
+                    set_id=item.set_id,
+                    concept_count=item.concept_count,
+                    column_count=item.column_count,
+                    emitted_column_count=item.emitted_column_count,
+                    example_concept_ids=item.example_concept_ids,
+                )
+                for item in provenance.uncommitted_patterns
+            ),
+            pattern_total=provenance.pattern_total,
+        )
+
     reports = step.assembly_reports
     if detail is AssemblyDetail.SUMMARY:
         reports = tuple(
@@ -309,6 +389,7 @@ def assembly_result(
         unconditioned_context_child_ids=derived.unconditioned_context_child_ids,
         boundary_change_child_ids=derived.boundary_change_child_ids,
         unspellable_reflex_child_ids=derived.unspellable_reflex_child_ids,
+        assembly_provenance=assembly_provenance,
     )
 
 
@@ -343,7 +424,7 @@ def test_proto_assembly(
         restorations=arguments.restorations,
         unit_orders=arguments.unit_orders,
     )
-    step, committed = assemble_node(
+    step, committed, recurrence_sets = _assemble_node_with_inventory(
         context,
         spec,
         node_id=context.node_id,
@@ -358,6 +439,7 @@ def test_proto_assembly(
         segmentation_overlay_id=arguments.segmentation_overlay_id,
         detail=arguments.detail,
         context=context,
+        recurrence_sets=recurrence_sets,
     )
     context.assembly_validations[call_id] = result
     return result

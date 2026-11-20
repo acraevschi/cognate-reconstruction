@@ -12,7 +12,9 @@ from collections.abc import Mapping
 
 from cognate_reconstruction.agent.context import AgentContext
 from cognate_reconstruction.agent.schemas import (
+    DEFAULT_MIN_CORRESPONDENCE_SUPPORT,
     ColumnPosition,
+    EvidenceScope,
     OutgroupReflex,
     SetOutgroupProfile,
     SummarizeCorrespondencesArgs,
@@ -35,10 +37,12 @@ from cognate_reconstruction.agent.tools.inventory_evidence import (
 from cognate_reconstruction.alignment.correspondence_sets import (
     build_correspondence_sets,
     complementary_candidates,
+    context_association_pairs,
     one_reading_per_node,
 )
 from cognate_reconstruction.schemas.alignment import (
     GAP_SEGMENT_TOKENS,
+    ContextAssociationQuery,
     CorrespondenceDetail,
     CorrespondenceSet,
 )
@@ -300,17 +304,26 @@ def _outgroup_note(outside) -> str:
 
 
 def summarize_correspondences(
-    raw_arguments: WorkbenchModel,
+    raw_arguments: WorkbenchModel | Mapping[str, object],
     context: AgentContext,
     call_id: str,  # noqa: ARG001 - uniform tool signature
 ) -> SummarizeCorrespondencesResult:
+    if isinstance(raw_arguments, ContextAssociationQuery):
+        raw_arguments = raw_arguments.model_dump()
     if isinstance(raw_arguments, SummarizeCorrespondencesArgs):
         arguments = type(raw_arguments).model_validate(raw_arguments)
-    elif isinstance(raw_arguments, Mapping) and (
-        "min_attested_children" in raw_arguments
-        or "exclude_singleton_boundaries" in raw_arguments
-    ):
-        arguments = SummarizeCorrespondencesV2Args.model_validate(raw_arguments)
+    elif isinstance(raw_arguments, Mapping):
+        normalized = dict(raw_arguments)
+        if normalized.get("reading") == "legacy":
+            normalized["reading"] = "recurrence"
+            normalized["respect_cognate_sets"] = False
+        if (
+            "min_attested_children" in normalized
+            or "exclude_singleton_boundaries" in normalized
+        ):
+            arguments = SummarizeCorrespondencesV2Args.model_validate(normalized)
+        else:
+            arguments = SummarizeCorrespondencesArgs.model_validate(normalized)
     else:
         arguments = SummarizeCorrespondencesArgs.model_validate(raw_arguments)
     min_attested = getattr(arguments, "min_attested_children", 1)
@@ -408,6 +421,34 @@ def summarize_correspondences(
     candidates, candidate_count = complementary_candidates(
         alignment_map, page, node_ids=node_ids
     )
+    assoc_pairs = None
+    assoc_pair_count = None
+    if "context_association" in context.report_extensions:
+        # Unpaged across all matched rows so offset > 0 pages still expose the full-inventory screen.
+        assoc_source = (
+            filtered
+            if arguments.reading == "local" and alignment_map.evidence_revision
+            else matched
+        )
+        assoc_pairs, assoc_pair_count = context_association_pairs(
+            alignment_map,
+            assoc_source,
+            node_ids=node_ids,
+            recurrence_sets=inventory.recurrence_patterns,
+            min_support=arguments.min_support,
+            segmentation_overlay_id=arguments.segmentation_overlay_id,
+            alignment_overlay_id=arguments.alignment_overlay_id,
+            query_min_support=(
+                arguments.min_support
+                if arguments.min_support != DEFAULT_MIN_CORRESPONDENCE_SUPPORT
+                else None
+            ),
+            query_node_ids=(
+                node_ids
+                if arguments.node_ids or arguments.scope is not EvidenceScope.ACTIVE_CHILDREN
+                else None
+            ),
+        )
     profiles: tuple = ()
     note = ""
     outgroup_work = {}
@@ -446,4 +487,6 @@ def summarize_correspondences(
         alignment_overlay_id=arguments.alignment_overlay_id,
         complementary_candidates=candidates,
         complementary_candidate_count=candidate_count,
+        context_association_pairs=assoc_pairs,
+        context_association_pair_count=assoc_pair_count,
     )

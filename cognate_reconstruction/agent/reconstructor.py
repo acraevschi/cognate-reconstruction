@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
-from cognate_reconstruction.agent.context import AgentContext
+from cognate_reconstruction.agent.context import (
+    ALLOWED_REPORT_EXTENSIONS,
+    AgentContext,
+)
 from cognate_reconstruction.agent.orchestrator import (
     AgentOrchestrator,
     RunBudgetExceeded,
@@ -37,7 +40,7 @@ from cognate_reconstruction.schemas.traversal import (
 from cognate_reconstruction.schemas.inventory import CommittedProtoInventory
 from cognate_reconstruction.agent.tools.segment_morphemes import remap_analysis
 from cognate_reconstruction.traversal.assembler import ProtoInventoryAssembler
-from cognate_reconstruction.traversal.beam import beam_to_lexicon
+from cognate_reconstruction.traversal.beam import BeamPolicy, beam_to_lexicon
 from cognate_reconstruction.traversal.reconstructor import RuleBasedReconstructor
 
 
@@ -176,18 +179,57 @@ class AgenticNodeReconstructor:
         fail_fast: bool = False,
         max_failed_nodes: int | None = DEFAULT_MAX_FAILED_NODES,
         tied_confidence_threshold: float | None = None,
+        beam_policy: BeamPolicy | None = None,
+        report_extensions: Iterable[str] = (),
     ) -> None:
         if max_failed_nodes is not None and max_failed_nodes < 0:
             raise ValueError("max_failed_nodes must be non-negative")
-        if (
-            assembler is not None
-            and tied_confidence_threshold is not None
-            and assembler.tied_confidence_threshold
-            != (None if tied_confidence_threshold == 0.0 else tied_confidence_threshold)
-        ):
+        if isinstance(report_extensions, (str, bytes)):
             raise ValueError(
-                "supplied assembler tied_confidence_threshold disagrees with "
-                "AgenticNodeReconstructor tied_confidence_threshold"
+                "report_extensions must be a collection of extension names, not a bare string"
+            )
+        resolved_extensions = frozenset(report_extensions)
+        unknown_extensions = sorted(resolved_extensions - ALLOWED_REPORT_EXTENSIONS)
+        if unknown_extensions:
+            raise ValueError(
+                f"unknown report extensions: {unknown_extensions}; "
+                f"allowed: {sorted(ALLOWED_REPORT_EXTENSIONS)}"
+            )
+        assembler_tied_threshold = (
+            None
+            if tied_confidence_threshold == 0.0
+            else tied_confidence_threshold
+        )
+        if beam_policy is not None:
+            if not isinstance(beam_policy, BeamPolicy):
+                raise ValueError("beam_policy must be a BeamPolicy instance")
+            if (
+                tied_confidence_threshold is not None
+                and beam_policy.tied_confidence_threshold != assembler_tied_threshold
+            ):
+                raise ValueError(
+                    "AgenticNodeReconstructor tied_confidence_threshold disagrees with "
+                    "supplied beam_policy"
+                )
+            if assembler is not None and assembler.beam_policy != beam_policy:
+                raise ValueError(
+                    "supplied assembler beam_policy disagrees with "
+                    "AgenticNodeReconstructor beam_policy"
+                )
+            resolved_policy = beam_policy
+        elif assembler is not None:
+            if (
+                tied_confidence_threshold is not None
+                and assembler.tied_confidence_threshold != assembler_tied_threshold
+            ):
+                raise ValueError(
+                    "supplied assembler tied_confidence_threshold disagrees with "
+                    "AgenticNodeReconstructor tied_confidence_threshold"
+                )
+            resolved_policy = assembler.beam_policy
+        else:
+            resolved_policy = BeamPolicy(
+                tied_confidence_threshold=assembler_tied_threshold
             )
         self.orchestrator = orchestrator
         self.deterministic = deterministic or RuleBasedReconstructor()
@@ -195,19 +237,16 @@ class AgenticNodeReconstructor:
         # Same beam width, anchor policy and anchor factor as the rule path, so
         # which protocol a node committed under changes what is assembled and
         # nothing about how the beam is scored or pruned.
-        assembler_tied_threshold = (
-            None
-            if tied_confidence_threshold == 0.0
-            else tied_confidence_threshold
-        )
         self.assembler = assembler or ProtoInventoryAssembler(
             beam_width=self.deterministic.beam_width,
             anchor_policy=self.deterministic.anchor_policy,
             anchor_match_factor=self.deterministic.anchor_match_factor,
             aligner=self.aligner,
             engine=self.deterministic.engine,
-            tied_confidence_threshold=assembler_tied_threshold,
+            beam_policy=resolved_policy,
         )
+        self.beam_policy = self.assembler.beam_policy
+        self.report_extensions = resolved_extensions
         self.tied_confidence_threshold = (
             tied_confidence_threshold
             if tied_confidence_threshold is not None
@@ -319,6 +358,8 @@ class AgenticNodeReconstructor:
                 if isinstance(item, PriorNodeInventory)
             ),
             tied_confidence_threshold=self.tied_confidence_threshold,
+            beam_policy=self.beam_policy,
+            report_extensions=self.report_extensions,
         )
         try:
             run_result = self.orchestrator.run(context)

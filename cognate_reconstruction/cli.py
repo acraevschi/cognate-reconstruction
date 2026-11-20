@@ -35,6 +35,7 @@ from cognate_reconstruction.agent import (
     TrajectoryDatasetBuilder,
     default_tool_registry,
 )
+from cognate_reconstruction.agent.context import ALLOWED_REPORT_EXTENSIONS
 from cognate_reconstruction.agent.events import AgentEventKind
 from cognate_reconstruction.agent.providers.chat_template import (
     analyze_template, locate_lm_studio_template, probe_reasoning_consumption,
@@ -75,6 +76,7 @@ from cognate_reconstruction.schemas.synthetic import (
     SyntheticAnswerKey,
     SyntheticFamilyDefinition,
 )
+from cognate_reconstruction.traversal.beam import BeamPolicy
 from cognate_reconstruction.synthesis import generate_family, score_run
 from cognate_reconstruction.agent.provider_config import (
     api_key_from_environment,
@@ -520,6 +522,14 @@ def _command_run_benchmark(args: argparse.Namespace) -> None:
             command += ["--provider-config", provider_config]
         if args.quiet:
             command.append("--quiet")
+        if getattr(args, "normalize_column_outcomes", False):
+            command.append("--normalize-column-outcomes")
+        if getattr(args, "soft_unequal_alternatives", False):
+            command.append("--soft-unequal-alternatives")
+        if getattr(args, "expand_single_unit_residue_ties", False):
+            command.append("--expand-single-unit-residue-ties")
+        for extension in getattr(args, "report_extensions", None) or ():
+            command += ["--report-extension", extension]
         command += list(args.infer_arg or ())
         print(
             f"seed {index}: {' '.join(command[3:])}",
@@ -693,10 +703,9 @@ def _resolved_temperature(requested: float | None, preset: str | None) -> float:
     )
 
 
-def _provider_and_configuration(
+def _beam_policy_and_extensions_from_args(
     args: argparse.Namespace,
-    *, compatibility_policy: str = "operational-retry-v1",
-) -> tuple[LiteLLMProvider, str, dict[str, Any], dict[str, str]]:
+) -> tuple[BeamPolicy, tuple[str, ...]]:
     tied_confidence_threshold = getattr(args, "tied_confidence_threshold", None)
     if tied_confidence_threshold is not None:
         if (
@@ -708,6 +717,36 @@ def _provider_and_configuration(
             raise ValueError(
                 "--tied-confidence-threshold must be finite and in [0.0, 1.0)"
             )
+        tied_confidence_threshold = float(tied_confidence_threshold)
+    normalize_column_outcomes = bool(getattr(args, "normalize_column_outcomes", False))
+    soft_unequal_alternatives = bool(getattr(args, "soft_unequal_alternatives", False))
+    expand_single_unit_residue_ties = bool(
+        getattr(args, "expand_single_unit_residue_ties", False)
+    )
+    raw_extensions = getattr(args, "report_extensions", None) or ()
+    unknown = sorted(set(raw_extensions) - ALLOWED_REPORT_EXTENSIONS)
+    if unknown:
+        raise ValueError(
+            f"unknown --report-extension values: {unknown}; "
+            f"allowed: {sorted(ALLOWED_REPORT_EXTENSIONS)}"
+        )
+    report_extensions = tuple(sorted(set(raw_extensions)))
+    policy = BeamPolicy(
+        normalize_column_outcomes=normalize_column_outcomes,
+        soft_unequal_alternatives=soft_unequal_alternatives,
+        expand_single_unit_residue_ties=expand_single_unit_residue_ties,
+        tied_confidence_threshold=tied_confidence_threshold,
+    )
+    return policy, report_extensions
+
+
+def _provider_and_configuration(
+    args: argparse.Namespace,
+    *, compatibility_policy: str = "operational-retry-v1",
+) -> tuple[LiteLLMProvider, str, dict[str, Any], dict[str, str]]:
+    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(args)
+    tied_confidence_threshold = getattr(args, "tied_confidence_threshold", None)
+    if tied_confidence_threshold is not None:
         tied_confidence_threshold = float(tied_confidence_threshold)
     compaction_watermark_tokens = getattr(args, "compaction_watermark_tokens", None)
     if compaction_watermark_tokens is not None:
@@ -860,6 +899,11 @@ def _provider_and_configuration(
         settings["reasoning_history"] = reasoning_history.setting()
     if tied_confidence_threshold is not None:
         settings["tied_confidence_threshold"] = tied_confidence_threshold
+    for key, value in beam_policy.settings_dict().items():
+        if key != "tied_confidence_threshold":
+            settings[key] = value
+    if report_extensions:
+        settings["report_extensions"] = list(report_extensions)
     if compaction_watermark_tokens is not None:
         settings["compaction_watermark_tokens"] = compaction_watermark_tokens
     provider.reasoning_decision = {**history_record, **(
@@ -1073,7 +1117,8 @@ def _with_runtime_metadata(
     orchestrator: AgentOrchestrator,
 ) -> dict:
     enriched = _with_reasoning_history(summary, decision)
-    return {
+    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(args)
+    metadata = {
         **enriched,
         "tied_confidence_threshold": getattr(args, "tied_confidence_threshold", None),
         "compaction_watermark_tokens": getattr(args, "compaction_watermark_tokens", None),
@@ -1083,6 +1128,12 @@ def _with_runtime_metadata(
             "max_total_cost_usd": args.max_total_cost_usd,
         },
     }
+    for key, value in beam_policy.settings_dict().items():
+        if key != "tied_confidence_threshold":
+            metadata[key] = value
+    if report_extensions:
+        metadata["report_extensions"] = list(report_extensions)
+    return metadata
 
 
 def _write_run_summary(path: Path, summary: dict, request_journal: JsonlRequestJournal | None = None) -> None:
@@ -1382,6 +1433,7 @@ def _command_infer(args: argparse.Namespace) -> None:
         anchor_policy=AnchorPolicy(args.anchor_policy),
         anchor_match_factor=args.anchor_match_factor,
     )
+    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(args)
     service = ReconstructionService(
         AgenticNodeReconstructor(
             orchestrator,
@@ -1389,6 +1441,8 @@ def _command_infer(args: argparse.Namespace) -> None:
             fail_fast=args.fail_fast,
             max_failed_nodes=args.max_failed_nodes,
             tied_confidence_threshold=args.tied_confidence_threshold,
+            beam_policy=beam_policy,
+            report_extensions=report_extensions,
         )
     )
 
@@ -2296,6 +2350,51 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     infer.add_argument(
+        "--normalize-column-outcomes",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in BeamPolicy flag: normalize committed column outcome masses "
+            "per column so single-outcome committed columns carry log(1.0)=0.0 "
+            "(eliminating identity confidence length bias) while keeping "
+            "residue columns at log(0.25). Joins configuration_sha256 only when set."
+        ),
+    )
+    infer.add_argument(
+        "--soft-unequal-alternatives",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in BeamPolicy flag (Option 5B): expand committed columns with "
+            "confidence c < 1.0 (and <= --tied-confidence-threshold when set), "
+            "assigning chosen mass c and splitting (1-c)/(K-1) across competing "
+            "alternatives with uncommitted reflex rivals capped below committed "
+            "rivals and residue mass. Joins configuration_sha256 only when set."
+        ),
+    )
+    infer.add_argument(
+        "--expand-single-unit-residue-ties",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in BeamPolicy flag: on single-unit concepts, expand uncommitted "
+            "residue_policy columns with >= 2 distinct non-gap daughter reflexes "
+            "at equal log(0.25) mass. Joins configuration_sha256 only when set."
+        ),
+    )
+    infer.add_argument(
+        "--report-extension",
+        dest="report_extensions",
+        action="append",
+        choices=("assembly_provenance", "context_association"),
+        default=None,
+        help=(
+            "Opt-in live tool-report extension (repeatable). When omitted, tool "
+            "outputs omit extension keys and stay byte-identical; joins "
+            "configuration_sha256 only when set."
+        ),
+    )
+    infer.add_argument(
         "--compaction-watermark-tokens",
         type=int,
         default=None,
@@ -2487,6 +2586,32 @@ def _parser() -> argparse.ArgumentParser:
         "--no-oracle",
         action="store_true",
         help="Skip the oracle-ceiling measurement of the same payload.",
+    )
+    sweep.add_argument(
+        "--normalize-column-outcomes",
+        action="store_true",
+        default=False,
+        help="Forwarded to every `infer` invocation; see `infer --normalize-column-outcomes`.",
+    )
+    sweep.add_argument(
+        "--soft-unequal-alternatives",
+        action="store_true",
+        default=False,
+        help="Forwarded to every `infer` invocation; see `infer --soft-unequal-alternatives`.",
+    )
+    sweep.add_argument(
+        "--expand-single-unit-residue-ties",
+        action="store_true",
+        default=False,
+        help="Forwarded to every `infer` invocation; see `infer --expand-single-unit-residue-ties`.",
+    )
+    sweep.add_argument(
+        "--report-extension",
+        dest="report_extensions",
+        action="append",
+        choices=("assembly_provenance", "context_association"),
+        default=None,
+        help="Forwarded to every `infer` invocation; see `infer --report-extension`.",
     )
     sweep.add_argument(
         "--infer-arg",

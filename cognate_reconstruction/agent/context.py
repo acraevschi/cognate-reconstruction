@@ -21,6 +21,7 @@ from cognate_reconstruction.schemas.traversal import NodeEvidence
 
 from cognate_reconstruction.schemas.inventory import AlignmentOverride
 from cognate_reconstruction.schemas.beam import NodeBeamState
+from cognate_reconstruction.traversal.beam import BeamPolicy
 
 from .schemas import (
     CommittedHypothesis,
@@ -29,6 +30,10 @@ from .schemas import (
     TestProtoAssemblyResult,
     TestRuleCascadeResult,
     TestSoundLawResult,
+)
+
+ALLOWED_REPORT_EXTENSIONS: frozenset[str] = frozenset(
+    {"assembly_provenance", "context_association"}
 )
 
 
@@ -63,6 +68,8 @@ class AgentContext:
     unit_alignment_cache: dict = field(default_factory=dict)
     child_beams: tuple[NodeBeamState, ...] = ()
     tied_confidence_threshold: float | None = None
+    beam_policy: BeamPolicy = field(default_factory=BeamPolicy)
+    report_extensions: frozenset[str] = field(default_factory=frozenset)
     commit: CommittedHypothesis | None = None
     held_out_share: float = DEFAULT_HELD_OUT_SHARE
     # Derived, never supplied: the split is a function of the node ID and the
@@ -79,6 +86,45 @@ class AgentContext:
             or not (0.0 <= self.tied_confidence_threshold <= 1.0)
         ):
             raise ValueError("tied_confidence_threshold must be in [0, 1]")
+        if not isinstance(self.beam_policy, BeamPolicy):
+            raise ValueError("beam_policy must be a BeamPolicy instance")
+        normalized_threshold = (
+            None
+            if self.tied_confidence_threshold == 0.0
+            else (
+                float(self.tied_confidence_threshold)
+                if self.tied_confidence_threshold is not None
+                else None
+            )
+        )
+        if self.tied_confidence_threshold is not None:
+            if (
+                self.beam_policy.tied_confidence_threshold is not None
+                and self.beam_policy.tied_confidence_threshold != normalized_threshold
+            ):
+                raise ValueError(
+                    "tied_confidence_threshold disagrees with beam_policy.tied_confidence_threshold"
+                )
+            if self.beam_policy.tied_confidence_threshold is None and normalized_threshold is not None:
+                self.beam_policy = BeamPolicy(
+                    normalize_column_outcomes=self.beam_policy.normalize_column_outcomes,
+                    soft_unequal_alternatives=self.beam_policy.soft_unequal_alternatives,
+                    expand_single_unit_residue_ties=self.beam_policy.expand_single_unit_residue_ties,
+                    tied_confidence_threshold=normalized_threshold,
+                )
+        elif self.beam_policy.tied_confidence_threshold is not None:
+            self.tied_confidence_threshold = self.beam_policy.tied_confidence_threshold
+        if isinstance(self.report_extensions, (str, bytes)):
+            raise ValueError(
+                "report_extensions must be a collection of extension names, not a bare string"
+            )
+        self.report_extensions = frozenset(self.report_extensions)
+        unknown_extensions = sorted(self.report_extensions - ALLOWED_REPORT_EXTENSIONS)
+        if unknown_extensions:
+            raise ValueError(
+                f"unknown report extensions: {unknown_extensions}; "
+                f"allowed: {sorted(ALLOWED_REPORT_EXTENSIONS)}"
+            )
         self.concept_split = split_concepts(
             self.node_id,
             (form.concept_id for form in self.all_forms),

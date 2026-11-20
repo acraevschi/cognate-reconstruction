@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from enum import StrEnum
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from pydantic import Field, field_serializer, field_validator, model_validator
+from pydantic import (
+    Field,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from cognate_reconstruction.schemas.alignment import (
     ComplementaryCandidate,
+    ContextAssociationPair,
     CorrespondenceDetail,
     CorrespondenceSet,
     MultipleAlignmentMap,
@@ -517,6 +526,46 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
     # while contributing nothing a caller could read. Anchors stay visible
     # through get_alignments.
 
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_reading(cls, value: Any, info: ValidationInfo) -> Any:
+        """Accept `reading="legacy"` pointers emitted by `ContextAssociationQuery`.
+
+        Runs before field validation without altering `model_json_schema()`, so
+        pinned v1/v2 `tool_schema_sha256` digests stay bit-for-bit invariant.
+        Under `strict=True`, a `mode="before"` validator receives decoded Python
+        objects in `model_validate_json`, so re-coerce JSON array/enum fields
+        (`node_ids`, `concept_ids`, `unit_orders`, `scope`) when `info.mode ==
+        "json"` (or when coercing a `reading="legacy"` dict).
+        """
+        if not isinstance(value, dict):
+            return value
+        is_legacy = value.get("reading") == "legacy"
+        if not is_legacy and info.mode != "json":
+            return value
+        updated = dict(value)
+        if is_legacy:
+            updated["reading"] = "recurrence"
+            updated.setdefault("respect_cognate_sets", False)
+        for tuple_key in ("node_ids", "concept_ids"):
+            if isinstance(updated.get(tuple_key), list):
+                updated[tuple_key] = tuple(updated[tuple_key])
+        if isinstance(updated.get("unit_orders"), list):
+            updated["unit_orders"] = tuple(
+                UnitOrderClaim.model_validate_json(json.dumps(item))
+                if isinstance(item, dict)
+                else item
+                for item in updated["unit_orders"]
+            )
+        if isinstance(updated.get("scope"), str) and not isinstance(
+            updated.get("scope"), EvidenceScope
+        ):
+            try:
+                updated["scope"] = EvidenceScope(updated["scope"])
+            except ValueError:
+                pass
+        return updated
+
     @model_validator(mode="after")
     def validate_selection(self) -> SummarizeCorrespondencesArgs:
         if len(set(self.node_ids)) != len(self.node_ids):
@@ -698,21 +747,67 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
     complementary_candidates: tuple[ComplementaryCandidate, ...] = Field(
         default=(),
         description=(
-            "Pairs of the returned sets whose occurrences never share an "
-            "environment, with the tokens observed beside each. A fact about "
-            "the distribution, not a proposal: whether the pair is one phoneme "
-            "with a conditioned split or simply two phonemes is your judgement, "
-            "and you assert it with merges_with_set_id."
+            "Page-scoped pairs among the returned sets on this page whose "
+            "occurrences have strictly disjoint contexts (shared_environment_count == 0), "
+            "with the tokens observed beside each. A fact about the distribution, "
+            "not a proposal: whether the pair is one phoneme with a conditioned "
+            "split or simply two phonemes is your judgement, and you assert it "
+            "with merges_with_set_id."
         ),
     )
     complementary_candidate_count: int = Field(
         default=0,
         ge=0,
         description=(
-            "Complementary pairs found among the returned sets. Larger than the "
-            "sample when the list was truncated."
+            "Strict-disjointness complementary pairs found among the returned "
+            "sets on this page. Larger than the sample when the list was truncated."
         ),
     )
+    context_association_pairs: tuple[ContextAssociationPair, ...] | None = Field(
+        default=None,
+        description=(
+            "Optional report extension: unpaged recurrence-pattern pairs sharing "
+            "at least one non-null reflex whose flanking-token counts differ."
+        ),
+    )
+    context_association_pair_count: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Optional report extension: total unpaged recurrence-pattern pairs "
+            "matching the context-association screen before truncation."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_context_association_extension(self) -> SummarizeCorrespondencesResult:
+        if (self.context_association_pairs is None) != (
+            self.context_association_pair_count is None
+        ):
+            raise ValueError(
+                "context_association_pairs and context_association_pair_count "
+                "must either both be populated or both be None"
+            )
+        if (
+            self.context_association_pairs is not None
+            and self.context_association_pair_count is not None
+            and self.context_association_pair_count < len(self.context_association_pairs)
+        ):
+            raise ValueError(
+                "context_association_pair_count cannot be smaller than "
+                "len(context_association_pairs)"
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_extensions(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            if data.get("context_association_pairs") is None:
+                data.pop("context_association_pairs", None)
+            if data.get("context_association_pair_count") is None:
+                data.pop("context_association_pair_count", None)
+        return data
 
 
 class ListAvailableNodesArgs(WorkbenchModel):
@@ -1398,6 +1493,38 @@ class TestProtoAssemblyArgs(WorkbenchModel):
     )
 
 
+class AssemblyProvenanceConceptSummary(WorkbenchModel):
+    """Per-concept structural provenance over emitted, uncommitted, and single-witness columns."""
+
+    concept_id: NonEmptyStr
+    emitted_column_count: int = Field(ge=0)
+    active_child_count: int = Field(ge=0)
+    uncommitted_emitted_columns: tuple[int, ...] = ()
+    single_witness_columns: tuple[int, ...] = ()
+    peripheral_single_witness_columns: tuple[int, ...] = ()
+    best_witness_coverage: tuple[NonEmptyStr, int] | None = None
+
+
+class UncommittedPatternSummary(WorkbenchModel):
+    """Recurrence count for one uncommitted reflex tuple across assembled concepts."""
+
+    reflexes: tuple[str | None, ...]
+    set_id: NonEmptyStr | None = None
+    concept_count: int = Field(ge=1)
+    column_count: int = Field(ge=1)
+    emitted_column_count: int = Field(default=0, ge=0)
+    example_concept_ids: tuple[NonEmptyStr, ...] = ()
+
+
+class AssemblyProvenanceSummary(WorkbenchModel):
+    """Bounded summary of witness coverage and uncommitted pattern counts."""
+
+    concepts: tuple[AssemblyProvenanceConceptSummary, ...] = ()
+    concept_total: int = Field(default=0, ge=0)
+    uncommitted_patterns: tuple[UncommittedPatternSummary, ...] = ()
+    pattern_total: int = Field(default=0, ge=0)
+
+
 class TestProtoAssemblyResult(WorkbenchModel):
     """What a proposed inventory assembles, split at the compaction line."""
 
@@ -1459,6 +1586,20 @@ class TestProtoAssemblyResult(WorkbenchModel):
     grapheme/phoneme pair with a literal slash, as in `ṅ/ŋ` — so the derived
     rule is dropped and the child recorded. The assembly is unaffected.
     """
+    assembly_provenance: AssemblyProvenanceSummary | None = Field(
+        default=None,
+        description=(
+            "Optional report extension: bounded summary of witness coverage and "
+            "uncommitted reflex patterns computed from unstripped column resolutions."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_extensions(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("assembly_provenance") is None:
+            data.pop("assembly_provenance", None)
+        return data
 
 
 class RealignArgs(WorkbenchModel):
