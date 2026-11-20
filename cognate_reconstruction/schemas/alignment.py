@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.evidence import EvidenceColumn
@@ -306,6 +306,60 @@ class ComplementaryCandidate(WorkbenchModel):
     def validate_pair(self) -> ComplementaryCandidate:
         if self.set_ids[0] == self.set_ids[1]:
             raise ValueError("a complementary candidate needs two distinct sets")
+        return self
+
+
+class ContextAssociationQuery(WorkbenchModel):
+    """Compact survey pointer that retrieves both patterns in one call."""
+
+    reading: Literal["recurrence", "legacy"] = "recurrence"
+    segment: NonEmptyStr
+    segment_node_id: NonEmptyStr
+    node_ids: tuple[NonEmptyStr, ...] | None = None
+    segmentation_overlay_id: str | None = None
+    alignment_overlay_id: str | None = None
+    min_support: int | None = Field(default=None, ge=1)
+    limit: int | None = Field(default=None, ge=1)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_filters(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in (
+                "node_ids",
+                "segmentation_overlay_id",
+                "alignment_overlay_id",
+                "min_support",
+                "limit",
+            ):
+                if data.get(key) is None:
+                    data.pop(key, None)
+        return data
+
+
+class ContextAssociationPair(WorkbenchModel):
+    """Two recurrence patterns with a shared reflex whose flanking-token counts differ."""
+
+    set_ids: tuple[NonEmptyStr, NonEmptyStr]
+    segments: tuple[tuple[str | None, ...], tuple[str | None, ...]]
+    supports: tuple[int, int]
+    side: Literal["left", "right"]
+    token: NonEmptyStr
+    with_token: tuple[int, int]
+    tested_token_count: int = Field(ge=1)
+    query: ContextAssociationQuery | None = None
+
+    @model_validator(mode="after")
+    def validate_pair(self) -> ContextAssociationPair:
+        if self.set_ids[0] == self.set_ids[1]:
+            raise ValueError("a context association pair needs two distinct sets")
+        if any(support < 1 for support in self.supports):
+            raise ValueError("context association supports must be positive")
+        for count, support in zip(self.with_token, self.supports, strict=True):
+            if count < 0 or count > support:
+                raise ValueError(
+                    "with_token counts must fall within [0, support] for each pattern"
+                )
         return self
 
 

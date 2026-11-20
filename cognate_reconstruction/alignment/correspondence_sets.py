@@ -13,7 +13,9 @@ the prototype it was derived from and produces the same sets.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
+from typing import Literal
 
 from cognate_reconstruction.alignment.environments import (
     context_tokens,
@@ -22,6 +24,8 @@ from cognate_reconstruction.alignment.environments import (
 from cognate_reconstruction.schemas.alignment import (
     MAX_CORRESPONDENCE_EXAMPLES,
     ComplementaryCandidate,
+    ContextAssociationPair,
+    ContextAssociationQuery,
     CorrespondenceInventory,
     CorrespondenceSet,
     MultipleAlignmentMap,
@@ -40,6 +44,9 @@ count of pairs found is reported beside the sample, so the truncation is never
 silent, and the sample is ordered by combined support so the pairs a reader is
 most likely to care about survive it.
 """
+
+MAX_CONTEXT_ASSOCIATION_PAIRS = 15
+DEFAULT_CONTEXT_ASSOCIATION_ALPHA = 0.01
 
 
 def _column_rows(
@@ -360,9 +367,447 @@ def complementary_candidates(
     return tuple(candidate for _key, candidate in scored[:limit]), len(scored)
 
 
+def _fisher_exact_two_sided(a: int, b: int, c: int, d: int) -> float:
+    """Exact two-sided Fisher test for a 2x2 table ``[[a, b], [c, d]]`` via ``math.comb``."""
+    if min(a, b, c, d) < 0:
+        raise ValueError("Fisher exact counts must be non-negative")
+    row0 = a + b
+    row1 = c + d
+    col0 = a + c
+    col1 = b + d
+    total = row0 + row1
+    if row0 == 0 or row1 == 0 or col0 == 0 or col1 == 0:
+        return 1.0
+    denom = math.comb(total, row0)
+    obs_num = math.comb(col0, a) * math.comb(col1, b)
+    lo = max(0, row0 - col1)
+    hi = min(row0, col0)
+    tail_num = 0
+    for x in range(lo, hi + 1):
+        num = math.comb(col0, x) * math.comb(col1, row0 - x)
+        if num <= obs_num:
+            tail_num += num
+    return min(1.0, tail_num / denom)
+
+
+def _resolve_context_patterns(
+    alignment_map: MultipleAlignmentMap,
+    sets: Sequence[CorrespondenceSet],
+    recurrence_sets: Sequence[CorrespondenceSet],
+    *,
+    columns: tuple[str, ...],
+    min_support: int,
+) -> tuple[CorrespondenceSet, ...]:
+    """Normalize input sets to ``csp-*`` recurrence patterns (or legacy rows) >= ``min_support``."""
+    if alignment_map.evidence_revision is None:
+        return tuple(
+            sorted(
+                (item for item in sets if item.set_id and item.support >= min_support),
+                key=lambda item: (_sort_key(item), item.set_id),
+            )
+        )
+    has_local = any(
+        item.set_id
+        and item.scope_id is not None
+        and not item.member_set_ids
+        and not item.set_id.startswith("csp-")
+        for item in sets
+    )
+    if has_local and not recurrence_sets:
+        recurrence_sets = build_correspondence_sets(
+            alignment_map, node_ids=columns
+        ).recurrence_patterns
+
+    csu_to_csp: dict[str, CorrespondenceSet] = {}
+    for pattern in recurrence_sets:
+        for member_id in pattern.member_set_ids:
+            csu_to_csp[member_id] = pattern
+    for item in sets:
+        if item.member_set_ids:
+            for member_id in item.member_set_ids:
+                csu_to_csp.setdefault(member_id, item)
+
+    seen_ids: set[str] = set()
+    resolved: list[CorrespondenceSet] = []
+    for item in sets:
+        if not item.set_id:
+            continue
+        is_pattern = (
+            item.scope_id is None
+            or bool(item.member_set_ids)
+            or item.set_id.startswith("csp-")
+        )
+        pattern = item if is_pattern else csu_to_csp.get(item.set_id)
+        if (
+            pattern is not None
+            and pattern.set_id
+            and pattern.support >= min_support
+            and pattern.set_id not in seen_ids
+        ):
+            seen_ids.add(pattern.set_id)
+            resolved.append(pattern)
+    resolved.sort(key=lambda item: (_sort_key(item), item.set_id))
+    return tuple(resolved)
+
+
+def _collect_pattern_occurrences(
+    alignment_map: MultipleAlignmentMap,
+    patterns: Sequence[CorrespondenceSet],
+    columns: tuple[str, ...],
+) -> tuple[
+    list[tuple[tuple[tuple[str | None, ...], ...], tuple[bool, ...]]],
+    dict[str, dict[tuple[str, ...], list[tuple[int, int]]]],
+    dict[str, tuple[bool, ...]],
+]:
+    """Index per-unit occurrences and word-presence masks per pattern over ``alignment_map``."""
+    col_set = set(columns)
+    aligned_rows: list[tuple[tuple[tuple[str | None, ...], ...], tuple[bool, ...]]] = []
+    pattern_units: dict[str, dict[tuple[str, ...], list[tuple[int, int]]]] = {}
+    pattern_all_present: dict[str, list[bool]] = {}
+
+    if alignment_map.evidence_revision is not None:
+        csu_to_csp_id: dict[str, str] = {}
+        fallback_by_key: dict[tuple[tuple[str | None, ...], str], str] = {}
+        for pattern in patterns:
+            if pattern.member_set_ids:
+                for member_id in pattern.member_set_ids:
+                    csu_to_csp_id[member_id] = pattern.set_id
+            else:
+                boundary_id = "csp-" + digest(
+                    [pattern.segments, "boundary", columns, alignment_map.evidence_revision]
+                )
+                cat = "boundary" if pattern.set_id == boundary_id else "material"
+                fallback_by_key[(pattern.segments, cat)] = pattern.set_id
+
+        for alignment in alignment_map.alignments:
+            rows_by_node = {
+                member.variety_id: member.aligned_segments
+                for member in alignment.members
+                if not member.is_anchor and member.variety_id in col_set
+            }
+            if len(rows_by_node) < 2:
+                continue
+            width = len(next(iter(rows_by_node.values())))
+            node_rows = tuple(
+                rows_by_node[node] if node in rows_by_node else (None,) * width
+                for node in columns
+            )
+            al_idx = len(aligned_rows)
+            aligned_rows.append((node_rows, (True,) * len(columns)))
+
+            unit_cols: dict[str, list[int]] = {}
+            for col_idx, evidence in enumerate(alignment.evidence_columns):
+                unit_cols.setdefault(evidence.unit_id, []).append(col_idx)
+            unit_present_masks = {
+                uid: tuple(
+                    any(node_rows[pos][c] is not None for c in cols)
+                    for pos in range(len(columns))
+                )
+                for uid, cols in unit_cols.items()
+            }
+
+            for col_idx, evidence in enumerate(alignment.evidence_columns):
+                reflexes = tuple(row[col_idx] for row in node_rows)
+                if all(segment is None for segment in reflexes):
+                    continue
+                csu_id = unit_set_id(
+                    reflexes, evidence.scope_id, columns, alignment_map.evidence_revision
+                )
+                pattern_id = csu_to_csp_id.get(csu_id)
+                if pattern_id is None:
+                    cat = "boundary" if evidence.kind == "boundary" else "material"
+                    pattern_id = fallback_by_key.get((reflexes, cat))
+                if pattern_id is None:
+                    continue
+                unit_key = (
+                    ("etymon", evidence.etymon_id)
+                    if evidence.etymon_id is not None
+                    else ("unresolved", alignment.concept_id, evidence.unit_id)
+                )
+                pattern_units.setdefault(pattern_id, {}).setdefault(unit_key, []).append(
+                    (al_idx, col_idx)
+                )
+                present_mask = unit_present_masks[evidence.unit_id]
+                pres = pattern_all_present.get(pattern_id)
+                if pres is None:
+                    pattern_all_present[pattern_id] = list(present_mask)
+                else:
+                    for pos, is_present in enumerate(present_mask):
+                        if not is_present:
+                            pres[pos] = False
+    else:
+        by_segments = {pattern.segments: pattern.set_id for pattern in patterns}
+        for alignment in alignment_map.alignments:
+            rows_by_node = {
+                member.variety_id: member.aligned_segments
+                for member in alignment.members
+                if not member.is_anchor and member.variety_id in col_set
+            }
+            if len(rows_by_node) < 2:
+                continue
+            width = len(next(iter(rows_by_node.values())))
+            node_rows = tuple(
+                rows_by_node[node] if node in rows_by_node else (None,) * width
+                for node in columns
+            )
+            present_mask = tuple(
+            node in rows_by_node
+            and any(seg is not None for seg in rows_by_node[node])
+            for node in columns
+        )
+            al_idx = len(aligned_rows)
+            aligned_rows.append((node_rows, present_mask))
+
+            for col_idx in range(width):
+                reflexes = tuple(row[col_idx] for row in node_rows)
+                pattern_id = by_segments.get(reflexes)
+                if pattern_id is None:
+                    continue
+                unit_key = ("column", alignment.alignment_id, str(col_idx))
+                pattern_units.setdefault(pattern_id, {}).setdefault(unit_key, []).append(
+                    (al_idx, col_idx)
+                )
+                pres = pattern_all_present.get(pattern_id)
+                if pres is None:
+                    pattern_all_present[pattern_id] = list(present_mask)
+                else:
+                    for pos, is_present in enumerate(present_mask):
+                        if not is_present:
+                            pres[pos] = False
+
+    return (
+        aligned_rows,
+        pattern_units,
+        {pid: tuple(flags) for pid, flags in pattern_all_present.items()},
+    )
+
+
+def context_association_pairs(
+    alignment_map: MultipleAlignmentMap,
+    sets: Sequence[CorrespondenceSet],
+    *,
+    node_ids: Sequence[str],
+    recurrence_sets: Sequence[CorrespondenceSet] = (),
+    min_support: int = 1,
+    alpha: float = DEFAULT_CONTEXT_ASSOCIATION_ALPHA,
+    limit: int = MAX_CONTEXT_ASSOCIATION_PAIRS,
+    segmentation_overlay_id: str | None = None,
+    alignment_overlay_id: str | None = None,
+    query_min_support: int | None = None,
+    query_node_ids: Sequence[str] | None = None,
+) -> tuple[tuple[ContextAssociationPair, ...], int]:
+    """Pairs of recurrence patterns sharing a reflex whose flanking-token counts differ.
+
+    Operates at ``csp-*`` pattern level (or legacy rows when ``evidence_revision`` is
+    ``None``), counting 2x2 tables directly from ``alignment_map`` in support units
+    (distinct etyma + unresolved units) rather than raw occurrences.
+
+    Flanking-token extraction for each candidate pair is restricted to daughters
+    that are word-present across all occurrences of both patterns (distinguishing
+    word-absent daughters from attested segment deletions ``Ø``), preventing
+    missing-witness artifacts in ``>= 3``-daughter clades.
+
+    Single-token two-sided Fisher exact screening + ``tested_token_count`` is an
+    intentional design choice from Round-2 empirical ablation: no feature tables,
+    natural-class labels, unverified multiple-testing adjustments, or p-value
+    rankings are introduced.
+    """
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
+    if min_support < 1:
+        raise ValueError("min_support must be at least 1")
+    if not (0.0 < alpha <= 1.0):
+        raise ValueError("alpha must be in (0, 1]")
+
+    columns = tuple(node_ids)
+    patterns = _resolve_context_patterns(
+        alignment_map,
+        sets,
+        recurrence_sets,
+        columns=columns,
+        min_support=min_support,
+    )
+    if len(patterns) < 2:
+        return (), 0
+
+    aligned_rows, pattern_units, pattern_all_present = _collect_pattern_occurrences(
+        alignment_map, patterns, columns
+    )
+
+    by_reflex: dict[tuple[int, str], list[int]] = {}
+    for index, pattern in enumerate(patterns):
+        for node_idx, segment in enumerate(pattern.segments):
+            if segment is not None and segment != "":
+                by_reflex.setdefault((node_idx, segment), []).append(index)
+
+    pair_shared: dict[tuple[int, int], list[tuple[int, str]]] = {}
+    for (node_idx, segment), indices in by_reflex.items():
+        if len(indices) < 2:
+            continue
+        for pos, left_idx in enumerate(indices):
+            for right_idx in indices[pos + 1 :]:
+                pair_shared.setdefault((left_idx, right_idx), []).append(
+                    (node_idx, segment)
+                )
+
+    readings_cache: dict[tuple[int, tuple[int, ...]], tuple[frozenset[str], ...]] = {}
+    token_counts_cache: dict[
+        tuple[str, tuple[int, ...]], tuple[dict[str, int], dict[str, int]]
+    ] = {}
+
+    def _token_counts_for(
+        pattern_id: str, shared_cols: tuple[int, ...]
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        cache_key = (pattern_id, shared_cols)
+        cached = token_counts_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        left_counts: dict[str, int] = {}
+        right_counts: dict[str, int] = {}
+        for occs in pattern_units.get(pattern_id, {}).values():
+            left_unit: set[str] = set()
+            right_unit: set[str] = set()
+            for al_idx, col_idx in occs:
+                r_key = (al_idx, shared_cols)
+                readings = readings_cache.get(r_key)
+                if readings is None:
+                    node_rows, _ = aligned_rows[al_idx]
+                    sub_rows = tuple(node_rows[idx] for idx in shared_cols)
+                    readings = observed_readings(sub_rows)
+                    readings_cache[r_key] = readings
+                left_toks, right_toks = context_tokens(readings, col_idx)
+                left_unit.update(left_toks)
+                right_unit.update(right_toks)
+            for token in left_unit:
+                if token:
+                    left_counts[token] = left_counts.get(token, 0) + 1
+            for token in right_unit:
+                if token:
+                    right_counts[token] = right_counts.get(token, 0) + 1
+        result = (left_counts, right_counts)
+        token_counts_cache[cache_key] = result
+        return result
+
+    effective_query_node_ids: tuple[str, ...] | None = (
+        tuple(query_node_ids)
+        if query_node_ids is not None
+        else (columns if columns != alignment_map.variety_ids else None)
+    )
+    query_reading: Literal["recurrence", "legacy"] = (
+        "legacy" if alignment_map.evidence_revision is None else "recurrence"
+    )
+    effective_query_min_support = (
+        query_min_support
+        if query_min_support is not None
+        else (min_support if min_support != 2 else None)
+    )
+
+    scored: list[tuple[tuple[int, int, str, str], ContextAssociationPair]] = []
+    for (left_idx, right_idx), shared_positions in pair_shared.items():
+        left_set = patterns[left_idx]
+        right_set = patterns[right_idx]
+        if left_set.segments == right_set.segments:
+            continue
+        units_a = pattern_units.get(left_set.set_id)
+        units_b = pattern_units.get(right_set.set_id)
+        if not units_a or not units_b:
+            continue
+        n_a = len(units_a)
+        n_b = len(units_b)
+        if n_a < min_support or n_b < min_support:
+            continue
+        if alpha < 1.0:
+            min_possible_p = (2 if n_a == n_b else 1) / math.comb(n_a + n_b, n_a)
+            if min_possible_p > alpha:
+                continue
+
+        left_pres = pattern_all_present[left_set.set_id]
+        right_pres = pattern_all_present[right_set.set_id]
+        shared_cols = tuple(
+            pos
+            for pos in range(len(columns))
+            if left_pres[pos] and right_pres[pos]
+        )
+        if not shared_cols:
+            continue
+
+        left_a, right_a = _token_counts_for(left_set.set_id, shared_cols)
+        left_b, right_b = _token_counts_for(right_set.set_id, shared_cols)
+        left_tokens = set(left_a) | set(left_b)
+        right_tokens = set(right_a) | set(right_b)
+        tested_token_count = len(left_tokens) + len(right_tokens)
+        if tested_token_count == 0:
+            continue
+
+        best_key: tuple[float, Literal["left", "right"], str] | None = None
+        best_counts: tuple[int, int] = (0, 0)
+        sides: tuple[
+            tuple[Literal["left", "right"], dict[str, int], dict[str, int], set[str]],
+            ...,
+        ] = (
+            ("left", left_a, left_b, left_tokens),
+            ("right", right_a, right_b, right_tokens),
+        )
+        for side, counts_a, counts_b, tokens in sides:
+            for token in tokens:
+                a = counts_a.get(token, 0)
+                b = counts_b.get(token, 0)
+                p_val = _fisher_exact_two_sided(a, n_a - a, b, n_b - b)
+                cand_key = (p_val, side, token)
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_counts = (a, b)
+
+        if best_key is None or best_key[0] > alpha:
+            continue
+
+        _best_p, best_side, best_token = best_key
+        q_node_idx, q_seg = min(
+            shared_positions,
+            key=lambda pos: (len(by_reflex[pos]), pos[0], pos[1]),
+        )
+        shared_row_count = len(by_reflex[(q_node_idx, q_seg)])
+        pair = ContextAssociationPair(
+            set_ids=(left_set.set_id, right_set.set_id),
+            segments=(left_set.segments, right_set.segments),
+            supports=(n_a, n_b),
+            side=best_side,
+            token=best_token,
+            with_token=best_counts,
+            tested_token_count=tested_token_count,
+            query=ContextAssociationQuery(
+                reading=query_reading,
+                segment=q_seg,
+                segment_node_id=columns[q_node_idx],
+                node_ids=effective_query_node_ids,
+                segmentation_overlay_id=segmentation_overlay_id,
+                alignment_overlay_id=alignment_overlay_id,
+                min_support=effective_query_min_support,
+                limit=min(shared_row_count, 50) if shared_row_count > 25 else None,
+            ),
+        )
+        scored.append(
+            (
+                (
+                    -min(n_a, n_b),
+                    -(n_a + n_b),
+                    left_set.set_id,
+                    right_set.set_id,
+                ),
+                pair,
+            )
+        )
+
+    scored.sort(key=lambda item: item[0])
+    return tuple(pair for _key, pair in scored[:limit]), len(scored)
+
+
 __all__ = [
+    "DEFAULT_CONTEXT_ASSOCIATION_ALPHA",
     "MAX_COMPLEMENTARY_CANDIDATES",
+    "MAX_CONTEXT_ASSOCIATION_PAIRS",
     "build_correspondence_sets",
     "complementary_candidates",
+    "context_association_pairs",
     "one_reading_per_node",
 ]
