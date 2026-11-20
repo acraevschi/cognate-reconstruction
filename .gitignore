@@ -34,3 +34,7 @@ trajectories.jsonl
 # These are multi-GB and must never be committed.
 data/glottolog/
 data/lexibank/
+
+# Packaged prompt markdown files must stay trackable even if local exclude has prompts/.
+!cognate_reconstruction/**/prompts/
+!cognate_reconstruction/**/prompts/**

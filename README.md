@@ -58,7 +58,7 @@ explicit identity fallback, which must be distinguished from a model commitment.
 | [Provider recovery](docs/research/provider_recovery.md) | Task06 bounded retries, safe resume and incomplete-outcome accounting |
 | [Report, reject, or score](docs/report_reject_or_score.md) | Separate mechanical validity, workflow quality, and linguistic judgment |
 | [Operator skill](skills/run-cognate-reconstruction/SKILL.md) | Operational recipes; use the experiment policy for current budgets and model preferences |
-| [Runtime model prompt](cognate_reconstruction/agent/system_prompt.md) | Corrected model instructions; measured and tested in task05 |
+| [Runtime model prompt](cognate_reconstruction/agent/prompts/system_prompt.md) | Corrected model instructions; measured and tested in task05 |
 | [Inventory design history](docs/proto_inventory_design.md) | Original design and dated experiment notebook; not the active task queue |
 | [Shared-innovation proposal](docs/shared_innovation_note.md) | Deferred report design, not an implemented feature |
 | [Previous README](docs/history/README-before-2026-09-15.md) | Preserved technical and decision history before this documentation reset |
