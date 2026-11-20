@@ -1020,8 +1020,12 @@ benchmarking**:
    (`48k`), and frozen `B04` candidate bundles (`903 passed, 41 deselected`).
 4. **`B04` (`prompts/03-real-family-b04-live-benchmark.md`, live Burmish + Polynesian companion — completed 2026-11-12..13):**
    Completed full `3/3`-node Burmish ([report](research/real_family_benchmark_b04_burmish.md),
-   `US$3.8010` cached, `22/54 = 40.74%` root exact match, `R06` `corpus_bcubed_f1 = 0.8588`
-   with tones intact) and `3/7`-node Polynesian companion ([report](research/real_family_benchmark_b04_polynesian.md),
+   `US$3.8010` cached, `proto_burmish` `0/54 = 0.00%` full exact match,
+   `3/54 = 5.56%` `task01-v1` diagnostic segment-only exact, `mean_top_ned = 0.7681`,
+   `R06` `corpus_bcubed_f1 = 0.4252` with tones intact; `burmic` proxy `0/37` full
+   exact, `1/37 = 2.70%` segment-only exact, `R06` `corpus_bcubed_f1 = 0.4164`,
+   reflecting the abstract tone category `¹ ² ³ ⁴` vs leaf Chao contour mismatch
+   under the non-bijective tonal contract) and `3/7`-node Polynesian companion ([report](research/real_family_benchmark_b04_polynesian.md),
    `US$6.0715` cached, halted cleanly at `US$6.00` cap on `tahitic` Turn 19).
 5. **`B05` (offline cross-family scaling, prefix-cache hysteresis, & `drop` erasure guard — completed 2026-11-14):**
    Implemented `v2` survey witness slimming + singleton-boundary filtering,
