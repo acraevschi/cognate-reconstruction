@@ -170,3 +170,264 @@ def diagnostic_text(evaluation) -> str:
         f"(no category mapping); analysis {statuses}; morphology {morphology}; "
         f"{len(evaluation.concepts)-len(recorded)} concepts without diagnostics"
     )
+
+
+SEGMENT_ONLY_DIAGNOSTICS_VERSION = "task01-v1"
+
+
+def gold_has_superscript_tones(target_or_alternatives) -> bool:
+    """True when any gold target alternative contains a standalone SUPERSCRIPTS tone token."""
+    if hasattr(target_or_alternatives, "concepts"):
+        return any(
+            tone_token(tok)
+            for concept in target_or_alternatives.concepts
+            for alt in concept.target_segment_alternatives
+            for tok in alt
+        )
+    if hasattr(target_or_alternatives, "forms"):
+        return any(
+            tone_token(tok)
+            for form in target_or_alternatives.forms
+            for tok in form.segments
+        )
+    return any(
+        tone_token(tok)
+        for alt in target_or_alternatives
+        for tok in alt
+    )
+
+
+def summarize_target_segment_only(
+    evaluation,
+    step=None,
+) -> dict[str, object]:
+    """Roll up target-level `task01-v1` segment-only exactness and NED for top and beam.
+
+    Leaves `token_diagnostics` and `task02-v1` headline scoring untouched.
+    """
+    distributions = {
+        dist.concept_id: dist
+        for dist in (step.output_beam.distributions if step is not None else ())
+    }
+    has_superscript_tones = gold_has_superscript_tones(evaluation)
+    evaluated_concepts = len(evaluation.concepts)
+
+    top_exact_matches = 0
+    beam_exact_matches = 0
+    top_neds: list[float] = []
+    beam_neds: list[float] = []
+    scored_top_concepts = 0
+    scored_beam_concepts = 0
+
+    for concept in evaluation.concepts:
+        alternatives = concept.target_segment_alternatives
+        top_diag = concept.token_diagnostics
+        if top_diag is None:
+            top_diag = token_diagnostics(concept.top_candidate_segments, alternatives)
+        if top_diag.segment_only_exact is not None:
+            scored_top_concepts += 1
+            if top_diag.segment_only_exact:
+                top_exact_matches += 1
+        if top_diag.segment_only_ned is not None:
+            top_neds.append(float(top_diag.segment_only_ned))
+
+        dist = distributions.get(concept.concept_id)
+        if dist is not None and dist.candidates:
+            candidate_segments = tuple(
+                dict.fromkeys(cand.segments for cand in dist.candidates)
+            )
+            cand_diags = [
+                (
+                    segs,
+                    top_diag
+                    if segs == concept.top_candidate_segments
+                    else token_diagnostics(segs, alternatives),
+                )
+                for segs in candidate_segments
+            ]
+        else:
+            fallback_segs = tuple(
+                dict.fromkeys(
+                    segs
+                    for segs in (
+                        concept.top_candidate_segments,
+                        concept.beam_best_candidate_segments,
+                    )
+                    if segs is not None
+                )
+            )
+            cand_diags = [
+                (
+                    segs,
+                    top_diag
+                    if segs == concept.top_candidate_segments
+                    else token_diagnostics(segs, alternatives),
+                )
+                for segs in fallback_segs
+            ]
+
+        scored_cands = [
+            (segs, d) for segs, d in cand_diags if d.segment_only_exact is not None
+        ]
+        if scored_cands:
+            scored_beam_concepts += 1
+            if any(d.segment_only_exact for _segs, d in scored_cands):
+                beam_exact_matches += 1
+        scored_ned_cands = [
+            (segs, float(d.segment_only_ned))
+            for segs, d in cand_diags
+            if d.segment_only_ned is not None
+        ]
+        if scored_ned_cands:
+            _best_segs, best_ned = min(scored_ned_cands, key=lambda item: item[1])
+            beam_neds.append(best_ned)
+
+    return {
+        "version": SEGMENT_ONLY_DIAGNOSTICS_VERSION,
+        "node_id": evaluation.node_id,
+        "has_superscript_tones_in_gold": has_superscript_tones,
+        "beam_evaluated_from_full_beam": step is not None,
+        "evaluated_concepts": evaluated_concepts,
+        "scored_top_concepts": scored_top_concepts,
+        "scored_beam_concepts": scored_beam_concepts,
+        "segment_only_top_exact_matches": top_exact_matches,
+        "segment_only_top_exact_rate": (
+            top_exact_matches / evaluated_concepts if evaluated_concepts else 0.0
+        ),
+        "scored_segment_only_top_exact_rate": (
+            top_exact_matches / scored_top_concepts if scored_top_concepts else None
+        ),
+        "mean_segment_only_top_ned": (
+            sum(top_neds) / len(top_neds) if top_neds else None
+        ),
+        "segment_only_beam_exact_matches": beam_exact_matches,
+        "segment_only_beam_exact_rate": (
+            beam_exact_matches / evaluated_concepts if evaluated_concepts else 0.0
+        ),
+        "scored_segment_only_beam_exact_rate": (
+            beam_exact_matches / scored_beam_concepts if scored_beam_concepts else None
+        ),
+        "mean_segment_only_beam_ned": (
+            sum(beam_neds) / len(beam_neds) if beam_neds else None
+        ),
+    }
+
+
+def summarize_segment_only_targets(
+    target_summaries: Sequence[Mapping[str, object]],
+    *,
+    output_kinds: Sequence[str] | None = None,
+) -> dict[str, object]:
+    """Aggregate target-level `task01-v1` segment-only summaries across multiple targets."""
+    planned = 0
+    scored_top = 0
+    scored_beam = 0
+    top_matches = 0
+    beam_matches = 0
+    weighted_top_ned = 0.0
+    weighted_beam_ned = 0.0
+    any_tones = False
+
+    committed_planned = 0
+    committed_scored_top = 0
+    committed_scored_beam = 0
+    committed_top_matches = 0
+    committed_beam_matches = 0
+    committed_weighted_top_ned = 0.0
+    committed_weighted_beam_ned = 0.0
+    fallback_planned = 0
+    fallback_top_matches = 0
+
+    for idx, item in enumerate(target_summaries):
+        any_tones = any_tones or bool(item.get("has_superscript_tones_in_gold"))
+        eval_n = int(item.get("evaluated_concepts", 0))
+        t_matches = int(item.get("segment_only_top_exact_matches", 0))
+        b_matches = int(item.get("segment_only_beam_exact_matches", 0))
+        st = int(item.get("scored_top_concepts", 0))
+        sb = int(item.get("scored_beam_concepts", 0))
+        t_ned = item.get("mean_segment_only_top_ned")
+        b_ned = item.get("mean_segment_only_beam_ned")
+
+        planned += eval_n
+        top_matches += t_matches
+        beam_matches += b_matches
+        if st > 0 and t_ned is not None:
+            scored_top += st
+            weighted_top_ned += float(t_ned) * st
+        if sb > 0 and b_ned is not None:
+            scored_beam += sb
+            weighted_beam_ned += float(b_ned) * sb
+
+        if output_kinds is not None and idx < len(output_kinds):
+            kind = output_kinds[idx]
+            if kind == "committed":
+                committed_planned += eval_n
+                committed_top_matches += t_matches
+                committed_beam_matches += b_matches
+                if st > 0 and t_ned is not None:
+                    committed_scored_top += st
+                    committed_weighted_top_ned += float(t_ned) * st
+                if sb > 0 and b_ned is not None:
+                    committed_scored_beam += sb
+                    committed_weighted_beam_ned += float(b_ned) * sb
+            elif kind == "identity_fallback":
+                fallback_planned += eval_n
+                fallback_top_matches += t_matches
+
+    out: dict[str, object] = {
+        "version": SEGMENT_ONLY_DIAGNOSTICS_VERSION,
+        "has_superscript_tones_in_gold": any_tones,
+        "planned_concepts": planned,
+        "scored_top_concepts": scored_top,
+        "scored_beam_concepts": scored_beam,
+        "segment_only_top_exact_matches": top_matches,
+        "segment_only_top_exact_rate": (
+            top_matches / planned if planned else None
+        ),
+        "mean_segment_only_top_ned": (
+            weighted_top_ned / scored_top if scored_top else None
+        ),
+        "segment_only_beam_exact_matches": beam_matches,
+        "segment_only_beam_exact_rate": (
+            beam_matches / planned if planned else None
+        ),
+        "mean_segment_only_beam_ned": (
+            weighted_beam_ned / scored_beam if scored_beam else None
+        ),
+    }
+    if output_kinds is not None:
+        out.update(
+            {
+                "committed_node_concepts": committed_planned,
+                "committed_scored_top_concepts": committed_scored_top,
+                "committed_scored_beam_concepts": committed_scored_beam,
+                "committed_segment_only_top_exact_matches": committed_top_matches,
+                "committed_segment_only_beam_exact_matches": committed_beam_matches,
+                "conditional_committed_segment_only_top_exact_rate": (
+                    committed_top_matches / committed_planned
+                    if committed_planned
+                    else None
+                ),
+                "conditional_committed_segment_only_beam_exact_rate": (
+                    committed_beam_matches / committed_planned
+                    if committed_planned
+                    else None
+                ),
+                "conditional_committed_mean_segment_only_top_ned": (
+                    committed_weighted_top_ned / committed_scored_top
+                    if committed_scored_top
+                    else None
+                ),
+                "conditional_committed_mean_segment_only_beam_ned": (
+                    committed_weighted_beam_ned / committed_scored_beam
+                    if committed_scored_beam
+                    else None
+                ),
+                "end_to_end_model_segment_only_top_exact_rate": (
+                    committed_top_matches / planned if planned else None
+                ),
+                "fallback_node_concepts": fallback_planned,
+                "fallback_segment_only_top_exact_matches": fallback_top_matches,
+            }
+        )
+    return out

@@ -62,6 +62,7 @@ from cognate_reconstruction.synthesis.generator import (
 
 FORWARD_EVALUATOR_VERSION = "r06-forward-v1"
 ETYMON_SPLIT_VERSION = "r06-etymon-split-v1"
+RULE_SUPPORT_VERSION = "p5-rule-support-v1"
 
 
 class AncestorSourceKind(StrEnum):
@@ -554,6 +555,19 @@ def _strip_boundaries(segments: Sequence[str]) -> tuple[str, ...]:
     return stripped if stripped else tuple(segments)
 
 
+def _clean_phonetic_segments(segments: Sequence[str] | None) -> tuple[str, ...]:
+    """Return non-empty, non-boundary segments, or `()` for empty/boundary-only inputs."""
+    if not segments:
+        return ()
+    return tuple(
+        tok
+        for tok in segments
+        if isinstance(tok, str)
+        and tok.strip()
+        and tok not in MORPHOLOGICAL_BOUNDARY_TOKENS
+    )
+
+
 def compute_corpus_contrast_equivalence(
     inferred_forms: Mapping[str, Sequence[str] | None],
     reference_forms: Mapping[str, Sequence[str] | None],
@@ -706,10 +720,10 @@ def _compute_complexity_report(
             form_id=f"{hypothesis.parent_node_id}:{cid}",
             variety_id=hypothesis.parent_node_id,
             concept_id=cid,
-            segments=tuple(segs),
+            segments=cleaned,
         )
         for cid, segs in dev_ancestor_forms.items()
-        if segs is not None and len(segs) > 0
+        if (cleaned := _clean_phonetic_segments(segs))
     )
 
     single_etymon_rule_ids: list[str] = []
@@ -760,6 +774,215 @@ def _compute_complexity_report(
             "rules whose APPLIED locations occur in <= 1 development etymon."
         ),
     )
+
+
+def _etymon_support_key(
+    concept_id: str,
+    concept_to_etymon_id: Mapping[str, str | None] | None,
+) -> tuple[str, str]:
+    raw = concept_to_etymon_id.get(concept_id) if concept_to_etymon_id is not None else None
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return ("concept", concept_id)
+    return ("etymon", str(raw))
+
+
+def compute_forward_rule_support(
+    hypothesis: ForwardBranchHypothesis,
+    *,
+    dev_ancestor_forms: Mapping[str, Sequence[str] | None] | None,
+    dev_target_daughter_forms: Mapping[str, Sequence[str]] | None = None,
+    dev_concept_to_etymon_id: Mapping[str, str | None] | None = None,
+    eval_per_concept_results: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute display-only per-rule etymon support and leave-one-etymon-out summaries.
+
+    For each rule ``r_idx`` in cascade order, counts:
+    - ``dev_scope_etymon_count`` (``n``): distinct dev etyma (or ``("concept", cid)``
+      when etymon ID is ``None``) where ``r_idx`` fires at its cascade position on
+      the intermediate form reaching ``r_idx``.
+    - ``dev_exact_hit_etymon_count`` (``x``): subset of those ``n`` dev etyma whose
+      full-cascade prediction matches ``dev_target_daughter_forms``.
+    - Display-only support indicators (never gates):
+      ``passes_majority_min3`` (``n >= 3 and 2 * x > n``) and
+      ``passes_ge2hit`` (``x >= 2 and 2 * x > n``).
+    - Leave-one-etymon-out (``loo``) counts checking, for each exact dev etymon ``e``,
+      whether all rules firing on ``e`` pass ``majority_min3`` / ``ge2hit`` on ``dev \\ {e}``.
+    - ``eval_zero_dev_support_rule_ids``: rules firing on the evaluated split despite
+      ``dev_scope_etymon_count == 0``.
+    """
+    rules = hypothesis.parsed_rules()
+    engine = RuleEngine()
+
+    dev_scope_available = dev_ancestor_forms is not None
+    dev_cleaned_anc: dict[str, tuple[str, ...]] = {}
+    if dev_ancestor_forms is not None:
+        for cid, segs in dev_ancestor_forms.items():
+            cleaned = _clean_phonetic_segments(segs)
+            if cleaned:
+                dev_cleaned_anc[cid] = cleaned
+    dev_concepts = list(dev_cleaned_anc.keys())
+    dev_targets_available = bool(dev_concepts) and (
+        dev_target_daughter_forms is not None
+        and all(
+            cid in dev_target_daughter_forms
+            and bool(_clean_phonetic_segments(dev_target_daughter_forms[cid]))
+            for cid in dev_concepts
+        )
+    )
+
+    current_forms = tuple(
+        LexicalForm(
+            form_id=f"{hypothesis.parent_node_id}:{cid}",
+            variety_id=hypothesis.parent_node_id,
+            concept_id=cid,
+            segments=dev_cleaned_anc[cid],
+        )
+        for cid in dev_concepts
+    )
+
+    etymon_concepts: dict[tuple[str, str], list[str]] = {}
+    etymon_fired_rules: dict[tuple[str, str], set[int]] = {}
+    for cid in dev_concepts:
+        ekey = _etymon_support_key(cid, dev_concept_to_etymon_id)
+        etymon_concepts.setdefault(ekey, []).append(cid)
+        etymon_fired_rules.setdefault(ekey, set())
+
+    fired_etyma_by_rule: list[set[tuple[str, str]]] = [set() for _ in rules]
+    for r_idx, rule in enumerate(rules):
+        if not current_forms:
+            continue
+        report = engine.apply_rule(rule, current_forms)
+        next_forms: list[LexicalForm] = []
+        for form, res in zip(current_forms, report.results, strict=True):
+            if res.status is ApplicationStatus.APPLIED and res.locations:
+                ekey = _etymon_support_key(form.concept_id, dev_concept_to_etymon_id)
+                fired_etyma_by_rule[r_idx].add(ekey)
+                etymon_fired_rules[ekey].add(r_idx)
+            next_forms.append(form.model_copy(update={"segments": res.output_segments}))
+        current_forms = tuple(next_forms)
+
+    regular_pred_by_cid = {form.concept_id: form.segments for form in current_forms}
+    etymon_exact: dict[tuple[str, str], bool] = {}
+    if dev_targets_available and dev_target_daughter_forms is not None:
+        for ekey, cids in etymon_concepts.items():
+            etymon_exact[ekey] = all(
+                regular_pred_by_cid[cid]
+                == _clean_phonetic_segments(dev_target_daughter_forms[cid])
+                for cid in cids
+            )
+
+    eval_fired_counts = [0] * len(rules)
+    if eval_per_concept_results is not None:
+        for rec in eval_per_concept_results:
+            for trace in rec.get("rule_traces") or ():
+                if (
+                    trace.get("status") == ApplicationStatus.APPLIED.value
+                    and trace.get("locations")
+                ):
+                    step_idx = int(trace["step_index"])
+                    if 0 <= step_idx < len(rules):
+                        eval_fired_counts[step_idx] += 1
+
+    rule_rows: list[dict[str, Any]] = []
+    n_by_rule: list[int] = []
+    x_by_rule: list[int | None] = []
+    eval_zero_dev_support_rule_ids: list[str] = []
+
+    for r_idx, rule in enumerate(rules):
+        scoped_etyma = fired_etyma_by_rule[r_idx]
+        n = len(scoped_etyma)
+        n_by_rule.append(n)
+        if dev_targets_available:
+            x = sum(1 for ekey in scoped_etyma if etymon_exact[ekey])
+            x_by_rule.append(x)
+            hit_rate: float | None = (x / n) if n > 0 else None
+            passes_maj3 = bool(n >= 3 and 2 * x > n)
+            passes_ge2 = bool(x >= 2 and 2 * x > n)
+        else:
+            x = None
+            x_by_rule.append(None)
+            hit_rate = None
+            passes_maj3 = False
+            passes_ge2 = False
+
+        if dev_scope_available and eval_fired_counts[r_idx] > 0 and n == 0:
+            if rule.rule_id not in eval_zero_dev_support_rule_ids:
+                eval_zero_dev_support_rule_ids.append(rule.rule_id)
+
+        rule_rows.append(
+            {
+                "step_index": r_idx,
+                "rule_id": rule.rule_id,
+                "rule_source": rule.source,
+                "dev_scope_etymon_count": n if dev_scope_available else None,
+                "dev_exact_hit_etymon_count": x,
+                "dev_exact_hit_rate": hit_rate,
+                "passes_majority_min3": passes_maj3,
+                "passes_ge2hit": passes_ge2,
+                "eval_fired_concept_count": eval_fired_counts[r_idx],
+            }
+        )
+
+    dev_etymon_count = len(etymon_concepts)
+    if dev_targets_available:
+        dev_exact_etymon_count: int | None = sum(
+            1 for ok in etymon_exact.values() if ok
+        )
+        loo_maj3 = 0
+        loo_ge2 = 0
+        for ekey, is_exact in etymon_exact.items():
+            if not is_exact:
+                continue
+            fired = etymon_fired_rules[ekey]
+            ok_maj3 = True
+            ok_ge2 = True
+            for r_idx in fired:
+                n_loo = n_by_rule[r_idx] - 1
+                x_raw = x_by_rule[r_idx]
+                assert x_raw is not None
+                x_loo = x_raw - 1
+                if not (n_loo >= 3 and 2 * x_loo > n_loo):
+                    ok_maj3 = False
+                if not (x_loo >= 2 and 2 * x_loo > n_loo):
+                    ok_ge2 = False
+            if ok_maj3:
+                loo_maj3 += 1
+            if ok_ge2:
+                loo_ge2 += 1
+        loo_summary: dict[str, Any] = {
+            "dev_etymon_count": dev_etymon_count,
+            "dev_exact_etymon_count": dev_exact_etymon_count,
+            "loo_supported_exact_etymon_count_majority_min3": loo_maj3,
+            "loo_supported_exact_etymon_count_ge2hit": loo_ge2,
+            "loo_supported_exact_etymon_rate_majority_min3": (
+                loo_maj3 / dev_etymon_count if dev_etymon_count else 0.0
+            ),
+            "loo_supported_exact_etymon_rate_ge2hit": (
+                loo_ge2 / dev_etymon_count if dev_etymon_count else 0.0
+            ),
+        }
+    else:
+        dev_exact_etymon_count = None
+        loo_summary = {
+            "dev_etymon_count": dev_etymon_count if dev_scope_available else 0,
+            "dev_exact_etymon_count": None,
+            "loo_supported_exact_etymon_count_majority_min3": None,
+            "loo_supported_exact_etymon_count_ge2hit": None,
+            "loo_supported_exact_etymon_rate_majority_min3": None,
+            "loo_supported_exact_etymon_rate_ge2hit": None,
+        }
+
+    return {
+        "support_version": RULE_SUPPORT_VERSION,
+        "display_only": True,
+        "dev_scope_available": dev_scope_available,
+        "dev_targets_available": dev_targets_available,
+        "dev_etymon_count": dev_etymon_count if dev_scope_available else 0,
+        "dev_exact_etymon_count": dev_exact_etymon_count,
+        "rules": rule_rows,
+        "loo": loo_summary,
+        "eval_zero_dev_support_rule_ids": eval_zero_dev_support_rule_ids,
+    }
 
 
 def build_residual_autopsy(
@@ -915,6 +1138,7 @@ def evaluate_forward_split(
     reference_ancestor_forms: Mapping[str, Sequence[str] | None] | None = None,
     dev_ancestor_forms_for_complexity: Mapping[str, Sequence[str] | None] | None = None,
     dev_concept_to_etymon_id: Mapping[str, str] | None = None,
+    dev_target_daughter_forms: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Execute a forward branch hypothesis on ``concept_ids`` and grade against ``target_daughter_forms``."""
     engine = RuleEngine()
@@ -945,7 +1169,8 @@ def evaluate_forward_split(
         }
 
         raw_anc = ancestor_forms.get(cid)
-        if raw_anc is None or len(raw_anc) == 0:
+        anc_segs = _clean_phonetic_segments(raw_anc)
+        if not anc_segs:
             record: dict[str, Any] = {
                 "concept_id": cid,
                 "etymon_id": etymon_id,
@@ -971,7 +1196,6 @@ def evaluate_forward_split(
             results_by_cid[cid] = record
             continue
 
-        anc_segs = _strip_boundaries(raw_anc)
         source_kind = classify_ancestor_source(
             anc_segs,
             sisters_for_cid,
@@ -1095,6 +1319,70 @@ def evaluate_forward_split(
         ),
     )
 
+    is_dev_split = "dev" in split_name.lower()
+    if is_dev_split:
+        support_dev_anc: Mapping[str, Sequence[str] | None] | None = (
+            dev_ancestor_forms_for_complexity
+            if dev_ancestor_forms_for_complexity is not None
+            else {cid: ancestor_forms.get(cid) for cid in concept_ids}
+        )
+        support_dev_targets: Mapping[str, Sequence[str]] | None = (
+            dev_target_daughter_forms
+            if dev_target_daughter_forms is not None
+            else target_daughter_forms
+        )
+        support_dev_etym: Mapping[str, str | None] | None = (
+            dev_concept_to_etymon_id
+            if dev_concept_to_etymon_id is not None
+            else concept_to_etymon_id
+        )
+    else:
+        # Held-out split: never fall back to evaluated split targets/ancestors.
+        support_dev_anc = dev_ancestor_forms_for_complexity
+        support_dev_targets = dev_target_daughter_forms
+        eval_concept_set = set(concept_ids)
+        eval_etymon_keys = {
+            _etymon_support_key(cid, concept_to_etymon_id) for cid in concept_ids
+        }
+        dev_cids_present: set[str] = set()
+        if support_dev_anc is not None:
+            dev_cids_present.update(support_dev_anc.keys())
+        if support_dev_targets is not None:
+            dev_cids_present.update(support_dev_targets.keys())
+        overlapping_concepts = sorted(eval_concept_set & dev_cids_present)
+        if overlapping_concepts:
+            raise ValueError(
+                f"Held-out split {split_name!r} overlaps dev concept_ids: "
+                f"{overlapping_concepts}"
+            )
+        raw_dev_etym = (
+            dev_concept_to_etymon_id
+            if dev_concept_to_etymon_id is not None
+            else concept_to_etymon_id
+        )
+        support_dev_etym = (
+            {cid: raw_dev_etym.get(cid) for cid in dev_cids_present}
+            if (raw_dev_etym is not None and dev_cids_present)
+            else None
+        )
+        dev_etymon_keys = {
+            _etymon_support_key(cid, support_dev_etym) for cid in dev_cids_present
+        }
+        overlapping_etyma = sorted(eval_etymon_keys & dev_etymon_keys)
+        if overlapping_etyma:
+            raise ValueError(
+                f"Held-out split {split_name!r} overlaps dev etymon IDs: "
+                f"{[ek[1] for ek in overlapping_etyma]}"
+            )
+
+    rule_support = compute_forward_rule_support(
+        hypothesis,
+        dev_ancestor_forms=support_dev_anc,
+        dev_target_daughter_forms=support_dev_targets,
+        dev_concept_to_etymon_id=support_dev_etym,
+        eval_per_concept_results=per_concept_results,
+    )
+
     evidence_channel = (
         "development_fitting"
         if "dev" in split_name.lower()
@@ -1127,6 +1415,7 @@ def evaluate_forward_split(
         "unattested_predicted_reflex_count": unattested_predicted_reflex_count,
         "ancestor_evaluation": ancestor_evaluation,
         "complexity_report": complexity_report.as_dict(),
+        "rule_support": rule_support,
         "residual_autopsy": residual_autopsy,
         "per_concept": per_concept_results,
     }
@@ -1192,7 +1481,7 @@ def compare_forward_hypotheses(
         else None
     )
 
-    return {
+    comparison: dict[str, Any] = {
         "before_hypothesis_id": before_eval.get("hypothesis_id"),
         "after_hypothesis_id": after_eval.get("hypothesis_id"),
         "split_name": after_eval.get("split_name"),
@@ -1207,6 +1496,16 @@ def compare_forward_hypotheses(
         "delta_validated_mean_ned": delta_ned,
         "per_concept_changes": per_concept_changes,
     }
+    before_support = before_eval.get("rule_support")
+    after_support = after_eval.get("rule_support")
+    if isinstance(before_support, Mapping) or isinstance(after_support, Mapping):
+        comparison["before_rule_support_loo"] = (
+            before_support.get("loo") if isinstance(before_support, Mapping) else None
+        )
+        comparison["after_rule_support_loo"] = (
+            after_support.get("loo") if isinstance(after_support, Mapping) else None
+        )
+    return comparison
 
 
 def evaluate_rule_order_permutations(
@@ -1298,12 +1597,14 @@ __all__ = [
     "ForwardComplexityReport",
     "ForwardLexicalException",
     "ForwardRuleStageTrace",
+    "RULE_SUPPORT_VERSION",
     "build_etymon_cluster_split",
     "build_residual_autopsy",
     "check_forward_cascade_invertibility",
     "classify_ancestor_source",
     "compare_forward_hypotheses",
     "compute_corpus_contrast_equivalence",
+    "compute_forward_rule_support",
     "evaluate_forward_split",
     "evaluate_rule_order_permutations",
     "mask_target_daughter_in_payload",

@@ -42,6 +42,7 @@ from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
 
 CRITIC_EVALUATOR_VERSION = "r07-critic-v1"
 CRITIC_CORPUS_VERSION = "r07-critic-corpus-v1"
+CRITIC_DIAGNOSTICS_VERSION = "p1p5-v1"
 CRITIC_TOOL_NAME = "submit_hypothesis_critique"
 DEFAULT_CRITIC_MODE: Literal["deterministic_full"] = "deterministic_full"
 REAL_RUN_AUDIT_MODE: Literal["real_run_provenance_v1"] = "real_run_provenance_v1"
@@ -3333,6 +3334,410 @@ def _analysis_lost_unit_provenance(analysis: Any) -> bool:
     )
 
 
+def _none_safe_token_key(token: str | None) -> tuple[int, str]:
+    return (0, "") if token is None else (1, token)
+
+
+def _none_safe_reflex_key(reflexes: Sequence[str | None]) -> tuple[tuple[int, str], ...]:
+    return tuple(_none_safe_token_key(r) for r in reflexes)
+
+
+def _segment_display_label(segment: str | None) -> str:
+    return "Ø" if segment is None else segment
+
+
+def _mapping_relation_kind(proto_segment: str | None, child_reflex: str | None) -> str:
+    if proto_segment is None and child_reflex is None:
+        return "absent_in_both"
+    if proto_segment is None:
+        return "insertion_in_child"
+    if child_reflex is None:
+        return "deletion_in_child"
+    if proto_segment == child_reflex:
+        return "identity"
+    return "substitution"
+
+
+def _is_boundary_resolution_column(col: Any) -> bool:
+    from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
+
+    unit_id = getattr(col, "unit_id", None)
+    if isinstance(unit_id, str) and unit_id.startswith("boundary:"):
+        return True
+    proto_seg = getattr(col, "proto_segment", None)
+    if proto_seg in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        return True
+    reflexes = getattr(col, "reflexes", ()) or ()
+    non_null = [r for r in reflexes if r is not None]
+    return bool(non_null) and all(r in MORPHOLOGICAL_BOUNDARY_TOKENS for r in non_null)
+
+
+def _column_etymon_stratum(
+    concept_id: str,
+    col: Any,
+    *,
+    has_evidence_revision: bool,
+) -> tuple[str, ...]:
+    """Derive the independent counting stratum for one column resolution.
+
+    Matches `correspondence_sets.make_set`:
+    - When `has_evidence_revision` is True: inherits `etymon_id` from
+      `col.source_positions` (or `cog:*` `unit_id` when not `whole:unknown`),
+      falling back to unresolved `("unresolved", concept_id, unit_id)`.
+    - When `has_evidence_revision` is False (legacy trajectories): uses
+      `("concept", concept_id)`.
+    """
+    if not has_evidence_revision:
+        return ("concept", concept_id)
+
+    unit_id = getattr(col, "unit_id", None)
+    etymon_id: str | None = None
+    if unit_id != "whole:unknown":
+        for src in getattr(col, "source_positions", ()) or ():
+            cid_etym = getattr(src, "cognate_set_id", None)
+            if cid_etym is not None:
+                etymon_id = str(cid_etym)
+                break
+        if etymon_id is None and isinstance(unit_id, str) and unit_id.startswith("cog:"):
+            etymon_id = unit_id[4:]
+    if etymon_id is not None:
+        return ("etymon", etymon_id)
+    return ("unresolved", concept_id, str(unit_id or "whole:unknown"))
+
+
+def _build_node_assembly_provenance_diagnostic(
+    active_reports: Sequence[Any],
+    child_ids: Sequence[str],
+    *,
+    recurrence_sets: Sequence[Any] = (),
+) -> dict[str, Any]:
+    """Recompute uncapped P1/P2 structural assembly provenance from stored reports."""
+    from cognate_reconstruction.traversal.assembly_provenance import (
+        summarize_assembly_provenance,
+    )
+
+    prov = summarize_assembly_provenance(
+        active_reports,
+        child_ids,
+        recurrence_sets=recurrence_sets,
+        max_concepts=None,
+        max_patterns=None,
+    )
+    single_clade_ids = sorted(
+        c.concept_id for c in prov.all_concepts if c.has_single_clade_passthrough
+    )
+    peripheral_ids = sorted(
+        c.concept_id for c in prov.all_concepts if c.has_peripheral_single_witness_span
+    )
+    multi_witness_mix_ids = sorted(
+        c.concept_id for c in prov.all_concepts if c.has_multi_witness_uncommitted_mix
+    )
+    uncommitted_core_ids = sorted(
+        c.concept_id for c in prov.all_concepts if c.has_uncommitted_multi_witness_core
+    )
+    structural_locus_any = sorted(
+        set(single_clade_ids)
+        | set(peripheral_ids)
+        | set(multi_witness_mix_ids)
+        | set(uncommitted_core_ids)
+    )
+    provenance_flagged_any = sorted(c.concept_id for c in prov.concepts)
+
+    return {
+        "child_ids": list(prov.child_ids),
+        "columns_stripped": prov.columns_stripped,
+        "total_concept_count": prov.total_concept_count,
+        "concept_total": prov.concept_total,
+        "pattern_total": prov.pattern_total,
+        "single_clade_passthrough_concepts": prov.single_clade_passthrough_concept_count,
+        "peripheral_single_witness_concepts": prov.peripheral_single_witness_span_concept_count,
+        "multi_witness_uncommitted_mix_concepts": prov.multi_witness_uncommitted_mix_concept_count,
+        "uncommitted_multi_witness_core_concepts": prov.uncommitted_multi_witness_core_concept_count,
+        "concept_ids": {
+            "single_clade_passthrough": single_clade_ids,
+            "peripheral_single_witness": peripheral_ids,
+            "multi_witness_uncommitted_mix": multi_witness_mix_ids,
+            "uncommitted_multi_witness_core": uncommitted_core_ids,
+            "structural_locus_any": structural_locus_any,
+            "provenance_flagged_any": provenance_flagged_any,
+        },
+        "concepts": [
+            {
+                "concept_id": c.concept_id,
+                "emitted_column_count": c.emitted_column_count,
+                "active_child_count": c.active_child_count,
+                "columns_stripped": c.columns_stripped,
+                "uncommitted_emitted_columns": list(c.uncommitted_emitted_columns),
+                "single_witness_columns": list(c.single_witness_columns),
+                "peripheral_single_witness_columns": list(
+                    c.peripheral_single_witness_columns
+                ),
+                "internal_uncommitted_single_witness_columns": list(
+                    c.internal_uncommitted_single_witness_columns
+                ),
+                "uncommitted_disagreeing_core_columns": list(
+                    c.uncommitted_disagreeing_core_columns
+                ),
+                "best_witness_coverage": (
+                    list(c.best_witness_coverage)
+                    if c.best_witness_coverage is not None
+                    else None
+                ),
+                "has_single_clade_passthrough": c.has_single_clade_passthrough,
+                "has_peripheral_single_witness_span": c.has_peripheral_single_witness_span,
+                "has_multi_witness_uncommitted_mix": c.has_multi_witness_uncommitted_mix,
+                "has_uncommitted_multi_witness_core": c.has_uncommitted_multi_witness_core,
+            }
+            for c in prov.concepts
+        ],
+        "uncommitted_patterns": [
+            {
+                "reflexes": list(p.reflexes),
+                "set_id": p.set_id,
+                "concept_count": p.concept_count,
+                "column_count": p.column_count,
+                "emitted_column_count": p.emitted_column_count,
+                "example_concept_ids": list(p.example_concept_ids),
+            }
+            for p in prov.uncommitted_patterns
+        ],
+    }
+
+
+def _build_node_contrastive_branch_support(
+    node_id: str,
+    active_reports: Sequence[Any],
+    child_ids: Sequence[str],
+    *,
+    attesting_by_concept: Mapping[str, set[str]],
+    reconstructed_node_ids: frozenset[str],
+    has_evidence_revision: bool,
+) -> dict[str, Any]:
+    """Compute gold-free P5 contrastive branch support `(x, mixed, n)` per active child.
+
+    Follows Q4 edge-case rules:
+    - Excludes outgroups (active `child_ids` only) and labels `child_kind: leaf|reconstructed`.
+    - Skips uncommitted (`residue_policy`, `residue_disposition`, `restoration`) columns and
+      `+`/`-` boundary units.
+    - Distinguishes unattested children in a concept/unit from attested phonological deletions
+      (`Ø` inside an attested child unit): unattested `None` gaps never emit `"deletion_in_child"`
+      rows and never inject `"Ø"` into sibling `competing_from_reflexes`.
+    - Counts independent etymon/unit strata matching `make_set` (`independent-etyma-v1`) or
+      `concepts-legacy` when `evidence_revision` is absent.
+    - Etyma recurring across compounds with differing child reflexes under a proto count in
+      `mixed`, not `x`.
+    - Reports `(x, mixed, n)` for each chosen proto alongside every competitor
+      (`competing_choices` commitments + distinct non-chosen attested child reflexes, labeling
+      `None` insertion/deletion explicitly and reporting `(0, 0, 0)` when never chosen).
+    """
+    from cognate_reconstruction.schemas.evidence import COUNT_SEMANTICS_VERSION
+
+    count_semantics = (
+        COUNT_SEMANTICS_VERSION if has_evidence_revision else "concepts-legacy"
+    )
+    ordered_children = tuple(child_ids)
+
+    # Per child_idx -> chosen proto_segment -> stratum -> set of observed child reflexes
+    reflexes_by_child_proto: list[dict[str | None, dict[tuple[str, ...], set[str | None]]]] = [
+        {} for _ in ordered_children
+    ]
+    # Group committed columns by (reflexes, chosen_proto_segment, attested_mask)
+    groups: dict[
+        tuple[tuple[str | None, ...], str | None, tuple[bool, ...]], dict[str, Any]
+    ] = {}
+    committed_column_count = 0
+
+    for rep in active_reports:
+        cid = rep.concept_id
+        att_children = attesting_by_concept.get(cid, set())
+
+        # Partition concept columns by unit_id to detect children unattested in a unit
+        unit_cols_by_id: dict[str | None, list[Any]] = {}
+        for col in rep.columns:
+            unit_cols_by_id.setdefault(getattr(col, "unit_id", None), []).append(col)
+        unit_count = len(unit_cols_by_id)
+
+        unit_attested_mask: dict[str | None, tuple[bool, ...]] = {}
+        for uid, u_cols in unit_cols_by_id.items():
+            mask: list[bool] = []
+            for child_idx, ch_id in enumerate(ordered_children):
+                has_non_null = any(
+                    child_idx < len(c.reflexes) and c.reflexes[child_idx] is not None
+                    for c in u_cols
+                )
+                if has_non_null:
+                    mask.append(True)
+                elif ch_id not in att_children:
+                    mask.append(False)
+                elif len(u_cols) >= 2 or unit_count >= 2:
+                    # Child has zero segments across this multi-column or multi-unit block ->
+                    # unattested in this cognate unit (not an attested phonological deletion).
+                    mask.append(False)
+                else:
+                    # Single-unit, single-column attested concept where child has gap -> deletion.
+                    mask.append(True)
+            unit_attested_mask[uid] = tuple(mask)
+
+        for col in rep.columns:
+            if col.resolved_by not in ("set", "conditioned_set"):
+                continue
+            if _is_boundary_resolution_column(col):
+                continue
+            committed_column_count += 1
+            stratum = _column_etymon_stratum(
+                cid, col, has_evidence_revision=has_evidence_revision
+            )
+            proto_seg = col.proto_segment
+            reflexes = tuple(col.reflexes)
+            raw_mask = unit_attested_mask[getattr(col, "unit_id", None)]
+            col_mask = tuple(
+                raw_mask[idx] if idx < len(raw_mask) else (reflexes[idx] is not None)
+                for idx in range(len(reflexes))
+            )
+
+            for child_idx, ch_id in enumerate(ordered_children):
+                if child_idx >= len(reflexes):
+                    continue
+                if not col_mask[child_idx]:
+                    continue
+                rx = reflexes[child_idx]
+                proto_map = reflexes_by_child_proto[child_idx].setdefault(proto_seg, {})
+                proto_map.setdefault(stratum, set()).add(rx)
+
+            gkey = (reflexes, proto_seg, col_mask)
+            entry = groups.get(gkey)
+            if entry is None:
+                entry = {
+                    "reflexes": reflexes,
+                    "proto_segment": proto_seg,
+                    "attested_mask": col_mask,
+                    "set_ids": set(),
+                    "strata": set(),
+                    "column_count": 0,
+                    "competing_choice_protos": set(),
+                }
+                groups[gkey] = entry
+            entry["column_count"] += 1
+            entry["strata"].add(stratum)
+            if col.set_id is not None:
+                entry["set_ids"].add(col.set_id)
+            for comp in getattr(col, "competing_choices", ()) or ():
+                comp_proto = getattr(comp, "proto_segment", None)
+                if comp_proto != proto_seg:
+                    entry["competing_choice_protos"].add(comp_proto)
+
+    def _support_triple(
+        child_idx: int,
+        proto_seg: str | None,
+        target_reflex: str | None,
+    ) -> dict[str, int]:
+        strata_map = reflexes_by_child_proto[child_idx].get(proto_seg)
+        if not strata_map:
+            return {"x": 0, "mixed": 0, "n": 0}
+        x = 0
+        mixed = 0
+        for observed in strata_map.values():
+            if len(observed) > 1:
+                mixed += 1
+            elif next(iter(observed)) == target_reflex:
+                x += 1
+        return {"x": x, "mixed": mixed, "n": len(strata_map)}
+
+    sorted_groups = sorted(
+        groups.values(),
+        key=lambda item: (
+            -len(item["strata"]),
+            -int(item["column_count"]),
+            _none_safe_reflex_key(item["reflexes"]),
+            _none_safe_token_key(item["proto_segment"]),
+            item["attested_mask"],
+        ),
+    )
+
+    children_out: list[dict[str, Any]] = []
+    for child_idx, ch_id in enumerate(ordered_children):
+        child_kind = (
+            "reconstructed" if ch_id in reconstructed_node_ids else "leaf"
+        )
+        group_rows: list[dict[str, Any]] = []
+        for grp in sorted_groups:
+            reflexes = grp["reflexes"]
+            att_mask = grp["attested_mask"]
+            if child_idx >= len(reflexes) or not att_mask[child_idx]:
+                # Never emit a "deletion_in_child" row for an unattested child.
+                continue
+            chosen_proto = grp["proto_segment"]
+            child_rx = reflexes[child_idx]
+            chosen_support = _support_triple(child_idx, chosen_proto, child_rx)
+
+            competing_from_choices: set[str | None] = set(grp["competing_choice_protos"])
+            # Only include reflexes from attested children (never unattested-child None gaps).
+            competing_from_reflexes: set[str | None] = {
+                reflexes[idx]
+                for idx in range(len(reflexes))
+                if att_mask[idx] and reflexes[idx] != chosen_proto
+            }
+            all_competitors = sorted(
+                competing_from_choices | competing_from_reflexes,
+                key=_none_safe_token_key,
+            )
+
+            competitor_rows: list[dict[str, Any]] = []
+            for alt_proto in all_competitors:
+                alt_support = _support_triple(child_idx, alt_proto, child_rx)
+                sources: list[str] = []
+                if alt_proto in competing_from_choices:
+                    sources.append("competing_choice")
+                if alt_proto in competing_from_reflexes:
+                    sources.append("child_reflex")
+                competitor_rows.append(
+                    {
+                        "proto_segment": alt_proto,
+                        "proto_label": _segment_display_label(alt_proto),
+                        "mapping_kind": _mapping_relation_kind(alt_proto, child_rx),
+                        "competitor_sources": sources,
+                        "x": alt_support["x"],
+                        "mixed": alt_support["mixed"],
+                        "n": alt_support["n"],
+                    }
+                )
+
+            group_rows.append(
+                {
+                    "reflexes": list(reflexes),
+                    "set_ids": sorted(grp["set_ids"]),
+                    "column_count": grp["column_count"],
+                    "stratum_count": len(grp["strata"]),
+                    "child_reflex": child_rx,
+                    "child_reflex_label": _segment_display_label(child_rx),
+                    "chosen_proto_segment": chosen_proto,
+                    "chosen_proto_label": _segment_display_label(chosen_proto),
+                    "chosen_mapping_kind": _mapping_relation_kind(
+                        chosen_proto, child_rx
+                    ),
+                    "chosen_support": chosen_support,
+                    "competitors": competitor_rows,
+                }
+            )
+
+        children_out.append(
+            {
+                "child_node_id": ch_id,
+                "child_kind": child_kind,
+                "group_count": len(group_rows),
+                "groups": group_rows,
+            }
+        )
+
+    return {
+        "node_id": node_id,
+        "count_semantics": count_semantics,
+        "committed_column_count": committed_column_count,
+        "group_count": len(sorted_groups),
+        "children": children_out,
+    }
+
+
 def audit_run_directory(
     run_dir: str | Path,
     payload: WorkbenchPayload | None = None,
@@ -3607,6 +4012,11 @@ def audit_run_directory(
     }
     nodes_report: dict[str, dict[str, Any]] = {}
     all_defects: list[dict[str, Any]] = []
+    assembly_provenance_by_node: dict[str, dict[str, Any]] = {}
+    contrastive_branch_support_by_node: dict[str, dict[str, Any]] = {}
+    reconstructed_node_ids: frozenset[str] = frozenset(
+        set(steps_by_node.keys()) | set(topology.children_by_internal.keys())
+    )
 
     for node_id in nodes_audited:
         step = steps_by_node.get(node_id)
@@ -3695,10 +4105,18 @@ def audit_run_directory(
         claims_to_audit: list[dict[str, Any]] = []
         preview_set_to_concepts: dict[str, set[str]] = {}
         preview_set_to_columns: dict[str, set[int]] = {}
+        preview_evidence_revision: str | None = None
+        node_recurrence_sets: tuple[Any, ...] = ()
+        seg_overlay_id: str | None = None
+        aln_overlay_id: str | None = None
+        node_unit_orders: tuple[Any, ...] = ()
 
         if is_committed and isinstance(committed_obj, CommittedProtoInventory):
             inventory_source = "committed"
             req = committed_obj.request
+            seg_overlay_id = req.segmentation_overlay_id
+            aln_overlay_id = req.alignment_overlay_id
+            node_unit_orders = req.unit_orders
             residue_policy = req.residue_policy.value
             node_summary_text = req.summary or ""
             is_identity_short_circuit = committed_obj.identity_reconstruction
@@ -3794,6 +4212,9 @@ def audit_run_directory(
                             unit_orders=req.unit_orders,
                         )
                         local_sets.update(s.set_id for s in inv_sets.sets)
+                        node_recurrence_sets = (
+                            inv_sets.recurrence_patterns or inv_sets.sets
+                        )
                     except Exception:
                         pass
 
@@ -4022,6 +4443,30 @@ def audit_run_directory(
                     },
                 }
 
+            raw_prev_ev_rev = prev_res.get("evidence_revision") or (
+                raw_last_res.get("evidence_revision")
+                if isinstance(raw_last_res, Mapping)
+                else None
+            )
+            if isinstance(raw_prev_ev_rev, str) and raw_prev_ev_rev.strip():
+                preview_evidence_revision = raw_prev_ev_rev
+            seg_overlay_id = prev_args.get("segmentation_overlay_id")
+            aln_overlay_id = prev_args.get("alignment_overlay_id")
+            raw_prev_uorders = prev_args.get("unit_orders")
+            if isinstance(raw_prev_uorders, Sequence):
+                from cognate_reconstruction.schemas.evidence import UnitOrderClaim
+
+                parsed_prev_uorders: list[Any] = []
+                for uo in raw_prev_uorders:
+                    if isinstance(uo, Mapping):
+                        try:
+                            parsed_prev_uorders.append(
+                                UnitOrderClaim.model_validate(uo)
+                            )
+                        except Exception:
+                            pass
+                node_unit_orders = tuple(parsed_prev_uorders)
+
             residue_policy = str(
                 prev_res.get("residue_policy")
                 or (
@@ -4195,6 +4640,9 @@ def audit_run_directory(
                             ),
                         )
                         local_sets.update(s.set_id for s in inv_sets.sets)
+                        node_recurrence_sets = (
+                            inv_sets.recurrence_patterns or inv_sets.sets
+                        )
                         binding_by_col_id = {
                             b.column_id: b
                             for b in column_bindings(alignment_map, child_ids)
@@ -4786,6 +5234,119 @@ def audit_run_directory(
             defect_counts_by_category[d["category"]] += 1
             all_defects.append(d)
 
+        has_evidence_revision = bool(
+            (
+                isinstance(committed_obj, CommittedProtoInventory)
+                and committed_obj.evidence_revision is not None
+            )
+            or preview_evidence_revision is not None
+            or (
+                committed_obj is None
+                and any(
+                    getattr(col, "evidence_column_id", None) is not None
+                    for r in active_reports
+                    for col in r.columns
+                )
+            )
+        )
+        has_uncommitted_cols = any(
+            col.resolved_by == "residue_policy"
+            for r in active_reports
+            for col in r.columns
+        )
+        if not node_recurrence_sets and has_uncommitted_cols and child_ids:
+            try:
+                from cognate_reconstruction.agent.context import AgentContext
+                from cognate_reconstruction.agent.tools.inventory_evidence import (
+                    node_inventory,
+                )
+                from cognate_reconstruction.alignment.lingpy_adapter import (
+                    LingPyAligner,
+                )
+                from cognate_reconstruction.traversal.beam import (
+                    beam_to_lexicon,
+                )
+
+                ctx_for_rec: AgentContext | None = None
+                if step is not None and step.input_beams:
+                    ctx_for_rec = AgentContext(
+                        node_id=node_id,
+                        child_lexicons=tuple(
+                            beam_to_lexicon(b) for b in step.input_beams
+                        ),
+                        child_beams=step.input_beams,
+                        aligner=LingPyAligner(),
+                    )
+                elif payload is not None:
+                    by_var = {lex.variety_id: lex for lex in payload.lexicons}
+                    ch_lexs = tuple(
+                        beam_to_lexicon(steps_by_node[cid].output_beam)
+                        if cid in steps_by_node
+                        else by_var[cid]
+                        for cid in child_ids
+                        if cid in steps_by_node or cid in by_var
+                    )
+                    if len(ch_lexs) == len(child_ids):
+                        ctx_for_rec = AgentContext(
+                            node_id=node_id,
+                            child_lexicons=ch_lexs,
+                            aligner=LingPyAligner(),
+                        )
+                if ctx_for_rec is not None:
+                    if seg_overlay_id is not None or aln_overlay_id is not None:
+                        from cognate_reconstruction.agent.tools import (
+                            default_tool_registry,
+                        )
+
+                        overlay_reg = default_tool_registry(
+                            inventory_protocol="full-payload"
+                        )
+                        for ex in exchanges:
+                            if not ex.get("ok"):
+                                continue
+                            ex_name = ex.get("name")
+                            if ex_name not in ("segment_morphemes", "realign"):
+                                continue
+                            try:
+                                overlay_reg.execute(
+                                    LLMToolCall(
+                                        call_id=str(
+                                            ex.get("call_id") or "replay-overlay"
+                                        ),
+                                        name=str(ex_name),
+                                        arguments=dict(ex.get("arguments") or {}),
+                                    ),
+                                    ctx_for_rec,
+                                )
+                            except Exception:
+                                pass
+                    rec_inv, _ = node_inventory(
+                        ctx_for_rec,
+                        segmentation_overlay_id=seg_overlay_id,
+                        alignment_overlay_id=aln_overlay_id,
+                        unit_orders=node_unit_orders,
+                    )
+                    node_recurrence_sets = (
+                        rec_inv.recurrence_patterns or rec_inv.sets
+                    )
+            except Exception:
+                pass
+        assembly_provenance_by_node[node_id] = _build_node_assembly_provenance_diagnostic(
+            active_reports,
+            child_ids,
+            recurrence_sets=node_recurrence_sets,
+        )
+        contrastive_branch_support_by_node[node_id] = (
+            _build_node_contrastive_branch_support(
+                node_id,
+                active_reports,
+                child_ids,
+                attesting_by_concept=attesting_by_concept,
+                reconstructed_node_ids=reconstructed_node_ids,
+                has_evidence_revision=has_evidence_revision,
+            )
+        )
+
         nodes_report[node_id] = {
             "node_id": node_id,
             "is_root": is_root,
@@ -4804,6 +5365,7 @@ def audit_run_directory(
 
     return {
         "evaluator_version": CRITIC_EVALUATOR_VERSION,
+        "diagnostics_version": CRITIC_DIAGNOSTICS_VERSION,
         "audit_mode": REAL_RUN_AUDIT_MODE,
         "run_dir": str(directory),
         "run_id": artifact_run_id,
@@ -4816,11 +5378,16 @@ def audit_run_directory(
         "defect_counts_by_category": defect_counts_by_category,
         "nodes": nodes_report,
         "defects": all_defects,
+        "diagnostics": {
+            "assembly_provenance": assembly_provenance_by_node,
+            "contrastive_branch_support": contrastive_branch_support_by_node,
+        },
     }
 
 
 __all__ = [
     "CRITIC_CORPUS_VERSION",
+    "CRITIC_DIAGNOSTICS_VERSION",
     "CRITIC_EVALUATOR_VERSION",
     "CRITIC_TOOL_NAME",
     "DEFAULT_CRITIC_MODE",

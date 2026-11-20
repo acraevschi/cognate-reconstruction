@@ -65,6 +65,7 @@ from cognate_reconstruction.benchmarks.ledger import RunResources, batch_totals,
 from cognate_reconstruction.evaluation.forward import compute_corpus_contrast_equivalence
 from cognate_reconstruction.evaluation.run import (
     evaluate_run,
+    evaluate_run_diagnostics,
     load_result_or_summary,
     step_from_artifact,
 )
@@ -82,7 +83,7 @@ from cognate_reconstruction.traversal import (
     ProtoInventoryAssembler,
     RuleBasedReconstructor,
 )
-from cognate_reconstruction.traversal.beam import beam_to_lexicon, make_leaf_beam
+from cognate_reconstruction.traversal.beam import BeamPolicy, beam_to_lexicon, make_leaf_beam
 from cognate_reconstruction.tree import assign_node_ids, parse_newick, postorder_groups
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2176,6 +2177,92 @@ def compute_r06_contrast_by_target(eval_report) -> dict[str, dict[str, Any]]:
     return out
 
 
+def join_assembly_provenance_with_targets(
+    critic_report: Mapping[str, Any],
+    eval_report,
+) -> dict[str, Any]:
+    """Join gold-free critic `assembly_provenance` against `eval_report` target hits/misses.
+
+    Reports observational P1 locus precision/recall on misses vs hits per target node
+    without ever passing gold into the critic.
+    """
+    diagnostics = critic_report.get("diagnostics")
+    prov_by_node = (
+        diagnostics.get("assembly_provenance")
+        if isinstance(diagnostics, Mapping)
+        else None
+    )
+    if not isinstance(prov_by_node, Mapping):
+        return {"targets": {}}
+
+    category_keys = (
+        "provenance_flagged_any",
+        "structural_locus_any",
+        "single_clade_passthrough",
+        "peripheral_single_witness",
+        "multi_witness_uncommitted_mix",
+        "uncommitted_multi_witness_core",
+    )
+
+    targets_out: dict[str, Any] = {}
+    skipped_targets: dict[str, str] = {}
+    for target in eval_report.targets:
+        node_id = target.node_id
+        node_prov = prov_by_node.get(node_id)
+        if not isinstance(node_prov, Mapping):
+            continue
+        if target.output_kind != "committed":
+            skipped_targets[node_id] = f"output_kind={target.output_kind}"
+            continue
+        if node_prov.get("columns_stripped", False):
+            skipped_targets[node_id] = "columns_stripped"
+            continue
+        evaluated_ids = {c.concept_id for c in target.evaluation.concepts}
+        misses = {c.concept_id for c in target.evaluation.concepts if not c.top_exact_match}
+        hits = evaluated_ids - misses
+        concept_ids_map = node_prov.get("concept_ids")
+        if not isinstance(concept_ids_map, Mapping):
+            concept_ids_map = {}
+
+        categories: dict[str, Any] = {}
+        for cat in category_keys:
+            flagged = {
+                str(cid) for cid in (concept_ids_map.get(cat) or ())
+            } & evaluated_ids
+            on_misses = sorted(flagged & misses)
+            on_hits = sorted(flagged & hits)
+            flagged_n = len(flagged)
+            miss_n = len(misses)
+            hit_n = len(hits)
+            categories[cat] = {
+                "flagged_evaluated_count": flagged_n,
+                "flagged_on_misses": len(on_misses),
+                "miss_count": miss_n,
+                "miss_recall": (len(on_misses) / miss_n if miss_n else None),
+                "flagged_on_hits": len(on_hits),
+                "hit_count": hit_n,
+                "hit_flag_rate": (len(on_hits) / hit_n if hit_n else None),
+                "miss_precision": (len(on_misses) / flagged_n if flagged_n else None),
+                "flagged_miss_concept_ids": on_misses,
+                "flagged_hit_concept_ids": on_hits,
+            }
+
+        targets_out[node_id] = {
+            "node_id": node_id,
+            "target_validity": (
+                target.evaluation.target_validity.value
+                if target.evaluation.target_validity
+                else None
+            ),
+            "evaluated_concepts": len(evaluated_ids),
+            "top_exact_matches": len(hits),
+            "top_miss_count": len(misses),
+            "categories": categories,
+        }
+
+    return {"targets": targets_out, "skipped_targets": skipped_targets}
+
+
 def counterfactual_assembly_replay(
     run_dir: Path,
     payload: WorkbenchPayload,
@@ -2185,7 +2272,7 @@ def counterfactual_assembly_replay(
     anchor_match_factor: float | None = None,
     anchors_by_node: Mapping[str, Sequence[LexicalForm]] | None = None,
 ) -> dict[str, Any]:
-    """$0 offline replay of saved node commits under `tied_confidence_threshold=None` vs `0.5`."""
+    """$0 offline replay of saved node commits under `threshold=None`, `0.5`, and opt-in P3 `BeamPolicy`."""
     dataset = ingest_payload(payload)
     root = parse_newick(dataset.tree.newick)
     ids = assign_node_ids(root)
@@ -2251,15 +2338,28 @@ def counterfactual_assembly_replay(
         for analysis in source_analyses(form)
         for piece in analysis.pieces
     }
+    replay_policies: tuple[tuple[str, BeamPolicy], ...] = (
+        ("single_winner_none", BeamPolicy(tied_confidence_threshold=None)),
+        ("tied_beam_0_5", BeamPolicy(tied_confidence_threshold=0.5)),
+        (
+            "p3_norm_soft_res",
+            BeamPolicy(
+                normalize_column_outcomes=True,
+                soft_unequal_alternatives=True,
+                expand_single_unit_residue_ties=True,
+            ),
+        ),
+    )
+    policy_by_label = dict(replay_policies)
     regimes: dict[str, dict[str, ReconstructionStep]] = {}
     rebound_by_regime: dict[str, dict[str, dict[str, Any]]] = {}
-    for label, threshold in (("single_winner_none", None), ("tied_beam_0_5", 0.5)):
+    for label, policy in replay_policies:
         asm = ProtoInventoryAssembler(
             beam_width=beam_width,
             anchor_policy=resolved_anchor_policy,
             anchor_match_factor=resolved_anchor_factor,
             aligner=aligner,
-            tied_confidence_threshold=threshold,
+            beam_policy=policy,
         )
         rule_rec = RuleBasedReconstructor(
             beam_width=beam_width,
@@ -2347,10 +2447,7 @@ def counterfactual_assembly_replay(
                                 update={
                                     "set_id": old_to_new_set_id[comm.set_id],
                                     "merges_with_set_id": (
-                                        old_to_new_set_id.get(
-                                            comm.merges_with_set_id,
-                                            comm.merges_with_set_id,
-                                        )
+                                        old_to_new_set_id.get(comm.merges_with_set_id)
                                         if comm.merges_with_set_id is not None
                                         else None
                                     ),
@@ -2361,14 +2458,16 @@ def counterfactual_assembly_replay(
                         )
                         rebound_shared_claims = tuple(
                             claim.model_copy(
-                                update={
-                                    "member_set_ids": tuple(
-                                        old_to_new_set_id.get(sid, sid)
-                                        for sid in claim.member_set_ids
-                                    )
-                                }
+                                update={"member_set_ids": mapped_members}
                             )
                             for claim in committed.approved_shared_claims
+                            if (
+                                mapped_members := tuple(
+                                    old_to_new_set_id[sid]
+                                    for sid in claim.member_set_ids
+                                    if sid in old_to_new_set_id
+                                )
+                            )
                         )
                         replay_inventory = CommittedProtoInventory.model_validate_json(
                             committed.model_copy(
@@ -2412,6 +2511,14 @@ def counterfactual_assembly_replay(
                 )
             elif node_id in live_steps:
                 step = rule_rec.reconstruct(node_id, child_beams, anchors=node_anchors)
+                if live_steps[node_id].diagnostics.failure_fallback:
+                    step = step.model_copy(
+                        update={
+                            "diagnostics": step.diagnostics.model_copy(
+                                update={"failure_fallback": True}
+                            )
+                        }
+                    )
             else:
                 continue
             steps_out[node_id] = step
@@ -2419,23 +2526,45 @@ def counterfactual_assembly_replay(
         regimes[label] = steps_out
         rebound_by_regime[label] = rebound_nodes
 
+    latest_trajs_by_node = {t.node_id: t for t in trajectories}
+    live_node_failures = list((result_raw or {}).get("node_failures") or ())
     regime_summaries: dict[str, Any] = {}
     for label, steps_map in regimes.items():
-        synthetic_result = {
+        synthetic_result: dict[str, Any] = {
             "snapshot": {
                 "steps": [
                     s.model_dump(mode="json", exclude_computed_fields=True)
                     for s in steps_map.values()
                 ]
-            }
+            },
+            "node_failures": live_node_failures,
         }
-        rep = evaluate_run(payload, synthetic_result, trajectories=())
+        replay_trajectories = tuple(
+            (
+                traj.model_copy(update={"reconstruction_step": steps_map[nid]})
+                if (
+                    traj.completed
+                    and traj.committed_reconstruction is not None
+                    and nid in steps_map
+                )
+                else traj.model_copy(update={"reconstruction_step": None})
+            )
+            for nid, traj in latest_trajs_by_node.items()
+            if nid in steps_map or not traj.completed
+        )
+        rep = evaluate_run(payload, synthetic_result, trajectories=replay_trajectories)
         r06 = compute_r06_contrast_by_target(rep)
+        diag_rep = evaluate_run_diagnostics(
+            payload, synthetic_result, trajectories=replay_trajectories, report=rep
+        )
         regime_summaries[label] = {
+            "beam_policy": policy_by_label[label].settings_dict(),
             "nodes_replayed": sorted(steps_map),
             "rebound_nodes": rebound_by_regime[label],
             "validated_target_summary": rep.validated_target_summary.model_dump(mode="json"),
             "raw_target_summary": rep.raw_target_summary.model_dump(mode="json"),
+            "tie_diagnostics": diag_rep["tie_diagnostics"],
+            "segment_only_diagnostics": diag_rep["segment_only_diagnostics"],
             "targets": {
                 t.node_id: {
                     "top_exact_matches": t.evaluation.top_exact_matches,
@@ -2449,7 +2578,19 @@ def counterfactual_assembly_replay(
                         and t.evaluation.graded.top_normalized_edit_distance
                         else None
                     ),
+                    "mean_beam_ned": (
+                        t.evaluation.graded.beam_best_normalized_edit_distance.mean
+                        if t.evaluation.graded
+                        and t.evaluation.graded.beam_best_normalized_edit_distance
+                        else None
+                    ),
                     "r06_contrast": r06.get(t.node_id),
+                    "tie_diagnostics": diag_rep["tie_diagnostics"]["by_target"].get(
+                        t.node_id
+                    ),
+                    "segment_only": diag_rep["segment_only_diagnostics"][
+                        "by_target"
+                    ].get(t.node_id),
                 }
                 for t in rep.targets
             },
@@ -2463,6 +2604,7 @@ def counterfactual_assembly_replay(
     for nid in sorted(set(regimes["single_winner_none"]) & set(regimes["tied_beam_0_5"])):
         s_none = regimes["single_winner_none"][nid]
         s_tied = regimes["tied_beam_0_5"][nid]
+        s_p3 = regimes.get("p3_norm_soft_res", {}).get(nid)
         dist_none = {d.concept_id: d for d in s_none.output_beam.distributions}
         dist_tied = {d.concept_id: d for d in s_tied.output_beam.distributions}
         common = sorted(set(dist_none) & set(dist_tied))
@@ -2477,6 +2619,23 @@ def counterfactual_assembly_replay(
             if [c.segments for c in dist_none[cid].candidates]
             != [c.segments for c in dist_tied[cid].candidates]
         ]
+        p3_top_changed: list[str] = []
+        p3_beam_changed: list[str] = []
+        if s_p3 is not None:
+            dist_p3 = {d.concept_id: d for d in s_p3.output_beam.distributions}
+            common_p3 = sorted(set(dist_none) & set(dist_p3))
+            p3_top_changed = [
+                cid
+                for cid in common_p3
+                if dist_none[cid].candidates[0].segments
+                != dist_p3[cid].candidates[0].segments
+            ]
+            p3_beam_changed = [
+                cid
+                for cid in common_p3
+                if [c.segments for c in dist_none[cid].candidates]
+                != [c.segments for c in dist_p3[cid].candidates]
+            ]
         committed_obj = latest_committed.get(nid)
         low_conf_count = (
             sum(1 for c in committed_obj.request.commitments if c.confidence <= 0.5)
@@ -2493,6 +2652,8 @@ def counterfactual_assembly_replay(
             "low_confidence_le_0_5_commitments": low_conf_count,
             "top_candidate_changed_concepts": top_changed,
             "beam_candidates_changed_concepts": beam_changed,
+            "p3_top_candidate_changed_concepts": p3_top_changed,
+            "p3_beam_candidates_changed_concepts": p3_beam_changed,
             "live_beam_matches_tied_0_5_replay": live_matches_tied,
         }
 
@@ -2510,8 +2671,9 @@ def evaluate_benchmark_run(
     payload: WorkbenchPayload | None = None,
     stage: str | None = None,
     family: str | None = None,
+    write_artifacts: bool = True,
 ) -> dict[str, Any]:
-    """Full `$0` post-run evaluation: critic, `task02-v1`, `R06` contrast, replay & ledger."""
+    """Full `$0` post-run evaluation: critic, `task02-v1`, `ties-v1`, `task01-v1` segment-only, `R06` contrast, P1 join, replay & ledger."""
     from cognate_reconstruction.evaluation.critic import audit_run_directory
 
     experiment_dir = experiment_dir.resolve()
@@ -2539,12 +2701,19 @@ def evaluate_benchmark_run(
     )
 
     task02_report = evaluate_run(payload, result_raw, trajectories)
+    run_diagnostics = evaluate_run_diagnostics(
+        payload, result_raw, trajectories, report=task02_report
+    )
     r06_contrast = compute_r06_contrast_by_target(task02_report)
     critic_report = audit_run_directory(target_run, payload=payload)
-    replay_report = counterfactual_assembly_replay(target_run, payload)
-    write_batch_ledger(
-        experiment_dir, run_dir=target_run, stage=profile.stage, family=profile.family
+    provenance_target_join = join_assembly_provenance_with_targets(
+        critic_report, task02_report
     )
+    replay_report = counterfactual_assembly_replay(target_run, payload)
+    if write_artifacts:
+        write_batch_ledger(
+            experiment_dir, run_dir=target_run, stage=profile.stage, family=profile.family
+        )
     resources = read_run_resources(target_run)
     cost_breakdown = compute_cached_adjusted_cost_usd(
         resources, experiment_dir / "inputs" / "price-table.json"
@@ -2605,17 +2774,21 @@ def evaluate_benchmark_run(
             "effective_run_caps": run_summary.get("effective_run_caps"),
         },
         "task02_evaluation": task02_report.model_dump(mode="json"),
+        "tie_diagnostics": run_diagnostics["tie_diagnostics"],
+        "segment_only_diagnostics": run_diagnostics["segment_only_diagnostics"],
         "r06_corpus_contrast_equivalence": r06_contrast,
         "critic_audit": critic_report,
+        "assembly_provenance_target_join": provenance_target_join,
         "counterfactual_tied_beam_replay": replay_report,
         "per_node_prompt_cache_profile": per_node_curves,
         "resources": resources.as_dict(),
         "cost_breakdown": cost_breakdown,
         "batch_ledger_path": str(experiment_dir / LEDGER_FILE),
     }
-    (target_run / EVALUATION_FILE).write_text(
-        json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8"
-    )
+    if write_artifacts:
+        (target_run / EVALUATION_FILE).write_text(
+            json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8"
+        )
     return report
 
 
@@ -2691,6 +2864,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--experiment-dir", type=Path, default=DEFAULT_EXPERIMENT_DIR)
     ev.add_argument("--run-dir", type=Path)
     ev.add_argument("--definition", type=str)
+    ev.add_argument(
+        "--no-write",
+        action="store_true",
+        help="Compute evaluation read-only without writing batch_ledger.json or evaluation.json",
+    )
     _add_profile_args(ev, include_protocol_and_tokens=False)
 
     return parser
@@ -2768,6 +2946,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             payload=payload,
             stage=args.stage,
             family=args.family,
+            write_artifacts=not args.no_write,
         )
         print(
             json.dumps(
