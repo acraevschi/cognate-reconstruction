@@ -1120,3 +1120,44 @@ benchmarking**:
       `*ʔi+lalo`) flagged at `100.0%` precision (`73.3%` recall) by
       `assembly_provenance.peripheral_single_witness`; `$0` `p3_norm_soft_res`
       replay reaches `33/46` (`71.74%`) top / `36/46` (`78.26%`) beam (`R06 F1 = 0.8353`).
+11. **`B08` — Live multi-level `P3` (`p3_norm_soft_res`) Burmish completion & `4/7`-node Polynesian compaction-immunity halt on `gemini/gemini-3.8-flash` (completed 2026-11-21):**
+    Driver commit `33be484` (`tools/real_family_benchmark_probe.py`,
+    `tests/workbench/test_b07_benchmark_driver.py`) promoted `p3_norm_soft_res`
+    (`--normalize-column-outcomes --soft-unequal-alternatives --expand-single-unit-residue-ties`,
+    `tied_confidence_threshold = None`, `--report-extension assembly_provenance
+    --report-extension context_association`, `configuration_sha256 =
+    ed1f079640a5a68205dc3d0f0a5b6f577e359bde3b1598c0adb89cdbc4e1da4e`) into live
+    multi-level execution:
+    - **`B08` Burmish (`runs/experiments/b08-burmish-gemini-benchmark`, [report](research/real_family_benchmark_b08_burmish.md), [results](research/real_family_benchmark_b08_burmish_results.json)):**
+      Committed `3/3` nodes (`76` turns, `2` failed tool calls, `100%` tones
+      preserved, `0` critic defects [`0/0/0`], `live_beam_matches_p3_replay == True`
+      on all `3` nodes with `41/48/51` multi-candidate concepts) at **`US$2.5897`
+      cached** (`-31.9%` vs `B04`'s `$3.8010`, `-14.9%` vs `B07`'s `$3.0436`;
+      `$9.4266` uncached), **`84.03%` cache hit**, and `1,135.50 s` wall.
+      Live `proto_burmish` (`N=54`) beats post-hoc `$0` `P3` replay (`B04 -> B07
+      Live -> B07 $0 P3 Replay -> B08 Live`): `mean_top_ned` `0.7681 -> 0.7544 ->
+      0.7436 -> 0.7371`, `mean_beam_ned` `0.7681 -> 0.7544 -> 0.6740 -> 0.6613`,
+      `segment_only_top_exact` `3/54 -> 2/54 -> 4/54 -> 6/54` (`11.11%`: `1309`,
+      `1350`, `1392`, `1442`, `759`, `81`), `segment_only_beam_exact` `3/54 -> 2/54
+      -> 8/54 -> 10/54` (`18.52%`, `seg_beam_ned = 0.5604`), and `R06 F1 =
+      0.4060`, because `proto_burmish` actively surveyed `789` candidate tuples
+      (`8,225` projected columns) across the 5-candidate child beams vs `76` in
+      `B07`; `burmic` proxy (`N=37`) reached `1/37` full-symbol beam exact (`254`
+      `*kap⁴`), `mean_beam_ned = 0.6556`, and `R06 F1 = 0.3913`.
+    - **`B08` Polynesian (`runs/experiments/b08-polynesian-gemini-benchmark`, [report](research/real_family_benchmark_b08_polynesian.md), [results](research/real_family_benchmark_b08_polynesian_results.json)):**
+      Cleanly committed `4/4` leaf-parent nodes (`tongic`, `futunic`,
+      `marquesic`, `tahitic`: `105` turns, `$2.5541` cached, `0` failed tool
+      calls, `0` critic defects, `28/21/35/35` multi-candidate concepts) before
+      halting cleanly on `central_eastern` at `36/36` turns (`AgentLoopLimitError`,
+      `usable = false`, `141` turns / `147` requests, `86.69%` cache hit,
+      **`US$4.868709` cached** / `US$20.287250` uncached, **`$3.6313` remaining**
+      under `$8.50` Stage 2 cap). Forensics traced the `491,530`-token plateau
+      to `orchestrator.py` per-tool compaction immunity: single-call `T6
+      search_forms` (`166,862 B`), `T9 get_alignments` (`295,913 B`), and `T18
+      test_rule_cascade` (`326,495 B`, `260` `final_forms`) = `789,270 B`
+      (`LLMMessage.content` UTF-8 bytes) stayed pinned verbatim under
+      `WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL = 2` and per-tool preview grouping,
+      forcing `21` immediate `summarize_correspondences` compactions (`keep_live = 1`)
+      and `T25–T30` pagination thrash. The clean `4/7` checkpoint in
+      `checkpoint.json` remains directly resumable once `orchestrator.py`
+      compaction is patched.
