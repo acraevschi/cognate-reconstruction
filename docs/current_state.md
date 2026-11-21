@@ -1087,3 +1087,36 @@ benchmarking**:
      `0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d`,
      `tool_schema_sha256` (`cli._hash_json`)
      `809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74`.
+10. **`B07` — Full-tree live Burmish & Polynesian benchmarks on `gemini/gemini-3.8-flash` under `stored-hypothesis` + `assembly_provenance` / `context_association` (completed 2026-11-21):**
+    Driver commit `df8fbde` (`tools/real_family_benchmark_probe.py`,
+    `tests/workbench/test_b07_benchmark_driver.py`) added the `B07` benchmark
+    stage profile enabling `--report-extension assembly_provenance` and
+    `--report-extension context_association` with `--tied-confidence-threshold 0.5`
+    and no P3 beam flags (`configuration_sha256 = 8adfcaf0eeb3b862948880b78ddfb39a7c6931b01806fa4c46b2bc282f4424ca`).
+    Both full-tree live runs committed cleanly with `0` fallbacks and `0` total
+    `R07` critic defects:
+    - **`B07` Burmish (`runs/experiments/b07-burmish-gemini-benchmark`, [report](research/real_family_benchmark_b07_burmish.md), [results](research/real_family_benchmark_b07_burmish_results.json)):**
+      Committed `3/3` nodes (`75` turns, `1` failed tool call vs `4`, `100%` tones
+      preserved) at **`US$3.0436` cached** (`-19.9%` vs `B04`'s `$3.8010`),
+      `81.52%` cache hit (`68.06%`), `257,258` peak prompt (`336,297`), **`97 -> 0`
+      critic defects**, `search_forms` `0 -> 5`, unaccounted columns `maruic`
+      `64.35% -> 37.31%` / `burmic` `88.45% -> 71.88%` / `proto_burmish`
+      `77.67% -> 72.36%`, `approved_shared_claims` `89 -> 220` (with `0` explicit
+      `environment` splits). Live `proto_burmish` (`N=54`): `0/54` exact,
+      `mean_top_ned` `0.7681 -> 0.7544`, `seg_only_ned` `0.6962 -> 0.6649`,
+      `R06` `corpus_bcubed_f1` `0.4252 -> 0.4069`; `$0` `p3_norm_soft_res` replay
+      reaches `burmic` `1/37` full exact (`beam_ned = 0.6663`) and `proto_burmish`
+      `8/54` segment-only beam exact (`beam_ned = 0.6740`, `R06 F1 = 0.4177`).
+    - **`B07` Polynesian (`runs/experiments/b07-polynesian-gemini-benchmark`, [report](research/real_family_benchmark_b07_polynesian.md), [results](research/real_family_benchmark_b07_polynesian_results.json)):**
+      Committed `7/7` nodes (`180` turns / `181` requests, `US$5.3034` cached vs
+      `$4.5230`, `87.47%` cache hit, `1 -> 0` critic defects, `tongic`
+      `search_forms` `17 -> 1`, `unknown-node` errors `3 -> 0`), cutting root
+      unaccounted columns `40.94% -> 37.40%` and improving `proto_polynesian`
+      (`N=46`) to **`31/46` (`67.39%`) top & beam exact** (`30/46` in `B06b`),
+      **`mean_top_ned = 0.1392`** (`-16.8%` from `0.1673`), and **`R06 F1 = 0.7903`**
+      (`0.7550`). Root fixed all `5` `nuclear_polynesian`/doublet misses (`*ʔuha`,
+      `*au`, `*poː`, `*hui`, `*miti`) while `tongic` witness retention introduced
+      `4` prefix/reduplication grafts (`*ʔone+ʔone`, `*loː+loa`, `*ʔi+fe`,
+      `*ʔi+lalo`) flagged at `100.0%` precision (`73.3%` recall) by
+      `assembly_provenance.peripheral_single_witness`; `$0` `p3_norm_soft_res`
+      replay reaches `33/46` (`71.74%`) top / `36/46` (`78.26%`) beam (`R06 F1 = 0.8353`).
