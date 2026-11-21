@@ -207,9 +207,11 @@ PREVIEW_TOOL_NAMES: frozenset[str] = frozenset(
 Below `compaction_watermark_tokens` (or when it is `None`), preview results are
 never rewritten so provider prefix caches remain intact. Once observed prompt
 tokens cross the watermark, older accepted previews superseded by a newer
-accepted preview of the same tool are replaced in `_MessageLog.prompt` with a
-deterministic stub preserving validation/hypothesis handles and outcome counts,
-while `_MessageLog.audit` (`trajectories.jsonl`) remains completely uncompacted.
+accepted preview of the same tool—or across mutually exclusive commit
+representations (`test_proto_assembly` <-> `test_rule_cascade` / `test_sound_law`)
+—are replaced in `_MessageLog.prompt` with a deterministic stub preserving
+validation/hypothesis handles and outcome counts, while `_MessageLog.audit`
+(`trajectories.jsonl`) remains completely uncompacted.
 """
 
 MIN_PREVIEW_COMPACTION_SAVINGS_BYTES: int = 256
@@ -231,6 +233,9 @@ WATERMARK_COMPACTABLE_READ_ONLY_TOOLS: frozenset[str] = frozenset(
 
 WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL: int = 2
 """Newest accepted live pages per high-volume read-only tool kept verbatim above watermark."""
+
+WATERMARK_READ_ONLY_KEEP_LIVE_GLOBAL: int = 2
+"""Globally newest accepted live read-only pages across all tools protected from Tier-3 single-call escalation."""
 
 MIN_READ_ONLY_COMPACTION_SAVINGS_BYTES: int = 1024
 """Minimum positive UTF-8 byte reduction required to stub an older read-only page."""
@@ -540,7 +545,10 @@ def _extract_preview_record(
 def _build_preview_compaction_stub(
     record: _PreviewResultRecord,
     superseded_by: str,
+    *,
+    superseded_by_tool: str | None = None,
 ) -> dict[str, Any]:
+    superseding_tool = superseded_by_tool or record.name
     return {
         "compacted": True,
         "tool": record.name,
@@ -557,7 +565,7 @@ def _build_preview_compaction_stub(
         "superseded_by": superseded_by,
         "note": (
             f"The full output of this {record.name} preview was compacted after "
-            f"crossing the prompt token watermark because later {record.name} "
+            f"crossing the prompt token watermark because later {superseding_tool} "
             f"call {superseded_by} superseded it. Its validation_id / inventory_id "
             "handles remain valid for commit_reconstruction; do not re-submit "
             "identical arguments."
@@ -1758,18 +1766,39 @@ class AgentOrchestrator:
     ) -> list[tuple[_PreviewResultRecord, str, dict[str, Any], str, int]]:
         newest_by_tool: dict[str, _PreviewResultRecord] = {}
         for record in state.live_preview_results:
-            newest_by_tool[record.name] = record
-        candidates = [
-            record
-            for record in state.live_preview_results
-            if newest_by_tool[record.name].call_id != record.call_id
-        ]
+            existing = newest_by_tool.get(record.name)
+            if existing is None or record.index >= existing.index:
+                newest_by_tool[record.name] = record
+        newest_assembly = newest_by_tool.get("test_proto_assembly")
+        newest_cascade = newest_by_tool.get("test_rule_cascade")
         eligible: list[
             tuple[_PreviewResultRecord, str, dict[str, Any], str, int]
         ] = []
-        for record in candidates:
-            superseded_by = newest_by_tool[record.name].call_id
-            stub = _build_preview_compaction_stub(record, superseded_by)
+        for record in state.live_preview_results:
+            superseder: _PreviewResultRecord | None = None
+            same_tool_newest = newest_by_tool[record.name]
+            if same_tool_newest.call_id != record.call_id:
+                superseder = same_tool_newest
+            elif (
+                record.name in ("test_rule_cascade", "test_sound_law")
+                and newest_assembly is not None
+                and record.index < newest_assembly.index
+            ):
+                superseder = newest_assembly
+            elif (
+                record.name == "test_proto_assembly"
+                and newest_cascade is not None
+                and record.index < newest_cascade.index
+            ):
+                superseder = newest_cascade
+            if superseder is None:
+                continue
+            superseded_by = superseder.call_id
+            stub = _build_preview_compaction_stub(
+                record,
+                superseded_by,
+                superseded_by_tool=superseder.name,
+            )
             stub_json = json.dumps(stub)
             live_content = messages.prompt[record.index].content or ""
             live_bytes = len(live_content.encode("utf-8"))
@@ -1937,15 +1966,20 @@ class AgentOrchestrator:
         excluded = exclude_call_ids or set()
         default_survey_limit = self._default_survey_limit()
         by_tool: dict[str, list[_ToolResultRecord]] = {}
+        all_ro: list[_ToolResultRecord] = []
         for record in state.live_tool_results:
             if (
                 record.call_id not in excluded
                 and record.name in WATERMARK_COMPACTABLE_READ_ONLY_TOOLS
             ):
                 by_tool.setdefault(record.name, []).append(record)
+                all_ro.append(record)
+        all_ro.sort(key=lambda record: record.index)
         older_call_ids: set[str] = set()
         second_newest_records: list[_ToolResultRecord] = []
+        newest_records: list[_ToolResultRecord] = []
         for records in by_tool.values():
+            records.sort(key=lambda record: record.index)
             if len(records) > WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL:
                 for record in records[:-WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL]:
                     older_call_ids.add(record.call_id)
@@ -1953,6 +1987,7 @@ class AgentOrchestrator:
                 second_newest_records.append(
                     records[-WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL]
                 )
+            newest_records.append(records[-1])
         eligible: list[tuple[_ToolResultRecord, str, str, int]] = []
         for record in state.live_tool_results:
             if record.call_id not in older_call_ids:
@@ -1973,11 +2008,7 @@ class AgentOrchestrator:
                 eligible.append((record, arg_sha, stub_json, saved_bytes))
 
         low_target = self._effective_low_watermark_tokens()
-        if (
-            escalate_to_low_watermark
-            and low_target is not None
-            and second_newest_records
-        ):
+        if escalate_to_low_watermark and low_target is not None and all_ro:
             bytes_per_token = self._effective_bytes_per_token(state, messages)
             running_saved = prior_saved_bytes + sum(
                 item[3] for item in eligible
@@ -1986,38 +2017,78 @@ class AgentOrchestrator:
                 running_saved / bytes_per_token
             )
             if est_post_tokens > low_target:
-                escalated_pool: list[
-                    tuple[_ToolResultRecord, str, str, int]
-                ] = []
-                for record in second_newest_records:
-                    live_content = messages.prompt[record.index].content or ""
-                    arg_sha = _sha256_json(record.arguments)
-                    stub = _build_read_only_compaction_stub(
-                        record,
-                        live_content,
-                        arg_sha,
-                        default_survey_limit=default_survey_limit,
-                    )
-                    stub_json = json.dumps(stub)
-                    saved_bytes = len(live_content.encode("utf-8")) - len(
-                        stub_json.encode("utf-8")
-                    )
-                    if saved_bytes >= WATERMARK_ESCALATED_PAGE_MIN_BYTES:
-                        escalated_pool.append(
-                            (record, arg_sha, stub_json, saved_bytes)
-                        )
-                escalated_pool.sort(key=lambda item: (-item[3], item[0].index))
+                protected_recent_ids = {
+                    record.call_id
+                    for record in all_ro[-WATERMARK_READ_ONLY_KEEP_LIVE_GLOBAL:]
+                }
+                # Escalation priority protects the globally newest 2 read-only pages
+                # (`protected_recent_ids`) ahead of stale pages from other tools:
+                #   Tier 2a: non-recent 2nd-newest pages (`records[-2]` not in `all_ro[-2:]`)
+                #   Tier 3:  stale sole/newest pages (`records[-1]` not in `all_ro[-2:]`)
+                #   Tier 2b: recent 2nd-newest page (`records[-2]` in `all_ro[-2:]`) only as
+                #            a last resort if still above `low_target`; `all_ro[-1]` stays live.
+                tier2a_records = [
+                    record
+                    for record in second_newest_records
+                    if record.call_id not in protected_recent_ids
+                ]
+                tier3_records = [
+                    record
+                    for record in newest_records
+                    if record.call_id not in protected_recent_ids
+                    and record.call_id not in older_call_ids
+                ]
+                tier2b_records = [
+                    record
+                    for record in second_newest_records
+                    if record.call_id in protected_recent_ids
+                ]
                 chosen_escalated: list[
                     tuple[_ToolResultRecord, str, str, int]
                 ] = []
-                for cand in escalated_pool:
-                    if est_post_tokens <= low_target:
-                        break
-                    chosen_escalated.append(cand)
-                    running_saved += cand[3]
-                    est_post_tokens = state.latest_prompt_tokens - int(
-                        running_saved / bytes_per_token
-                    )
+                chosen_ids: set[str] = set()
+
+                def _select_from_tier(
+                    tier_records: list[_ToolResultRecord],
+                ) -> None:
+                    nonlocal running_saved, est_post_tokens
+                    if est_post_tokens <= low_target or not tier_records:
+                        return
+                    pool: list[tuple[_ToolResultRecord, str, str, int]] = []
+                    for record in tier_records:
+                        if record.call_id in chosen_ids:
+                            continue
+                        live_content = messages.prompt[record.index].content or ""
+                        arg_sha = _sha256_json(record.arguments)
+                        stub = _build_read_only_compaction_stub(
+                            record,
+                            live_content,
+                            arg_sha,
+                            default_survey_limit=default_survey_limit,
+                        )
+                        stub_json = json.dumps(stub)
+                        saved_bytes = len(live_content.encode("utf-8")) - len(
+                            stub_json.encode("utf-8")
+                        )
+                        if saved_bytes >= WATERMARK_ESCALATED_PAGE_MIN_BYTES:
+                            pool.append(
+                                (record, arg_sha, stub_json, saved_bytes)
+                            )
+                    pool.sort(key=lambda item: (-item[3], item[0].index))
+                    for cand in pool:
+                        if est_post_tokens <= low_target:
+                            break
+                        chosen_escalated.append(cand)
+                        chosen_ids.add(cand[0].call_id)
+                        running_saved += cand[3]
+                        est_post_tokens = state.latest_prompt_tokens - int(
+                            running_saved / bytes_per_token
+                        )
+
+                _select_from_tier(tier2a_records)
+                _select_from_tier(tier3_records)
+                _select_from_tier(tier2b_records)
+
                 if chosen_escalated:
                     eligible = sorted(
                         (*eligible, *chosen_escalated),
