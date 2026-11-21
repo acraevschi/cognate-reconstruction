@@ -1148,16 +1148,35 @@ benchmarking**:
       Cleanly committed `4/4` leaf-parent nodes (`tongic`, `futunic`,
       `marquesic`, `tahitic`: `105` turns, `$2.5541` cached, `0` failed tool
       calls, `0` critic defects, `28/21/35/35` multi-candidate concepts) before
-      halting cleanly on `central_eastern` at `36/36` turns (`AgentLoopLimitError`,
-      `usable = false`, `141` turns / `147` requests, `86.69%` cache hit,
-      **`US$4.868709` cached** / `US$20.287250` uncached, **`$3.6313` remaining**
-      under `$8.50` Stage 2 cap). Forensics traced the `491,530`-token plateau
-      to `orchestrator.py` per-tool compaction immunity: single-call `T6
-      search_forms` (`166,862 B`), `T9 get_alignments` (`295,913 B`), and `T18
-      test_rule_cascade` (`326,495 B`, `260` `final_forms`) = `789,270 B`
-      (`LLMMessage.content` UTF-8 bytes) stayed pinned verbatim under
-      `WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL = 2` and per-tool preview grouping,
-      forcing `21` immediate `summarize_correspondences` compactions (`keep_live = 1`)
-      and `T25–T30` pagination thrash. The clean `4/7` checkpoint in
-      `checkpoint.json` remains directly resumable once `orchestrator.py`
-      compaction is patched.
+      Stage 2a (`33be484`) halted cleanly on `central_eastern` at `36/36` turns
+      (`AgentLoopLimitError`, `141` turns / `147` requests, `$4.868709` cached,
+      `491,530` peak input tokens). Stage 2a forensics traced that plateau to
+      `orchestrator.py` per-tool compaction immunity (`T6 search_forms`
+      `166,862 B`, `T9 get_alignments` `295,913 B`, `T18 test_rule_cascade`
+      `326,495 B` = `789,270 B` UTF-8 pinned verbatim).
+12. **`B08` Compaction Fix (`342e3db`) & Polynesian Stage 2b Resume Isolation (completed 2026-11-21):**
+    Landed Tier-3 single-call read-only compaction escalation atomically on `main`
+    in `342e3db` (`cognate_reconstruction/agent/orchestrator.py`,
+    `tests/workbench/test_watermark_compaction.py`: `5 passed`) and resumed
+    `runs/experiments/b08-polynesian-gemini-benchmark` from its `4/7` checkpoint:
+    - **Tier-3 read-only escalation verified live:** `T18 search_forms`
+      (`441,100 B` UTF-8 `LLMMessage.content`) compacted at `T22`
+      (`saved_bytes = 440,287` at `observed_prompt_tokens = 598,973`), cutting
+      prompt tokens **`585,531 -> 364,735`** on `T23` (`22` total compactions:
+      `21` read-only + `1` `test_sound_law` preview, `0` deferred).
+    - **Creation-time `test_rule_cascade` blocker isolated on `T20–T36`:** `T20
+      test_rule_cascade` (`462,494 B` UTF-8 `LLMMessage.content`; `260`
+      `final_forms` = `450,545 B`) occurred *after* `T16 test_proto_assembly`
+      and had no subsequent accepted preview during `T21–T35` (`T36
+      test_proto_assembly` failed `unknown-correspondence-set`), pinning
+      `357,420–372,434` input tokens above the `256k` watermark (`T32–T36`
+      prefix-cache collapse to `22,916–22,919` cached tokens, `$0.26–$0.29/turn`)
+      until `AgentLoopLimitError` at `36/36` turns (**`$2.945478` incremental
+      cached** / `$7.232021` uncached, `491.88 s` wall).
+    - **Certified cumulative ledger & stop (`$0` `evaluate`):** `177` turns
+      (`187` requests), `81.41%` cache hit, `2,304.17 s` wall, **`US$7.814186`
+      cached** / `US$27.519271` uncached, `0` critic defects, `4/7` checkpoint
+      intact, and **`$0.6858` remaining** under `$8.50` Stage 2 cap (`$2.1858`
+      under `$10.00`). No further paid calls run until Wave 1 adds
+      creation-time `test_rule_cascade` `final_forms` summary slimming on `K=5`
+      child beams.
