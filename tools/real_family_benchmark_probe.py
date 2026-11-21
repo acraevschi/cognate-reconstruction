@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -102,7 +103,7 @@ LOCAL_ONLY = (
     "tests/fixtures/failure_audit/",
 )
 
-SUPPORTED_STAGES = ("B02", "B04", "B06", "B07")
+SUPPORTED_STAGES = ("B02", "B04", "B06", "B07", "B08")
 B07_DEFAULT_REPORT_EXTENSIONS: tuple[str, ...] = (
     "assembly_provenance",
     "context_association",
@@ -125,6 +126,15 @@ MAX_OUTPUT_TOKENS = 32_768
 B04_MAX_OUTPUT_TOKENS = 49_152
 CONTEXT_LIMIT_TOKENS = 1_048_576
 TIED_CONFIDENCE_THRESHOLD = 0.5
+DEFAULT_LIVE_BEAM_POLICY = BeamPolicy(
+    tied_confidence_threshold=TIED_CONFIDENCE_THRESHOLD,
+)
+B08_DEFAULT_BEAM_POLICY = BeamPolicy(
+    normalize_column_outcomes=True,
+    soft_unequal_alternatives=True,
+    expand_single_unit_residue_ties=True,
+    tied_confidence_threshold=None,
+)
 COMPACTION_WATERMARK_TOKENS = 256_000
 LOCAL_QWEN_WATERMARK_TOKENS = 96_000
 MAX_TURNS = 36
@@ -665,6 +675,7 @@ class BenchmarkProfile:
     tones_required: bool
     manifest_filename: str
     report_extensions: tuple[str, ...] = ()
+    beam_policy: BeamPolicy = DEFAULT_LIVE_BEAM_POLICY
 
 
 def _normalize_report_extensions(raw: Sequence[str]) -> tuple[str, ...]:
@@ -770,10 +781,11 @@ def resolve_benchmark_profile(
     protocol: str | None = None,
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
     definition: str | Path | None = None,
     ignore_frozen_manifest: bool = False,
 ) -> BenchmarkProfile:
-    """Resolve stage (`B02`/`B04`/`B06`/`B07`), family (`burmish`/`polynesian`), protocol, and caps."""
+    """Resolve stage (`B02`/`B04`/`B06`/`B07`/`B08`), family (`burmish`/`polynesian`), protocol, and caps."""
     manifest = (
         None
         if ignore_frozen_manifest
@@ -784,6 +796,8 @@ def resolve_benchmark_profile(
         resolved_stage = stage.upper()
     elif isinstance(manifest, Mapping) and str(manifest.get("stage", "")).upper() in SUPPORTED_STAGES:
         resolved_stage = str(manifest["stage"]).upper()
+    elif experiment_dir.name.lower().startswith("b08"):
+        resolved_stage = "B08"
     elif experiment_dir.name.lower().startswith("b07"):
         resolved_stage = "B07"
     elif experiment_dir.name.lower().startswith("b06"):
@@ -818,7 +832,7 @@ def resolve_benchmark_profile(
         resolved_protocol = protocol
     elif isinstance(manifest, Mapping) and manifest.get("native_profile") in SUPPORTED_PROTOCOLS:
         resolved_protocol = str(manifest["native_profile"])
-    elif resolved_stage in {"B04", "B06", "B07"}:
+    elif resolved_stage in {"B04", "B06", "B07", "B08"}:
         resolved_protocol = B04_DEFAULT_PROTOCOL
     else:
         resolved_protocol = B02_DEFAULT_PROTOCOL
@@ -836,7 +850,7 @@ def resolve_benchmark_profile(
         resolved_max_output = int(max_output_tokens)
     elif isinstance(manifest_arm, Mapping) and isinstance(manifest_arm.get("max_output_tokens"), int):
         resolved_max_output = int(manifest_arm["max_output_tokens"])
-    elif resolved_stage in {"B04", "B06", "B07"}:
+    elif resolved_stage in {"B04", "B06", "B07", "B08"}:
         resolved_max_output = B04_MAX_OUTPUT_TOKENS
     else:
         resolved_max_output = MAX_OUTPUT_TOKENS
@@ -857,10 +871,39 @@ def resolve_benchmark_profile(
         resolved_report_extensions = _normalize_report_extensions(report_extensions)
     elif isinstance(manifest_extensions, (list, tuple)):
         resolved_report_extensions = _normalize_report_extensions(manifest_extensions)
-    elif resolved_stage == "B07":
+    elif resolved_stage in {"B07", "B08"}:
         resolved_report_extensions = B07_DEFAULT_REPORT_EXTENSIONS
     else:
         resolved_report_extensions = ()
+
+    manifest_beam_policy = (
+        manifest_upgrades.get("beam_policy")
+        if isinstance(manifest_upgrades, Mapping)
+        else None
+    )
+    if beam_policy is not None:
+        if not isinstance(beam_policy, BeamPolicy):
+            raise ValueError("beam_policy must be a BeamPolicy instance")
+        resolved_beam_policy = beam_policy
+    elif isinstance(manifest_beam_policy, Mapping):
+        resolved_beam_policy = BeamPolicy(
+            normalize_column_outcomes=bool(
+                manifest_beam_policy.get("normalize_column_outcomes", False)
+            ),
+            soft_unequal_alternatives=bool(
+                manifest_beam_policy.get("soft_unequal_alternatives", False)
+            ),
+            expand_single_unit_residue_ties=bool(
+                manifest_beam_policy.get("expand_single_unit_residue_ties", False)
+            ),
+            tied_confidence_threshold=manifest_beam_policy.get(
+                "tied_confidence_threshold", None
+            ),
+        )
+    elif resolved_stage == "B08":
+        resolved_beam_policy = B08_DEFAULT_BEAM_POLICY
+    else:
+        resolved_beam_policy = DEFAULT_LIVE_BEAM_POLICY
 
     default_run_prefix = (
         "b06b"
@@ -877,7 +920,7 @@ def resolve_benchmark_profile(
         payload_filename = "polynesian.payload.json"
         default_definition = POLYNESIAN_DEFINITION
         max_total_turns = POLYNESIAN_MAX_TOTAL_TURNS
-        if resolved_stage in {"B06", "B07"}:
+        if resolved_stage in {"B06", "B07", "B08"}:
             stage1_caps = dict(B06_POLYNESIAN_STAGE1_CAPS)
             stage2_caps = dict(B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.35, 0.90)
@@ -893,7 +936,7 @@ def resolve_benchmark_profile(
         payload_filename = "burmish.payload.json"
         default_definition = BURMISH_DEFINITION
         max_total_turns = MAX_TOTAL_TURNS
-        if resolved_stage in {"B04", "B06", "B07"}:
+        if resolved_stage in {"B04", "B06", "B07", "B08"}:
             stage1_caps = dict(B04_BURMISH_STAGE1_CAPS)
             stage2_caps = dict(B04_BURMISH_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.60, 1.50)
@@ -923,6 +966,7 @@ def resolve_benchmark_profile(
         tones_required=tones_required,
         manifest_filename=f"manifest.{resolved_stage.lower()}-{resolved_family}.json",
         report_extensions=resolved_report_extensions,
+        beam_policy=resolved_beam_policy,
     )
 
 
@@ -1030,6 +1074,7 @@ def first_node_prompt(
     node_id: str,
     *,
     tied_confidence_threshold: float | None = TIED_CONFIDENCE_THRESHOLD,
+    beam_policy: BeamPolicy | None = None,
     report_extensions: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Digest of the exact first request a session at `node_id` receives (`$0` scripted peek)."""
@@ -1082,6 +1127,7 @@ def first_node_prompt(
                 compaction_watermark_tokens=COMPACTION_WATERMARK_TOKENS,
             ),
             tied_confidence_threshold=tied_confidence_threshold,
+            beam_policy=beam_policy,
             report_extensions=tuple(report_extensions),
         )
     )
@@ -1131,6 +1177,7 @@ def _common_semantic_infer_flags(
     inventory_protocol: str = B02_DEFAULT_PROTOCOL,
     payload_filename: str = "burmish.payload.json",
     report_extensions: Sequence[str] = (),
+    beam_policy: BeamPolicy = DEFAULT_LIVE_BEAM_POLICY,
 ) -> list[str]:
     resolved_payload = payload_path or (inputs_dir / payload_filename)
     normalized_extensions = _normalize_report_extensions(report_extensions)
@@ -1139,6 +1186,18 @@ def _common_semantic_infer_flags(
         for ext in normalized_extensions
         for flag in ("--report-extension", ext)
     ]
+    p3_flags: list[str] = []
+    if beam_policy.normalize_column_outcomes:
+        p3_flags.append("--normalize-column-outcomes")
+    if beam_policy.soft_unequal_alternatives:
+        p3_flags.append("--soft-unequal-alternatives")
+    if beam_policy.expand_single_unit_residue_ties:
+        p3_flags.append("--expand-single-unit-residue-ties")
+    threshold_flags = (
+        ["--tied-confidence-threshold", str(beam_policy.tied_confidence_threshold)]
+        if beam_policy.tied_confidence_threshold is not None
+        else []
+    )
     return [
         "--input",
         str(resolved_payload),
@@ -1154,8 +1213,7 @@ def _common_semantic_infer_flags(
         str(inputs_dir / "provider-config.json"),
         "--inventory-protocol",
         inventory_protocol,
-        "--tied-confidence-threshold",
-        str(TIED_CONFIDENCE_THRESHOLD),
+        *threshold_flags,
         "--compaction-watermark-tokens",
         str(COMPACTION_WATERMARK_TOKENS),
         "--max-turns",
@@ -1172,6 +1230,7 @@ def _common_semantic_infer_flags(
         str(TIMEOUT_SECONDS),
         "--reasoning-history",
         "auto",
+        *p3_flags,
         *extension_flags,
     ]
 
@@ -1188,6 +1247,7 @@ def stage1_argv(
     protocol: str | None = None,
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1197,6 +1257,7 @@ def stage1_argv(
         protocol=protocol,
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
+        beam_policy=beam_policy,
     )
     inputs_dir = experiment_dir / "inputs"
     target_run = (
@@ -1213,6 +1274,7 @@ def stage1_argv(
             inventory_protocol=profile.protocol,
             payload_filename=profile.payload_filename,
             report_extensions=profile.report_extensions,
+            beam_policy=profile.beam_policy,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -1247,6 +1309,7 @@ def stage2_resume_argv(
     protocol: str | None = None,
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1256,6 +1319,7 @@ def stage2_resume_argv(
         protocol=protocol,
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
+        beam_policy=beam_policy,
     )
     inputs_dir = experiment_dir / "inputs"
     target_run = (
@@ -1272,6 +1336,7 @@ def stage2_resume_argv(
             inventory_protocol=profile.protocol,
             payload_filename=profile.payload_filename,
             report_extensions=profile.report_extensions,
+            beam_policy=profile.beam_policy,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -1372,6 +1437,7 @@ def freeze(
     protocol: str | None = None,
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
     price_table_source: Path = GEMINI_PRICE_TABLE,
     include_banked_critic_baselines: bool = True,
 ) -> dict[str, Any]:
@@ -1384,6 +1450,7 @@ def freeze(
         protocol=protocol,
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
+        beam_policy=beam_policy,
         definition=definition,
         ignore_frozen_manifest=True,
     )
@@ -1461,6 +1528,7 @@ def freeze(
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
         report_extensions=profile.report_extensions,
+        beam_policy=profile.beam_policy,
     )
     s2_argv = stage2_resume_argv(
         experiment_dir,
@@ -1470,6 +1538,7 @@ def freeze(
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
         report_extensions=profile.report_extensions,
+        beam_policy=profile.beam_policy,
     )
 
     try:
@@ -1487,13 +1556,37 @@ def freeze(
         if profile.report_extensions
         else ""
     )
+    p3_flag_names = [
+        flag
+        for enabled, flag in (
+            (profile.beam_policy.normalize_column_outcomes, "--normalize-column-outcomes"),
+            (profile.beam_policy.soft_unequal_alternatives, "--soft-unequal-alternatives"),
+            (
+                profile.beam_policy.expand_single_unit_residue_ties,
+                "--expand-single-unit-residue-ties",
+            ),
+        )
+        if enabled
+    ]
+    has_p3_flags = bool(p3_flag_names)
+    has_custom_beam_policy = (
+        profile.stage == "B08"
+        or has_p3_flags
+        or profile.beam_policy.tied_confidence_threshold != TIED_CONFIDENCE_THRESHOLD
+    )
+    p3_clause = f", beam_policy=[{', '.join(p3_flag_names)}]" if p3_flag_names else ""
+    threshold_clause = (
+        f"--tied-confidence-threshold {profile.beam_policy.tied_confidence_threshold}, "
+        if profile.beam_policy.tied_confidence_threshold is not None
+        else "tied_confidence_threshold=None, "
+    )
     if profile.family == "polynesian":
         question = (
             f"On real CLDF Polynesian ({', '.join(internal_nodes)}; 46 root concepts, "
             f"10 daughters), how does {HARNESS_MODEL} ({REASONING_EFFORT} thinking, "
             f"max_tokens={profile.max_output_tokens}, protocol={profile.protocol}, "
-            f"--tied-confidence-threshold {TIED_CONFIDENCE_THRESHOLD}, "
-            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{ext_clause}) perform on "
+            f"{threshold_clause}"
+            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{p3_clause}{ext_clause}) perform on "
             "symbol-exact/NED metrics and R06 corpus-wide phonological contrast preservation?"
         )
         downstream_note = (
@@ -1507,8 +1600,8 @@ def freeze(
             "37 Old Burmese proxy concepts, morpheme-sliced cog:* units, and 4 contrastive "
             f"tone categories kept 100% intact), how does {HARNESS_MODEL} "
             f"({REASONING_EFFORT} thinking, max_tokens={profile.max_output_tokens}, "
-            f"--tied-confidence-threshold {TIED_CONFIDENCE_THRESHOLD}, "
-            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{ext_clause}) perform against pre-R01 banked Gemini "
+            f"{threshold_clause}"
+            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{p3_clause}{ext_clause}) perform against pre-R01 banked Gemini "
             "sweeps and deterministic ceilings on both symbol-exact/NED metrics and R06 "
             "corpus-wide phonological+tonal contrast preservation?"
         )
@@ -1569,17 +1662,23 @@ def freeze(
                 instructions,
                 profile.protocol,
                 profile.gate_node_id,
-                tied_confidence_threshold=TIED_CONFIDENCE_THRESHOLD,
+                tied_confidence_threshold=profile.beam_policy.tied_confidence_threshold,
+                beam_policy=profile.beam_policy,
                 report_extensions=profile.report_extensions,
             ),
             "downstream_requests": downstream_note,
         },
         "native_profile": profile.protocol,
         "runtime_upgrades": {
-            "tied_confidence_threshold": TIED_CONFIDENCE_THRESHOLD,
+            "tied_confidence_threshold": profile.beam_policy.tied_confidence_threshold,
             "compaction_watermark_tokens": COMPACTION_WATERMARK_TOKENS,
             "local_qwen_reserved_watermark_tokens": LOCAL_QWEN_WATERMARK_TOKENS,
             "report_extensions": list(profile.report_extensions),
+            **(
+                {"beam_policy": profile.beam_policy.settings_dict()}
+                if has_custom_beam_policy
+                else {}
+            ),
         },
         "trials": 1,
         "replication": (
@@ -1606,9 +1705,14 @@ def freeze(
                 "temperature": TEMPERATURE,
                 "timeout": TIMEOUT_SECONDS,
                 "max_output_tokens": profile.max_output_tokens,
-                "tied_confidence_threshold": TIED_CONFIDENCE_THRESHOLD,
+                "tied_confidence_threshold": profile.beam_policy.tied_confidence_threshold,
                 "compaction_watermark_tokens": COMPACTION_WATERMARK_TOKENS,
                 "report_extensions": list(profile.report_extensions),
+                **(
+                    {"beam_policy": profile.beam_policy.settings_dict()}
+                    if has_custom_beam_policy
+                    else {}
+                ),
                 "shared_run_dir": str(target_run),
                 "run_id": profile.run_id,
                 f"stage1_{profile.gate_node_id}_gate": {
@@ -1875,6 +1979,7 @@ def run_stage1(
     protocol: str | None = None,
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
 ) -> dict[str, Any]:
     """Launch Stage 1 (`--stop-after-node <gate_node_id>`) into a clean shared `run_dir`."""
     experiment_dir = experiment_dir.resolve()
@@ -1885,6 +1990,7 @@ def run_stage1(
         protocol=protocol,
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
+        beam_policy=beam_policy,
     )
     target_run = (
         run_dir or default_run_dir(experiment_dir, stage=profile.stage, family=profile.family)
@@ -1915,6 +2021,7 @@ def run_stage1(
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
         report_extensions=profile.report_extensions,
+        beam_policy=profile.beam_policy,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -2102,6 +2209,7 @@ def run_stage2_resume(
     protocol: str | None = None,
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
 ) -> dict[str, Any]:
     """Resume the Stage 1 checkpoint directory through the remaining family nodes."""
     experiment_dir = experiment_dir.resolve()
@@ -2112,6 +2220,7 @@ def run_stage2_resume(
         protocol=protocol,
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
+        beam_policy=beam_policy,
     )
     target_run = (
         run_dir or default_run_dir(experiment_dir, stage=profile.stage, family=profile.family)
@@ -2171,6 +2280,7 @@ def run_stage2_resume(
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
         report_extensions=profile.report_extensions,
+        beam_policy=profile.beam_policy,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -2429,6 +2539,7 @@ def counterfactual_assembly_replay(
                 normalize_column_outcomes=True,
                 soft_unequal_alternatives=True,
                 expand_single_unit_residue_ties=True,
+                tied_confidence_threshold=None,
             ),
         ),
     )
@@ -2730,6 +2841,12 @@ def counterfactual_assembly_replay(
             if nid in live_steps
             else None
         )
+        live_matches_p3 = (
+            live_steps[nid].output_beam.model_dump(mode="json")
+            == s_p3.output_beam.model_dump(mode="json")
+            if s_p3 is not None and nid in live_steps
+            else None
+        )
         node_deltas[nid] = {
             "low_confidence_le_0_5_commitments": low_conf_count,
             "top_candidate_changed_concepts": top_changed,
@@ -2737,6 +2854,7 @@ def counterfactual_assembly_replay(
             "p3_top_candidate_changed_concepts": p3_top_changed,
             "p3_beam_candidates_changed_concepts": p3_beam_changed,
             "live_beam_matches_tied_0_5_replay": live_matches_tied,
+            "live_beam_matches_p3_replay": live_matches_p3,
         }
 
     return {
@@ -2895,7 +3013,7 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
     subparser.add_argument(
         "--stage",
         choices=SUPPORTED_STAGES,
-        help="Benchmark stage profile (auto-detected from manifest or b04-*/b06-*/b07-* experiment dir when omitted)",
+        help="Benchmark stage profile (auto-detected from manifest or b04-*/b06-*/b07-*/b08-* experiment dir when omitted)",
     )
     subparser.add_argument(
         "--family",
@@ -2911,7 +3029,7 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
         subparser.add_argument(
             "--max-output-tokens",
             type=int,
-            help="Max output tokens override (defaults to 32768 for B02, 49152 for B04/B06/B07)",
+            help="Max output tokens override (defaults to 32768 for B02, 49152 for B04/B06/B07/B08)",
         )
         subparser.add_argument(
             "--report-extension",
@@ -2920,7 +3038,34 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
             choices=sorted(ALLOWED_REPORT_EXTENSIONS),
             help=(
                 "Opt-in report extension(s) to forward to cli.py infer "
-                "(repeatable; B07 defaults to assembly_provenance and context_association)"
+                "(repeatable; B07/B08 default to assembly_provenance and context_association)"
+            ),
+        )
+        subparser.add_argument(
+            "--normalize-column-outcomes",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Override P3 BeamPolicy normalize_column_outcomes (B08 defaults to enabled)",
+        )
+        subparser.add_argument(
+            "--soft-unequal-alternatives",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Override P3 BeamPolicy soft_unequal_alternatives (B08 defaults to enabled)",
+        )
+        subparser.add_argument(
+            "--expand-single-unit-residue-ties",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Override P3 BeamPolicy expand_single_unit_residue_ties (B08 defaults to enabled)",
+        )
+        subparser.add_argument(
+            "--tied-confidence-threshold",
+            type=float,
+            default=None,
+            help=(
+                "Override BeamPolicy tied_confidence_threshold in [0.0, 1.0) "
+                "(0.0 clears threshold to None; B02-B07 default 0.5, B08 defaults to None)"
             ),
         )
 
@@ -2983,6 +3128,45 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_cli_beam_policy_override(
+    args: argparse.Namespace,
+    *,
+    ignore_frozen_manifest: bool = False,
+) -> BeamPolicy | None:
+    norm = getattr(args, "normalize_column_outcomes", None)
+    soft = getattr(args, "soft_unequal_alternatives", None)
+    expand = getattr(args, "expand_single_unit_residue_ties", None)
+    threshold = getattr(args, "tied_confidence_threshold", None)
+    if norm is None and soft is None and expand is None and threshold is None:
+        return None
+    if threshold is not None and (
+        isinstance(threshold, bool)
+        or not math.isfinite(threshold)
+        or not (0.0 <= threshold < 1.0)
+    ):
+        raise ValueError("--tied-confidence-threshold must be finite and in [0.0, 1.0)")
+    base = resolve_benchmark_profile(
+        args.experiment_dir,
+        stage=args.stage,
+        family=args.family,
+        protocol=args.protocol,
+        max_output_tokens=args.max_output_tokens,
+        report_extensions=args.report_extensions,
+        definition=getattr(args, "definition", None),
+        ignore_frozen_manifest=ignore_frozen_manifest,
+    ).beam_policy
+    return BeamPolicy(
+        normalize_column_outcomes=base.normalize_column_outcomes if norm is None else bool(norm),
+        soft_unequal_alternatives=base.soft_unequal_alternatives if soft is None else bool(soft),
+        expand_single_unit_residue_ties=(
+            base.expand_single_unit_residue_ties if expand is None else bool(expand)
+        ),
+        tied_confidence_threshold=(
+            base.tied_confidence_threshold if threshold is None else float(threshold)
+        ),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = _build_parser().parse_args(argv)
     if args.command == "freeze":
@@ -2994,6 +3178,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             protocol=args.protocol,
             max_output_tokens=args.max_output_tokens,
             report_extensions=args.report_extensions,
+            beam_policy=_resolve_cli_beam_policy_override(args, ignore_frozen_manifest=True),
         )
         print(json.dumps(out, indent=2))
     elif args.command == "run-stage1":
@@ -3007,6 +3192,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             protocol=args.protocol,
             max_output_tokens=args.max_output_tokens,
             report_extensions=args.report_extensions,
+            beam_policy=_resolve_cli_beam_policy_override(args),
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):
@@ -3040,6 +3226,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             protocol=args.protocol,
             max_output_tokens=args.max_output_tokens,
             report_extensions=args.report_extensions,
+            beam_policy=_resolve_cli_beam_policy_override(args),
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):

@@ -36,6 +36,7 @@ from cognate_reconstruction.schemas.lexicon import (
     LexicalForm,
 )
 from cognate_reconstruction.traversal import CheckpointStore
+from cognate_reconstruction.traversal.beam import BeamPolicy
 from cognate_reconstruction.traversal.checkpoint import FamilyCheckpoint
 from tools import real_family_benchmark_probe as probe
 
@@ -476,3 +477,551 @@ def test_b07_cli_report_extension_override_and_offline_resume_metadata(
         "tied_confidence_threshold": 0.5
     }
     assert eval_doc["runtime_metadata"]["tied_confidence_threshold"] == 0.5
+
+
+def test_b08_resolve_benchmark_profile_defaults_and_validation(tmp_path: Path) -> None:
+    assert "B08" in probe.SUPPORTED_STAGES
+    assert probe.B08_DEFAULT_BEAM_POLICY == BeamPolicy(
+        normalize_column_outcomes=True,
+        soft_unequal_alternatives=True,
+        expand_single_unit_residue_ties=True,
+        tied_confidence_threshold=None,
+    )
+
+    burm_dir = tmp_path / "b08-burmish-gemini-benchmark"
+    burm = probe.resolve_benchmark_profile(burm_dir)
+    assert burm.stage == "B08"
+    assert burm.family == "burmish"
+    assert burm.protocol == "stored-hypothesis"
+    assert burm.max_output_tokens == 49_152
+    assert burm.report_extensions == ("assembly_provenance", "context_association")
+    assert burm.beam_policy == probe.B08_DEFAULT_BEAM_POLICY
+    assert burm.gate_node_id == "maruic"
+    assert burm.run_id == "b08-burmish-gemini"
+    assert burm.manifest_filename == "manifest.b08-burmish.json"
+    assert burm.stage1_caps == probe.B04_BURMISH_STAGE1_CAPS
+    assert burm.stage2_caps == probe.B04_BURMISH_STAGE2_CUMULATIVE_CAPS
+
+    poly_dir = tmp_path / "b08-polynesian-gemini-benchmark"
+    poly = probe.resolve_benchmark_profile(poly_dir)
+    assert poly.stage == "B08"
+    assert poly.family == "polynesian"
+    assert poly.protocol == "stored-hypothesis"
+    assert poly.max_output_tokens == 49_152
+    assert poly.report_extensions == ("assembly_provenance", "context_association")
+    assert poly.beam_policy == probe.B08_DEFAULT_BEAM_POLICY
+    assert poly.gate_node_id == "tongic"
+    assert poly.run_id == "b08-polynesian-gemini"
+    assert poly.manifest_filename == "manifest.b08-polynesian.json"
+    assert poly.stage1_caps == probe.B06_POLYNESIAN_STAGE1_CAPS
+    assert poly.stage2_caps == probe.B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS
+
+    custom_policy = BeamPolicy(
+        normalize_column_outcomes=True,
+        soft_unequal_alternatives=False,
+        expand_single_unit_residue_ties=True,
+        tied_confidence_threshold=0.5,
+    )
+    assert probe.resolve_benchmark_profile(burm_dir, beam_policy=custom_policy).beam_policy == custom_policy
+    with pytest.raises(ValueError, match="BeamPolicy"):
+        probe.resolve_benchmark_profile(burm_dir, beam_policy="invalid")  # type: ignore[arg-type]
+
+    for stage_name, dir_name in (
+        ("B02", "b02-burmish-gemini-benchmark"),
+        ("B04", "b04-burmish-gemini-benchmark"),
+        ("B06", "b06-polynesian-gemini-benchmark"),
+        ("B07", "b07-polynesian-gemini-benchmark"),
+    ):
+        old_prof = probe.resolve_benchmark_profile(tmp_path / dir_name)
+        assert old_prof.stage == stage_name
+        assert old_prof.beam_policy == probe.DEFAULT_LIVE_BEAM_POLICY
+
+
+@pytest.mark.parametrize(
+    ("dir_name", "expected_family"),
+    [
+        ("b08-burmish-gemini-benchmark", "burmish"),
+        ("b08-polynesian-gemini-benchmark", "polynesian"),
+    ],
+)
+def test_b08_stage_argv_flags_and_legacy_invariance(
+    tmp_path: Path, dir_name: str, expected_family: str
+) -> None:
+    exp_dir = tmp_path / dir_name
+    s1 = probe.stage1_argv(exp_dir)
+    s2 = probe.stage2_resume_argv(exp_dir)
+
+    p3_flags = (
+        "--normalize-column-outcomes",
+        "--soft-unequal-alternatives",
+        "--expand-single-unit-residue-ties",
+    )
+    for argv in (s1, s2):
+        for flag in p3_flags:
+            assert flag in argv
+        assert _extract_flag_values(argv, "--report-extension") == [
+            "assembly_provenance",
+            "context_association",
+        ]
+        assert "--tied-confidence-threshold" not in argv
+        assert _extract_flag_values(argv, "--inventory-protocol") == ["stored-hypothesis"]
+
+    for legacy_dir_name in (
+        f"b02-{expected_family}-gemini-benchmark",
+        f"b04-{expected_family}-gemini-benchmark",
+        f"b06-{expected_family}-gemini-benchmark",
+        f"b07-{expected_family}-gemini-benchmark",
+    ):
+        legacy_dir = tmp_path / legacy_dir_name
+        for legacy_argv in (probe.stage1_argv(legacy_dir), probe.stage2_resume_argv(legacy_dir)):
+            for flag in p3_flags:
+                assert flag not in legacy_argv
+            assert _extract_flag_values(legacy_argv, "--tied-confidence-threshold") == ["0.5"]
+
+
+@pytest.mark.parametrize(
+    ("family", "dir_name", "expected_gate_node", "expected_s1_cap", "expected_s2_cap"),
+    [
+        ("burmish", "b08-burmish-gemini-benchmark", "maruic", 2.50, 6.50),
+        ("polynesian", "b08-polynesian-gemini-benchmark", "tongic", 2.50, 8.50),
+    ],
+)
+def test_b08_freeze_and_dry_run_stage1_stage2_and_config_sha(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    dir_name: str,
+    expected_gate_node: str,
+    expected_s1_cap: float,
+    expected_s2_cap: float,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-b08-test-key")
+    exp_dir = tmp_path / dir_name
+    freeze_info = probe.freeze(
+        exp_dir,
+        include_banked_critic_baselines=False,
+    )
+
+    assert freeze_info["budget_ceiling"]["within_10_usd_hard_ceiling"] is True
+    assert freeze_info["budget_ceiling"]["stage1_cost_cap_usd"] == expected_s1_cap
+    assert freeze_info["budget_ceiling"]["stage2_cumulative_cost_cap_usd"] == expected_s2_cap
+
+    manifest_path = exp_dir / f"manifest.b08-{family}.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    assert manifest["stage"] == "B08"
+    assert manifest["family"] == family
+    assert manifest["native_profile"] == "stored-hypothesis"
+    assert manifest["runtime_upgrades"]["report_extensions"] == [
+        "assembly_provenance",
+        "context_association",
+    ]
+    expected_policy_dict = probe.B08_DEFAULT_BEAM_POLICY.settings_dict()
+    assert "tied_confidence_threshold" not in expected_policy_dict
+    assert manifest["runtime_upgrades"]["tied_confidence_threshold"] is None
+    assert manifest["runtime_upgrades"]["beam_policy"] == expected_policy_dict
+    assert probe.resolve_benchmark_profile(exp_dir).beam_policy == probe.B08_DEFAULT_BEAM_POLICY
+    assert "tied_confidence_threshold=None" in manifest["question"]
+    assert "--tied-confidence-threshold" not in manifest["question"]
+    assert "--normalize-column-outcomes" in manifest["question"]
+    assert "--soft-unequal-alternatives" in manifest["question"]
+    assert "--expand-single-unit-residue-ties" in manifest["question"]
+
+    arm_name = f"{family}-gemini"
+    arm = manifest["arm"][arm_name]
+    assert arm["max_output_tokens"] == 49_152
+    assert arm["tied_confidence_threshold"] is None
+    assert arm["report_extensions"] == ["assembly_provenance", "context_association"]
+    assert arm["beam_policy"] == expected_policy_dict
+
+    s1_dry = probe.run_stage1(exp_dir, dry_run=True)
+    assert s1_dry["dry_run"] is True
+    assert _extract_flag_values(s1_dry["argv"], "--stop-after-node") == [expected_gate_node]
+    assert "--tied-confidence-threshold" not in s1_dry["argv"]
+    assert "--normalize-column-outcomes" in s1_dry["argv"]
+    assert "--soft-unequal-alternatives" in s1_dry["argv"]
+    assert "--expand-single-unit-residue-ties" in s1_dry["argv"]
+
+    run_dir = Path(s1_dry["run_dir"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    CheckpointStore(run_dir / "checkpoint.json").save(
+        FamilyCheckpoint(
+            run_id=arm["run_id"],
+            input_sha256="dummy-input-sha",
+            configuration_sha256="dummy-cfg-sha",
+            normalized_tree_sha256="dummy-tree-sha",
+        )
+    )
+    (run_dir / "run_summary.json").write_text(
+        json.dumps(
+            {
+                "run_id": arm["run_id"],
+                "configuration_sha256": "dummy-cfg-sha",
+                "usage": {
+                    "usage_accounting_version": "abrupt-loss-v1",
+                    "reported_cost_usd": 0.5,
+                    "responses_without_cost": 0,
+                    "effort_counts_known": True,
+                    "history_complete": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "trajectories.jsonl").write_text("", encoding="utf-8")
+
+    s2_dry = probe.run_stage2_resume(exp_dir, dry_run=True, require_gate=False)
+    assert s2_dry["dry_run"] is True
+    assert "--resume" in s2_dry["argv"]
+    assert "--tied-confidence-threshold" not in s2_dry["argv"]
+    assert "--normalize-column-outcomes" in s2_dry["argv"]
+    assert "--soft-unequal-alternatives" in s2_dry["argv"]
+    assert "--expand-single-unit-residue-ties" in s2_dry["argv"]
+
+    parser = cli._parser()
+    s1_args = parser.parse_args([*s1_dry["argv"][3:], "--no-preflight"])
+    s2_args = parser.parse_args([*s2_dry["argv"][3:], "--no-preflight"])
+    s2_resume_config_args = copy.copy(s2_args)
+    s2_resume_config_args.max_run_seconds = s1_args.max_run_seconds
+    s2_resume_config_args.max_total_cost_usd = s1_args.max_total_cost_usd
+
+    _, s1_sha, s1_public, s1_components = cli._provider_and_configuration(s1_args)
+    _, s2_sha, s2_public, s2_components = cli._provider_and_configuration(s2_resume_config_args)
+    assert s1_sha == s2_sha
+    assert s1_public == s2_public
+    assert s1_components == s2_components
+    assert s1_public["report_extensions"] == ["assembly_provenance", "context_association"]
+    assert "tied_confidence_threshold" not in s1_public
+    assert s1_public["normalize_column_outcomes"] is True
+    assert s1_public["soft_unequal_alternatives"] is True
+    assert s1_public["expand_single_unit_residue_ties"] is True
+
+
+def test_b08_cli_beam_policy_override_and_multilevel_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-b08-mini-key")
+
+    payload = WorkbenchPayload(
+        newick=(
+            "(('walworthpolynesian:Tongan','walworthpolynesian:Niuean')tongic,"
+            "('walworthpolynesian:Samoan','walworthpolynesian:Maori')nuclear_polynesian)"
+            "proto_polynesian;"
+        ),
+        concepts=(ConceptMetadata(concept_id="c01", gloss="WATER"),),
+        lexicons=(
+            LanguageLexicon(
+                variety_id="walworthpolynesian:Tongan",
+                name="Tongan",
+                forms=(
+                    LexicalForm(
+                        form_id="walworthpolynesian:Tongan:c01",
+                        variety_id="walworthpolynesian:Tongan",
+                        concept_id="c01",
+                        segments=("p", "a"),
+                        cognate_set_id="cog1",
+                    ),
+                ),
+            ),
+            LanguageLexicon(
+                variety_id="walworthpolynesian:Niuean",
+                name="Niuean",
+                forms=(
+                    LexicalForm(
+                        form_id="walworthpolynesian:Niuean:c01",
+                        variety_id="walworthpolynesian:Niuean",
+                        concept_id="c01",
+                        segments=("t", "a"),
+                        cognate_set_id="cog1",
+                    ),
+                ),
+            ),
+            LanguageLexicon(
+                variety_id="walworthpolynesian:Samoan",
+                name="Samoan",
+                forms=(
+                    LexicalForm(
+                        form_id="walworthpolynesian:Samoan:c01",
+                        variety_id="walworthpolynesian:Samoan",
+                        concept_id="c01",
+                        segments=("p", "a"),
+                        cognate_set_id="cog1",
+                    ),
+                ),
+            ),
+            LanguageLexicon(
+                variety_id="walworthpolynesian:Maori",
+                name="Maori",
+                forms=(
+                    LexicalForm(
+                        form_id="walworthpolynesian:Maori:c01",
+                        variety_id="walworthpolynesian:Maori",
+                        concept_id="c01",
+                        segments=("p", "a"),
+                        cognate_set_id="cog1",
+                    ),
+                ),
+            ),
+        ),
+        historical_form_bindings=(
+            HistoricalFormBinding(
+                source_variety_id="walworthpolynesian:Polynesian",
+                node_id="proto_polynesian",
+                role=HistoricalFormRole.TARGET,
+                gold_evidence_kind=GoldEvidenceKind.RECONSTRUCTED,
+                target_validity=TargetValidity.VALIDATED,
+                forms=(
+                    LexicalForm(
+                        form_id="proto_polynesian:c01",
+                        variety_id="proto_polynesian",
+                        concept_id="c01",
+                        segments=("p", "a"),
+                    ),
+                ),
+            ),
+        ),
+    )
+    def_path = tmp_path / "mini_polynesian_p3.payload.json"
+    def_path.write_text(payload.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    # CLI override: turn off only soft_unequal_alternatives on B08
+    exp_partial = tmp_path / "b08-partial-override"
+    probe.main(
+        [
+            "freeze",
+            "--experiment-dir",
+            str(exp_partial),
+            "--definition",
+            str(def_path),
+            "--stage",
+            "B08",
+            "--family",
+            "polynesian",
+            "--no-soft-unequal-alternatives",
+        ]
+    )
+    partial_manifest = json.loads(
+        (exp_partial / "manifest.b08-polynesian.json").read_text(encoding="utf-8")
+    )
+    assert partial_manifest["runtime_upgrades"]["tied_confidence_threshold"] is None
+    assert partial_manifest["runtime_upgrades"]["beam_policy"] == {
+        "normalize_column_outcomes": True,
+        "expand_single_unit_residue_ties": True,
+    }
+    assert probe.resolve_benchmark_profile(exp_partial).beam_policy == BeamPolicy(
+        normalize_column_outcomes=True,
+        soft_unequal_alternatives=False,
+        expand_single_unit_residue_ties=True,
+        tied_confidence_threshold=None,
+    )
+
+    # CLI override: turn off all 3 P3 flags on B08 (must NOT revert to B08_DEFAULT_BEAM_POLICY)
+    exp_all_off = tmp_path / "b08-all-off-override"
+    probe.main(
+        [
+            "freeze",
+            "--experiment-dir",
+            str(exp_all_off),
+            "--definition",
+            str(def_path),
+            "--stage",
+            "B08",
+            "--family",
+            "polynesian",
+            "--no-normalize-column-outcomes",
+            "--no-soft-unequal-alternatives",
+            "--no-expand-single-unit-residue-ties",
+        ]
+    )
+    assert probe.resolve_benchmark_profile(exp_all_off).beam_policy == BeamPolicy(
+        tied_confidence_threshold=None
+    )
+
+    # CLI override: explicit --tied-confidence-threshold 0.5 on B08 round-trips cleanly
+    exp_thresh = tmp_path / "b08-thresh-override"
+    probe.main(
+        [
+            "freeze",
+            "--experiment-dir",
+            str(exp_thresh),
+            "--definition",
+            str(def_path),
+            "--stage",
+            "B08",
+            "--family",
+            "polynesian",
+            "--tied-confidence-threshold",
+            "0.5",
+        ]
+    )
+    assert probe.resolve_benchmark_profile(exp_thresh).beam_policy == BeamPolicy(
+        normalize_column_outcomes=True,
+        soft_unequal_alternatives=True,
+        expand_single_unit_residue_ties=True,
+        tied_confidence_threshold=0.5,
+    )
+    assert _extract_flag_values(
+        probe.stage1_argv(exp_thresh), "--tied-confidence-threshold"
+    ) == ["0.5"]
+
+    # Full offline multi-level B08 Stage 1 -> gate -> Stage 2 --resume -> evaluate
+    exp_dir = tmp_path / "b08-polynesian-rehearsal"
+    probe.main(
+        [
+            "freeze",
+            "--experiment-dir",
+            str(exp_dir),
+            "--definition",
+            str(def_path),
+            "--family",
+            "polynesian",
+        ]
+    )
+    frozen_manifest = json.loads(
+        (exp_dir / "manifest.b08-polynesian.json").read_text(encoding="utf-8")
+    )
+    assert frozen_manifest["runtime_upgrades"]["tied_confidence_threshold"] is None
+    assert probe.resolve_benchmark_profile(exp_dir).beam_policy.tied_confidence_threshold is None
+
+    def _scripted_completion(*, model, messages, tools, tool_choice, **options):
+        assert options.get("max_tokens") == 49_152
+        prompt_text = messages[1]["content"]
+        node = re.search(r'"node_id":\s*"([^"]+)"', prompt_text).group(1)
+        tool_msgs = [json.loads(m["content"]) for m in messages if m.get("role") == "tool"]
+        if len(tool_msgs) == 0:
+            call_name = "summarize_correspondences"
+            call_args = {
+                "reading": "local",
+                "min_support": 1,
+                "min_attested_children": 2,
+                "limit": 50,
+            }
+        elif len(tool_msgs) == 1:
+            sets = tool_msgs[0]["result"]["sets"]
+            # At tongic, leave (p, t) uncommitted under retain_from_witness so
+            # expand_single_unit_residue_ties=True creates a 2-candidate beam
+            # {('p', 'a'), ('t', 'a')} ONLY under P3!
+            if node == "tongic":
+                commit_sets = [s for s in sets if s["segments"] == ["a", "a"]]
+                call_args = {
+                    "commitments": [
+                        {
+                            "set_id": s["set_id"],
+                            "reflexes": s["segments"],
+                            "support": s["support"],
+                            "proto_segment": "a",
+                            "confidence": 1.0,
+                            "rationale": "Unanimous retention.",
+                        }
+                        for s in commit_sets
+                    ],
+                    "residue_policy": "retain_from_witness",
+                    "residue_witness_child_id": "walworthpolynesian:Tongan",
+                    "detail": "summary",
+                }
+            else:
+                call_args = {
+                    "commitments": [
+                        {
+                            "set_id": s["set_id"],
+                            "reflexes": s["segments"],
+                            "support": s["support"],
+                            "proto_segment": s["segments"][0],
+                            "confidence": 1.0 if len(set(s["segments"])) == 1 else 0.85,
+                            "rationale": "Scripted B08 test commitment.",
+                        }
+                        for s in sets
+                    ],
+                    "residue_policy": "drop",
+                    "detail": "summary",
+                }
+            call_name = "test_proto_assembly"
+        else:
+            call_name = "commit_reconstruction"
+            call_args = {
+                "node_id": node,
+                "hypothesis_id": tool_msgs[1]["result"]["hypothesis_id"],
+                "anomalies": [],
+                "summary": f"Committed {node}.",
+            }
+        return {
+            "id": f"resp-{node}-{len(tool_msgs)}",
+            "model": model,
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": f"call-{node}-{len(tool_msgs)}",
+                                "type": "function",
+                                "function": {
+                                    "name": call_name,
+                                    "arguments": json.dumps(call_args),
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 10_000,
+                "completion_tokens": 500,
+                "total_tokens": 10_500,
+                "prompt_tokens_details": {"cached_tokens": 8_000},
+                "completion_tokens_details": {"reasoning_tokens": 200},
+            },
+        }
+
+    real_provider = LiteLLMProvider
+    monkeypatch.setattr(
+        cli,
+        "LiteLLMProvider",
+        lambda model, **kw: real_provider(model, completion_fn=_scripted_completion, **kw),
+    )
+
+    run_dir = probe.default_run_dir(exp_dir)
+    cli.main(probe.stage1_argv(exp_dir, run_dir=run_dir, extra_args=("--no-preflight",))[3:])
+    probe.main(["gate-stage1", "--experiment-dir", str(exp_dir)])
+    gate_doc = json.loads((run_dir / "gate_stage1.json").read_text(encoding="utf-8"))
+    assert gate_doc["gate_version"] == "b08-stage1-gate-v1"
+    assert gate_doc["usable"] is True
+
+    cli.main(probe.stage2_resume_argv(exp_dir, run_dir=run_dir, extra_args=("--no-preflight",))[3:])
+    probe.main(["evaluate", "--experiment-dir", str(exp_dir)])
+
+    eval_doc = json.loads((run_dir / "evaluation.json").read_text(encoding="utf-8"))
+    assert eval_doc["evaluation_version"] == "b08-real-family-eval-v1"
+    assert eval_doc["stage_gate"]["usable"] is True
+    assert eval_doc["runtime_metadata"]["report_extensions"] == [
+        "assembly_provenance",
+        "context_association",
+    ]
+    assert eval_doc["runtime_metadata"]["beam_policy"] == probe.B08_DEFAULT_BEAM_POLICY.settings_dict()
+    assert eval_doc["runtime_metadata"]["tied_confidence_threshold"] is None
+
+    replay = eval_doc["counterfactual_tied_beam_replay"]
+    regimes = replay["regimes"]
+    # P3 replay matches the live B08 run exactly with zero rebound nodes, and
+    # confidence=0.85 (0.5 < c < 1.0) at proto_polynesian exercises soft_unequal_alternatives
+    # with tied_confidence_threshold=None
+    assert regimes["p3_norm_soft_res"]["rebound_nodes"] == {}
+    assert regimes["p3_norm_soft_res"]["multi_candidate_concept_counts"]["tongic"] == 1
+    assert regimes["p3_norm_soft_res"]["multi_candidate_concept_counts"]["proto_polynesian"] == 1
+    for nid in ("tongic", "nuclear_polynesian", "proto_polynesian"):
+        assert replay["node_deltas"][nid]["live_beam_matches_p3_replay"] is True
+
+    # single_winner_none and tied_beam_0_5 collapsed tongic back to 1 candidate and
+    # leave confidence=0.85 unexpanded at proto_polynesian
+    assert regimes["single_winner_none"]["multi_candidate_concept_counts"]["tongic"] == 0
+    assert regimes["tied_beam_0_5"]["multi_candidate_concept_counts"]["tongic"] == 0
+    assert regimes["tied_beam_0_5"]["multi_candidate_concept_counts"]["proto_polynesian"] == 0
+    assert "proto_polynesian" in regimes["single_winner_none"]["rebound_nodes"]
+    assert "proto_polynesian" in regimes["tied_beam_0_5"]["rebound_nodes"]
+    assert replay["node_deltas"]["tongic"]["live_beam_matches_tied_0_5_replay"] is False
+    assert replay["node_deltas"]["proto_polynesian"]["live_beam_matches_tied_0_5_replay"] is False
+
