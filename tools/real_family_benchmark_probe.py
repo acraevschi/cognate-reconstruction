@@ -40,6 +40,7 @@ try:
 except ModuleNotFoundError:
     from tools import _bootstrap  # noqa: F401
 
+from cognate_reconstruction.agent.context import ALLOWED_REPORT_EXTENSIONS
 from cognate_reconstruction.agent.instructions import (
     load_agent_instructions,
     normalize_inventory_protocol,
@@ -101,7 +102,11 @@ LOCAL_ONLY = (
     "tests/fixtures/failure_audit/",
 )
 
-SUPPORTED_STAGES = ("B02", "B04", "B06")
+SUPPORTED_STAGES = ("B02", "B04", "B06", "B07")
+B07_DEFAULT_REPORT_EXTENSIONS: tuple[str, ...] = (
+    "assembly_provenance",
+    "context_association",
+)
 SUPPORTED_FAMILIES = ("burmish", "polynesian")
 SUPPORTED_PROTOCOLS = ("stored-hypothesis", "stored-hypothesis-v2")
 B02_DEFAULT_PROTOCOL = "stored-hypothesis"
@@ -659,6 +664,22 @@ class BenchmarkProfile:
     expected_stage2_cached_range: tuple[float, float]
     tones_required: bool
     manifest_filename: str
+    report_extensions: tuple[str, ...] = ()
+
+
+def _normalize_report_extensions(raw: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(raw, (str, bytes)):
+        raise ValueError(
+            "report_extensions must be a sequence of extension names, not a bare string"
+        )
+    normalized = tuple(sorted(set(raw)))
+    unknown = sorted(set(normalized) - ALLOWED_REPORT_EXTENSIONS)
+    if unknown:
+        raise ValueError(
+            f"Unsupported report extension(s): {unknown}; "
+            f"allowed: {sorted(ALLOWED_REPORT_EXTENSIONS)}"
+        )
+    return normalized
 
 
 def _hash_text(text: str) -> str:
@@ -748,10 +769,11 @@ def resolve_benchmark_profile(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
     definition: str | Path | None = None,
     ignore_frozen_manifest: bool = False,
 ) -> BenchmarkProfile:
-    """Resolve stage (`B02`/`B04`), family (`burmish`/`polynesian`), protocol, and caps."""
+    """Resolve stage (`B02`/`B04`/`B06`/`B07`), family (`burmish`/`polynesian`), protocol, and caps."""
     manifest = (
         None
         if ignore_frozen_manifest
@@ -762,6 +784,8 @@ def resolve_benchmark_profile(
         resolved_stage = stage.upper()
     elif isinstance(manifest, Mapping) and str(manifest.get("stage", "")).upper() in SUPPORTED_STAGES:
         resolved_stage = str(manifest["stage"]).upper()
+    elif experiment_dir.name.lower().startswith("b07"):
+        resolved_stage = "B07"
     elif experiment_dir.name.lower().startswith("b06"):
         resolved_stage = "B06"
     elif experiment_dir.name.lower().startswith("b04-"):
@@ -794,7 +818,7 @@ def resolve_benchmark_profile(
         resolved_protocol = protocol
     elif isinstance(manifest, Mapping) and manifest.get("native_profile") in SUPPORTED_PROTOCOLS:
         resolved_protocol = str(manifest["native_profile"])
-    elif resolved_stage in {"B04", "B06"}:
+    elif resolved_stage in {"B04", "B06", "B07"}:
         resolved_protocol = B04_DEFAULT_PROTOCOL
     else:
         resolved_protocol = B02_DEFAULT_PROTOCOL
@@ -812,12 +836,31 @@ def resolve_benchmark_profile(
         resolved_max_output = int(max_output_tokens)
     elif isinstance(manifest_arm, Mapping) and isinstance(manifest_arm.get("max_output_tokens"), int):
         resolved_max_output = int(manifest_arm["max_output_tokens"])
-    elif resolved_stage in {"B04", "B06"}:
+    elif resolved_stage in {"B04", "B06", "B07"}:
         resolved_max_output = B04_MAX_OUTPUT_TOKENS
     else:
         resolved_max_output = MAX_OUTPUT_TOKENS
     if resolved_max_output <= 0:
         raise ValueError(f"max_output_tokens must be positive, got {resolved_max_output}")
+
+    manifest_upgrades = (
+        manifest.get("runtime_upgrades")
+        if isinstance(manifest, Mapping) and isinstance(manifest.get("runtime_upgrades"), Mapping)
+        else None
+    )
+    manifest_extensions = (
+        manifest_upgrades.get("report_extensions")
+        if isinstance(manifest_upgrades, Mapping)
+        else None
+    )
+    if report_extensions is not None:
+        resolved_report_extensions = _normalize_report_extensions(report_extensions)
+    elif isinstance(manifest_extensions, (list, tuple)):
+        resolved_report_extensions = _normalize_report_extensions(manifest_extensions)
+    elif resolved_stage == "B07":
+        resolved_report_extensions = B07_DEFAULT_REPORT_EXTENSIONS
+    else:
+        resolved_report_extensions = ()
 
     default_run_prefix = (
         "b06b"
@@ -834,7 +877,7 @@ def resolve_benchmark_profile(
         payload_filename = "polynesian.payload.json"
         default_definition = POLYNESIAN_DEFINITION
         max_total_turns = POLYNESIAN_MAX_TOTAL_TURNS
-        if resolved_stage == "B06":
+        if resolved_stage in {"B06", "B07"}:
             stage1_caps = dict(B06_POLYNESIAN_STAGE1_CAPS)
             stage2_caps = dict(B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.35, 0.90)
@@ -850,7 +893,7 @@ def resolve_benchmark_profile(
         payload_filename = "burmish.payload.json"
         default_definition = BURMISH_DEFINITION
         max_total_turns = MAX_TOTAL_TURNS
-        if resolved_stage in {"B04", "B06"}:
+        if resolved_stage in {"B04", "B06", "B07"}:
             stage1_caps = dict(B04_BURMISH_STAGE1_CAPS)
             stage2_caps = dict(B04_BURMISH_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.60, 1.50)
@@ -879,6 +922,7 @@ def resolve_benchmark_profile(
         expected_stage2_cached_range=expected_s2_range,
         tones_required=tones_required,
         manifest_filename=f"manifest.{resolved_stage.lower()}-{resolved_family}.json",
+        report_extensions=resolved_report_extensions,
     )
 
 
@@ -986,6 +1030,7 @@ def first_node_prompt(
     node_id: str,
     *,
     tied_confidence_threshold: float | None = TIED_CONFIDENCE_THRESHOLD,
+    report_extensions: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Digest of the exact first request a session at `node_id` receives (`$0` scripted peek)."""
     captured: dict[str, dict[str, Any]] = {}
@@ -1037,6 +1082,7 @@ def first_node_prompt(
                 compaction_watermark_tokens=COMPACTION_WATERMARK_TOKENS,
             ),
             tied_confidence_threshold=tied_confidence_threshold,
+            report_extensions=tuple(report_extensions),
         )
     )
     try:
@@ -1084,8 +1130,15 @@ def _common_semantic_infer_flags(
     payload_path: Path | None = None,
     inventory_protocol: str = B02_DEFAULT_PROTOCOL,
     payload_filename: str = "burmish.payload.json",
+    report_extensions: Sequence[str] = (),
 ) -> list[str]:
     resolved_payload = payload_path or (inputs_dir / payload_filename)
+    normalized_extensions = _normalize_report_extensions(report_extensions)
+    extension_flags = [
+        flag
+        for ext in normalized_extensions
+        for flag in ("--report-extension", ext)
+    ]
     return [
         "--input",
         str(resolved_payload),
@@ -1119,6 +1172,7 @@ def _common_semantic_infer_flags(
         str(TIMEOUT_SECONDS),
         "--reasoning-history",
         "auto",
+        *extension_flags,
     ]
 
 
@@ -1133,6 +1187,7 @@ def stage1_argv(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1141,6 +1196,7 @@ def stage1_argv(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
     )
     inputs_dir = experiment_dir / "inputs"
     target_run = (
@@ -1156,6 +1212,7 @@ def stage1_argv(
             payload_path=payload_path,
             inventory_protocol=profile.protocol,
             payload_filename=profile.payload_filename,
+            report_extensions=profile.report_extensions,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -1189,6 +1246,7 @@ def stage2_resume_argv(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1197,6 +1255,7 @@ def stage2_resume_argv(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
     )
     inputs_dir = experiment_dir / "inputs"
     target_run = (
@@ -1212,6 +1271,7 @@ def stage2_resume_argv(
             payload_path=payload_path,
             inventory_protocol=profile.protocol,
             payload_filename=profile.payload_filename,
+            report_extensions=profile.report_extensions,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -1311,6 +1371,7 @@ def freeze(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
     price_table_source: Path = GEMINI_PRICE_TABLE,
     include_banked_critic_baselines: bool = True,
 ) -> dict[str, Any]:
@@ -1322,6 +1383,7 @@ def freeze(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
         definition=definition,
         ignore_frozen_manifest=True,
     )
@@ -1398,6 +1460,7 @@ def freeze(
         family=profile.family,
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
+        report_extensions=profile.report_extensions,
     )
     s2_argv = stage2_resume_argv(
         experiment_dir,
@@ -1406,6 +1469,7 @@ def freeze(
         family=profile.family,
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
+        report_extensions=profile.report_extensions,
     )
 
     try:
@@ -1418,13 +1482,18 @@ def freeze(
         if (profile.stage == "B02" and profile.family == "burmish")
         else ["--stage", profile.stage, "--family", profile.family]
     )
+    ext_clause = (
+        f", report_extensions={list(profile.report_extensions)}"
+        if profile.report_extensions
+        else ""
+    )
     if profile.family == "polynesian":
         question = (
             f"On real CLDF Polynesian ({', '.join(internal_nodes)}; 46 root concepts, "
             f"10 daughters), how does {HARNESS_MODEL} ({REASONING_EFFORT} thinking, "
             f"max_tokens={profile.max_output_tokens}, protocol={profile.protocol}, "
             f"--tied-confidence-threshold {TIED_CONFIDENCE_THRESHOLD}, "
-            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}) perform on "
+            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{ext_clause}) perform on "
             "symbol-exact/NED metrics and R06 corpus-wide phonological contrast preservation?"
         )
         downstream_note = (
@@ -1439,7 +1508,7 @@ def freeze(
             f"tone categories kept 100% intact), how does {HARNESS_MODEL} "
             f"({REASONING_EFFORT} thinking, max_tokens={profile.max_output_tokens}, "
             f"--tied-confidence-threshold {TIED_CONFIDENCE_THRESHOLD}, "
-            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}) perform against pre-R01 banked Gemini "
+            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{ext_clause}) perform against pre-R01 banked Gemini "
             "sweeps and deterministic ceilings on both symbol-exact/NED metrics and R06 "
             "corpus-wide phonological+tonal contrast preservation?"
         )
@@ -1501,6 +1570,7 @@ def freeze(
                 profile.protocol,
                 profile.gate_node_id,
                 tied_confidence_threshold=TIED_CONFIDENCE_THRESHOLD,
+                report_extensions=profile.report_extensions,
             ),
             "downstream_requests": downstream_note,
         },
@@ -1509,6 +1579,7 @@ def freeze(
             "tied_confidence_threshold": TIED_CONFIDENCE_THRESHOLD,
             "compaction_watermark_tokens": COMPACTION_WATERMARK_TOKENS,
             "local_qwen_reserved_watermark_tokens": LOCAL_QWEN_WATERMARK_TOKENS,
+            "report_extensions": list(profile.report_extensions),
         },
         "trials": 1,
         "replication": (
@@ -1537,6 +1608,7 @@ def freeze(
                 "max_output_tokens": profile.max_output_tokens,
                 "tied_confidence_threshold": TIED_CONFIDENCE_THRESHOLD,
                 "compaction_watermark_tokens": COMPACTION_WATERMARK_TOKENS,
+                "report_extensions": list(profile.report_extensions),
                 "shared_run_dir": str(target_run),
                 "run_id": profile.run_id,
                 f"stage1_{profile.gate_node_id}_gate": {
@@ -1802,6 +1874,7 @@ def run_stage1(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Launch Stage 1 (`--stop-after-node <gate_node_id>`) into a clean shared `run_dir`."""
     experiment_dir = experiment_dir.resolve()
@@ -1811,6 +1884,7 @@ def run_stage1(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
     )
     target_run = (
         run_dir or default_run_dir(experiment_dir, stage=profile.stage, family=profile.family)
@@ -1840,6 +1914,7 @@ def run_stage1(
         family=profile.family,
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
+        report_extensions=profile.report_extensions,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -2026,6 +2101,7 @@ def run_stage2_resume(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Resume the Stage 1 checkpoint directory through the remaining family nodes."""
     experiment_dir = experiment_dir.resolve()
@@ -2035,6 +2111,7 @@ def run_stage2_resume(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
     )
     target_run = (
         run_dir or default_run_dir(experiment_dir, stage=profile.stage, family=profile.family)
@@ -2093,6 +2170,7 @@ def run_stage2_resume(
         family=profile.family,
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
+        report_extensions=profile.report_extensions,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -2756,6 +2834,21 @@ def evaluate_benchmark_run(
         task02_report.run_status == "finished"
         and len(task02_report.completed_node_ids) == expected_count
     )
+    raw_beam_policy = run_summary.get("beam_policy")
+    if isinstance(raw_beam_policy, Mapping):
+        resolved_beam_policy: dict[str, Any] | None = dict(raw_beam_policy)
+    elif run_summary:
+        resolved_beam_policy = BeamPolicy(
+            normalize_column_outcomes=bool(run_summary.get("normalize_column_outcomes", False)),
+            soft_unequal_alternatives=bool(run_summary.get("soft_unequal_alternatives", False)),
+            expand_single_unit_residue_ties=bool(
+                run_summary.get("expand_single_unit_residue_ties", False)
+            ),
+            tied_confidence_threshold=run_summary.get("tied_confidence_threshold"),
+        ).settings_dict()
+    else:
+        resolved_beam_policy = None
+
     family_label = "Polynesian" if profile.family == "polynesian" else "Burmish"
     report: dict[str, Any] = {
         "evaluation_version": f"{profile.stage.lower()}-real-family-eval-v1",
@@ -2776,6 +2869,8 @@ def evaluate_benchmark_run(
             "compaction_watermark_tokens": run_summary.get("compaction_watermark_tokens"),
             "compaction": run_summary.get("compaction"),
             "effective_run_caps": run_summary.get("effective_run_caps"),
+            "report_extensions": run_summary.get("report_extensions"),
+            "beam_policy": resolved_beam_policy,
         },
         "task02_evaluation": task02_report.model_dump(mode="json"),
         "tie_diagnostics": run_diagnostics["tie_diagnostics"],
@@ -2800,7 +2895,7 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
     subparser.add_argument(
         "--stage",
         choices=SUPPORTED_STAGES,
-        help="Benchmark stage profile (auto-detected from manifest or b04-* experiment dir when omitted)",
+        help="Benchmark stage profile (auto-detected from manifest or b04-*/b06-*/b07-* experiment dir when omitted)",
     )
     subparser.add_argument(
         "--family",
@@ -2816,7 +2911,17 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
         subparser.add_argument(
             "--max-output-tokens",
             type=int,
-            help="Max output tokens override (defaults to 32768 for B02, 49152 for B04)",
+            help="Max output tokens override (defaults to 32768 for B02, 49152 for B04/B06/B07)",
+        )
+        subparser.add_argument(
+            "--report-extension",
+            dest="report_extensions",
+            action="append",
+            choices=sorted(ALLOWED_REPORT_EXTENSIONS),
+            help=(
+                "Opt-in report extension(s) to forward to cli.py infer "
+                "(repeatable; B07 defaults to assembly_provenance and context_association)"
+            ),
         )
 
 
@@ -2888,6 +2993,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             family=args.family,
             protocol=args.protocol,
             max_output_tokens=args.max_output_tokens,
+            report_extensions=args.report_extensions,
         )
         print(json.dumps(out, indent=2))
     elif args.command == "run-stage1":
@@ -2900,6 +3006,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             family=args.family,
             protocol=args.protocol,
             max_output_tokens=args.max_output_tokens,
+            report_extensions=args.report_extensions,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):
@@ -2932,6 +3039,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             family=args.family,
             protocol=args.protocol,
             max_output_tokens=args.max_output_tokens,
+            report_extensions=args.report_extensions,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):
