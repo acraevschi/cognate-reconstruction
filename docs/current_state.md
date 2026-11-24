@@ -1180,3 +1180,85 @@ benchmarking**:
       under `$10.00`). No further paid calls run until Wave 1 adds
       creation-time `test_rule_cascade` `final_forms` summary slimming on `K=5`
       child beams.
+13. **Wave 1 — Post-B08 structural harness upgrades (P4a + P0 + P1), creation-time cascade/alignment slimming, & B09 readiness (offline — completed 2026-11-24):**
+    Landed three atomic reviewed commits on `main` (`5587ba4` `P4a`, `dfdb5fc`
+    `P0`, `8704691` `P1`; `$0` live spend; independent `gemini-4-carbon-medium`
+    reviews `PASS` with `0` defects; `1,062` passing tests across the full
+    suite [`1,058` excluding local `test_failure_audit.py`], including `30` new
+    Wave 1 tests in
+    [`test_wave1_p4a.py`](../tests/workbench/test_wave1_p4a.py),
+    [`test_wave1_p0_components.py`](../tests/workbench/test_wave1_p0_components.py),
+    and
+    [`test_wave1_p1_beam_and_slimming.py`](../tests/workbench/test_wave1_p1_beam_and_slimming.py)):
+    - **`P4a` (`5587ba4`, `SharedCorrespondenceClaim` auto-expansion & carving):**
+      Made `SharedCorrespondenceClaim.member_set_ids=None` auto-expand to all
+      current sorted local `csu-*` members of `pattern_id`, added
+      `exclude_set_ids` with mutual-exclusion/disjointness checks, implemented
+      `_carve_shared_claim` for `base_hypothesis_id` patching (`drop_set_ids`,
+      incoming `shared_claims` supersession, and `choices`/`commitments`
+      exception carving), materialized concrete `member_set_ids` onto
+      `CommittedProtoInventory.approved_shared_claims` (preserving
+      `exclude_set_ids` for provenance while keeping legacy `hypothesis_digest`
+      bit-for-bit invariant), and surfaced actionable per-ID diffs
+      (`invalid_ids` / `invalid_exclude_set_ids` + `valid_member_set_ids`) on
+      `unknown-correspondence-set`.
+    - **`P0` (`dfdb5fc`, co-occurrence components & split-cognate ergonomics):**
+      Added `concept_unit_components` in
+      [`units.py`](../cognate_reconstruction/alignment/units.py) (with a
+      conservative `whole:unknown` matrix; multi-component `evidence_revision`
+      tagged `["p0_components_v1", ...]`, single-component `evidence_revision`
+      bit-for-bit invariant), extracted clade-weighted competing etymon
+      assembly in `ProtoInventoryAssembler._assemble_component` (`delta_m =
+      -max_base_m + log(M_m) + evidence_quality_m + witness_tie_break_m`,
+      eliminating cross-etymon concatenation chimeras), exposed neutral
+      `split_cognate_concepts` / `split_cognate_concept_count` diagnostics,
+      added `effective_cognate_set_ids` + `GetAlignmentsArgs.cognate_set_ids`
+      (fixing `beam_to_lexicon` cognate filtering), and documented the 3-step
+      `segment_morphemes` unification workflow (`unit_id="cog:<target>"` +
+      `cognate_set_id="<target>"`, with `kind="boundary"` on boundary-only
+      pieces).
+    - **`P1` (`8704691`, `k=3` survey cap, `g <= 1` pruning, payload slimming, & `B09`):**
+      Added 1-indexed `LexicalForm.beam_rank` (plus `beam_log_score` and
+      `prior_probability`, omitted when `None` so observed leaf synonyms stay
+      uncapped and byte-identical), wired `--survey-child-beam-top-k 3` and
+      `--max-group-deviations auto` (`1` when expansion flags are active) into
+      `cli.py`, `AgenticNodeReconstructor`, and `_behavioural_input_digests`
+      (`"the child beam survey cap"` when `compatibility_policy != "strict-v1"`),
+      added `CorrespondenceSet.top1_support`, enforced
+      `BeamPolicy.max_group_deviations=1` in `_expand_tied_outcomes` (preserving
+      `Δg=0` exact ties within `TIE_BREAK_EPSILON` while pruning `g>=2`
+      multi-flip chimeras), made `test_rule_cascade(detail="summary")` omit
+      `final_forms` (`final_forms_truncated=True`, bounded samples, and
+      `AgentOrchestrator` cascade superseding older `test_sound_law` previews),
+      added `get_alignments(candidate_mode="top1")` (`form_ids` bypass,
+      leaf-synonym preservation, `filtered_candidate_count`), added the `B09`
+      stage profile (`B09_DEFAULT_BEAM_POLICY` with `k=3, g=1`), and kept a
+      clean `BeamPolicy` / `ConceptBeam` seam for a future post-Wave-2
+      Jev-style end-of-node reranker.
+    - **Canonical post-Wave-1 SHA-256 digests:** `stored-hypothesis` (and alias
+      `stored-hypothesis-v2`) `instruction_sha256`
+      `7acaad722c4778c081b11587e93a2c002a2d5b8e0281653f6d149de98372a0bc`,
+      `tool_schema_sha256`
+      `695060fe056f80f6e437a31caab3d0d1d8433b1cd0c2a897710fc4b623032b9c`;
+      `full-payload` `instruction_sha256`
+      `7df9096be95e65ab331ed615b7c9cf7b3cf1207e73497de9f05c67bdf819dbe8`,
+      `tool_schema_sha256`
+      `48e43e6183bffbfd9d2c154db7ad14e5a7919fc58f233c3f2e9dbec8a2e8f294`;
+      unchanged contracts `the evidence/assembly contract` (`b1f459e7…`) &
+      `the node commit requirements` (`1ddfc0fc…`); baseline
+      `configuration_sha256` `r04`
+      `a6299726bdca2b2a0bc32cf629bcc5d430e066019b1619266eff2d9d3972ef79`,
+      `b02` `59aec30e31c1acde604e5b1b4b37df73a85485bdc43b3fa4b3fd1d3f570bcba1`,
+      `b08` `cbb76c5343ace0e7594c41108cbef672b4d28042d3bcef32b7a9dfa3f6a38fe9`.
+    - **`$0` counterfactual replay on banked `B08` checkpoints:** Eliminated `8/8`
+      target double-root chimeras (`0` chimeras; `52/54` Burmish concepts
+      double-tone clean, remaining `2/54` are single-component compounds; `100%`
+      commitment rebinding across all `7` nodes); preserved `911/911` (`100.0%`)
+      `g=1` uncertainty alternatives and `4/4` `0.50–0.50` exact ties while
+      eliminating `1,758` pre-prune (`102` top-5) `g>=2` flips; cut
+      `proto_burmish` survey tuples `774 -> 373` (`-51.8%`; `1/54` full-symbol
+      beam exact under `B09`) and `central_eastern` tuples `371 -> 220`
+      (`-40.7%`), shrinking `T20 test_rule_cascade` `462,494 B -> 16,898 B`
+      (`-96.35%`) on `K=5` banked beams / `16,455 B` (`-96.44%`) on `B09`
+      replayed beams and `T9 get_alignments` `295,913 B -> 27,406 B`
+      (`-90.74%`); and improved `burmic` `R06 F1` `0.3913 -> 0.4231`.
