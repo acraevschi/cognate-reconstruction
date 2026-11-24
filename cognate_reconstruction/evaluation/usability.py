@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from cognate_reconstruction.agent.context import AgentContext
 from cognate_reconstruction.agent.tools.inventory_evidence import node_inventory
 from cognate_reconstruction.alignment.lingpy_adapter import LingPyAligner
+from cognate_reconstruction.rules.parser import parse_environment
 from cognate_reconstruction.schemas.rules import RuleEnvironment
 
 USABILITY_VERSION = "r02-usability-v1"
@@ -27,7 +28,9 @@ USABILITY_VERSION = "r02-usability-v1"
 def _conditioning_key(value) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, RuleEnvironment):
+    if isinstance(value, str):
+        value = parse_environment(value)
+    elif not isinstance(value, RuleEnvironment):
         value = RuleEnvironment.model_validate_json(json.dumps(value))
     # An all-default environment conditions nothing: the same claim as none.
     return None if value == RuleEnvironment() else value.model_dump_json()

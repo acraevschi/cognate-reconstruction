@@ -130,7 +130,7 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
         ]
     )
     assert sh_ins == "7acaad722c4778c081b11587e93a2c002a2d5b8e0281653f6d149de98372a0bc"
-    assert sh_tools == "33e764da84a2ef3f149e8b77598b740fa5cb24d84b701bf1f876d93e866db634"
+    assert sh_tools == "43fdb311c30710fad371bf616cb9e288aa049b8198339a910bc3ed81e83f06bf"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -154,7 +154,7 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
         ]
     )
     assert full_ins == "7df9096be95e65ab331ed615b7c9cf7b3cf1207e73497de9f05c67bdf819dbe8"
-    assert full_tools == "44e9539e6967927fab632141e903e18000d7fcc0c5f1284165659dfe0d67e5a4"
+    assert full_tools == "6e31efb3728ba49dba25e1a86d9b4e6dc5e39a1deafb12b4bfa04d79db813e48"
     assert full_tools != sh_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.

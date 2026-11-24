@@ -29,6 +29,7 @@ from cognate_reconstruction.schemas.alignment import (
     CorrespondenceInventory,
     CorrespondenceSet,
     MultipleAlignmentMap,
+    NeighborTupleCount,
 )
 from cognate_reconstruction.schemas.inventory import derive_set_id
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon
@@ -716,6 +717,30 @@ def context_association_pairs(
         token_counts_cache[cache_key] = result
         return result
 
+    single_readings_cache: dict[tuple[int, int], tuple[frozenset[str], ...] | None] = {}
+
+    def _single_child_neighbor(
+        al_idx: int,
+        c_idx: int,
+        col_idx: int,
+        side: Literal["left", "right"],
+    ) -> str | None:
+        key = (al_idx, c_idx)
+        if key not in single_readings_cache:
+            node_rows, _ = aligned_rows[al_idx]
+            row = node_rows[c_idx]
+            single_readings_cache[key] = (
+                observed_readings((row,))
+                if any(seg is not None for seg in row)
+                else None
+            )
+        readings = single_readings_cache[key]
+        if readings is None:
+            return None
+        left_toks, right_toks = context_tokens(readings, col_idx)
+        toks = left_toks if side == "left" else right_toks
+        return next(iter(toks)) if toks else None
+
     effective_query_node_ids: tuple[str, ...] | None = (
         tuple(query_node_ids)
         if query_node_ids is not None
@@ -795,6 +820,41 @@ def context_association_pairs(
             key=lambda pos: (len(by_reflex[pos]), pos[0], pos[1]),
         )
         shared_row_count = len(by_reflex[(q_node_idx, q_seg)])
+        contributing_indices: set[int] = set()
+        top_neighbor_tuples: list[NeighborTupleCount] = []
+        for pid in (left_set.set_id, right_set.set_id):
+            tuple_counts: dict[tuple[str | None, ...], int] = {}
+            for occs in pattern_units.get(pid, {}).values():
+                unit_tuples: set[tuple[str | None, ...]] = set()
+                for al_idx, col_idx in occs:
+                    neighbor_tuple = tuple(
+                        _single_child_neighbor(al_idx, c_idx, col_idx, best_side)
+                        for c_idx in range(len(columns))
+                    )
+                    unit_tuples.add(neighbor_tuple)
+                    for c_idx in shared_cols:
+                        if neighbor_tuple[c_idx] == best_token:
+                            contributing_indices.add(c_idx)
+                for neighbor_tuple in unit_tuples:
+                    tuple_counts[neighbor_tuple] = tuple_counts.get(neighbor_tuple, 0) + 1
+            ranked_tuples = sorted(
+                tuple_counts.items(),
+                key=lambda item: (
+                    -item[1],
+                    tuple((tok is None, tok or "") for tok in item[0]),
+                ),
+            )[:5]
+            for neighbor_tuple, count in ranked_tuples:
+                top_neighbor_tuples.append(
+                    NeighborTupleCount(
+                        set_id=pid,
+                        neighbors=neighbor_tuple,
+                        count=count,
+                    )
+                )
+        contributing_node_ids = tuple(
+            columns[c_idx] for c_idx in shared_cols if c_idx in contributing_indices
+        )
         pair = ContextAssociationPair(
             set_ids=(left_set.set_id, right_set.set_id),
             segments=(left_set.segments, right_set.segments),
@@ -813,6 +873,8 @@ def context_association_pairs(
                 min_support=effective_query_min_support,
                 limit=min(shared_row_count, 50) if shared_row_count > 25 else None,
             ),
+            contributing_node_ids=contributing_node_ids,
+            top_neighbor_tuples=tuple(top_neighbor_tuples),
         )
         scored.append(
             (

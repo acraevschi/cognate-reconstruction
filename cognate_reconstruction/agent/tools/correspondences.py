@@ -14,6 +14,7 @@ from cognate_reconstruction.agent.context import AgentContext
 from cognate_reconstruction.agent.schemas import (
     DEFAULT_MIN_CORRESPONDENCE_SUPPORT,
     MAX_SPLIT_COGNATE_CONCEPTS,
+    ChildSegmentInventory,
     ColumnPosition,
     DisjointUnitComponent,
     EvidenceScope,
@@ -519,6 +520,32 @@ def summarize_correspondences(
             f"threshold, not absent from the data. Re-call with {min_support_hint}"
             f"{recurrence_hint}."
         )
+    attested_inventories: tuple[ChildSegmentInventory, ...] | None = None
+    union_attested_segments: tuple[str, ...] | None = None
+    if arguments.offset == 0:
+        union_segments: set[str] = set()
+        child_inventories: list[ChildSegmentInventory] = []
+        for node_id, lexicon in zip(node_ids, lexicons, strict=True):
+            child_segments = tuple(
+                sorted(
+                    {
+                        segment
+                        for form in lexicon.forms
+                        for segment in form.phonetic_segments
+                        if segment
+                    }
+                )
+            )
+            union_segments.update(child_segments)
+            child_inventories.append(
+                ChildSegmentInventory(
+                    node_id=node_id,
+                    segments=child_segments,
+                )
+            )
+        attested_inventories = tuple(child_inventories)
+        union_attested_segments = tuple(sorted(union_segments))
+
     return SummarizeCorrespondencesResult(
         evidence_revision=alignment_map.evidence_revision,
         work=work,
@@ -546,4 +573,6 @@ def summarize_correspondences(
         filter_note=filter_note,
         split_cognate_concepts=split_cognate_concepts,
         split_cognate_concept_count=split_cognate_concept_count,
+        attested_inventories=attested_inventories,
+        union_attested_segments=union_attested_segments,
     )

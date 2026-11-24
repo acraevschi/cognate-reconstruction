@@ -367,6 +367,31 @@ class ContextAssociationQuery(WorkbenchModel):
         return data
 
 
+class NeighborTupleCount(WorkbenchModel):
+    """Aligned per-daughter neighbor tuple count for one pattern in a ContextAssociationPair."""
+
+    set_id: NonEmptyStr = Field(
+        description=(
+            "Pattern or correspondence set ID (from ContextAssociationPair.set_ids) "
+            "where this aligned per-daughter neighbor tuple occurs."
+        )
+    )
+    neighbors: tuple[str | None, ...] = Field(
+        description=(
+            "Aligned immediate non-gap neighbor token on `side` for each active "
+            "child in `columns` order ('#' at word edge, null if child form is "
+            "absent or has no segment there)."
+        )
+    )
+    count: int = Field(
+        ge=1,
+        description=(
+            "Number of independent support units (etyma or cognate units) of "
+            "`set_id` exhibiting this neighbor tuple."
+        ),
+    )
+
+
 class ContextAssociationPair(WorkbenchModel):
     """Two recurrence patterns with a shared reflex whose flanking-token counts differ."""
 
@@ -378,6 +403,21 @@ class ContextAssociationPair(WorkbenchModel):
     with_token: tuple[int, int]
     tested_token_count: int = Field(ge=1)
     query: ContextAssociationQuery | None = None
+    contributing_node_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Active child node_ids in `columns` order that actually carry "
+            "`token` on `side` in at least one occurrence of `set_ids`."
+        ),
+    )
+    top_neighbor_tuples: tuple[NeighborTupleCount, ...] = Field(
+        default=(),
+        description=(
+            "Top aligned per-daughter neighbor tuples on `side` for each "
+            "pattern in `set_ids` (up to 5 per pattern, sorted by descending "
+            "support unit count)."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_pair(self) -> ContextAssociationPair:
@@ -389,6 +429,11 @@ class ContextAssociationPair(WorkbenchModel):
             if count < 0 or count > support:
                 raise ValueError(
                     "with_token counts must fall within [0, support] for each pattern"
+                )
+        for item in self.top_neighbor_tuples:
+            if item.set_id not in self.set_ids:
+                raise ValueError(
+                    f"top_neighbor_tuples set_id {item.set_id!r} must be one of {self.set_ids}"
                 )
         return self
 

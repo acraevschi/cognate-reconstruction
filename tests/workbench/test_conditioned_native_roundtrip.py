@@ -97,7 +97,12 @@ def test_conditioned_claim_previews_and_actually_commits_in_both_profiles(protoc
     preview, _ = preview_and_commit(ctx, protocol, conditioning)
     committed = ctx.commit.request.commitments
     assert len(committed) == 1
-    assert committed[0].conditioning == RuleEnvironment.model_validate_json(json.dumps(conditioning))
+    expected = RuleEnvironment.model_validate_json(json.dumps(conditioning))
+    if protocol == "stored-hypothesis" and case == "right-with-boundary-vocabulary":
+        # Compact string conditioning on LocalCorrespondenceChoice canonicalizes
+        # custom boundary vocabularies to the default ('+', '-') boundary set.
+        expected = RuleEnvironment(right=SegmentExpression(tokens=("i",)))
+    assert committed[0].conditioning == expected
     assert [c["assembled_segments"] for c in preview["concepts"]] == [list(a)]
 
 
@@ -190,7 +195,7 @@ def test_conditioned_shared_claim_commits_through_handle():
     committed = execute(ctx, "stored-hypothesis", "commit_reconstruction", "cm", node_id=ctx.node_id,
         hypothesis_id=preview.result["hypothesis_id"], anomalies=[], summary="shared conditioned control")
     assert committed.ok, committed.error
-    assert ctx.commit.approved_shared_claims[0].conditioning.right.tokens == ("i",)
+    assert ctx.commit.approved_shared_claims[0].conditioning == "_ i"
     assert {c.conditioning.right.tokens for c in ctx.commit.request.commitments} == {("i",)}
 
 

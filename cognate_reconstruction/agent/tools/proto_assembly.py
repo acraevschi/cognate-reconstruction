@@ -40,7 +40,10 @@ from cognate_reconstruction.agent.schemas import (
     AssemblyDetail,
     AssemblyProvenanceConceptSummary,
     AssemblyProvenanceSummary,
+    ConditionedClaimDiagnostic,
+    CyclicColumnCoordinate,
     DisjointUnitComponent,
+    MissedProtoNeighborCount,
     PeripheralSpanSummary,
     SplitCognateConceptSummary,
     TestProtoAssemblyArgs,
@@ -210,7 +213,14 @@ def _assemble_node_with_inventory(
         anchors=context.active_anchors,
         overrides=context.alignment_overrides(spec.alignment_overlay_id),
     )
+    firing_records = tuple(getattr(assembler, "last_conditioned_firing_records", ()))
+    cyclic_columns = tuple(getattr(assembler, "last_cyclic_columns", ()))
     if selected:
+        cyclic_columns = tuple(
+            (cid, col_idx)
+            for cid, col_idx in cyclic_columns
+            if cid in selected
+        )
         reports = tuple(r for r in step.assembly_reports if r.concept_id in selected)
         columns = sum(r.column_count for r in reports)
         unaccounted = sum(r.unaccounted_column_count for r in reports)
@@ -224,7 +234,7 @@ def _assemble_node_with_inventory(
                 "concepts_available": len(selected),
                 "cross_branch_assembly_rate": sum(r.cross_branch_assembled for r in reports) / len(reports) if reports else 0.0}),
         })
-    return step, committed, recurrence_sets
+    return step, committed, recurrence_sets, firing_records, cyclic_columns
 
 
 def assemble_node(
@@ -252,14 +262,16 @@ def assemble_node(
     real parent beam is built later by `agent/reconstructor.py` from the actual
     child beams, where every retained candidate is a tuple to assemble.
     """
-    step, committed, _recurrence_sets = _assemble_node_with_inventory(
-        context,
-        spec,
-        node_id=node_id,
-        segmentation_overlay_id=segmentation_overlay_id,
-        concept_ids=concept_ids,
-        summary=summary,
-        anomalies=anomalies,
+    step, committed, _recurrence_sets, _firing_records, _cyclic_columns = (
+        _assemble_node_with_inventory(
+            context,
+            spec,
+            node_id=node_id,
+            segmentation_overlay_id=segmentation_overlay_id,
+            concept_ids=concept_ids,
+            summary=summary,
+            anomalies=anomalies,
+        )
     )
     return step, committed
 
@@ -292,6 +304,216 @@ def held_out_unaccounted_column_rate(
     return step.diagnostics.unaccounted_column_rate
 
 
+def _conditioning_dsl(conditioning: object) -> str | None:
+    if conditioning is None:
+        return None
+    if isinstance(conditioning, str):
+        text = conditioning.strip()
+        return text or None
+    to_dsl = getattr(conditioning, "to_dsl", None)
+    if callable(to_dsl):
+        return str(to_dsl())
+    left = getattr(conditioning, "left", None)
+    right = getattr(conditioning, "right", None)
+    word_initial = bool(getattr(conditioning, "word_initial", False))
+    word_final = bool(getattr(conditioning, "word_final", False))
+    left_parts = ["#"] if word_initial else []
+    if left is not None:
+        left_parts.extend(getattr(left, "tokens", ()))
+    right_parts = list(getattr(right, "tokens", ())) if right is not None else []
+    if word_final:
+        right_parts.append("#")
+    left_str = " ".join(left_parts)
+    right_str = " ".join(right_parts)
+    if left_str and right_str:
+        return f"{left_str} _ {right_str}"
+    if left_str:
+        return f"{left_str} _"
+    if right_str:
+        return f"_ {right_str}"
+    return None
+
+
+def _build_conditioned_claim_diagnostics(
+    committed: CommittedProtoInventory,
+    spec: ProtoInventorySpec,
+    step: ReconstructionStep,
+    firing_records: Sequence[object],
+    cyclic_columns: Sequence[tuple[str, int]],
+) -> tuple[ConditionedClaimDiagnostic, ...] | None:
+    conditioned_shared = [
+        claim
+        for claim in committed.approved_shared_claims
+        if claim.conditioning is not None
+    ]
+    conditioned_local = [
+        item
+        for item in spec.commitments
+        if item.conditioning is not None
+    ]
+    unique_cyclic_pairs = sorted(set(cyclic_columns))
+    if not conditioned_shared and not conditioned_local and not unique_cyclic_pairs:
+        return None
+
+    cyclic_reflexes_by_coord: dict[tuple[str, int], tuple[str | None, ...]] = {}
+    if unique_cyclic_pairs:
+        cyclic_pair_set = set(unique_cyclic_pairs)
+        for report in step.assembly_reports:
+            for col in (*report.columns, *report.unmatched_columns):
+                coord = (report.concept_id, col.column_index)
+                if coord in cyclic_pair_set:
+                    cyclic_reflexes_by_coord[coord] = tuple(col.reflexes)
+
+    records_by_exact_key: dict[tuple[str, str, str | None], list[object]] = {}
+    records_by_set_seg: dict[tuple[str, str | None], list[object]] = {}
+    for rec in firing_records:
+        set_id = getattr(rec, "set_id")
+        cond_dsl = getattr(rec, "conditioning_dsl")
+        proto_seg = getattr(rec, "proto_segment")
+        records_by_exact_key.setdefault((set_id, cond_dsl, proto_seg), []).append(rec)
+        records_by_set_seg.setdefault((set_id, proto_seg), []).append(rec)
+
+    reflexes_by_set_id: dict[str, tuple[str | None, ...]] = {
+        item.set_id: tuple(item.reflexes) for item in committed.request.commitments
+    }
+
+    entries: list[
+        tuple[
+            str,
+            str,
+            str | None,
+            int,
+            int,
+            dict[tuple[str, str], int],
+            set[tuple[str | None, ...]],
+        ]
+    ] = []
+    shared_member_keys: set[tuple[str, str, str | None]] = set()
+
+    for claim in conditioned_shared:
+        cond_dsl = _conditioning_dsl(claim.conditioning)
+        if cond_dsl is None:
+            continue
+        matched_total = 0
+        pattern_total = 0
+        missed_counts: dict[tuple[str, str], int] = {}
+        member_reflexes: set[tuple[str | None, ...]] = set()
+        for set_id in claim.member_set_ids or ():
+            if set_id in reflexes_by_set_id:
+                member_reflexes.add(reflexes_by_set_id[set_id])
+            shared_member_keys.add((set_id, cond_dsl, claim.proto_segment))
+            matched_recs = records_by_exact_key.get(
+                (set_id, cond_dsl, claim.proto_segment), []
+            )
+            if not matched_recs and "$" in cond_dsl:
+                matched_recs = records_by_set_seg.get(
+                    (set_id, claim.proto_segment), []
+                )
+            for rec in matched_recs:
+                shared_member_keys.add(
+                    (set_id, getattr(rec, "conditioning_dsl"), claim.proto_segment)
+                )
+                matched_total += int(getattr(rec, "matched_columns", 0))
+                pattern_total += int(getattr(rec, "total_columns", 0))
+                for side, proto_tok, cnt in getattr(rec, "missed_neighbors", ()):
+                    key = (str(side), str(proto_tok))
+                    missed_counts[key] = missed_counts.get(key, 0) + int(cnt)
+        entries.append(
+            (
+                claim.pattern_id,
+                cond_dsl,
+                claim.proto_segment,
+                matched_total,
+                pattern_total,
+                missed_counts,
+                member_reflexes,
+            )
+        )
+
+    for item in conditioned_local:
+        cond_dsl = _conditioning_dsl(item.conditioning)
+        if cond_dsl is None:
+            continue
+        if (item.set_id, cond_dsl, item.proto_segment) in shared_member_keys:
+            continue
+        matched_total = 0
+        pattern_total = 0
+        missed_counts = {}
+        member_reflexes = {tuple(item.reflexes)}
+        for rec in records_by_exact_key.get(
+            (item.set_id, cond_dsl, item.proto_segment), []
+        ):
+            matched_total += int(getattr(rec, "matched_columns", 0))
+            pattern_total += int(getattr(rec, "total_columns", 0))
+            for side, proto_tok, cnt in getattr(rec, "missed_neighbors", ()):
+                key = (str(side), str(proto_tok))
+                missed_counts[key] = missed_counts.get(key, 0) + int(cnt)
+        entries.append(
+            (
+                item.set_id,
+                cond_dsl,
+                item.proto_segment,
+                matched_total,
+                pattern_total,
+                missed_counts,
+                member_reflexes,
+            )
+        )
+
+    if not entries:
+        return None
+
+    matched_cyclic: set[tuple[str, int]] = set()
+    per_entry_cyclic: list[list[tuple[str, int]]] = [[] for _ in entries]
+    for idx, entry in enumerate(entries):
+        member_reflexes = entry[6]
+        for coord in unique_cyclic_pairs:
+            col_reflexes = cyclic_reflexes_by_coord.get(coord)
+            if col_reflexes is not None and col_reflexes in member_reflexes:
+                per_entry_cyclic[idx].append(coord)
+                matched_cyclic.add(coord)
+    unmatched_cyclic = [c for c in unique_cyclic_pairs if c not in matched_cyclic]
+    if unmatched_cyclic:
+        for idx in range(len(entries)):
+            per_entry_cyclic[idx] = sorted(
+                set(per_entry_cyclic[idx]) | set(unmatched_cyclic)
+            )
+
+    diagnostics: list[ConditionedClaimDiagnostic] = []
+    for idx, (
+        target_id,
+        cond_dsl,
+        proto_segment,
+        matched_total,
+        pattern_total,
+        missed_counts,
+        _member_reflexes,
+    ) in enumerate(entries):
+        top_missed = tuple(
+            MissedProtoNeighborCount(side=side, proto_token=proto_tok, count=cnt)
+            for (side, proto_tok), cnt in sorted(
+                missed_counts.items(),
+                key=lambda kv: (-kv[1], kv[0][0], kv[0][1]),
+            )[:8]
+        )
+        cyclic_coords = tuple(
+            CyclicColumnCoordinate(concept_id=cid, column_index=col_idx)
+            for cid, col_idx in per_entry_cyclic[idx]
+        )
+        diagnostics.append(
+            ConditionedClaimDiagnostic(
+                target_id=target_id,
+                conditioning=cond_dsl,
+                proto_segment=proto_segment,
+                matched_columns=matched_total,
+                total_pattern_columns=pattern_total,
+                missed_proto_neighbors=top_missed,
+                cyclic_columns=cyclic_coords,
+            )
+        )
+    return tuple(diagnostics) if diagnostics else None
+
+
 def assembly_result(
     call_id: str,
     step: ReconstructionStep,
@@ -303,6 +525,8 @@ def assembly_result(
     context: AgentContext | None = None,
     recurrence_sets: Sequence[CorrespondenceSet] = (),
     concept_ids: Sequence[str] = (),
+    conditioned_firing_records: Sequence[object] = (),
+    cyclic_columns: Sequence[tuple[str, int]] = (),
 ) -> TestProtoAssemblyResult:
     from cognate_reconstruction.agent.tools.commit_reconstruction import inventory_commit_requirements
     missing = inventory_commit_requirements(committed.request.commitments)
@@ -482,6 +706,13 @@ def assembly_result(
         assembly_provenance=assembly_provenance,
         split_cognate_concepts=split_cognate_concepts,
         split_cognate_concept_count=split_cognate_concept_count,
+        conditioned_claim_diagnostics=_build_conditioned_claim_diagnostics(
+            committed,
+            spec,
+            step,
+            conditioned_firing_records,
+            cyclic_columns,
+        ),
     )
 
 
@@ -517,12 +748,14 @@ def test_proto_assembly(
         restorations=arguments.restorations,
         unit_orders=arguments.unit_orders,
     )
-    step, committed, recurrence_sets = _assemble_node_with_inventory(
-        context,
-        spec,
-        node_id=context.node_id,
-        segmentation_overlay_id=arguments.segmentation_overlay_id,
-        concept_ids=arguments.concept_ids,
+    step, committed, recurrence_sets, firing_records, cyclic_columns = (
+        _assemble_node_with_inventory(
+            context,
+            spec,
+            node_id=context.node_id,
+            segmentation_overlay_id=arguments.segmentation_overlay_id,
+            concept_ids=arguments.concept_ids,
+        )
     )
     result = assembly_result(
         call_id,
@@ -534,6 +767,8 @@ def test_proto_assembly(
         context=context,
         recurrence_sets=recurrence_sets,
         concept_ids=arguments.concept_ids,
+        conditioned_firing_records=firing_records,
+        cyclic_columns=cyclic_columns,
     )
     context.assembly_validations[call_id] = result
     return result

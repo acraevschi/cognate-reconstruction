@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, ValidationError, ValidationInfo, field_validator, model_validator
 
 from cognate_reconstruction.agent.schemas import (
     CommitReconstructionArgs,
@@ -28,6 +28,8 @@ from cognate_reconstruction.schemas.inventory import (
     ResiduePolicy,
     SharedCorrespondenceClaim,
     SpanDisposition,
+    conditioning_to_env,
+    normalize_conditioning_string,
 )
 from cognate_reconstruction.schemas.rules import RuleEnvironment
 
@@ -52,14 +54,36 @@ class LocalCorrespondenceChoice(WorkbenchModel):
             "and uncertainty."
         ),
     )
-    conditioning: RuleEnvironment | None = Field(
+    conditioning: NonEmptyStr | None = Field(
         default=None,
-        description="Optional RuleEnvironment restricting this choice to specific reconstructed proto-neighbour contexts (left, right, word_initial, word_final).",
+        description=(
+            "Compact conditioning environment in reconstructed proto-space "
+            "(e.g. 'ʔ _', '_ {i, e}', '{p, t, k, ʔ} _', '# _', '_ #', or '$CLASS_ID _'); "
+            "null/omit for unconditioned elsewhere branch."
+        ),
     )
     merges_with_set_id: NonEmptyStr | None = Field(
         default=None,
         description="Optional other committed set_id in complementary distribution with this set (requires conditioning; cannot equal set_id).",
     )
+
+    @field_validator("conditioning", mode="before")
+    @classmethod
+    def _normalize_conditioning(cls, value: object, info: ValidationInfo) -> object:
+        return normalize_conditioning_string(value, info)
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> LocalCorrespondenceChoice:
+        if update is not None and "conditioning" in update:
+            update = {
+                **update,
+                "conditioning": normalize_conditioning_string(update["conditioning"]),
+            }
+        return super().model_copy(update=update, deep=deep)
 
 
 class StoredAssemblyArgs(TestProtoAssemblyArgs):
@@ -237,8 +261,36 @@ describe_inventory_input_v2 = describe_inventory_input
 MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE: float = 0.05
 
 
-def _conditioning_key(environment: RuleEnvironment | None) -> str | None:
-    return environment.model_dump_json() if environment is not None else None
+def _conditioning_key(environment: RuleEnvironment | str | None) -> str | None:
+    if environment is None:
+        return None
+    if isinstance(environment, str) and "$" in environment:
+        return environment
+    env = conditioning_to_env(environment)
+    return env.model_dump_json() if env is not None else None
+
+
+def _choice_to_commitment(
+    choice: LocalCorrespondenceChoice,
+    item,
+) -> CorrespondenceCommitment:
+    choice_data = dict(choice)
+    try:
+        choice_data["conditioning"] = conditioning_to_env(choice.conditioning)
+    except ValueError as error:
+        raise ToolInputError(
+            str(error),
+            code="dsl-parse-error",
+            remediation=(
+                "Supply a valid compact conditioning environment string "
+                "(e.g. 'ʔ _', '_ {i, e}', '{p, t, k, ʔ} _', '# _', '_ #') or null."
+            ),
+        ) from error
+    return CorrespondenceCommitment(
+        reflexes=item.segments,
+        support=item.support,
+        **choice_data,
+    )
 
 
 def _resolved_shared_members(
@@ -762,11 +814,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
                         "shared_claims."
                     ),
                 )
-            resolved.append(
-                CorrespondenceCommitment(
-                    reflexes=item.segments, support=item.support, **dict(choice)
-                )
-            )
+            resolved.append(_choice_to_commitment(choice, item))
         full = TestProtoAssemblyArgs(
             unit_orders=args.unit_orders,
             shared_claims=args.shared_claims,
@@ -910,11 +958,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
                     "IDs for choices; csp-* patterns belong in shared_claims."
                 ),
             )
-        incoming_local.append(
-            CorrespondenceCommitment(
-                reflexes=item.segments, support=item.support, **dict(choice)
-            )
-        )
+        incoming_local.append(_choice_to_commitment(choice, item))
 
     # Validate that incoming claims do not overlap with themselves in the same call.
     incoming_check_spec = ProtoInventorySpec(

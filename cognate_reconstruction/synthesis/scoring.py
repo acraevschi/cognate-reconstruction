@@ -38,7 +38,12 @@ from cognate_reconstruction.schemas.lexicon import LexicalForm
 from cognate_reconstruction.schemas.synthetic import SyntheticAnswerKey
 
 RuleShape = tuple[
-    tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...], bool, bool
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[tuple[str, ...], ...],
+    tuple[tuple[str, ...], ...],
+    bool,
+    bool,
 ]
 
 
@@ -57,8 +62,8 @@ def rule_shape(dsl: str) -> RuleShape | None:
     return (
         parsed.target.tokens,
         parsed.replacement.tokens,
-        environment.left.tokens if environment.left else (),
-        environment.right.tokens if environment.right else (),
+        environment.left.slots if environment.left else (),
+        environment.right.slots if environment.right else (),
         environment.word_initial,
         environment.word_final,
     )

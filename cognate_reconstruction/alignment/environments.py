@@ -131,11 +131,11 @@ def environment_matches(
     itself still ambiguous" case §4.4 of `docs/proto_inventory_design.md`
     requires to fall to residue.
     """
-    left_tokens = (
-        environment.left.tokens if environment.left is not None else ()
+    left_slots = (
+        environment.left.slots if environment.left is not None else ()
     )
-    right_tokens = (
-        environment.right.tokens if environment.right is not None else ()
+    right_slots = (
+        environment.right.slots if environment.right is not None else ()
     )
     undecided = False
 
@@ -153,17 +153,17 @@ def environment_matches(
         if not after_complete:
             undecided = True
 
-    # `left` reads left-to-right, so its last token is the one adjacent to the
+    # `left` reads left-to-right, so its last slot is the one adjacent to the
     # target; `before` is nearest-first, so the two are zipped in reverse.
-    for offset, token in enumerate(reversed(left_tokens)):
+    for offset, slot in enumerate(reversed(left_slots)):
         if offset >= len(before):
             return UNDECIDED if not before_complete else False
-        if token not in before[offset]:
+        if not any(token in before[offset] for token in slot):
             return False
-    for offset, token in enumerate(right_tokens):
+    for offset, slot in enumerate(right_slots):
         if offset >= len(after):
             return UNDECIDED if not after_complete else False
-        if token not in after[offset]:
+        if not any(token in after[offset] for token in slot):
             return False
     return UNDECIDED if undecided else True
 

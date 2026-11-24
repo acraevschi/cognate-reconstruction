@@ -631,12 +631,12 @@ class RuleBasedReconstructor:
             + len(rule.rule.target.tokens)
             + len(rule.rule.replacement.tokens)
             + (
-                len(rule.rule.environment.left.tokens)
+                sum(len(slot) for slot in rule.rule.environment.left.slots)
                 if rule.rule.environment.left is not None
                 else 0
             )
             + (
-                len(rule.rule.environment.right.tokens)
+                sum(len(slot) for slot in rule.rule.environment.right.slots)
                 if rule.rule.environment.right is not None
                 else 0
             )

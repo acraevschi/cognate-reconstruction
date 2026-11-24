@@ -92,6 +92,13 @@ def _form(
     )
 
 
+def _format_slots(slots: tuple[tuple[str, ...], ...]) -> str:
+    return " ".join(
+        slot[0] if len(slot) == 1 else "{" + ", ".join(slot) + "}"
+        for slot in slots
+    )
+
+
 def _invert(rule_text: str) -> str | None:
     """The obvious child-to-parent spelling of a forward rule, or None.
 
@@ -107,9 +114,9 @@ def _invert(rule_text: str) -> str | None:
     parsed = parse_rule(rule_text)
     if not parsed.replacement.tokens:
         return None
-    left = " ".join(parsed.environment.left.tokens) if parsed.environment.left else ""
+    left = _format_slots(parsed.environment.left.slots) if parsed.environment.left else ""
     right = (
-        " ".join(parsed.environment.right.tokens)
+        _format_slots(parsed.environment.right.slots)
         if parsed.environment.right
         else ""
     )

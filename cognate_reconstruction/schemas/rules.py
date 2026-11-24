@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import StrEnum
 
-from pydantic import Field, computed_field, field_serializer, model_validator
+from pydantic import (
+    Field,
+    SerializationInfo,
+    ValidationInfo,
+    computed_field,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
@@ -12,6 +22,34 @@ from cognate_reconstruction.schemas.common import (
     WorkbenchModel,
     sorted_token_set,
 )
+
+
+def _slots_agree(from_tokens: object, from_slots: object) -> bool:
+    if not isinstance(from_tokens, tuple) or not isinstance(from_slots, tuple):
+        return False
+    if len(from_tokens) != len(from_slots):
+        return False
+    for tok_slot, raw_slot in zip(from_tokens, from_slots, strict=True):
+        if not isinstance(tok_slot, tuple) or not isinstance(raw_slot, tuple):
+            return False
+        if not all(isinstance(t, str) for t in tok_slot) or not all(
+            isinstance(t, str) for t in raw_slot
+        ):
+            return False
+        canon_tok = tuple(sorted(dict.fromkeys(t.strip() for t in tok_slot)))
+        canon_slot = tuple(sorted(dict.fromkeys(t.strip() for t in raw_slot)))
+        if canon_tok != canon_slot:
+            return False
+    return True
+
+
+def _format_context_slots(expr: ContextExpression | None) -> str:
+    if expr is None:
+        return ""
+    return " ".join(
+        slot[0] if len(slot) == 1 else "{" + ", ".join(slot) + "}"
+        for slot in expr.slots
+    )
 
 
 class SegmentExpression(WorkbenchModel):
@@ -40,21 +78,159 @@ class SegmentExpression(WorkbenchModel):
         return self
 
 
+class ContextExpression(WorkbenchModel):
+    """Canonical slot-based context expression for conditioning environments.
+
+    Each position in ``slots`` is a non-empty, deterministically sorted,
+    deduplicated disjunction of literal segment tokens (e.g. ``(("e", "i"),)``
+    for ``{e, i}`` or ``(("i",),)`` for ``i``). Singleton sequences remain
+    wire-compatible with the legacy ``{"tokens": [...]}`` representation.
+    """
+
+    slots: tuple[tuple[NonEmptyStr, ...], ...] = Field(
+        min_length=1,
+        description=(
+            "Ordered context positions; each slot is a non-empty, sorted, "
+            "deduplicated disjunction of literal segment tokens (without '#' or '_')."
+        ),
+    )
+    morphological_boundary_tokens: frozenset[str] = Field(
+        default=MORPHOLOGICAL_BOUNDARY_TOKENS,
+        description="Allowed morphological boundary symbols in this expression; only '+' and '-' are supported.",
+    )
+
+    @property
+    def tokens(self) -> tuple[NonEmptyStr, ...]:
+        """Flat token projection when every slot is a singleton."""
+        if all(len(slot) == 1 for slot in self.slots):
+            return tuple(slot[0] for slot in self.slots)
+        raise ValueError(
+            "cannot project multi-token disjunction slot to flat .tokens; use .slots"
+        )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_input(cls, value: object, info: ValidationInfo) -> object:
+        if isinstance(value, ContextExpression):
+            return value
+        if isinstance(value, SegmentExpression):
+            return {
+                "slots": tuple((token,) for token in value.tokens),
+                "morphological_boundary_tokens": value.morphological_boundary_tokens,
+            }
+        if not isinstance(value, Mapping):
+            return value
+
+        data = dict(value)
+        is_json = info.mode == "json"
+
+        if is_json and "morphological_boundary_tokens" in data:
+            raw_mbt = data["morphological_boundary_tokens"]
+            if isinstance(raw_mbt, list):
+                try:
+                    data["morphological_boundary_tokens"] = frozenset(raw_mbt)
+                except TypeError:
+                    pass
+
+        has_tokens = "tokens" in data
+        has_slots = "slots" in data
+
+        if has_slots:
+            raw_slots = data["slots"]
+            if is_json and isinstance(raw_slots, list):
+                data["slots"] = tuple(
+                    tuple(slot) if isinstance(slot, list) else slot
+                    for slot in raw_slots
+                )
+
+        if has_tokens:
+            raw_tokens = data.pop("tokens")
+            if is_json:
+                converted_from_tokens: object = (
+                    tuple((token,) for token in raw_tokens)
+                    if isinstance(raw_tokens, list)
+                    else raw_tokens
+                )
+            else:
+                converted_from_tokens = (
+                    tuple((token,) for token in raw_tokens)
+                    if isinstance(raw_tokens, tuple)
+                    else raw_tokens
+                )
+
+            if has_slots:
+                if not _slots_agree(converted_from_tokens, data["slots"]):
+                    raise ValueError(
+                        "ContextExpression cannot specify both 'tokens' and 'slots' with disagreeing values"
+                    )
+            else:
+                data["slots"] = converted_from_tokens
+
+        return data
+
+    @field_validator("slots", mode="after")
+    @classmethod
+    def _canonicalize_slots(
+        cls, value: tuple[tuple[str, ...], ...]
+    ) -> tuple[tuple[str, ...], ...]:
+        canonical: list[tuple[str, ...]] = []
+        for slot in value:
+            if not slot:
+                raise ValueError("context slot must not be empty")
+            for token in slot:
+                if "#" in token or "_" in token:
+                    raise ValueError(
+                        "word boundary '#' and focus '_' are not allowed in context slot tokens"
+                    )
+            canonical.append(tuple(sorted(dict.fromkeys(slot))))
+        return tuple(canonical)
+
+    @model_validator(mode="after")
+    def validate_boundary_vocabulary(self) -> ContextExpression:
+        if self.morphological_boundary_tokens - MORPHOLOGICAL_BOUNDARY_TOKENS:
+            raise ValueError("only '+' and '-' are supported as morphological boundaries")
+        return self
+
+    @model_serializer(mode="plain")
+    def _serialize_context(self, info: SerializationInfo) -> dict[str, object]:
+        all_singletons = all(len(slot) == 1 for slot in self.slots)
+        if info.mode == "json":
+            boundaries: object = sorted_token_set(self.morphological_boundary_tokens)
+            if all_singletons:
+                return {
+                    "tokens": [slot[0] for slot in self.slots],
+                    "morphological_boundary_tokens": boundaries,
+                }
+            return {
+                "slots": [list(slot) for slot in self.slots],
+                "morphological_boundary_tokens": boundaries,
+            }
+        if all_singletons:
+            return {
+                "tokens": tuple(slot[0] for slot in self.slots),
+                "morphological_boundary_tokens": self.morphological_boundary_tokens,
+            }
+        return {
+            "slots": self.slots,
+            "morphological_boundary_tokens": self.morphological_boundary_tokens,
+        }
+
+
 class RuleEnvironment(WorkbenchModel):
     """Conditioning environment evaluated on reconstructed proto-neighbours (skipping null/dropped columns)."""
 
-    left: SegmentExpression | None = Field(
+    left: ContextExpression | None = Field(
         default=None,
         description=(
-            "Reconstructed proto-segment sequence immediately preceding the focus "
+            "Reconstructed proto-segment context slots immediately preceding the focus "
             "(skipping null/dropped columns); omit or null if unconstrained. Must "
             "be null when word_initial=True (word_initial anchors the focus itself at '#_')."
         ),
     )
-    right: SegmentExpression | None = Field(
+    right: ContextExpression | None = Field(
         default=None,
         description=(
-            "Reconstructed proto-segment sequence immediately following the focus "
+            "Reconstructed proto-segment context slots immediately following the focus "
             "(skipping null/dropped columns); omit or null if unconstrained. Must "
             "be null when word_final=True (word_final anchors the focus itself at '_#')."
         ),
@@ -75,6 +251,20 @@ class RuleEnvironment(WorkbenchModel):
             "word_final=True with non-empty right cannot match."
         ),
     )
+
+    def to_dsl(self) -> str:
+        """Render this environment in canonical compact conditioning DSL."""
+        left_slots = _format_context_slots(self.left)
+        right_slots = _format_context_slots(self.right)
+        left_part = f"# {left_slots}".strip() if self.word_initial else left_slots
+        right_part = f"{right_slots} #".strip() if self.word_final else right_slots
+        if not left_part and not right_part:
+            return "_"
+        if left_part and right_part:
+            return f"{left_part} _ {right_part}"
+        if left_part:
+            return f"{left_part} _"
+        return f"_ {right_part}"
 
 
 class ParsedSoundRule(WorkbenchModel):

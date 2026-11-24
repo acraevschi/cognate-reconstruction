@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Literal
 
@@ -103,6 +103,80 @@ def normalize_written_gaps(row: object) -> object:
         None if isinstance(item, str) and item in WRITTEN_GAP_SPELLINGS else item
         for item in row
     )
+
+
+def conditioning_to_env(
+    conditioning: RuleEnvironment | str | None,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
+) -> RuleEnvironment | None:
+    """Convert a compact DSL conditioning string or RuleEnvironment to canonical RuleEnvironment | None."""
+    if conditioning is None:
+        return None
+    if isinstance(conditioning, RuleEnvironment):
+        return None if conditioning == RuleEnvironment() else conditioning
+    if isinstance(conditioning, str):
+        from cognate_reconstruction.rules.parser import parse_environment
+
+        env = parse_environment(
+            conditioning,
+            phoneme_classes=phoneme_classes,
+            phoneme_class_mode=phoneme_class_mode,
+        )
+        return None if env == RuleEnvironment() else env
+    raise TypeError(f"unsupported conditioning value: {type(conditioning).__name__}")
+
+
+def normalize_conditioning_string(
+    value: object,
+    info: ValidationInfo | None = None,
+) -> object:
+    """Validate and canonicalize compact string conditioning (with legacy RuleEnvironment/dict shim).
+
+    Accepts ``None``, a ``RuleEnvironment`` instance, a legacy JSON/Python
+    mapping matching ``RuleEnvironment``, or a compact DSL conditioning string
+    (e.g. ``'ʔ _'``, ``'_ {i, e}'``, ``'{p, t, k, ʔ} _'``, ``'# _'``, ``'_ #'``,
+    or ``'$CLASS_ID _'``). Empty/unconstrained environments canonicalize to
+    ``None``; non-class strings canonicalize via ``parse_environment(...).to_dsl()``.
+    """
+    if value is None:
+        return None
+    if isinstance(value, RuleEnvironment):
+        return None if value == RuleEnvironment() else value.to_dsl()
+    if isinstance(value, Mapping):
+        env = (
+            RuleEnvironment.model_validate_json(json.dumps(value))
+            if info is not None and info.mode == "json"
+            else RuleEnvironment.model_validate(value)
+        )
+        return None if env == RuleEnvironment() else env.to_dsl()
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return stripped
+        if "$" not in stripped:
+            from cognate_reconstruction.rules.parser import parse_environment
+
+            env = parse_environment(stripped)
+            return None if env == RuleEnvironment() else env.to_dsl()
+        if "!" in stripped:
+            raise ValueError(
+                "negation ('!') is not supported in conditioning environments; "
+                "express the elsewhere branch with conditioning=None or rule ordering"
+            )
+        if ">" in stripped or "/" in stripped:
+            raise ValueError(
+                "conditioning environment must not contain '>' or '/'"
+            )
+        from cognate_reconstruction.rules.parser import _find_focus_positions
+
+        if len(_find_focus_positions(stripped)) != 1:
+            raise ValueError(
+                "conditioning environment must contain exactly one '_'"
+            )
+        return stripped
+    return value
 
 
 SET_ID_GAP = "\x1e"
@@ -219,6 +293,17 @@ class CorrespondenceCommitment(WorkbenchModel):
         JSON snapshot was read back (R01 finding 1).
         """
         return normalize_written_gaps(value)
+
+    @field_validator("conditioning", mode="before")
+    @classmethod
+    def accept_conditioning_string(cls, value):
+        """Accept compact DSL strings on CorrespondenceCommitment alongside RuleEnvironment."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("conditioning string must not be empty")
+            return conditioning_to_env(stripped)
+        return value
 
     @model_validator(mode="after")
     def validate_merger_claim(self) -> CorrespondenceCommitment:
@@ -410,13 +495,32 @@ class SharedCorrespondenceClaim(WorkbenchModel):
             "when external outgroups exist at non-root nodes."
         ),
     )
-    conditioning: RuleEnvironment | None = Field(
+    conditioning: NonEmptyStr | None = Field(
         default=None,
         description=(
-            "Optional conditioning environment evaluated on reconstructed proto-neighbours; "
-            "applies to every member set in this claim."
+            "Compact conditioning environment in reconstructed proto-space "
+            "(e.g. 'ʔ _', '_ {i, e}', '{p, t, k, ʔ} _', '# _', '_ #', or '$CLASS_ID _'); "
+            "null/omit for unconditioned elsewhere branch."
         ),
     )
+
+    @field_validator("conditioning", mode="before")
+    @classmethod
+    def _normalize_conditioning(cls, value: object, info: ValidationInfo) -> object:
+        return normalize_conditioning_string(value, info)
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> SharedCorrespondenceClaim:
+        if update is not None and "conditioning" in update:
+            update = {
+                **update,
+                "conditioning": normalize_conditioning_string(update["conditioning"]),
+            }
+        return super().model_copy(update=update, deep=deep)
 
     @model_validator(mode="after")
     def unique_members(self, info: ValidationInfo):
@@ -681,9 +785,10 @@ class CommittedProtoInventory(WorkbenchModel):
         for claim in self.approved_shared_claims:
             if claim.member_set_ids is None:
                 raise ValueError("approved shared claim must carry resolved member_set_ids")
+            claim_env = conditioning_to_env(claim.conditioning)
             for set_id in claim.member_set_ids:
                 if not any(c.set_id == set_id and c.proto_segment == claim.proto_segment
-                           and c.confidence == claim.confidence and c.conditioning == claim.conditioning
+                           and c.confidence == claim.confidence and c.conditioning == claim_env
                            and c.rationale == claim.rationale and c.directionality_rationale == claim.directionality_rationale
                            for c in self.request.commitments):
                     raise ValueError("approved shared claim must match its expanded local commitments")
@@ -887,8 +992,12 @@ __all__ = [
     "ResidueDisposition",
     "ResiduePolicy",
     "SegmentRestoration",
+    "SharedCorrespondenceClaim",
+    "SpanDisposition",
     "WRITTEN_GAP_SPELLINGS",
     "claim_key",
+    "conditioning_to_env",
     "derive_set_id",
+    "normalize_conditioning_string",
     "normalize_written_gaps",
 ]

@@ -990,6 +990,18 @@ class SplitCognateConceptSummary(WorkbenchModel):
     )
 
 
+class ChildSegmentInventory(WorkbenchModel):
+    """Sorted distinct attested non-boundary segment/grapheme tokens for one active child."""
+
+    node_id: NonEmptyStr = Field(description="Active child node_id.")
+    segments: tuple[NonEmptyStr, ...] = Field(
+        description=(
+            "Sorted distinct attested non-boundary segment/grapheme tokens in "
+            "this child's active lexicon."
+        )
+    )
+
+
 class SummarizeCorrespondencesResult(WorkbenchModel):
     reading: Literal["local", "recurrence", "legacy"] = "legacy"
     count_semantics: str | None = None
@@ -1119,6 +1131,20 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
             "components before truncation; omitted when zero."
         ),
     )
+    attested_inventories: tuple[ChildSegmentInventory, ...] | None = Field(
+        default=None,
+        description=(
+            "Per-active-child sorted distinct attested segment/grapheme tokens "
+            "(exact CLDF/beam glyphs)."
+        ),
+    )
+    union_attested_segments: tuple[NonEmptyStr, ...] | None = Field(
+        default=None,
+        description=(
+            "Sorted union of distinct attested non-boundary segment/grapheme "
+            "tokens across active children."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_context_association_extension(self) -> SummarizeCorrespondencesResult:
@@ -1170,6 +1196,10 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
                 data.pop("split_cognate_concepts", None)
             if data.get("split_cognate_concept_count") is None:
                 data.pop("split_cognate_concept_count", None)
+            if data.get("attested_inventories") is None:
+                data.pop("attested_inventories", None)
+            if data.get("union_attested_segments") is None:
+                data.pop("union_attested_segments", None)
         return data
 
 
@@ -2126,6 +2156,70 @@ class AssemblyProvenanceSummary(WorkbenchModel):
     pattern_total: int = Field(default=0, ge=0)
 
 
+class MissedProtoNeighborCount(WorkbenchModel):
+    """Count of conditioned-claim rejections attributed to one proto-neighbor token on one side."""
+
+    side: Literal["left", "right"] = Field(
+        description="Side of the target column where the failing proto-neighbor token occurred ('left' or 'right')."
+    )
+    proto_token: NonEmptyStr = Field(
+        description="Reconstructed proto-segment (or '#' at word edge) observed on `side` when the conditioning environment evaluated to False."
+    )
+    count: int = Field(
+        ge=1,
+        description="Number of pattern columns where this `proto_token` on `side` failed the conditioning check.",
+    )
+
+
+class CyclicColumnCoordinate(WorkbenchModel):
+    """Coordinate of a column that remained undecided when conditioned fixed-point resolution stalled."""
+
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID containing the mutually cyclic conditioned column."
+    )
+    column_index: int = Field(
+        ge=0,
+        description="Zero-based aligned column index within `concept_id`.",
+    )
+
+
+class ConditionedClaimDiagnostic(WorkbenchModel):
+    """Factual firing counts and missed proto-neighbors for one conditioned claim or commitment."""
+
+    target_id: NonEmptyStr = Field(
+        description=(
+            "Target correspondence pattern ID (`csp-*`) when originated from `shared_claims`, "
+            "or local correspondence set ID (`csu-*`) for standalone `commitments`."
+        )
+    )
+    conditioning: NonEmptyStr = Field(
+        description="Canonical DSL conditioning environment evaluated for this claim."
+    )
+    proto_segment: NonEmptyStr | None = Field(
+        default=None,
+        description="Reconstructed proto-segment claimed when `conditioning` holds (null for conditioned deletion).",
+    )
+    matched_columns: int = Field(
+        ge=0,
+        description="Number of columns of `target_id` where `conditioning` evaluated to True.",
+    )
+    total_pattern_columns: int = Field(
+        ge=0,
+        description="Total columns of `target_id` where this conditioned claim was evaluated.",
+    )
+    missed_proto_neighbors: tuple[MissedProtoNeighborCount, ...] = Field(
+        default=(),
+        description=(
+            "Top 8 failing reconstructed proto-neighbor tokens on checked sides across "
+            "columns where `conditioning` evaluated to False, sorted by descending count."
+        ),
+    )
+    cyclic_columns: tuple[CyclicColumnCoordinate, ...] = Field(
+        default=(),
+        description="Aligned column coordinates that hit a mutual conditioning cycle during resolution.",
+    )
+
+
 class TestProtoAssemblyResult(WorkbenchModel):
     """What a proposed inventory assembles, split at the compaction line."""
 
@@ -2212,6 +2306,14 @@ class TestProtoAssemblyResult(WorkbenchModel):
             "components before truncation; omitted when zero."
         ),
     )
+    conditioned_claim_diagnostics: tuple[ConditionedClaimDiagnostic, ...] | None = Field(
+        default=None,
+        description=(
+            "Optional report extension: per-conditioned-claim firing counts, missed "
+            "proto-neighbor tokens, and cyclic column coordinates; omitted when no "
+            "conditioned claims or cyclic columns are present."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_split_cognate_extension(self) -> TestProtoAssemblyResult:
@@ -2243,6 +2345,8 @@ class TestProtoAssemblyResult(WorkbenchModel):
                 data.pop("split_cognate_concepts", None)
             if data.get("split_cognate_concept_count") is None:
                 data.pop("split_cognate_concept_count", None)
+            if data.get("conditioned_claim_diagnostics") is None:
+                data.pop("conditioned_claim_diagnostics", None)
         return data
 
 
@@ -2490,6 +2594,8 @@ class TestProtoAssemblyPreview(TestProtoAssemblyResult):
                 data.pop("split_cognate_concepts", None)
             if data.get("split_cognate_concept_count") is None:
                 data.pop("split_cognate_concept_count", None)
+            if data.get("conditioned_claim_diagnostics") is None:
+                data.pop("conditioned_claim_diagnostics", None)
             return model_facing_assembly_summary(data)
         return data
 

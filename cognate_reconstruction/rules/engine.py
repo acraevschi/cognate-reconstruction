@@ -32,13 +32,19 @@ def _context_matches(rule: ParsedSoundRule, sequence: tuple[str, ...], start: in
     if environment.word_final and end != len(sequence):
         return False
     if environment.left is not None:
-        left = environment.left.tokens
-        if start < len(left) or sequence[start - len(left) : start] != left:
+        left_slots = environment.left.slots
+        if start < len(left_slots):
             return False
+        for offset, slot in enumerate(left_slots):
+            if sequence[start - len(left_slots) + offset] not in slot:
+                return False
     if environment.right is not None:
-        right = environment.right.tokens
-        if sequence[end : end + len(right)] != right:
+        right_slots = environment.right.slots
+        if end + len(right_slots) > len(sequence):
             return False
+        for offset, slot in enumerate(right_slots):
+            if sequence[end + offset] not in slot:
+                return False
     return True
 
 

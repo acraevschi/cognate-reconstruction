@@ -1,14 +1,23 @@
-"""Parser for the deliberately small version-one sound-law DSL."""
+"""Parser for the sound-law and conditioning-environment DSL."""
 
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping, Sequence
 
 from cognate_reconstruction.schemas.rules import (
+    ContextExpression,
     ParsedSoundRule,
     RuleEnvironment,
     SegmentExpression,
 )
+
+_NEGATION_ERROR = (
+    "negation ('!') is not supported in conditioning environments; "
+    "express the elsewhere branch with conditioning=None or rule ordering"
+)
+_FORBIDDEN_LITERAL_CHARS = frozenset("#_>/{},!$")
+_FORBIDDEN_CLASS_ID_CHARS = frozenset("#>/{},!$")
 
 
 class NoOpRuleError(ValueError):
@@ -32,8 +41,194 @@ def _tokens(text: str, *, allow_empty: bool = False) -> tuple[str, ...]:
     return tuple(stripped.split()) if any(char.isspace() for char in stripped) else (stripped,)
 
 
-def parse_rule(source: str, *, rule_id: str | None = None) -> ParsedSoundRule:
+def _validate_literal_token(token: str) -> str:
+    stripped = token.strip()
+    if not stripped or stripped in {"Ø", "∅"}:
+        raise ValueError("empty segment expression is not allowed here")
+    if any(ch.isspace() for ch in stripped):
+        raise ValueError(f"whitespace is not allowed inside context token {stripped!r}")
+    if "#" in stripped or "_" in stripped:
+        raise ValueError("word boundary and focus markers are only valid in environments")
+    for char in stripped:
+        if char in _FORBIDDEN_LITERAL_CHARS:
+            raise ValueError(
+                f"invalid character {char!r} in conditioning environment token {stripped!r}"
+            )
+    return stripped
+
+
+def _expand_context_item(
+    item: str,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
+) -> tuple[str, ...]:
+    if item.startswith("$"):
+        class_id = item[1:]
+        if not class_id:
+            raise ValueError("phoneme class reference '$' must name a class")
+        if any(ch.isspace() for ch in class_id) or any(
+            ch in _FORBIDDEN_CLASS_ID_CHARS for ch in class_id
+        ):
+            raise ValueError(f"invalid phoneme class reference '${class_id}'")
+        if phoneme_class_mode == "off" and phoneme_classes is None:
+            raise ValueError(
+                f"phoneme class reference '${class_id}' is not allowed when "
+                "phoneme classes are disabled (--phoneme-class-mode off)"
+            )
+        members = (phoneme_classes or {}).get(class_id)
+        if not members:
+            raise ValueError(f"unknown phoneme class '${class_id}'")
+        return tuple(_validate_literal_token(member) for member in members)
+    return (_validate_literal_token(item),)
+
+
+def _find_focus_positions(raw_environment: str) -> list[int]:
+    """Return indices of focus '_' markers, ignoring '_' inside '$CLASS_ID' names."""
+    positions: list[int] = []
+    i = 0
+    n = len(raw_environment)
+    while i < n:
+        ch = raw_environment[i]
+        if ch == "$":
+            j = i + 1
+            while j < n:
+                nxt = raw_environment[j]
+                if nxt.isalnum():
+                    j += 1
+                elif nxt == "_" and j + 1 < n and raw_environment[j + 1].isalnum():
+                    j += 1
+                else:
+                    break
+            i = j
+            continue
+        if ch == "_":
+            positions.append(i)
+        i += 1
+    return positions
+
+
+def _parse_context_side(
+    text: str,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
+) -> tuple[tuple[str, ...], ...]:
+    slots: list[tuple[str, ...]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+            continue
+        if text[i] == "{":
+            close = text.find("}", i + 1)
+            if close == -1:
+                raise ValueError("unclosed '{' in conditioning environment")
+            inner = text[i + 1 : close]
+            if "{" in inner:
+                raise ValueError("nested '{' is not allowed in conditioning environment")
+            if not inner.strip():
+                raise ValueError("empty '{}' disjunction is not allowed in conditioning environment")
+            slot_tokens: list[str] = []
+            for raw_item in inner.split(","):
+                item = raw_item.strip()
+                if not item:
+                    raise ValueError("empty item in '{...}' disjunction")
+                slot_tokens.extend(
+                    _expand_context_item(
+                        item,
+                        phoneme_classes=phoneme_classes,
+                        phoneme_class_mode=phoneme_class_mode,
+                    )
+                )
+            slots.append(tuple(sorted(set(slot_tokens))))
+            i = close + 1
+        elif text[i] == "}":
+            raise ValueError("unexpected '}' in conditioning environment")
+        else:
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in "{}":
+                j += 1
+            item = text[i:j]
+            expanded = _expand_context_item(
+                item,
+                phoneme_classes=phoneme_classes,
+                phoneme_class_mode=phoneme_class_mode,
+            )
+            slots.append(tuple(sorted(set(expanded))))
+            i = j
+    return tuple(slots)
+
+
+def parse_environment(
+    raw_environment: str,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
+) -> RuleEnvironment:
+    """Parse a conditioning environment DSL string into a canonical ``RuleEnvironment``."""
+    if not isinstance(raw_environment, str):
+        raise ValueError("conditioning environment must be a string")
+    if "!" in raw_environment:
+        raise ValueError(_NEGATION_ERROR)
+    if ">" in raw_environment or "/" in raw_environment:
+        raise ValueError("conditioning environment must not contain '>' or '/'")
+    focus_positions = _find_focus_positions(raw_environment)
+    if len(focus_positions) != 1:
+        raise ValueError("an explicit environment must contain exactly one '_'")
+    focus_idx = focus_positions[0]
+    raw_left = raw_environment[:focus_idx]
+    raw_right = raw_environment[focus_idx + 1 :]
+    left_text = raw_left.strip()
+    right_text = raw_right.strip()
+    word_initial = left_text.startswith("#")
+    word_final = right_text.endswith("#")
+    if word_initial:
+        left_text = left_text[1:].strip()
+    if word_final:
+        right_text = right_text[:-1].strip()
+    if "#" in left_text or "#" in right_text:
+        raise ValueError("'#' is only valid at an outer word boundary")
+    left_slots = (
+        _parse_context_side(
+            left_text,
+            phoneme_classes=phoneme_classes,
+            phoneme_class_mode=phoneme_class_mode,
+        )
+        if left_text
+        else None
+    )
+    right_slots = (
+        _parse_context_side(
+            right_text,
+            phoneme_classes=phoneme_classes,
+            phoneme_class_mode=phoneme_class_mode,
+        )
+        if right_text
+        else None
+    )
+    environment = RuleEnvironment(
+        left=ContextExpression(slots=left_slots) if left_slots else None,
+        right=ContextExpression(slots=right_slots) if right_slots else None,
+        word_initial=word_initial,
+        word_final=word_final,
+    )
+    if environment == RuleEnvironment():
+        return RuleEnvironment()
+    return environment
+
+
+def parse_rule(
+    source: str,
+    *,
+    rule_id: str | None = None,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
+) -> ParsedSoundRule:
     """Parse ``target > replacement / environment`` into a literal AST."""
+    if "!" in source:
+        raise ValueError(_NEGATION_ERROR)
     if source.count(">") != 1:
         raise ValueError("a sound rule must contain exactly one '>'")
     change, separator, raw_environment = source.partition("/")
@@ -42,24 +237,10 @@ def parse_rule(source: str, *, rule_id: str | None = None) -> ParsedSoundRule:
     raw_target, raw_replacement = change.split(">", 1)
 
     if separator:
-        if raw_environment.count("_") != 1:
-            raise ValueError("an explicit environment must contain exactly one '_'")
-        raw_left, raw_right = raw_environment.split("_", 1)
-        left_text = raw_left.strip()
-        right_text = raw_right.strip()
-        word_initial = left_text.startswith("#")
-        word_final = right_text.endswith("#")
-        if word_initial:
-            left_text = left_text[1:].strip()
-        if word_final:
-            right_text = right_text[:-1].strip()
-        if "#" in left_text or "#" in right_text:
-            raise ValueError("'#' is only valid at an outer word boundary")
-        environment = RuleEnvironment(
-            left=SegmentExpression(tokens=_tokens(left_text)) if left_text else None,
-            right=SegmentExpression(tokens=_tokens(right_text)) if right_text else None,
-            word_initial=word_initial,
-            word_final=word_final,
+        environment = parse_environment(
+            raw_environment,
+            phoneme_classes=phoneme_classes,
+            phoneme_class_mode=phoneme_class_mode,
         )
     else:
         environment = RuleEnvironment()

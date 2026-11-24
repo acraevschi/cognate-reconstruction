@@ -65,6 +65,8 @@ from typing import Any, Literal
 
 from cognate_reconstruction.alignment.environments import (
     ColumnReading,
+    UNDECIDED,
+    context_tokens,
     environment_matches,
     readings_from,
 )
@@ -90,6 +92,7 @@ from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
 from cognate_reconstruction.schemas.rules import (
     AnchorPolicy,
     AnomalyReport,
+    ContextExpression,
     ReconstructionRule,
     RuleEnvironment,
     SegmentExpression,
@@ -243,9 +246,21 @@ class DerivedBranchRules:
     """
 
 
+def _render_slot(slot: Sequence[str]) -> str:
+    return slot[0] if len(slot) == 1 else "{" + ", ".join(slot) + "}"
+
+
 def _render_environment(environment: RuleEnvironment) -> str:
-    left = " ".join(environment.left.tokens) if environment.left else ""
-    right = " ".join(environment.right.tokens) if environment.right else ""
+    left = (
+        " ".join(_render_slot(slot) for slot in environment.left.slots)
+        if environment.left
+        else ""
+    )
+    right = (
+        " ".join(_render_slot(slot) for slot in environment.right.slots)
+        if environment.right
+        else ""
+    )
     if environment.word_initial:
         left = f"# {left}".strip()
     if environment.word_final:
@@ -253,12 +268,13 @@ def _render_environment(environment: RuleEnvironment) -> str:
     return f"{left}_{right}".strip()
 
 
-DSL_RESERVED_CHARACTERS: frozenset[str] = frozenset(">/_#")
+DSL_RESERVED_CHARACTERS: frozenset[str] = frozenset(">/_#{},$!")
 """What `rules/parser.py` reads as syntax rather than as a segment.
 
 `>` separates target from replacement, `/` introduces the environment, `_` is
-the focus marker, `#` is a word boundary. Whitespace splits one segment
-expression into several and is checked beside them.
+the focus marker, `#` is a word boundary, `{`, `}`, `,` delimit inline slot
+disjunctions, `$` introduces phoneme class references, and `!` is reserved.
+Whitespace splits one segment expression into several and is checked beside them.
 """
 
 
@@ -378,7 +394,8 @@ def derive_branch_rules(
                     _is_spellable(token)
                     for expression in (environment.left, environment.right)
                     if expression is not None
-                    for token in expression.tokens
+                    for slot in expression.slots
+                    for token in slot
                 ):
                     # Same outcome as an environment that could not be derived:
                     # the rule falls back to its unconditioned form rather than
@@ -422,21 +439,33 @@ def _child_environment(
     left = environment.left
     right = environment.right
     if left is not None:
-        tokens = [
-            _reflex_of_proto(commitments, token, child_index)
-            for token in left.tokens
-        ]
-        if any(token is None for token in tokens):
-            return None
-        left = SegmentExpression(tokens=tuple(tokens))
+        left_slots: list[tuple[str, ...]] = []
+        for slot in left.slots:
+            mapped = [
+                _reflex_of_proto(commitments, token, child_index)
+                for token in slot
+            ]
+            if any(token is None for token in mapped):
+                return None
+            left_slots.append(tuple(sorted(set(mapped))))
+        left = ContextExpression(
+            slots=tuple(left_slots),
+            morphological_boundary_tokens=left.morphological_boundary_tokens,
+        )
     if right is not None:
-        tokens = [
-            _reflex_of_proto(commitments, token, child_index)
-            for token in right.tokens
-        ]
-        if any(token is None for token in tokens):
-            return None
-        right = SegmentExpression(tokens=tuple(tokens))
+        right_slots: list[tuple[str, ...]] = []
+        for slot in right.slots:
+            mapped = [
+                _reflex_of_proto(commitments, token, child_index)
+                for token in slot
+            ]
+            if any(token is None for token in mapped):
+                return None
+            right_slots.append(tuple(sorted(set(mapped))))
+        right = ContextExpression(
+            slots=tuple(right_slots),
+            morphological_boundary_tokens=right.morphological_boundary_tokens,
+        )
     return RuleEnvironment(
         left=left,
         right=right,
@@ -734,6 +763,60 @@ def _matched_outcome(
     )
 
 
+@dataclass(frozen=True)
+class ConditionedFiringRecord:
+    """Per-commitment firing summary across assembled columns of a node."""
+
+    set_id: str
+    conditioning_dsl: str
+    proto_segment: str | None
+    matched_columns: int
+    total_columns: int
+    missed_neighbors: tuple[tuple[str, str, int], ...] = ()
+
+
+def _aggregate_firing_records(
+    records: Sequence[ConditionedFiringRecord],
+) -> tuple[ConditionedFiringRecord, ...]:
+    """Deterministically merge per-column/per-concept ConditionedFiringRecords."""
+    if not records:
+        return ()
+    grouped: dict[
+        tuple[str, str, str | None],
+        tuple[int, int, dict[tuple[str, str], int]],
+    ] = {}
+    for rec in records:
+        key = (rec.set_id, rec.conditioning_dsl, rec.proto_segment)
+        matched, total, missed = grouped.get(key, (0, 0, {}))
+        matched += rec.matched_columns
+        total += rec.total_columns
+        for side, proto_token, count in rec.missed_neighbors:
+            missed[(side, proto_token)] = missed.get((side, proto_token), 0) + count
+        grouped[key] = (matched, total, missed)
+    result: list[ConditionedFiringRecord] = []
+    for (set_id, conditioning_dsl, proto_segment) in sorted(
+        grouped, key=lambda k: (k[0], k[1], k[2] or "")
+    ):
+        matched, total, missed = grouped[(set_id, conditioning_dsl, proto_segment)]
+        ordered_missed = tuple(
+            (side, proto_token, count)
+            for (side, proto_token), count in sorted(
+                missed.items(), key=lambda item: (-item[1], item[0][0], item[0][1])
+            )
+        )
+        result.append(
+            ConditionedFiringRecord(
+                set_id=set_id,
+                conditioning_dsl=conditioning_dsl,
+                proto_segment=proto_segment,
+                matched_columns=matched,
+                total_columns=total,
+                missed_neighbors=ordered_missed,
+            )
+        )
+    return tuple(result)
+
+
 @dataclass
 class _ColumnStats:
     unaccounted: int = 0
@@ -742,103 +825,44 @@ class _ColumnStats:
     """Historical `columns_decided_by_tie_break`: another distinct set matched."""
     equal_confidence: int = 0
     competing: int = 0
+    cyclic_columns: list[tuple[str, int]] = field(default_factory=list)
+    firing_records: tuple[ConditionedFiringRecord, ...] = ()
 
 
 def resolve_columns(
     rows: Sequence[Sequence[str | None]],
     concept_id: str,
     plan: AssemblyPlan,
-    *, evidence_columns: Sequence = (),
+    *,
+    evidence_columns: Sequence = (),
 ) -> tuple[tuple[ColumnOutcome, ...], _ColumnStats]:
     """Resolve every column of one alignment against a committed inventory.
 
-    Two passes, per §4.4. An all-gap column is skipped outright — it is what
-    `build_correspondence_sets` skips, so no set can name it and it carries no
-    material for any policy to retain.
+    Uses a bounded synchronous monotone fixed-point loop ($O(W^2)$ over word
+    length $W$). Pass 1 resolves all columns with no conditioned matches (and
+    all-gap columns as empty readings). Each subsequent synchronous iteration
+    resolves a deferred column **only** when every conditioned commitment on
+    that column evaluates to a crisp boolean (none is ``UNDECIDED``), preserving
+    lower-confidence rivals in ``competing_choices``. If the fixed point stalls
+    with mutually cyclic deferred columns remaining, a deterministic
+    cycle-breaker records their ``(concept_id, column_index)`` coordinates in
+    ``stats.cyclic_columns`` and resolves them synchronously against the
+    pre-cycle readings (via any crisp ``True`` conditioned match, unconditioned
+    fallback, or residue/span policy).
+
+    Ordering invariant: ``resolve_columns`` executes strictly prior to
+    post-column ``_restorations_for`` (``SegmentRestoration`` insertions are
+    applied to the assembled sequence afterwards and do not alter column
+    conditioning indices).
     """
     width = max((len(row) for row in rows), default=0)
     stats = _ColumnStats()
     reflexes_by_column: dict[int, tuple[str | None, ...]] = {}
+    matches_by_column: dict[int, tuple[CorrespondenceCommitment, ...]] = {}
     outcomes: dict[int, ColumnOutcome] = {}
     deferred: list[int] = []
 
-    def column_matches(column, reflexes):
-        if plan.contract_version == "legacy":
-            return plan.by_reflexes.get(reflexes, ())
-        binding = plan.column_bindings.get(evidence_columns[column].column_id)
-        if binding is None:
-            return ()
-        if tuple(binding.reflexes) != reflexes:
-            raise ValueError("bound evidence column changed reflexes; re-survey and preview")
-        return tuple(item for item in plan.commitments if item.set_id == binding.set_id)
-
-    for column in range(width):
-        reflexes = tuple(
-            row[column] if column < len(row) else None for row in rows
-        )
-        if all(segment is None for segment in reflexes):
-            continue
-        reflexes_by_column[column] = reflexes
-        matches = column_matches(column, reflexes)
-        if any(item.conditioning is not None for item in matches):
-            deferred.append(column)
-            continue
-        if len(matches) == 1:
-            outcomes[column] = _matched_outcome(
-                matches[0], column, reflexes, conditioned=False
-            )
-        else:
-            outcomes[column] = _residue_outcome(plan, concept_id, column, reflexes, evidence_columns[column].column_id if evidence_columns else None)
-            stats.unaccounted += 1
-            stats.residue_policy_decided += 1
-
-    decided: dict[int, ColumnReading] = {
-        column: outcome.reading for column, outcome in outcomes.items()
-    }
-    for column in reflexes_by_column:
-        decided.setdefault(column, None)
-    # Columns skipped as all-gap contribute nothing and are decided as such, so
-    # the walk in `environments` steps over them rather than stalling on them.
-    for column in range(width):
-        if column not in reflexes_by_column:
-            decided[column] = frozenset()
-    readings = readings_from(rows, decided)
-
-    for column in deferred:
-        reflexes = reflexes_by_column[column]
-        matches = column_matches(column, reflexes)
-        satisfied: list[CorrespondenceCommitment] = []
-        for item in matches:
-            if item.conditioning is None:
-                continue
-            verdict = environment_matches(item.conditioning, readings, column)
-            if verdict is True:
-                satisfied.append(item)
-        if satisfied:
-            best = _choose_column_commitment(satisfied)
-            rivals = _competing_choices(best, satisfied)
-            competing = tuple(dict.fromkeys(
-                item.set_id for item in rivals if item.set_id != best.set_id
-            ))
-            outcome = _matched_outcome(
-                best, column, reflexes, conditioned=True, competing=competing,
-                rivals=rivals,
-            )
-            stats.tie_broken += bool(competing)
-            stats.competing += bool(rivals)
-            stats.equal_confidence += outcome.resolution.decided_by_equal_confidence
-            outcomes[column] = outcome
-            continue
-        fallback = [item for item in matches if item.conditioning is None]
-        if fallback:
-            outcomes[column] = _matched_outcome(
-                fallback[0], column, reflexes, conditioned=False
-            )
-            continue
-        outcomes[column] = _residue_outcome(plan, concept_id, column, reflexes, evidence_columns[column].column_id if evidence_columns else None)
-        stats.unaccounted += 1
-        stats.residue_policy_decided += 1
-
+    span_action_by_col: dict[int, tuple[str, int]] = {}
     concept_span_dispositions = {
         span_id: disp
         for (cid, span_id), disp in plan.span_dispositions.items()
@@ -869,20 +893,38 @@ def resolve_columns(
             if disp is None:
                 continue
             for idx in span.column_indices:
-                current = outcomes.get(idx)
-                if (
-                    current is None
-                    or current.resolution.resolved_by != "residue_policy"
-                ):
-                    continue
-                col_reflexes = current.resolution.reflexes
-                seg = (
-                    col_reflexes[span.witness_child_index]
-                    if disp.action == "retain"
-                    else None
+                span_action_by_col.setdefault(
+                    idx, (disp.action, span.witness_child_index)
                 )
-                outcomes[idx] = ColumnOutcome(
-                    resolution=current.resolution.model_copy(
+
+    def column_matches(column, reflexes):
+        if plan.contract_version == "legacy":
+            return plan.by_reflexes.get(reflexes, ())
+        binding = plan.column_bindings.get(evidence_columns[column].column_id)
+        if binding is None:
+            return ()
+        if tuple(binding.reflexes) != reflexes:
+            raise ValueError("bound evidence column changed reflexes; re-survey and preview")
+        return tuple(item for item in plan.commitments if item.set_id == binding.set_id)
+
+    def _resolve_residue(
+        column: int,
+        reflexes: tuple[str | None, ...],
+    ) -> tuple[ColumnOutcome, bool]:
+        outcome = _residue_outcome(
+            plan,
+            concept_id,
+            column,
+            reflexes,
+            evidence_columns[column].column_id if evidence_columns else None,
+        )
+        if outcome.resolution.resolved_by == "residue_policy":
+            span_action = span_action_by_col.get(column)
+            if span_action is not None:
+                action, witness_index = span_action
+                seg = reflexes[witness_index] if action == "retain" else None
+                outcome = ColumnOutcome(
+                    resolution=outcome.resolution.model_copy(
                         update={
                             "proto_segment": seg,
                             "resolved_by": "residue_disposition",
@@ -891,10 +933,223 @@ def resolve_columns(
                     log_mass=RESIDUE_COLUMN_LOG_MASS,
                     reading=frozenset() if seg is None else frozenset({seg}),
                 )
-                stats.unaccounted = max(0, stats.unaccounted - 1)
-                stats.residue_policy_decided = max(
-                    0, stats.residue_policy_decided - 1
+                return outcome, False
+        return outcome, True
+
+    def _resolve_conditioned_column(
+        column: int,
+        reflexes: tuple[str | None, ...],
+        matches: tuple[CorrespondenceCommitment, ...],
+        satisfied: Sequence[CorrespondenceCommitment],
+    ) -> tuple[ColumnOutcome, int, int, int, bool]:
+        if satisfied:
+            best = _choose_column_commitment(satisfied)
+            rivals = _competing_choices(best, satisfied)
+            competing = tuple(
+                dict.fromkeys(
+                    item.set_id for item in rivals if item.set_id != best.set_id
                 )
+            )
+            outcome = _matched_outcome(
+                best,
+                column,
+                reflexes,
+                conditioned=True,
+                competing=competing,
+                rivals=rivals,
+            )
+            return (
+                outcome,
+                int(bool(competing)),
+                int(bool(rivals)),
+                int(outcome.resolution.decided_by_equal_confidence),
+                False,
+            )
+        fallback = [item for item in matches if item.conditioning is None]
+        if fallback:
+            return (
+                _matched_outcome(
+                    fallback[0], column, reflexes, conditioned=False
+                ),
+                0,
+                0,
+                0,
+                False,
+            )
+        outcome, counts_as_unaccounted = _resolve_residue(column, reflexes)
+        return outcome, 0, 0, 0, counts_as_unaccounted
+
+    decided: dict[int, ColumnReading] = {}
+    for column in range(width):
+        reflexes = tuple(
+            row[column] if column < len(row) else None for row in rows
+        )
+        if all(segment is None for segment in reflexes):
+            # Columns skipped as all-gap contribute nothing and are decided as
+            # such, so the walk in `environments` steps over them rather than
+            # stalling on them.
+            decided[column] = frozenset()
+            continue
+        reflexes_by_column[column] = reflexes
+        matches = column_matches(column, reflexes)
+        matches_by_column[column] = matches
+        if any(item.conditioning is not None for item in matches):
+            deferred.append(column)
+            decided[column] = None
+            continue
+        if len(matches) == 1:
+            outcome = _matched_outcome(
+                matches[0], column, reflexes, conditioned=False
+            )
+        else:
+            outcome, counts_as_unaccounted = _resolve_residue(column, reflexes)
+            if counts_as_unaccounted:
+                stats.unaccounted += 1
+                stats.residue_policy_decided += 1
+        outcomes[column] = outcome
+        decided[column] = outcome.reading
+
+    # Crisp synchronous monotone fixed-point loop over deferred columns.
+    remaining_deferred = list(deferred)
+    while remaining_deferred:
+        readings = readings_from(rows, decided)
+        newly_resolved: list[tuple[int, ColumnOutcome, int, int, int, bool]] = []
+        for column in remaining_deferred:
+            reflexes = reflexes_by_column[column]
+            matches = matches_by_column[column]
+            conditioned_items = [
+                item for item in matches if item.conditioning is not None
+            ]
+            verdicts = [
+                (item, environment_matches(item.conditioning, readings, column))
+                for item in conditioned_items
+            ]
+            if any(verdict == UNDECIDED for _, verdict in verdicts):
+                continue
+            satisfied = [item for item, verdict in verdicts if verdict is True]
+            outcome, tie_inc, comp_inc, eq_inc, unacc = _resolve_conditioned_column(
+                column, reflexes, matches, satisfied
+            )
+            newly_resolved.append((column, outcome, tie_inc, comp_inc, eq_inc, unacc))
+        if not newly_resolved:
+            break
+        resolved_cols: set[int] = set()
+        for column, outcome, tie_inc, comp_inc, eq_inc, unacc in newly_resolved:
+            outcomes[column] = outcome
+            decided[column] = outcome.reading
+            stats.tie_broken += tie_inc
+            stats.competing += comp_inc
+            stats.equal_confidence += eq_inc
+            if unacc:
+                stats.unaccounted += 1
+                stats.residue_policy_decided += 1
+            resolved_cols.add(column)
+        remaining_deferred = [
+            col for col in remaining_deferred if col not in resolved_cols
+        ]
+
+    # Deterministic cycle-breaker for any mutually cyclic deferred columns.
+    cyclic_column_set: set[int] = set()
+    pre_cycle_readings: tuple[ColumnReading, ...] | None = None
+    if remaining_deferred:
+        pre_cycle_readings = readings_from(rows, decided)
+        cyclic_column_set = set(remaining_deferred)
+        cycle_resolved: list[tuple[int, ColumnOutcome, int, int, int, bool]] = []
+        for column in remaining_deferred:
+            stats.cyclic_columns.append((concept_id, column))
+            reflexes = reflexes_by_column[column]
+            matches = matches_by_column[column]
+            satisfied = [
+                item
+                for item in matches
+                if item.conditioning is not None
+                and environment_matches(item.conditioning, pre_cycle_readings, column)
+                is True
+            ]
+            outcome, tie_inc, comp_inc, eq_inc, unacc = _resolve_conditioned_column(
+                column, reflexes, matches, satisfied
+            )
+            cycle_resolved.append((column, outcome, tie_inc, comp_inc, eq_inc, unacc))
+        for column, outcome, tie_inc, comp_inc, eq_inc, unacc in cycle_resolved:
+            outcomes[column] = outcome
+            decided[column] = outcome.reading
+            stats.tie_broken += tie_inc
+            stats.competing += comp_inc
+            stats.equal_confidence += eq_inc
+            if unacc:
+                stats.unaccounted += 1
+                stats.residue_policy_decided += 1
+
+    # Per-conditioned-claim firing diagnostics across deferred columns.
+    if deferred:
+        final_readings = readings_from(rows, decided)
+        firing_counts: dict[
+            tuple[str, str, str | None],
+            list[Any],
+        ] = {}
+        for column in deferred:
+            eval_readings = (
+                pre_cycle_readings
+                if (column in cyclic_column_set and pre_cycle_readings is not None)
+                else final_readings
+            )
+            left_toks, right_toks = context_tokens(eval_readings, column)
+            for item in matches_by_column[column]:
+                env = item.conditioning
+                if env is None:
+                    continue
+                dsl = env.to_dsl()
+                key = (item.set_id, dsl, item.proto_segment)
+                bucket = firing_counts.get(key)
+                if bucket is None:
+                    bucket = [0, 0, {}]
+                    firing_counts[key] = bucket
+                bucket[1] += 1  # total_columns
+                verdict = environment_matches(env, eval_readings, column)
+                if verdict is True:
+                    bucket[0] += 1  # matched_columns
+                elif verdict is False:
+                    missed_map: dict[tuple[str, str], int] = bucket[2]
+                    if env.left is not None or env.word_initial:
+                        left_only = RuleEnvironment(
+                            left=env.left,
+                            word_initial=env.word_initial,
+                        )
+                        if environment_matches(left_only, eval_readings, column) is False:
+                            for tok in sorted(left_toks):
+                                missed_map[("left", tok)] = (
+                                    missed_map.get(("left", tok), 0) + 1
+                                )
+                    if env.right is not None or env.word_final:
+                        right_only = RuleEnvironment(
+                            right=env.right,
+                            word_final=env.word_final,
+                        )
+                        if environment_matches(right_only, eval_readings, column) is False:
+                            for tok in sorted(right_toks):
+                                missed_map[("right", tok)] = (
+                                    missed_map.get(("right", tok), 0) + 1
+                                )
+        stats.firing_records = tuple(
+            ConditionedFiringRecord(
+                set_id=set_id,
+                conditioning_dsl=dsl,
+                proto_segment=proto_segment,
+                matched_columns=matched,
+                total_columns=total,
+                missed_neighbors=tuple(
+                    (side, proto_token, count)
+                    for (side, proto_token), count in sorted(
+                        missed_map.items(),
+                        key=lambda entry: (-entry[1], entry[0][0], entry[0][1]),
+                    )
+                ),
+            )
+            for (set_id, dsl, proto_segment), (matched, total, missed_map) in sorted(
+                firing_counts.items(),
+                key=lambda entry: (entry[0][0], entry[0][1], entry[0][2] or ""),
+            )
+        )
 
     if evidence_columns:
         for column, outcome in tuple(outcomes.items()):
@@ -1598,6 +1853,8 @@ class ConceptAssembly:
     equal_confidence_columns: int
     competing_choice_columns: int
     anchors_available: bool
+    conditioned_firing_records: tuple[ConditionedFiringRecord, ...] = ()
+    cyclic_columns: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1742,6 +1999,11 @@ class ProtoInventoryAssembler:
         self.peripheral_residue_policy = resolved_policy.peripheral_residue_policy
         self.last_variant_truncation_count: int = 0
         self.last_truncated_concept_ids: tuple[str, ...] = ()
+        self.last_conditioned_firing_records: tuple[ConditionedFiringRecord, ...] = ()
+        self.last_cyclic_columns: tuple[tuple[str, int], ...] = ()
+        self._fallback_concept_firing: dict[
+            str, tuple[list[ConditionedFiringRecord], list[tuple[str, int]]]
+        ] = {}
         # Identity is not assembly. An inventory that asserts nothing is walked
         # through the existing rule path with no rules, which is what keeps the
         # empty commit and the node-failure fallback bit-for-bit identical to
@@ -1913,7 +2175,12 @@ class ProtoInventoryAssembler:
         dict[tuple[tuple[str, ...], str], list[float]],
         dict[tuple[tuple[str, ...], str], tuple[float, int]],
     ]:
-        """Assemble all candidate tuples within one connected unit component."""
+        """Assemble all candidate tuples within one connected unit component.
+
+        Column resolution (`resolve_columns`) runs strictly before post-column
+        `_restorations_for` (`SegmentRestoration`) insertions are spliced into
+        the assembled segment sequence.
+        """
         raw: list[RawCandidate] = []
         best: dict[tuple[tuple[str, ...], str], tuple[float, ConceptAssembly]] = {}
         base_scores_by_key: dict[tuple[tuple[str, ...], str], list[float]] = {}
@@ -1924,8 +2191,10 @@ class ProtoInventoryAssembler:
             for _, distribution in distributions
             for candidate in distribution.candidates
         }
-        for candidate_tuple in self._candidate_tuples(
-            distributions, preserve_all=plan.contract_version != "legacy"
+        for tuple_index, candidate_tuple in enumerate(
+            self._candidate_tuples(
+                distributions, preserve_all=plan.contract_version != "legacy"
+            )
         ):
             self.work_counts["candidate_tuples"] += 1
             analysis = None
@@ -1977,6 +2246,12 @@ class ProtoInventoryAssembler:
                 base_outcomes, stats = resolve_columns(
                     rows, concept_id, plan, evidence_columns=evidence_columns
                 )
+                if tuple_index == 0 and (stats.firing_records or stats.cyclic_columns):
+                    fb_records, fb_cyclic = self._fallback_concept_firing.setdefault(
+                        concept_id, ([], [])
+                    )
+                    fb_records.extend(stats.firing_records)
+                    fb_cyclic.extend(stats.cyclic_columns)
                 active_restorations = _restorations_for(
                     plan, concept_id, evidence_columns
                 )
@@ -2156,6 +2431,8 @@ class ProtoInventoryAssembler:
                         equal_confidence_columns=variant_equal_confidence,
                         competing_choice_columns=stats.competing,
                         anchors_available=bool(anchor_segments),
+                        conditioned_firing_records=stats.firing_records,
+                        cyclic_columns=tuple(stats.cyclic_columns),
                     ),
                 )
                 best_col_stats[report_key] = (column_mass, len(outcomes))
@@ -2407,6 +2684,9 @@ class ProtoInventoryAssembler:
                             "cache_hits": verification_work.cache_hits}
         self.last_variant_truncation_count = 0
         self.last_truncated_concept_ids = ()
+        self.last_conditioned_firing_records = ()
+        self.last_cyclic_columns = ()
+        self._fallback_concept_firing = {}
         pruned_candidates = 0
         if plan.asserts_nothing:
             return self._identity_step(
@@ -2452,6 +2732,8 @@ class ProtoInventoryAssembler:
         cross_branch_concepts = 0
         assembled_concepts = 0
         anchor_mismatches = 0
+        collected_firing: list[ConditionedFiringRecord] = []
+        collected_cyclic: list[tuple[str, int]] = []
         top_k = self.beam_policy.survey_child_beam_top_k
         for concept_id in concept_ids:
             available = []
@@ -2481,6 +2763,10 @@ class ProtoInventoryAssembler:
                 cache=cache,
             )
             if not raw:
+                fallback = self._fallback_concept_firing.get(concept_id)
+                if fallback is not None:
+                    collected_firing.extend(fallback[0])
+                    collected_cyclic.extend(fallback[1])
                 continue
             distribution = normalize_and_prune(
                 parent_node_id, concept_id, raw, beam_width=self.beam_width
@@ -2495,6 +2781,8 @@ class ProtoInventoryAssembler:
             if assembly is None:
                 continue
             reports.append(assembly.report)
+            collected_firing.extend(assembly.conditioned_firing_records)
+            collected_cyclic.extend(assembly.cyclic_columns)
             assembled_columns += assembly.report.column_count
             unaccounted_columns += assembly.report.unaccounted_column_count
             residue_policy_columns += assembly.residue_policy_columns
@@ -2506,6 +2794,11 @@ class ProtoInventoryAssembler:
                 cross_branch_concepts += assembly.report.cross_branch_assembled
             if assembly.anchors_available and not assembly.report.matched_anchor_ids:
                 anchor_mismatches += 1
+
+        self.last_conditioned_firing_records = _aggregate_firing_records(
+            collected_firing
+        )
+        self.last_cyclic_columns = tuple(sorted(set(collected_cyclic)))
 
         output_beam = NodeBeamState(
             node_id=parent_node_id,
@@ -2770,6 +3063,7 @@ __all__ = [
     "AssemblyPlan",
     "BeamPolicy",
     "ColumnOutcome",
+    "ConditionedFiringRecord",
     "ContrastReducingSet",
     "DerivedBranchRules",
     "ProtoInventoryAssembler",

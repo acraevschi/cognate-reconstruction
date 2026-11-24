@@ -69,8 +69,8 @@ def _validate_anomaly_references(
 _RuleIdentity = tuple[
     tuple[str, ...],
     tuple[str, ...],
-    tuple[str, ...],
-    tuple[str, ...],
+    tuple[tuple[str, ...], ...],
+    tuple[tuple[str, ...], ...],
     bool,
     bool,
 ]
@@ -92,8 +92,8 @@ def _rule_identity(rule: ParsedSoundRule) -> _RuleIdentity:
     return (
         rule.target.tokens,
         rule.replacement.tokens,
-        environment.left.tokens if environment.left is not None else (),
-        environment.right.tokens if environment.right is not None else (),
+        environment.left.slots if environment.left is not None else (),
+        environment.right.slots if environment.right is not None else (),
         environment.word_initial,
         environment.word_final,
     )

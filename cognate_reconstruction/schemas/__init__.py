@@ -4,6 +4,8 @@ from cognate_reconstruction.schemas.anchors import AnchorFile
 from cognate_reconstruction.schemas.alignment import (
     AlignmentMember,
     AlignmentResult,
+    ContextAssociationPair,
+    ContextAssociationQuery,
     CorrespondenceDetail,
     CorrespondenceExample,
     CorrespondenceInventory,
@@ -13,6 +15,7 @@ from cognate_reconstruction.schemas.alignment import (
     CorrespondenceSet,
     CorrespondenceSummary,
     MultipleAlignmentMap,
+    NeighborTupleCount,
 )
 from cognate_reconstruction.schemas.beam import (
     CandidateDerivation,
@@ -73,6 +76,7 @@ from cognate_reconstruction.schemas.rules import (
     AnomalyReport,
     AnomalyType,
     ApplicationStatus,
+    ContextExpression,
     FormRuleResult,
     ParsedSoundRule,
     AnchorPolicy,

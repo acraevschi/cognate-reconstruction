@@ -696,8 +696,16 @@ def _compute_complexity_report(
     total_target_tokens = sum(len(r.target.tokens) for r in rules)
     total_replacement_tokens = sum(len(r.replacement.tokens) for r in rules)
     total_context_tokens = sum(
-        (len(r.environment.left.tokens) if r.environment.left else 0)
-        + (len(r.environment.right.tokens) if r.environment.right else 0)
+        (
+            sum(len(slot) for slot in r.environment.left.slots)
+            if r.environment.left
+            else 0
+        )
+        + (
+            sum(len(slot) for slot in r.environment.right.slots)
+            if r.environment.right
+            else 0
+        )
         for r in rules
     )
     boundary_constraint_count = sum(

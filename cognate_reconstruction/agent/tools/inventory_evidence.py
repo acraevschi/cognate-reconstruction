@@ -49,6 +49,7 @@ from cognate_reconstruction.schemas.inventory import (
     CorrespondenceCommitment,
     ResiduePolicy,
     SegmentRestoration,
+    conditioning_to_env,
 )
 from cognate_reconstruction.schemas.traversal import EvidenceRelation
 from cognate_reconstruction.traversal.assembler import build_plan, resolve_columns
@@ -397,6 +398,9 @@ def check_complementary_splits(
     by_id: dict[str, list[CorrespondenceCommitment]] = {}
     for item in commitments:
         by_id.setdefault(item.set_id, []).append(item)
+    unconditioned_set_ids = frozenset(
+        item.set_id for item in commitments if item.conditioning is None
+    )
     plan = build_plan(
         context.child_ids,
         commitments,
@@ -420,7 +424,29 @@ def check_complementary_splits(
                     "needs both values and both conditionings to check it."
                 ),
             )
-        partner = partners[0]
+        conditioned_partners = [p for p in partners if p.conditioning is not None]
+        if conditioned_partners:
+            partner = (
+                next(
+                    (
+                        p
+                        for p in conditioned_partners
+                        if p.merges_with_set_id == claim.set_id
+                    ),
+                    None,
+                )
+                or next(
+                    (
+                        p
+                        for p in conditioned_partners
+                        if p.proto_segment == claim.proto_segment
+                    ),
+                    None,
+                )
+                or conditioned_partners[0]
+            )
+        else:
+            partner = partners[0]
         if (
             claim.proto_segment is None
             or partner.proto_segment is None
@@ -448,7 +474,14 @@ def check_complementary_splits(
                     "each half needs the environment it is confined to."
                 ),
             )
-        _check_one_split(claim, partner, alignment_map, plan, context)
+        _check_one_split(
+            claim,
+            partner,
+            alignment_map,
+            plan,
+            context,
+            unconditioned_set_ids=unconditioned_set_ids,
+        )
 
 
 def _check_one_split(
@@ -457,13 +490,25 @@ def _check_one_split(
     alignment_map: MultipleAlignmentMap,
     plan,
     context: AgentContext,
+    *,
+    unconditioned_set_ids: frozenset[str] = frozenset(),
 ) -> None:
     order = {child_id: index for index, child_id in enumerate(context.child_ids)}
     for alignment in alignment_map.alignments:
         rows = _rows_for(alignment, order, len(context.child_ids))
         if rows is None:
             continue
-        outcomes, _stats = resolve_columns(rows, alignment.concept_id, plan, evidence_columns=alignment.evidence_columns)
+        outcomes, stats = resolve_columns(
+            rows,
+            alignment.concept_id,
+            plan,
+            evidence_columns=alignment.evidence_columns,
+        )
+        outcome_by_column = {
+            outcome.resolution.column_index: outcome
+            for outcome in outcomes
+        }
+        cyclic_cols = set(stats.cyclic_columns)
         decided = {
             outcome.resolution.column_index: outcome.reading
             for outcome in outcomes
@@ -478,8 +523,24 @@ def _check_one_split(
                     continue
                 if item.conditioning is None:
                     continue
+                col_outcome = outcome_by_column.get(column)
+                resolved_by = (
+                    col_outcome.resolution.resolved_by
+                    if col_outcome is not None
+                    else None
+                )
+                is_cyclic = (alignment.concept_id, column) in cyclic_cols
+                if (
+                    not is_cyclic
+                    and resolved_by == "set"
+                    and item.set_id in unconditioned_set_ids
+                ):
+                    # Explicit unconditioned elsewhere commitment on the same set
+                    # covers non-conditioned outlier occurrences without falling
+                    # through to residue_policy.
+                    continue
                 own = environment_matches(item.conditioning, readings, column)
-                if own is not True:
+                if is_cyclic or resolved_by != "conditioned_set" or own is not True:
                     raise ToolInputError(
                         f"set {item.set_id!r} occurs in concept "
                         f"{alignment.concept_id!r} at column {column}, where its "
@@ -844,11 +905,22 @@ def expand_shared_claims(spec, inventory):
     expanded = list(spec.commitments)
     for claim in spec.shared_claims:
         resolved_members = resolve_shared_claim_members(claim, inventory)
+        try:
+            claim_env = conditioning_to_env(claim.conditioning)
+        except ValueError as error:
+            raise ToolInputError(
+                str(error),
+                code="invalid-shared-claim",
+                remediation=(
+                    "Supply a valid compact conditioning environment string "
+                    "(e.g. 'ʔ _', '_ {i, e}', '{p, t, k, ʔ} _', '# _', '_ #') or null."
+                ),
+            ) from error
         for set_id in resolved_members:
             local = locals_by_id[set_id]
             expanded.append(CorrespondenceCommitment(set_id=set_id, reflexes=local.segments,
                 support=local.support, proto_segment=claim.proto_segment,
-                confidence=claim.confidence, conditioning=claim.conditioning,
+                confidence=claim.confidence, conditioning=claim_env,
                 rationale=claim.rationale, directionality_rationale=claim.directionality_rationale))
     # Existing uniqueness/environment validation covers local+shared overlaps.
     try:

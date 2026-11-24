@@ -193,9 +193,16 @@ class CrossNodeObservation:
     detail: str
 
 
+def _format_context_slots(slots: tuple[tuple[str, ...], ...]) -> str:
+    return " ".join(
+        slot[0] if len(slot) == 1 else "{" + ", ".join(slot) + "}"
+        for slot in slots
+    )
+
+
 def _environment_text(environment) -> str:
-    left = " ".join(environment.left.tokens) if environment.left else ""
-    right = " ".join(environment.right.tokens) if environment.right else ""
+    left = _format_context_slots(environment.left.slots) if environment.left else ""
+    right = _format_context_slots(environment.right.slots) if environment.right else ""
     if environment.word_initial:
         left = f"# {left}".strip()
     if environment.word_final:
