@@ -151,7 +151,7 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
     )
     assert (
         digests_sh["the tool schemas"]
-        == "695060fe056f80f6e437a31caab3d0d1d8433b1cd0c2a897710fc4b623032b9c"
+        == "33e764da84a2ef3f149e8b77598b740fa5cb24d84b701bf1f876d93e866db634"
     )
 
     digests_full = cli._behavioural_input_digests(
@@ -167,7 +167,7 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
     )
     assert (
         digests_full["the tool schemas"]
-        == "48e43e6183bffbfd9d2c154db7ad14e5a7919fc58f233c3f2e9dbec8a2e8f294"
+        == "44e9539e6967927fab632141e903e18000d7fcc0c5f1284165659dfe0d67e5a4"
     )
 
     r04_manifest_path = (
@@ -183,7 +183,7 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
         )
         assert (
             recomputed_sha
-            == "a6299726bdca2b2a0bc32cf629bcc5d430e066019b1619266eff2d9d3972ef79"
+            == "7c1996f8aec4c18cc682dbca6aa024141780c60d6543b0c7c05254348aa1b0ef"
         )
 
 
@@ -232,7 +232,7 @@ def test_v2_instructions_cli_and_gemini_tool_schema_wire(
     assert digests_v2["the agent instructions"] != _sha256_text(full_instructions)
     assert (
         digests_v2["the tool schemas"]
-        == "695060fe056f80f6e437a31caab3d0d1d8433b1cd0c2a897710fc4b623032b9c"
+        == "33e764da84a2ef3f149e8b77598b740fa5cb24d84b701bf1f876d93e866db634"
     )
 
     # Zero-arg monkeypatches of cli.load_agent_instructions remain compatible across all protocols.

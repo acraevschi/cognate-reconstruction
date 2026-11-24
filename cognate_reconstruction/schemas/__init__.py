@@ -55,6 +55,7 @@ from cognate_reconstruction.schemas.inventory import (
     ResidueDisposition,
     ResiduePolicy,
     SegmentRestoration,
+    SpanDisposition,
     derive_set_id,
 )
 from cognate_reconstruction.schemas.metrics import MetricDistribution

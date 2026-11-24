@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from typing import Literal
 
 from cognate_reconstruction.agent.context import (
     ALLOWED_REPORT_EXTENSIONS,
@@ -187,6 +188,7 @@ class AgenticNodeReconstructor:
         max_failed_nodes: int | None = DEFAULT_MAX_FAILED_NODES,
         tied_confidence_threshold: float | None = None,
         survey_child_beam_top_k: int | None | object = _UNSET,
+        peripheral_residue_policy: Literal["witness_default", "cladistic_tie"] | object = _UNSET,
         beam_policy: BeamPolicy | None = None,
         report_extensions: Iterable[str] = (),
     ) -> None:
@@ -218,6 +220,14 @@ class AgenticNodeReconstructor:
                 raise ValueError(
                     "survey_child_beam_top_k must be a positive integer or None"
                 )
+        explicit_peripheral_policy = peripheral_residue_policy is not _UNSET
+        if explicit_peripheral_policy and peripheral_residue_policy not in (
+            "witness_default",
+            "cladistic_tie",
+        ):
+            raise ValueError(
+                "peripheral_residue_policy must be 'witness_default' or 'cladistic_tie'"
+            )
         if beam_policy is not None:
             if not isinstance(beam_policy, BeamPolicy):
                 raise ValueError("beam_policy must be a BeamPolicy instance")
@@ -241,8 +251,22 @@ class AgenticNodeReconstructor:
                     )
                 if beam_policy.survey_child_beam_top_k != survey_child_beam_top_k:
                     resolved_policy = replace(
-                        beam_policy,
+                        resolved_policy,
                         survey_child_beam_top_k=survey_child_beam_top_k,  # type: ignore[arg-type]
+                    )
+            if explicit_peripheral_policy:
+                if (
+                    beam_policy.peripheral_residue_policy != "witness_default"
+                    and beam_policy.peripheral_residue_policy != peripheral_residue_policy
+                ):
+                    raise ValueError(
+                        "AgenticNodeReconstructor peripheral_residue_policy disagrees with "
+                        "supplied beam_policy"
+                    )
+                if resolved_policy.peripheral_residue_policy != peripheral_residue_policy:
+                    resolved_policy = replace(
+                        resolved_policy,
+                        peripheral_residue_policy=peripheral_residue_policy,  # type: ignore[arg-type]
                     )
             if assembler is not None and assembler.beam_policy != resolved_policy:
                 raise ValueError(
@@ -266,6 +290,14 @@ class AgenticNodeReconstructor:
                     "supplied assembler survey_child_beam_top_k disagrees with "
                     "AgenticNodeReconstructor survey_child_beam_top_k"
                 )
+            if (
+                explicit_peripheral_policy
+                and assembler.beam_policy.peripheral_residue_policy != peripheral_residue_policy
+            ):
+                raise ValueError(
+                    "supplied assembler peripheral_residue_policy disagrees with "
+                    "AgenticNodeReconstructor peripheral_residue_policy"
+                )
             resolved_policy = assembler.beam_policy
         else:
             resolved_top_k: int | None = (
@@ -273,9 +305,15 @@ class AgenticNodeReconstructor:
                 if explicit_top_k
                 else DEFAULT_SURVEY_CHILD_BEAM_TOP_K
             )
+            resolved_peripheral_policy: Literal["witness_default", "cladistic_tie"] = (
+                peripheral_residue_policy  # type: ignore[assignment]
+                if explicit_peripheral_policy
+                else "witness_default"
+            )
             resolved_policy = BeamPolicy(
                 tied_confidence_threshold=assembler_tied_threshold,
                 survey_child_beam_top_k=resolved_top_k,
+                peripheral_residue_policy=resolved_peripheral_policy,
             )
         self.orchestrator = orchestrator
         self.deterministic = deterministic or RuleBasedReconstructor()
@@ -293,6 +331,7 @@ class AgenticNodeReconstructor:
         )
         self.beam_policy = self.assembler.beam_policy
         self.survey_child_beam_top_k = self.beam_policy.survey_child_beam_top_k
+        self.peripheral_residue_policy = self.beam_policy.peripheral_residue_policy
         self.report_extensions = resolved_extensions
         self.tied_confidence_threshold = (
             tied_confidence_threshold
@@ -607,6 +646,7 @@ def _held_out_unaccounted_rate(
         residue_policy=committed.request.residue_policy,
         residue_witness_child_id=committed.request.residue_witness_child_id,
         residue_dispositions=committed.request.residue_dispositions,
+        span_dispositions=committed.request.span_dispositions,
         restorations=committed.request.restorations,
         unit_orders=committed.request.unit_orders,
     )

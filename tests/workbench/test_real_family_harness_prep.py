@@ -2411,7 +2411,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert (
         digests["the tool schemas"]
-        == "695060fe056f80f6e437a31caab3d0d1d8433b1cd0c2a897710fc4b623032b9c"
+        == "33e764da84a2ef3f149e8b77598b740fa5cb24d84b701bf1f876d93e866db634"
     )
 
     r04_manifest_path = (
@@ -2431,7 +2431,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
         )
         assert (
             recomputed_sha
-            == "a6299726bdca2b2a0bc32cf629bcc5d430e066019b1619266eff2d9d3972ef79"
+            == "7c1996f8aec4c18cc682dbca6aa024141780c60d6543b0c7c05254348aa1b0ef"
         )
 
 

@@ -61,7 +61,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from cognate_reconstruction.alignment.environments import (
     ColumnReading,
@@ -98,6 +98,10 @@ from cognate_reconstruction.schemas.traversal import (
     NodeReconstructionContext,
     ReconstructionDiagnostics,
     ReconstructionStep,
+)
+from cognate_reconstruction.traversal.assembly_provenance import (
+    PeripheralSpanCandidate,
+    identify_peripheral_spans,
 )
 from cognate_reconstruction.traversal.beam import (
     BeamPolicy,
@@ -569,10 +573,17 @@ class AssemblyPlan:
     unit_orders: tuple = ()
     overlay_ids: tuple = (None, None)
     contract_version: str = "legacy"
+    span_dispositions: Mapping[tuple[str, str], Any] = field(default_factory=dict)
 
     @property
     def asserts_nothing(self) -> bool:
-        return not (self.commitments or self.dispositions or self.restorations or self.unit_orders)
+        return not (
+            self.commitments
+            or self.dispositions
+            or self.span_dispositions
+            or self.restorations
+            or self.unit_orders
+        )
 
 
 def build_plan(
@@ -582,6 +593,7 @@ def build_plan(
     residue_policy: ResiduePolicy,
     residue_witness_child_id: str | None = None,
     residue_dispositions: Sequence[ResidueDisposition] = (),
+    span_dispositions: Sequence[Any] = (),
     restorations: Sequence[SegmentRestoration] = (),
     overrides: Sequence[AlignmentOverride] = (),
     inventory: CommittedProtoInventory | None = None,
@@ -599,6 +611,11 @@ def build_plan(
     by_concept: dict[str, list[AlignmentOverride]] = defaultdict(list)
     for item in overrides:
         by_concept[item.concept_id].append(item)
+    resolved_span_dispositions = (
+        span_dispositions
+        if span_dispositions
+        else (getattr(inventory.request, "span_dispositions", ()) if inventory else ())
+    )
     return AssemblyPlan(
         child_node_ids=columns,
         commitments=tuple(commitments),
@@ -616,6 +633,10 @@ def build_plan(
         dispositions={
             (item.concept_id, item.evidence_column_id or item.column_index): item
             for item in residue_dispositions
+        },
+        span_dispositions={
+            (item.concept_id, item.peripheral_span_id): item
+            for item in resolved_span_dispositions
         },
         restorations={key: dict(value) for key, value in restored.items()},
         overrides={
@@ -817,6 +838,63 @@ def resolve_columns(
         outcomes[column] = _residue_outcome(plan, concept_id, column, reflexes, evidence_columns[column].column_id if evidence_columns else None)
         stats.unaccounted += 1
         stats.residue_policy_decided += 1
+
+    concept_span_dispositions = {
+        span_id: disp
+        for (cid, span_id), disp in plan.span_dispositions.items()
+        if cid == concept_id
+    }
+    if concept_span_dispositions and width > 0:
+        rows_transposed = [
+            tuple(row[c] if c < len(row) else None for row in rows)
+            for c in range(width)
+        ]
+        ev_col_ids = (
+            [col.column_id for col in evidence_columns] if evidence_columns else None
+        )
+        ev_unit_ids = (
+            [col.unit_id for col in evidence_columns] if evidence_columns else None
+        )
+        spans = identify_peripheral_spans(
+            concept_id,
+            plan.child_node_ids,
+            rows_transposed,
+            evidence_column_ids=ev_col_ids,
+            unit_ids=ev_unit_ids,
+            resolved_by_column=None,
+            require_boundary_if_multi_unit=False,
+        )
+        for span in spans:
+            disp = concept_span_dispositions.get(span.peripheral_span_id)
+            if disp is None:
+                continue
+            for idx in span.column_indices:
+                current = outcomes.get(idx)
+                if (
+                    current is None
+                    or current.resolution.resolved_by != "residue_policy"
+                ):
+                    continue
+                col_reflexes = current.resolution.reflexes
+                seg = (
+                    col_reflexes[span.witness_child_index]
+                    if disp.action == "retain"
+                    else None
+                )
+                outcomes[idx] = ColumnOutcome(
+                    resolution=current.resolution.model_copy(
+                        update={
+                            "proto_segment": seg,
+                            "resolved_by": "residue_disposition",
+                        }
+                    ),
+                    log_mass=RESIDUE_COLUMN_LOG_MASS,
+                    reading=frozenset() if seg is None else frozenset({seg}),
+                )
+                stats.unaccounted = max(0, stats.unaccounted - 1)
+                stats.residue_policy_decided = max(
+                    0, stats.residue_policy_decided - 1
+                )
 
     if evidence_columns:
         for column, outcome in tuple(outcomes.items()):
@@ -1231,14 +1309,18 @@ def _expand_tied_outcomes(
     policy: BeamPolicy | None = None,
     residue_policy: ResiduePolicy | None = None,
     truncation_counter: list[int] | None = None,
+    child_ids: Sequence[str] = (),
 ) -> tuple[tuple[ColumnOutcome, ...], ...]:
     """Expand tied/low-confidence columns into competing outcome tuples when enabled.
 
     Contiguous gapped presence/absence columns within the same unit that share
     both child gap pattern and toggle polarity vary together so a multi-segment
     one-sided morpheme toggles as one piece without lock-stepping full-witness
-    columns. When combinations exceed `MAX_UNIT_TUPLES`, prefix expansion prunes
-    best-first by accumulated log-mass so early columns are never starved.
+    columns. Outer single-witness peripheral spans (including `+`/`-`-bounded
+    affix spans across split units) toggle atomically in lock-step under either
+    `witness_default` or `cladistic_tie`. When combinations exceed
+    `MAX_UNIT_TUPLES`, prefix expansion prunes best-first by accumulated
+    log-mass so early columns are never starved.
     """
     active_policy = (
         policy
@@ -1259,16 +1341,82 @@ def _expand_tied_outcomes(
         for outcome in outcomes
         if outcome.resolution.unit_id is not None
     }
-    allow_residue_tie = (
+    allow_span_tie = (
         active_policy.expand_single_unit_residue_ties
-        and len(distinct_units) <= 1
         and residue_policy is not ResiduePolicy.DROP
     )
+    allow_residue_tie = allow_span_tie and len(distinct_units) <= 1
+
+    span_choices_by_col: dict[int, tuple[_ColumnChoice, ...]] = {}
+    span_index_by_col: dict[int, int] = {}
+    if allow_span_tie:
+        effective_child_ids = (
+            tuple(child_ids)
+            if child_ids
+            else tuple(
+                f"child_{i}"
+                for i in range(
+                    max(
+                        (len(outcome.resolution.reflexes) for outcome in outcomes),
+                        default=0,
+                    )
+                )
+            )
+        )
+        peripheral_spans: tuple[PeripheralSpanCandidate, ...] = (
+            identify_peripheral_spans(
+                "",
+                effective_child_ids,
+                [outcome.resolution.reflexes for outcome in outcomes],
+                evidence_column_ids=[
+                    outcome.resolution.evidence_column_id for outcome in outcomes
+                ],
+                unit_ids=[outcome.resolution.unit_id for outcome in outcomes],
+                resolved_by_column=[
+                    outcome.resolution.resolved_by for outcome in outcomes
+                ],
+                require_boundary_if_multi_unit=True,
+            )
+        )
+        for span_idx, span in enumerate(peripheral_spans):
+            span_len = len(span.column_indices)
+            d = span.stem_attested_child_count
+            w = span.witness_child_index
+            is_currently_retained = (
+                outcomes[span.column_indices[0]].resolution.proto_segment is not None
+            )
+            if active_policy.peripheral_residue_policy == "cladistic_tie":
+                retain_col_mass = math.log(1.0 / d) / span_len
+                drop_col_mass = math.log((d - 1.0) / d) / span_len
+                if d > 2:
+                    choice0_is_retain = False
+                    mass0 = drop_col_mass
+                    mass1 = retain_col_mass
+                else:
+                    choice0_is_retain = is_currently_retained
+                    mass0 = retain_col_mass
+                    mass1 = drop_col_mass
+            else:
+                choice0_is_retain = is_currently_retained
+                mass0 = RESIDUE_COLUMN_LOG_MASS
+                mass1 = RESIDUE_COLUMN_LOG_MASS - RESIDUE_TIE_SECONDARY_PENALTY
+
+            for col_idx in span.column_indices:
+                seg = outcomes[col_idx].resolution.reflexes[w]
+                seg0 = seg if choice0_is_retain else None
+                seg1 = None if choice0_is_retain else seg
+                span_choices_by_col[col_idx] = (
+                    _ColumnChoice(seg0, mass0, set_id=None, is_committed=False),
+                    _ColumnChoice(seg1, mass1, set_id=None, is_committed=False),
+                )
+                span_index_by_col[col_idx] = span_idx
 
     per_column: list[tuple[_ColumnChoice, ...]] = []
-    for outcome in outcomes:
+    for idx, outcome in enumerate(outcomes):
         resolved_by = outcome.resolution.resolved_by
-        if resolved_by in {"set", "conditioned_set"}:
+        if idx in span_choices_by_col:
+            per_column.append(span_choices_by_col[idx])
+        elif resolved_by in {"set", "conditioned_set"}:
             per_column.append(_committed_choices(outcome, policy=active_policy))
         elif allow_residue_tie and resolved_by == "residue_policy":
             per_column.append(_residue_tie_choices(outcome))
@@ -1321,13 +1469,16 @@ def _expand_tied_outcomes(
         tuple[
             list[int],
             int,
-            tuple[str | None, tuple[bool, ...], tuple[bool, ...], bool] | None,
+            Any,
         ]
     ] = []
     for idx, (outcome, choices) in enumerate(zip(outcomes, per_column, strict=True)):
         if len(choices) <= 1:
             continue
-        group_sig = _gapped_presence_toggle_signature(outcome, choices)
+        if idx in span_index_by_col:
+            group_sig: Any = ("peripheral_span", span_index_by_col[idx])
+        else:
+            group_sig = _gapped_presence_toggle_signature(outcome, choices)
         if (
             group_sig is not None
             and groups
@@ -1485,6 +1636,8 @@ class ProtoInventoryAssembler:
         expand_single_unit_residue_ties: bool | None = None,
         survey_child_beam_top_k: int | None = None,
         max_group_deviations: int | None = None,
+        peripheral_residue_policy: Literal["witness_default", "cladistic_tie"]
+        | None = None,
     ) -> None:
         if beam_width < 1:
             raise ValueError("beam_width must be positive")
@@ -1545,6 +1698,13 @@ class ProtoInventoryAssembler:
                 raise ValueError(
                     "max_group_deviations disagrees with supplied beam_policy"
                 )
+            if (
+                peripheral_residue_policy is not None
+                and peripheral_residue_policy != beam_policy.peripheral_residue_policy
+            ):
+                raise ValueError(
+                    "peripheral_residue_policy disagrees with supplied beam_policy"
+                )
             resolved_policy = beam_policy
         else:
             resolved_policy = BeamPolicy(
@@ -1554,6 +1714,11 @@ class ProtoInventoryAssembler:
                 tied_confidence_threshold=tied_confidence_threshold,
                 survey_child_beam_top_k=survey_child_beam_top_k,
                 max_group_deviations=max_group_deviations,
+                peripheral_residue_policy=(
+                    "witness_default"
+                    if peripheral_residue_policy is None
+                    else peripheral_residue_policy
+                ),
             )
         self.beam_width = beam_width
         self.aligner = aligner or LingPyAligner()
@@ -1574,6 +1739,7 @@ class ProtoInventoryAssembler:
         self.expand_single_unit_residue_ties = (
             resolved_policy.expand_single_unit_residue_ties
         )
+        self.peripheral_residue_policy = resolved_policy.peripheral_residue_policy
         self.last_variant_truncation_count: int = 0
         self.last_truncated_concept_ids: tuple[str, ...] = ()
         # Identity is not assembly. An inventory that asserts nothing is walked
@@ -1821,6 +1987,7 @@ class ProtoInventoryAssembler:
                     policy=self.beam_policy,
                     residue_policy=plan.residue_policy,
                     truncation_counter=truncation_counter,
+                    child_ids=plan.child_node_ids,
                 )
                 if truncation_counter[0]:
                     self.last_variant_truncation_count += truncation_counter[0]
@@ -2231,6 +2398,7 @@ class ProtoInventoryAssembler:
             residue_policy=request.residue_policy,
             residue_witness_child_id=request.residue_witness_child_id,
             residue_dispositions=request.residue_dispositions,
+            span_dispositions=getattr(request, "span_dispositions", ()),
             restorations=request.restorations,
             overrides=overrides,
             inventory=inventory,

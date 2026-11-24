@@ -143,6 +143,13 @@ B09_DEFAULT_BEAM_POLICY = BeamPolicy(
     survey_child_beam_top_k=3,
     max_group_deviations=1,
 )
+P3_CLADISTIC_TIE_BEAM_POLICY = BeamPolicy(
+    normalize_column_outcomes=True,
+    soft_unequal_alternatives=True,
+    expand_single_unit_residue_ties=True,
+    tied_confidence_threshold=None,
+    peripheral_residue_policy="cladistic_tie",
+)
 COMPACTION_WATERMARK_TOKENS = 256_000
 LOCAL_QWEN_WATERMARK_TOKENS = 96_000
 MAX_TURNS = 36
@@ -915,6 +922,9 @@ def resolve_benchmark_profile(
             max_group_deviations=manifest_beam_policy.get(
                 "max_group_deviations", None
             ),
+            peripheral_residue_policy=manifest_beam_policy.get(
+                "peripheral_residue_policy", "witness_default"
+            ),
         )
     elif resolved_stage == "B09":
         resolved_beam_policy = B09_DEFAULT_BEAM_POLICY
@@ -1227,6 +1237,10 @@ def _common_semantic_infer_flags(
             ),
         ]
     )
+    if beam_policy.peripheral_residue_policy != "witness_default":
+        p3_flags.extend(
+            ["--peripheral-residue-policy", beam_policy.peripheral_residue_policy]
+        )
     threshold_flags = (
         ["--tied-confidence-threshold", str(beam_policy.tied_confidence_threshold)]
         if beam_policy.tied_confidence_threshold is not None
@@ -1609,6 +1623,10 @@ def freeze(
     if profile.beam_policy.max_group_deviations is not None:
         p3_flag_names.append(
             f"--max-group-deviations {profile.beam_policy.max_group_deviations}"
+        )
+    if profile.beam_policy.peripheral_residue_policy != "witness_default":
+        p3_flag_names.append(
+            f"--peripheral-residue-policy {profile.beam_policy.peripheral_residue_policy}"
         )
     has_p3_flags = bool(p3_flag_names)
     has_custom_beam_policy = (
@@ -2584,6 +2602,19 @@ def counterfactual_assembly_replay(
                 tied_confidence_threshold=None,
             ),
         ),
+        ("p3_cladistic_tie", P3_CLADISTIC_TIE_BEAM_POLICY),
+        (
+            "b09_cladistic_tie",
+            BeamPolicy(
+                normalize_column_outcomes=True,
+                soft_unequal_alternatives=True,
+                expand_single_unit_residue_ties=True,
+                tied_confidence_threshold=None,
+                survey_child_beam_top_k=3,
+                max_group_deviations=1,
+                peripheral_residue_policy="cladistic_tie",
+            ),
+        ),
     )
     policy_by_label = dict(replay_policies)
     regimes: dict[str, dict[str, ReconstructionStep]] = {}
@@ -3016,6 +3047,9 @@ def evaluate_benchmark_run(
             tied_confidence_threshold=run_summary.get("tied_confidence_threshold"),
             survey_child_beam_top_k=run_summary.get("survey_child_beam_top_k"),
             max_group_deviations=run_summary.get("max_group_deviations"),
+            peripheral_residue_policy=run_summary.get(
+                "peripheral_residue_policy", "witness_default"
+            ),
         ).settings_dict()
     else:
         resolved_beam_policy = None
@@ -3137,6 +3171,15 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
                 "none/unlimited; B02-B08 default to None, B09 defaults to 1)"
             ),
         )
+        subparser.add_argument(
+            "--peripheral-residue-policy",
+            choices=("witness_default", "cladistic_tie"),
+            default=None,
+            help=(
+                "Override BeamPolicy peripheral_residue_policy "
+                "('witness_default' or 'cladistic_tie')"
+            ),
+        )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -3213,6 +3256,7 @@ def _resolve_cli_beam_policy_override(
     threshold = getattr(args, "tied_confidence_threshold", None)
     top_k_raw = getattr(args, "survey_child_beam_top_k", None)
     max_dev_raw = getattr(args, "max_group_deviations", None)
+    peripheral_raw = getattr(args, "peripheral_residue_policy", None)
     if (
         norm is None
         and soft is None
@@ -3220,6 +3264,7 @@ def _resolve_cli_beam_policy_override(
         and threshold is None
         and top_k_raw is None
         and max_dev_raw is None
+        and peripheral_raw is None
     ):
         return None
     if threshold is not None and (
@@ -3265,6 +3310,11 @@ def _resolve_cli_beam_policy_override(
         ),
         survey_child_beam_top_k=resolved_top_k,
         max_group_deviations=resolved_max_dev,
+        peripheral_residue_policy=(
+            base.peripheral_residue_policy
+            if peripheral_raw is None
+            else peripheral_raw
+        ),
     )
 
 

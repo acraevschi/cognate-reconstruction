@@ -539,6 +539,14 @@ def _command_run_benchmark(args: argparse.Namespace) -> None:
             command += ["--survey-child-beam-top-k", str(args.survey_child_beam_top_k)]
         if getattr(args, "max_group_deviations", None) is not None:
             command += ["--max-group-deviations", str(args.max_group_deviations)]
+        if getattr(args, "peripheral_residue_policy", None) not in (
+            None,
+            "witness_default",
+        ):
+            command += [
+                "--peripheral-residue-policy",
+                str(args.peripheral_residue_policy),
+            ]
         for extension in getattr(args, "report_extensions", None) or ():
             command += ["--report-extension", extension]
         command += list(args.infer_arg or ())
@@ -728,6 +736,15 @@ def _behavioural_input_digests(
             if top_k is not None
             else ABSENT_COMPONENT_DIGEST
         )
+        peripheral_policy = (
+            getattr(args, "peripheral_residue_policy", "witness_default")
+            or "witness_default"
+        )
+        digests["the peripheral residue policy"] = (
+            _hash_json({"peripheral_residue_policy": peripheral_policy})
+            if peripheral_policy != "witness_default"
+            else ABSENT_COMPONENT_DIGEST
+        )
     return digests
 
 
@@ -827,6 +844,7 @@ def _beam_policy_and_extensions_from_args(
     if compatibility_policy == "strict-v1":
         survey_child_beam_top_k = None
         max_group_deviations = None
+        peripheral_residue_policy = "witness_default"
     else:
         survey_child_beam_top_k = _parse_survey_child_beam_top_k(
             getattr(args, "survey_child_beam_top_k", DEFAULT_SURVEY_CHILD_BEAM_TOP_K)
@@ -836,6 +854,14 @@ def _beam_policy_and_extensions_from_args(
             soft_unequal_alternatives=soft_unequal_alternatives,
             expand_single_unit_residue_ties=expand_single_unit_residue_ties,
         )
+        peripheral_residue_policy = (
+            getattr(args, "peripheral_residue_policy", "witness_default")
+            or "witness_default"
+        )
+        if peripheral_residue_policy not in ("witness_default", "cladistic_tie"):
+            raise ValueError(
+                "--peripheral-residue-policy must be 'witness_default' or 'cladistic_tie'"
+            )
     raw_extensions = getattr(args, "report_extensions", None) or ()
     unknown = sorted(set(raw_extensions) - ALLOWED_REPORT_EXTENSIONS)
     if unknown:
@@ -851,6 +877,7 @@ def _beam_policy_and_extensions_from_args(
         tied_confidence_threshold=tied_confidence_threshold,
         survey_child_beam_top_k=survey_child_beam_top_k,
         max_group_deviations=max_group_deviations,
+        peripheral_residue_policy=peripheral_residue_policy,
     )
     return policy, report_extensions
 
@@ -2529,6 +2556,17 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     infer.add_argument(
+        "--peripheral-residue-policy",
+        choices=("witness_default", "cladistic_tie"),
+        default="witness_default",
+        help=(
+            "How outer peripheral single-witness residue spans are scored when "
+            "--expand-single-unit-residue-ties is active ('witness_default' "
+            "preserves witness orientation; 'cladistic_tie' scores atomic span "
+            "retention vs deletion at 1/d vs (d-1)/d across d stem-attested children)."
+        ),
+    )
+    infer.add_argument(
         "--report-extension",
         dest="report_extensions",
         action="append",
@@ -2760,6 +2798,12 @@ def _parser() -> argparse.ArgumentParser:
         "--max-group-deviations",
         default="auto",
         help="Forwarded to every `infer` invocation; see `infer --max-group-deviations`.",
+    )
+    sweep.add_argument(
+        "--peripheral-residue-policy",
+        choices=("witness_default", "cladistic_tie"),
+        default="witness_default",
+        help="Forwarded to every `infer` invocation; see `infer --peripheral-residue-policy`.",
     )
     sweep.add_argument(
         "--report-extension",

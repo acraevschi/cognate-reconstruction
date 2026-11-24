@@ -38,6 +38,7 @@ from cognate_reconstruction.schemas.inventory import (
     ResidueDisposition,
     ResiduePolicy,
     SegmentRestoration,
+    SpanDisposition,
     normalize_written_gaps,
 )
 from cognate_reconstruction.schemas.lexicon import (
@@ -2015,6 +2016,13 @@ class TestProtoAssemblyArgs(WorkbenchModel):
             "specific concept_id and column_index or evidence_column_id."
         ),
     )
+    span_dispositions: tuple[SpanDisposition, ...] = Field(
+        default=(),
+        description=(
+            "Optional atomic retain/drop dispositions for peripheral single-witness "
+            "spans identified by peripheral_span_id."
+        ),
+    )
     concept_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
@@ -2043,6 +2051,45 @@ class TestProtoAssemblyArgs(WorkbenchModel):
     )
 
 
+class PeripheralSpanSummary(WorkbenchModel):
+    """Summary-visible descriptor and outgroup attestation metadata for one peripheral single-witness span."""
+
+    peripheral_span_id: NonEmptyStr = Field(
+        description="Stable pspan-* identifier surfaced for atomic SpanDisposition targeting.",
+    )
+    position: Literal["prefix", "suffix"] = Field(
+        description="Edge of the concept's attested core where the peripheral span sits ('prefix' or 'suffix').",
+    )
+    witness_child_id: NonEmptyStr = Field(
+        description="Active child node ID that uniquely attests this peripheral span.",
+    )
+    column_indices: tuple[int, ...] = Field(
+        description="0-based alignment column indices belonging to this span (including any enclosing '+'/'-' boundary).",
+    )
+    segments: tuple[NonEmptyStr, ...] = Field(
+        description="Segment tokens across column_indices (including any enclosing '+'/'-' boundary).",
+    )
+    currently_emitted: bool = Field(
+        description="Whether this span's material columns are currently emitted under the active residue policy/dispositions.",
+    )
+    outgroup_available: bool = Field(
+        default=False,
+        description="Whether non-descendant outgroup evidence lexicons are available at this node.",
+    )
+    outgroup_attested: bool | None = Field(
+        default=None,
+        description="True if an available outgroup attests the peripheral material, False if outgroups exist without attestation, or null when no outgroups are available.",
+    )
+    outgroup_matching_node_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Sorted outgroup node IDs attesting the peripheral span's material.",
+    )
+    outgroup_matching_forms: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Compact outgroup form examples ('<node_id>:<segments>') attesting the peripheral span.",
+    )
+
+
 class AssemblyProvenanceConceptSummary(WorkbenchModel):
     """Per-concept structural provenance over emitted, uncommitted, and single-witness columns."""
 
@@ -2052,6 +2099,10 @@ class AssemblyProvenanceConceptSummary(WorkbenchModel):
     uncommitted_emitted_columns: tuple[int, ...] = ()
     single_witness_columns: tuple[int, ...] = ()
     peripheral_single_witness_columns: tuple[int, ...] = ()
+    peripheral_spans: tuple[PeripheralSpanSummary, ...] = Field(
+        default=(),
+        description="Detected peripheral single-witness spans with stable pspan-* IDs and outgroup attestation metadata.",
+    )
     best_witness_coverage: tuple[NonEmptyStr, int] | None = None
 
 

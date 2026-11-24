@@ -24,8 +24,10 @@ from cognate_reconstruction.schemas.inventory import (
     AssemblyDetail,
     CorrespondenceCommitment,
     ProtoInventorySpec,
+    ResidueDisposition,
     ResiduePolicy,
     SharedCorrespondenceClaim,
+    SpanDisposition,
 )
 from cognate_reconstruction.schemas.rules import RuleEnvironment
 
@@ -108,6 +110,23 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
             "base_hypothesis_id before applying new claims."
         ),
     )
+    span_dispositions: tuple[SpanDisposition, ...] = Field(
+        default=(),
+        description=(
+            "Optional atomic retain/drop dispositions for peripheral single-witness "
+            "spans identified by peripheral_span_id. When patching base_hypothesis_id, "
+            "entries are merged incrementally by (concept_id, peripheral_span_id) "
+            "instead of replacing prior span_dispositions."
+        ),
+    )
+    drop_span_disposition_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Peripheral span IDs (pspan-* or '<concept_id>:<pspan-*>') to remove from base_hypothesis_id's span_dispositions.",
+    )
+    drop_residue_disposition_keys: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Residue disposition keys ('<concept_id>:<evidence_column_id>' or '<concept_id>:<column_index>') to remove from base_hypothesis_id's residue_dispositions.",
+    )
     residue_policy: ResiduePolicy | None = Field(
         default=None,
         description=(
@@ -129,7 +148,12 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
     @model_validator(mode="after")
     def explicit_claim_collection(self):
         if self.base_hypothesis_id is None:
-            if self.drop_set_ids or self.drop_pattern_ids:
+            if (
+                self.drop_set_ids
+                or self.drop_pattern_ids
+                or self.drop_span_disposition_ids
+                or self.drop_residue_disposition_keys
+            ):
                 return self
             if not self.model_fields_set & {"choices", "commitments", "shared_claims"}:
                 raise ValueError(
@@ -291,6 +315,7 @@ def _drop_residue_commit_issue(
         spec.commitments
         or spec.shared_claims
         or spec.residue_dispositions
+        or spec.span_dispositions
         or spec.restorations
         or spec.unit_orders
     )
@@ -353,6 +378,16 @@ def _drop_residue_commit_issue(
         ] = {}
         for item in expanded.commitments:
             by_reflexes.setdefault(tuple(item.reflexes), []).append(item)
+        span_kwargs = (
+            {
+                "span_dispositions": {
+                    (item.concept_id, item.peripheral_span_id): item
+                    for item in spec.span_dispositions
+                }
+            }
+            if "span_dispositions" in getattr(AssemblyPlan, "__dataclass_fields__", {})
+            else {}
+        )
         plan = AssemblyPlan(
             child_node_ids=context.child_ids,
             commitments=expanded.commitments,
@@ -369,6 +404,7 @@ def _drop_residue_commit_issue(
             unit_orders=spec.unit_orders,
             overlay_ids=(segmentation_overlay_id, spec.alignment_overlay_id),
             contract_version="units-v2",
+            **span_kwargs,
         )
         alns_by_concept: dict[str, list] = {}
         for aln in alignment_map.alignments:
@@ -535,6 +571,132 @@ def _finalize_stored_assembly_result(
 _finalize_v2_assembly_result = _finalize_stored_assembly_result
 
 
+def _residue_disposition_key(item: ResidueDisposition) -> tuple[str, str | int]:
+    return (
+        item.concept_id,
+        item.evidence_column_id if item.evidence_column_id is not None else item.column_index,
+    )
+
+
+def _patch_residue_dispositions(
+    base: tuple[ResidueDisposition, ...],
+    incoming: tuple[ResidueDisposition, ...],
+    drop_keys: tuple[str, ...],
+) -> tuple[ResidueDisposition, ...]:
+    patched = list(base)
+    if drop_keys:
+        drop_set = set(drop_keys)
+        matched_drops: set[str] = set()
+        kept: list[ResidueDisposition] = []
+        for item in patched:
+            candidates = {f"{item.concept_id}:{item.column_index}"}
+            if item.evidence_column_id is not None:
+                candidates.add(f"{item.concept_id}:{item.evidence_column_id}")
+            hits = candidates & drop_set
+            if hits:
+                matched_drops.update(hits)
+                continue
+            kept.append(item)
+        missing_drops = [key for key in drop_keys if key not in matched_drops]
+        if missing_drops:
+            valid_keys = [
+                (
+                    f"{item.concept_id}:{item.evidence_column_id}"
+                    if item.evidence_column_id is not None
+                    else f"{item.concept_id}:{item.column_index}"
+                )
+                for item in base
+            ]
+            raise ToolInputError(
+                f"unknown residue disposition drop key(s): {missing_drops}",
+                code="unknown-disposition",
+                remediation=(
+                    "Use exact '<concept_id>:<evidence_column_id>' or "
+                    "'<concept_id>:<column_index>' keys from base_hypothesis_id. "
+                    + (
+                        f"Valid keys: {valid_keys}"
+                        if valid_keys
+                        else "base_hypothesis_id has no residue_dispositions."
+                    )
+                ),
+            )
+        patched = kept
+    for item in incoming:
+        key = _residue_disposition_key(item)
+        replaced = False
+        for idx, existing in enumerate(patched):
+            same_column = existing.concept_id == item.concept_id and (
+                _residue_disposition_key(existing) == key
+                or (
+                    existing.column_index == item.column_index
+                    and (
+                        existing.evidence_column_id is None
+                        or item.evidence_column_id is None
+                    )
+                )
+            )
+            if same_column:
+                patched[idx] = item
+                replaced = True
+                break
+        if not replaced:
+            patched.append(item)
+    return tuple(patched)
+
+
+def _patch_span_dispositions(
+    base: tuple[SpanDisposition, ...],
+    incoming: tuple[SpanDisposition, ...],
+    drop_ids: tuple[str, ...],
+) -> tuple[SpanDisposition, ...]:
+    patched = list(base)
+    if drop_ids:
+        drop_set = set(drop_ids)
+        matched_drops: set[str] = set()
+        kept: list[SpanDisposition] = []
+        for item in patched:
+            candidates = {
+                item.peripheral_span_id,
+                f"{item.concept_id}:{item.peripheral_span_id}",
+            }
+            hits = candidates & drop_set
+            if hits:
+                matched_drops.update(hits)
+                continue
+            kept.append(item)
+        missing_drops = [sid for sid in drop_ids if sid not in matched_drops]
+        if missing_drops:
+            valid_ids = [
+                f"{item.concept_id}:{item.peripheral_span_id}"
+                for item in base
+            ]
+            raise ToolInputError(
+                f"unknown span disposition drop ID(s): {missing_drops}",
+                code="unknown-disposition",
+                remediation=(
+                    "Use exact pspan-* or '<concept_id>:<pspan-*>' IDs from "
+                    "base_hypothesis_id. "
+                    + (
+                        f"Valid IDs: {valid_ids}"
+                        if valid_ids
+                        else "base_hypothesis_id has no span_dispositions."
+                    )
+                ),
+            )
+        patched = kept
+    for item in incoming:
+        key = (item.concept_id, item.peripheral_span_id)
+        replaced = False
+        for idx, existing in enumerate(patched):
+            if (existing.concept_id, existing.peripheral_span_id) == key:
+                patched[idx] = item
+                replaced = True
+                break
+        if not replaced:
+            patched.append(item)
+    return tuple(patched)
+
+
 def _validate_stored_assembly_args(raw_arguments) -> StoredAssemblyArgs:
     if isinstance(raw_arguments, StoredAssemblyArgs):
         return raw_arguments
@@ -562,15 +724,21 @@ def test_stored_assembly(raw_arguments, context, call_id):
     args = _validate_stored_assembly_args(raw_arguments)
     prior_witness = _prior_witness_hypothesis(context)
     if args.base_hypothesis_id is None:
-        if args.drop_set_ids or args.drop_pattern_ids:
+        if (
+            args.drop_set_ids
+            or args.drop_pattern_ids
+            or args.drop_span_disposition_ids
+            or args.drop_residue_disposition_keys
+        ):
             raise ToolInputError(
-                "drop_set_ids and drop_pattern_ids require base_hypothesis_id",
+                "drop_set_ids, drop_pattern_ids, drop_span_disposition_ids, and "
+                "drop_residue_disposition_keys require base_hypothesis_id",
                 code="invalid-hypothesis-patch",
                 remediation=(
                     "Pass base_hypothesis_id from an earlier same-session "
-                    "test_proto_assembly call to drop sets or patterns "
-                    "incrementally, or omit drop_set_ids and drop_pattern_ids "
-                    "when starting a fresh hypothesis."
+                    "test_proto_assembly call to drop sets, patterns, or "
+                    "dispositions incrementally, or omit drop_* fields when "
+                    "starting a fresh hypothesis."
                 ),
             )
         assert args.residue_policy is not None
@@ -607,6 +775,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
             residue_policy=args.residue_policy,
             residue_witness_child_id=args.residue_witness_child_id,
             residue_dispositions=args.residue_dispositions,
+            span_dispositions=args.span_dispositions,
             concept_ids=args.concept_ids,
             segmentation_overlay_id=args.segmentation_overlay_id,
             alignment_overlay_id=args.alignment_overlay_id,
@@ -671,10 +840,15 @@ def test_stored_assembly(raw_arguments, context, call_id):
         residue_witness_child_id = None
     else:
         residue_witness_child_id = base_spec.residue_witness_child_id
-    residue_dispositions = (
-        args.residue_dispositions
-        if "residue_dispositions" in explicit
-        else base_spec.residue_dispositions
+    residue_dispositions = _patch_residue_dispositions(
+        base_spec.residue_dispositions,
+        args.residue_dispositions if "residue_dispositions" in explicit else (),
+        args.drop_residue_disposition_keys,
+    )
+    span_dispositions = _patch_span_dispositions(
+        base_spec.span_dispositions,
+        args.span_dispositions if "span_dispositions" in explicit else (),
+        args.drop_span_disposition_ids,
     )
     restorations = (
         args.restorations if "restorations" in explicit else base_spec.restorations
@@ -747,6 +921,8 @@ def test_stored_assembly(raw_arguments, context, call_id):
         child_node_ids=context.child_ids,
         commitments=tuple(incoming_local),
         shared_claims=args.shared_claims,
+        residue_dispositions=args.residue_dispositions,
+        span_dispositions=args.span_dispositions,
         residue_policy=ResiduePolicy.DROP,
     )
     expand_shared_claims(incoming_check_spec, sets)
@@ -839,6 +1015,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
         residue_policy=residue_policy,
         residue_witness_child_id=residue_witness_child_id,
         residue_dispositions=residue_dispositions,
+        span_dispositions=span_dispositions,
         concept_ids=args.concept_ids,
         segmentation_overlay_id=segmentation_overlay_id,
         alignment_overlay_id=alignment_overlay_id,

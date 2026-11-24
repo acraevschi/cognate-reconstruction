@@ -9,9 +9,12 @@ or `evaluation/`.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from cognate_reconstruction.schemas.alignment import CorrespondenceSet
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
@@ -19,6 +22,41 @@ from cognate_reconstruction.schemas.inventory import (
     ColumnResolution,
     ConceptAssemblyReport,
 )
+from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
+
+
+@dataclass(frozen=True)
+class PeripheralSpanCandidate:
+    """One deterministic outer single-witness peripheral span over aligned columns."""
+
+    peripheral_span_id: str
+    concept_id: str
+    position: Literal["prefix", "suffix"]
+    witness_child_index: int
+    witness_child_id: str
+    column_indices: tuple[int, ...]
+    evidence_column_ids: tuple[str | None, ...]
+    segments: tuple[str, ...]
+    material_segments: tuple[str, ...]
+    unit_ids: tuple[str | None, ...]
+    has_enclosing_boundary: bool
+    stem_attested_child_count: int
+
+
+@dataclass(frozen=True)
+class PeripheralSpanProvenance:
+    """Factual provenance summary for one peripheral single-witness span."""
+
+    peripheral_span_id: str
+    position: Literal["prefix", "suffix"]
+    witness_child_id: str
+    column_indices: tuple[int, ...]
+    segments: tuple[str, ...]
+    currently_emitted: bool
+    outgroup_available: bool = False
+    outgroup_attested: bool | None = None
+    outgroup_matching_node_ids: tuple[str, ...] = ()
+    outgroup_matching_forms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -39,6 +77,7 @@ class ConceptAssemblyProvenance:
     has_multi_witness_uncommitted_mix: bool = False
     has_uncommitted_multi_witness_core: bool = False
     columns_stripped: bool = False
+    peripheral_spans: tuple[PeripheralSpanProvenance, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +156,273 @@ def _any_child_reproduces_unit(
     return False
 
 
+def identify_peripheral_spans(
+    concept_id: str,
+    child_ids: Sequence[str],
+    reflexes_by_column: Sequence[Sequence[str | None]],
+    *,
+    evidence_column_ids: Sequence[str | None] | None = None,
+    unit_ids: Sequence[str | None] | None = None,
+    resolved_by_column: Sequence[str | None] | None = None,
+    require_boundary_if_multi_unit: bool = False,
+) -> tuple[PeripheralSpanCandidate, ...]:
+    """Identify outer single-witness peripheral spans across an aligned column sequence.
+
+    Shared deterministically across assembly, provenance reporting, and position
+    verification. Span IDs depend solely on alignment coordinates (concept ID,
+    position, witness child ID, and evidence column IDs / indices), never on
+    proto segments or witness policy.
+    """
+    n_cols = len(reflexes_by_column)
+    if len(child_ids) < 2 or n_cols == 0:
+        return ()
+
+    core_indices = [
+        i
+        for i, refs in enumerate(reflexes_by_column)
+        if sum(r is not None for r in refs) >= 2
+    ]
+    if not core_indices:
+        return ()
+
+    first_core, last_core = core_indices[0], core_indices[-1]
+    stem_attested_child_count = len(
+        {
+            c
+            for i in core_indices
+            for c, r in enumerate(reflexes_by_column[i])
+            if r is not None
+        }
+    )
+    distinct_units = {u for u in (unit_ids or ()) if u is not None}
+    is_multi_unit = len(distinct_units) > 1
+
+    def _eligible_witness(col_idx: int) -> int | None:
+        if (
+            resolved_by_column is not None
+            and resolved_by_column[col_idx] != "residue_policy"
+        ):
+            return None
+        attested = [
+            c for c, r in enumerate(reflexes_by_column[col_idx]) if r is not None
+        ]
+        if len(attested) != 1:
+            return None
+        w = attested[0]
+        if w >= len(child_ids):
+            return None
+        return w
+
+    claimed: set[int] = set()
+    raw_spans: list[tuple[Literal["prefix", "suffix"], int, tuple[int, ...], bool]] = []
+
+    # Left periphery (0 .. first_core - 1): '+'/'-'-bounded spans [a .. b]
+    i = 0
+    while i < first_core:
+        w = _eligible_witness(i)
+        if w is None or reflexes_by_column[i][w] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            i += 1
+            continue
+        j = i
+        while (
+            j < first_core
+            and _eligible_witness(j) == w
+            and reflexes_by_column[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ):
+            j += 1
+        if (
+            j < first_core
+            and _eligible_witness(j) == w
+            and reflexes_by_column[j][w] in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ):
+            indices = tuple(range(i, j + 1))
+            raw_spans.append(("prefix", w, indices, True))
+            claimed.update(indices)
+            i = j + 1
+        else:
+            i = j
+
+    # Left periphery: remaining contiguous >= 2-column non-boundary runs
+    if not (require_boundary_if_multi_unit and is_multi_unit):
+        i = 0
+        while i < first_core:
+            if i in claimed:
+                i += 1
+                continue
+            w = _eligible_witness(i)
+            if w is None or reflexes_by_column[i][w] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                i += 1
+                continue
+            j = i
+            while (
+                j < first_core
+                and j not in claimed
+                and _eligible_witness(j) == w
+                and reflexes_by_column[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            ):
+                j += 1
+            if j - i >= 2:
+                indices = tuple(range(i, j))
+                raw_spans.append(("prefix", w, indices, False))
+                claimed.update(indices)
+            i = j
+
+    # Right periphery (last_core + 1 .. n_cols - 1): '+'/'-'-bounded spans [a .. b]
+    i = last_core + 1
+    while i < n_cols:
+        w = _eligible_witness(i)
+        if w is None or reflexes_by_column[i][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            i += 1
+            continue
+        j = i + 1
+        while (
+            j < n_cols
+            and _eligible_witness(j) == w
+            and reflexes_by_column[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ):
+            j += 1
+        if j > i + 1:
+            indices = tuple(range(i, j))
+            raw_spans.append(("suffix", w, indices, True))
+            claimed.update(indices)
+            i = j
+        else:
+            i += 1
+
+    # Right periphery: remaining contiguous >= 2-column non-boundary runs
+    if not (require_boundary_if_multi_unit and is_multi_unit):
+        i = last_core + 1
+        while i < n_cols:
+            if i in claimed:
+                i += 1
+                continue
+            w = _eligible_witness(i)
+            if w is None or reflexes_by_column[i][w] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                i += 1
+                continue
+            j = i
+            while (
+                j < n_cols
+                and j not in claimed
+                and _eligible_witness(j) == w
+                and reflexes_by_column[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            ):
+                j += 1
+            if j - i >= 2:
+                indices = tuple(range(i, j))
+                raw_spans.append(("suffix", w, indices, False))
+                claimed.update(indices)
+            i = j
+
+    raw_spans.sort(key=lambda item: (item[2][0], item[2][-1]))
+
+    candidates: list[PeripheralSpanCandidate] = []
+    for position, w, col_indices, has_enclosing_boundary in raw_spans:
+        witness_child_id = child_ids[w]
+        span_ev_col_ids = tuple(
+            evidence_column_ids[k]
+            if (evidence_column_ids is not None and k < len(evidence_column_ids))
+            else None
+            for k in col_indices
+        )
+        span_unit_ids = tuple(
+            unit_ids[k]
+            if (unit_ids is not None and k < len(unit_ids))
+            else None
+            for k in col_indices
+        )
+        segments = tuple(
+            str(reflexes_by_column[k][w]) for k in col_indices
+        )
+        material_segments = tuple(
+            seg for seg in segments if seg not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        )
+        col_keys = [
+            col_id if col_id is not None else f"idx:{idx}"
+            for idx, col_id in zip(col_indices, span_ev_col_ids, strict=True)
+        ]
+        span_digest = hashlib.sha256(
+            json.dumps(
+                [concept_id, position, witness_child_id, col_keys],
+                ensure_ascii=True,
+            ).encode()
+        ).hexdigest()[:12]
+        candidates.append(
+            PeripheralSpanCandidate(
+                peripheral_span_id=f"pspan-{span_digest}",
+                concept_id=concept_id,
+                position=position,
+                witness_child_index=w,
+                witness_child_id=witness_child_id,
+                column_indices=col_indices,
+                evidence_column_ids=span_ev_col_ids,
+                segments=segments,
+                material_segments=material_segments,
+                unit_ids=span_unit_ids,
+                has_enclosing_boundary=has_enclosing_boundary,
+                stem_attested_child_count=stem_attested_child_count,
+            )
+        )
+    return tuple(candidates)
+
+
+def _outgroup_form_cog_unit_ids(form: LexicalForm) -> set[str]:
+    units: set[str] = {f"cog:{cid}" for cid in form.cognate_set_ids}
+    if form.analysis is not None:
+        for piece in form.analysis.pieces:
+            if piece.unit_id.startswith("cog:"):
+                units.add(piece.unit_id)
+    return units
+
+
+def _split_boundary_pieces(segments: Sequence[str]) -> list[tuple[str, ...]]:
+    pieces: list[tuple[str, ...]] = []
+    current: list[str] = []
+    for seg in segments:
+        if seg in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            pieces.append(tuple(current))
+            current = []
+        else:
+            current.append(seg)
+    pieces.append(tuple(current))
+    return pieces
+
+
+def _outgroup_form_matches_span(
+    form: LexicalForm,
+    span: PeripheralSpanCandidate,
+    span_cog_unit_ids: set[str],
+) -> bool:
+    if span_cog_unit_ids and (span_cog_unit_ids & _outgroup_form_cog_unit_ids(form)):
+        return True
+    mat = span.material_segments
+    if not mat:
+        return False
+    segs = form.segments
+    m = len(mat)
+    if span.position == "prefix":
+        if (
+            len(segs) > m
+            and segs[:m] == mat
+            and segs[m] in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ):
+            return True
+        pieces = _split_boundary_pieces(segs)
+        if len(pieces) >= 2 and any(piece == mat for piece in pieces[:-1]):
+            return True
+    else:
+        if (
+            len(segs) > m
+            and segs[-m:] == mat
+            and segs[-(m + 1)] in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ):
+            return True
+        pieces = _split_boundary_pieces(segs)
+        if len(pieces) >= 2 and any(piece == mat for piece in pieces[1:]):
+            return True
+    return False
+
+
 def _contiguous_single_witness_residue_runs(
     edge_slice: Sequence[ColumnResolution],
 ) -> list[int]:
@@ -159,6 +465,9 @@ def _contiguous_single_witness_residue_runs(
 def _analyze_concept(
     report: ConceptAssemblyReport,
     child_ids: tuple[str, ...],
+    *,
+    outgroup_available: bool = False,
+    outgroup_forms: Sequence[tuple[str, LexicalForm]] = (),
 ) -> ConceptAssemblyProvenance:
     columns = report.columns
     if not columns:
@@ -221,6 +530,95 @@ def _analyze_concept(
     has_single_clade_passthrough = False
     has_unit_uncommitted_cross_blend = False
     child_count = len(child_ids)
+
+    span_candidates = identify_peripheral_spans(
+        report.concept_id,
+        child_ids,
+        [col.reflexes for col in columns],
+        evidence_column_ids=[col.evidence_column_id for col in columns],
+        unit_ids=[col.unit_id for col in columns],
+        resolved_by_column=None,
+        require_boundary_if_multi_unit=False,
+    )
+    core_unit_ids = {
+        col.unit_id
+        for col in columns
+        if col.unit_id is not None and len(_attested_child_indices(col)) >= 2
+    }
+    peripheral_spans: list[PeripheralSpanProvenance] = []
+    for span in span_candidates:
+        emitted_residue_cols = [
+            columns[idx].column_index
+            for idx in span.column_indices
+            if columns[idx].proto_segment is not None
+            and columns[idx].resolved_by == "residue_policy"
+        ]
+        if span.has_enclosing_boundary:
+            if any(
+                columns[idx].proto_segment not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                for idx in span.column_indices
+                if columns[idx].proto_segment is not None
+                and columns[idx].resolved_by == "residue_policy"
+            ):
+                peripheral_single_witness.extend(emitted_residue_cols)
+        elif len(emitted_residue_cols) >= 2:
+            peripheral_single_witness.extend(emitted_residue_cols)
+
+        if not any(
+            columns[idx].resolved_by in ("residue_policy", "residue_disposition")
+            for idx in span.column_indices
+        ):
+            continue
+
+        material_indices = [
+            idx
+            for idx in span.column_indices
+            if columns[idx].reflexes[span.witness_child_index]
+            not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ]
+        currently_emitted = any(
+            columns[idx].proto_segment is not None for idx in material_indices
+        )
+
+        outgroup_attested: bool | None = None
+        outgroup_matching_node_ids: tuple[str, ...] = ()
+        outgroup_matching_forms: tuple[str, ...] = ()
+        if outgroup_available:
+            span_cog_unit_ids = {
+                u
+                for u in span.unit_ids
+                if u is not None and u.startswith("cog:") and u not in core_unit_ids
+            }
+            matched_nodes: set[str] = set()
+            matched_forms: set[tuple[str, str]] = set()
+            for variety_id, form in outgroup_forms:
+                if _outgroup_form_matches_span(form, span, span_cog_unit_ids):
+                    matched_nodes.add(variety_id)
+                    matched_forms.add(
+                        (variety_id, f"{variety_id}:{' '.join(form.segments)}")
+                    )
+            outgroup_attested = bool(matched_nodes)
+            outgroup_matching_node_ids = tuple(sorted(matched_nodes))
+            outgroup_matching_forms = tuple(
+                rendered for _vid, rendered in sorted(matched_forms)[:4]
+            )
+
+        peripheral_spans.append(
+            PeripheralSpanProvenance(
+                peripheral_span_id=span.peripheral_span_id,
+                position=span.position,
+                witness_child_id=span.witness_child_id,
+                column_indices=tuple(
+                    columns[idx].column_index for idx in span.column_indices
+                ),
+                segments=span.segments,
+                currently_emitted=currently_emitted,
+                outgroup_available=outgroup_available,
+                outgroup_attested=outgroup_attested,
+                outgroup_matching_node_ids=outgroup_matching_node_ids,
+                outgroup_matching_forms=outgroup_matching_forms,
+            )
+        )
 
     for _unit_id, unit_cols in _partition_units(columns):
         unit_active: set[int] = set()
@@ -321,6 +719,7 @@ def _analyze_concept(
         has_multi_witness_uncommitted_mix=has_multi_witness_uncommitted_mix,
         has_uncommitted_multi_witness_core=bool(uncommitted_disagreeing_core),
         columns_stripped=False,
+        peripheral_spans=tuple(peripheral_spans),
     )
 
 
@@ -346,12 +745,23 @@ def summarize_assembly_provenance(
     child_ids: Sequence[str],
     *,
     recurrence_sets: Sequence[CorrespondenceSet] = (),
+    outgroup_lexicons: Sequence[LanguageLexicon] = (),
     max_concepts: int | None = None,
     max_patterns: int | None = None,
 ) -> AssemblyProvenanceReport:
     """Summarize uncommitted column impact and witness coverage over unstripped reports."""
     ordered_children = tuple(child_ids)
     recurrence_by_key = _recurrence_set_id_index(recurrence_sets)
+    outgroup_available = bool(outgroup_lexicons)
+    outgroup_forms_by_concept: dict[str, list[tuple[str, LexicalForm]]] = defaultdict(
+        list
+    )
+    if outgroup_available:
+        for lex in outgroup_lexicons:
+            for form in lex.forms:
+                outgroup_forms_by_concept[form.concept_id].append(
+                    (lex.variety_id, form)
+                )
 
     all_concepts: list[ConceptAssemblyProvenance] = []
     flagged_concepts: list[ConceptAssemblyProvenance] = []
@@ -361,13 +771,19 @@ def summarize_assembly_provenance(
     pattern_emitted: dict[tuple[tuple[str | None, ...], str], int] = defaultdict(int)
 
     for report in reports:
-        summary = _analyze_concept(report, ordered_children)
+        summary = _analyze_concept(
+            report,
+            ordered_children,
+            outgroup_available=outgroup_available,
+            outgroup_forms=outgroup_forms_by_concept.get(report.concept_id, ()),
+        )
         all_concepts.append(summary)
 
         include_in_live = bool(
             summary.has_single_clade_passthrough
             or summary.uncommitted_emitted_columns
             or summary.single_witness_columns
+            or summary.peripheral_spans
             or (
                 summary.best_witness_coverage is not None
                 and summary.best_witness_coverage[1] < summary.emitted_column_count
@@ -390,6 +806,7 @@ def summarize_assembly_provenance(
         key=lambda item: (
             -len(set(item.uncommitted_emitted_columns) | set(item.single_witness_columns)),
             not item.has_single_clade_passthrough,
+            not bool(item.peripheral_spans),
             item.concept_id,
         )
     )
@@ -455,7 +872,10 @@ summarize = summarize_assembly_provenance
 __all__ = [
     "AssemblyProvenanceReport",
     "ConceptAssemblyProvenance",
+    "PeripheralSpanCandidate",
+    "PeripheralSpanProvenance",
     "UncommittedPatternImpact",
+    "identify_peripheral_spans",
     "summarize",
     "summarize_assembly_provenance",
 ]

@@ -689,7 +689,7 @@ def _resolve_assembly_validation(
     )
     # Empty/identity remains usable without a preview. Dispositions and
     # restorations are claims even when the set list is empty.
-    if not (spec.commitments or spec.shared_claims or spec.residue_dispositions or spec.restorations or spec.unit_orders):
+    if not (spec.commitments or spec.shared_claims or spec.residue_dispositions or spec.span_dispositions or spec.restorations or spec.unit_orders):
         return spec.assembly_validation_call_id or ""
     _inventory, reading = node_inventory(context,
         segmentation_overlay_id=segmentation_overlay_id,
@@ -712,7 +712,7 @@ def _resolve_assembly_validation(
     if not matching or not required <= covered:
         raise ToolInputError("no current assembly preview validates this exact hypothesis and evidence",
             code="missing-assembly-validation",
-            remediation="Call test_proto_assembly with exactly the committed proto values, confidences, conditioning, residue policy/dispositions, restorations, unit_orders and overlays. A re-survey is safe; changed evidence or claims require a new preview. "
+            remediation="Call test_proto_assembly with exactly the committed proto values, confidences, conditioning, residue policy/dispositions, span_dispositions, restorations, unit_orders and overlays. A re-survey is safe; changed evidence or claims require a new preview. "
                         + _describe_assembly_validations(context))
     return matching[-1][0]
 

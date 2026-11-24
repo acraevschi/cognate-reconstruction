@@ -130,7 +130,7 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
         ]
     )
     assert sh_ins == "7acaad722c4778c081b11587e93a2c002a2d5b8e0281653f6d149de98372a0bc"
-    assert sh_tools == "695060fe056f80f6e437a31caab3d0d1d8433b1cd0c2a897710fc4b623032b9c"
+    assert sh_tools == "33e764da84a2ef3f149e8b77598b740fa5cb24d84b701bf1f876d93e866db634"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -154,7 +154,7 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
         ]
     )
     assert full_ins == "7df9096be95e65ab331ed615b7c9cf7b3cf1207e73497de9f05c67bdf819dbe8"
-    assert full_tools == "48e43e6183bffbfd9d2c154db7ad14e5a7919fc58f233c3f2e9dbec8a2e8f294"
+    assert full_tools == "44e9539e6967927fab632141e903e18000d7fcc0c5f1284165659dfe0d67e5a4"
     assert full_tools != sh_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.
@@ -1696,8 +1696,9 @@ def test_banked_b06b_and_b04_beam_policy_offline_replays() -> None:
     assert math.isclose(b04_def[3], 0.763305, abs_tol=1e-5)
     assert math.isclose(b04_def[4], 0.730737, abs_tol=1e-5)
 
-    # Full opt-in BeamPolicy + Wave 1 P0 further improves B06b top-1 (33 -> 34) and
-    # beam (35 -> 36, top NED 0.1044, beam NED 0.0690) and B04 beam NED (0.6748 -> 0.6489)!
+    # Full opt-in BeamPolicy + Wave 1 P0 + Wave 2 P3 further improves B06b top-1 (33 -> 34) and
+    # beam (35 -> 36 -> 37; Wave 2 P3 `+`-bounded non-witness boundary preservation lifts
+    # B06b beam exact 36 -> 37, top NED 0.1044, beam NED 0.0690 -> 0.0561) and B04 beam NED (0.6748 -> 0.6489 -> 0.6354)!
     full_policy = BeamPolicy(
         normalize_column_outcomes=True,
         soft_unequal_alternatives=True,
@@ -1705,7 +1706,7 @@ def test_banked_b06b_and_b04_beam_policy_offline_replays() -> None:
     )
     b06b_full = _replay_banked_run(B06B_EXP_DIR, B06B_RUN_REL, "polynesian", full_policy)
     assert b06b_full[0] == 34
-    assert b06b_full[1] == 36
+    assert b06b_full[1] == 37  # Wave 2 P3 `+`-bounded non-witness boundary preservation lifts B06b beam exact 36 -> 37
     assert b06b_full[3] < 0.11
     assert b06b_full[4] < 0.07
     assert b06b_full[5] > 0  # Guard #6 tracks MAX_UNIT_TUPLES truncations
@@ -1714,4 +1715,4 @@ def test_banked_b06b_and_b04_beam_policy_offline_replays() -> None:
     assert b04_full[0] == 0
     assert b04_full[3] < 0.74
     assert b04_full[4] < 0.65
-    assert math.isclose(b04_full[4], 0.648925, abs_tol=1e-4)
+    assert math.isclose(b04_full[4], 0.635434, abs_tol=1e-4)

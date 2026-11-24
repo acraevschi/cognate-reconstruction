@@ -7,7 +7,7 @@ import math
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from cognate_reconstruction.schemas.beam import (
     CandidateDerivation,
@@ -39,6 +39,9 @@ class BeamPolicy:
     tied_confidence_threshold: float | None = None
     survey_child_beam_top_k: int | None = None
     max_group_deviations: int | None = None
+    peripheral_residue_policy: Literal["witness_default", "cladistic_tie"] = (
+        "witness_default"
+    )
 
     def __post_init__(self) -> None:
         for flag_name in (
@@ -75,6 +78,10 @@ class BeamPolicy:
                 raise ValueError(
                     "max_group_deviations must be a non-negative integer or None"
                 )
+        if self.peripheral_residue_policy not in ("witness_default", "cladistic_tie"):
+            raise ValueError(
+                "peripheral_residue_policy must be 'witness_default' or 'cladistic_tie'"
+            )
 
     @property
     def is_default(self) -> bool:
@@ -85,6 +92,7 @@ class BeamPolicy:
             and self.tied_confidence_threshold is None
             and self.survey_child_beam_top_k is None
             and self.max_group_deviations is None
+            and self.peripheral_residue_policy == "witness_default"
         )
 
     def settings_dict(self) -> dict[str, Any]:
@@ -102,6 +110,8 @@ class BeamPolicy:
             settings["survey_child_beam_top_k"] = self.survey_child_beam_top_k
         if self.max_group_deviations is not None:
             settings["max_group_deviations"] = self.max_group_deviations
+        if self.peripheral_residue_policy != "witness_default":
+            settings["peripheral_residue_policy"] = self.peripheral_residue_policy
         return settings
 
     def assembler_kwargs(self) -> dict[str, Any]:
@@ -113,6 +123,7 @@ class BeamPolicy:
             "tied_confidence_threshold": self.tied_confidence_threshold,
             "survey_child_beam_top_k": self.survey_child_beam_top_k,
             "max_group_deviations": self.max_group_deviations,
+            "peripheral_residue_policy": self.peripheral_residue_policy,
         }
 
 TIE_BREAK_POLICY = "segment-lexicographic"

@@ -144,6 +144,9 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "invalid-correspondence-filter": ToolErrorCategory.PROTOCOL,
         "invalid-form-search": ToolErrorCategory.PROTOCOL,
         "invalid-hypothesis-patch": ToolErrorCategory.PROTOCOL,
+        "unknown-peripheral-span": ToolErrorCategory.PROTOCOL,
+        "unknown-disposition": ToolErrorCategory.PROTOCOL,
+        "conflicting-disposition": ToolErrorCategory.PROTOCOL,
         "excessive-unaccounted-residue-drop": ToolErrorCategory.PROTOCOL,
         # A commitment's `reflexes` differ from the cited set's own. Split
         # from the support code below on 2026-08-24: they are different

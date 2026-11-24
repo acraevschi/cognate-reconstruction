@@ -41,6 +41,7 @@ from cognate_reconstruction.agent.schemas import (
     AssemblyProvenanceConceptSummary,
     AssemblyProvenanceSummary,
     DisjointUnitComponent,
+    PeripheralSpanSummary,
     SplitCognateConceptSummary,
     TestProtoAssemblyArgs,
     TestProtoAssemblyResult,
@@ -71,7 +72,7 @@ from cognate_reconstruction.schemas.inventory import (
     ProtoInventorySpec,
     ResiduePolicy,
 )
-from cognate_reconstruction.schemas.traversal import ReconstructionStep
+from cognate_reconstruction.schemas.traversal import EvidenceRelation, ReconstructionStep
 from cognate_reconstruction.traversal.assembler import (
     ProtoInventoryAssembler,
     derive_branch_rules,
@@ -320,13 +321,42 @@ def assembly_result(
             resolved_recurrence = (
                 inventory_sets.recurrence_patterns or inventory_sets.sets
             )
+        outgroup_lexicons = tuple(
+            context.evidence_lexicon(item.node_id, None)
+            for item in context.evidence
+            if item.relation == EvidenceRelation.OUTGROUP
+        )
         provenance = summarize_assembly_provenance(
             step.assembly_reports,
             tuple(spec.child_node_ids),
             recurrence_sets=resolved_recurrence,
             max_concepts=MAX_PROVENANCE_CONCEPTS,
             max_patterns=MAX_PROVENANCE_PATTERNS,
+            outgroup_lexicons=outgroup_lexicons,
         )
+        selected_provenance = list(provenance.concepts)
+        concept_total = provenance.concept_total
+        seen_concept_ids = {item.concept_id for item in selected_provenance}
+        extra_peripheral = [
+            item
+            for item in provenance.all_concepts
+            if item.concept_id not in seen_concept_ids
+            and getattr(item, "peripheral_spans", ())
+        ]
+        if extra_peripheral:
+            selected_provenance.extend(extra_peripheral)
+            selected_provenance.sort(
+                key=lambda item: (
+                    -len(getattr(item, "peripheral_spans", ())),
+                    -len(
+                        set(item.uncommitted_emitted_columns)
+                        | set(item.single_witness_columns)
+                    ),
+                    not item.has_single_clade_passthrough,
+                    item.concept_id,
+                )
+            )
+            selected_provenance = selected_provenance[:MAX_PROVENANCE_CONCEPTS]
         assembly_provenance = AssemblyProvenanceSummary(
             concepts=tuple(
                 AssemblyProvenanceConceptSummary(
@@ -336,11 +366,26 @@ def assembly_result(
                     uncommitted_emitted_columns=item.uncommitted_emitted_columns,
                     single_witness_columns=item.single_witness_columns,
                     peripheral_single_witness_columns=item.peripheral_single_witness_columns,
+                    peripheral_spans=tuple(
+                        PeripheralSpanSummary(
+                            peripheral_span_id=span.peripheral_span_id,
+                            position=span.position,
+                            witness_child_id=span.witness_child_id,
+                            column_indices=span.column_indices,
+                            segments=span.segments,
+                            currently_emitted=span.currently_emitted,
+                            outgroup_available=span.outgroup_available,
+                            outgroup_attested=span.outgroup_attested,
+                            outgroup_matching_node_ids=span.outgroup_matching_node_ids,
+                            outgroup_matching_forms=span.outgroup_matching_forms,
+                        )
+                        for span in getattr(item, "peripheral_spans", ())
+                    ),
                     best_witness_coverage=item.best_witness_coverage,
                 )
-                for item in provenance.concepts
+                for item in selected_provenance
             ),
-            concept_total=provenance.concept_total,
+            concept_total=concept_total,
             uncommitted_patterns=tuple(
                 UncommittedPatternSummary(
                     reflexes=item.reflexes,
@@ -468,6 +513,7 @@ def test_proto_assembly(
         residue_policy=arguments.residue_policy,
         residue_witness_child_id=arguments.residue_witness_child_id,
         residue_dispositions=arguments.residue_dispositions,
+        span_dispositions=arguments.span_dispositions,
         restorations=arguments.restorations,
         unit_orders=arguments.unit_orders,
     )
@@ -497,6 +543,11 @@ def hypothesis_digest(spec, segmentation_overlay_id):
     fields = ("shared_claims", "commitments", "residue_policy", "residue_witness_child_id",
               "residue_dispositions", "restorations", "unit_orders", "alignment_overlay_id")
     value = spec.model_dump(mode="json", include=set(fields))
+    if getattr(spec, "span_dispositions", ()):
+        value["span_dispositions"] = sorted(
+            (item.model_dump(mode="json") for item in spec.span_dispositions),
+            key=lambda item: (item["concept_id"], item["peripheral_span_id"]),
+        )
     # Commitment order has no linguistic meaning; freeze the actual claims.
     value["commitments"] = sorted(value["commitments"], key=digest)
     for claim in value["shared_claims"]:
@@ -554,6 +605,105 @@ def verify_positions(spec, alignment_map):
         if not ids and not (append and hasattr(item, "before_column_index")):
             raise ToolInputError("position is outside the current evidence", code="alignment-failed",
                 remediation="Inspect this concept with a full preview and use its exact column IDs/indices.")
+    if getattr(spec, "span_dispositions", ()):
+        from cognate_reconstruction.traversal.assembly_provenance import (
+            identify_peripheral_spans,
+        )
+
+        alignments_by_concept: dict[str, list] = {}
+        for alignment in alignment_map.alignments:
+            alignments_by_concept.setdefault(alignment.concept_id, []).append(alignment)
+
+        for disposition in spec.span_dispositions:
+            concept_alignments = alignments_by_concept.get(disposition.concept_id)
+            if not concept_alignments:
+                raise ToolInputError(
+                    f"span_disposition references concept {disposition.concept_id!r} "
+                    "which is absent from the active alignments",
+                    code="unknown-peripheral-span",
+                    remediation=(
+                        "Target peripheral_span_id values surfaced in "
+                        "assembly_provenance.peripheral_spans for concepts in the active alignment."
+                    ),
+                )
+            matched_spans = []
+            candidate_ids: set[str] = set()
+            for aln in concept_alignments:
+                by_var = {
+                    m.variety_id: m.aligned_segments
+                    for m in aln.members
+                    if not m.is_anchor
+                }
+                width = len(aln.members[0].aligned_segments) if aln.members else 0
+                reflexes_by_col = tuple(
+                    tuple(
+                        by_var[cid][col_idx]
+                        if cid in by_var and col_idx < len(by_var[cid])
+                        else None
+                        for cid in spec.child_node_ids
+                    )
+                    for col_idx in range(width)
+                )
+                ev_col_ids = (
+                    tuple(col.column_id for col in aln.evidence_columns)
+                    if aln.evidence_columns
+                    else None
+                )
+                unit_ids = (
+                    tuple(col.unit_id for col in aln.evidence_columns)
+                    if aln.evidence_columns
+                    else None
+                )
+                spans = identify_peripheral_spans(
+                    disposition.concept_id,
+                    spec.child_node_ids,
+                    reflexes_by_col,
+                    evidence_column_ids=ev_col_ids,
+                    unit_ids=unit_ids,
+                    resolved_by_column=None,
+                )
+                for span in spans:
+                    candidate_ids.add(span.peripheral_span_id)
+                    if span.peripheral_span_id == disposition.peripheral_span_id:
+                        matched_spans.append(span)
+
+            if not matched_spans:
+                valid_list = sorted(candidate_ids)
+                raise ToolInputError(
+                    f"unknown peripheral_span_id {disposition.peripheral_span_id!r} "
+                    f"for concept {disposition.concept_id!r}",
+                    code="unknown-peripheral-span",
+                    remediation=(
+                        f"Valid peripheral_span_id(s) for {disposition.concept_id!r}: {valid_list}"
+                        if valid_list
+                        else f"Concept {disposition.concept_id!r} has no peripheral single-witness spans."
+                    ),
+                )
+
+            for span in matched_spans:
+                span_indices = set(span.column_indices)
+                span_ev_ids = {
+                    cid for cid in span.evidence_column_ids if cid is not None
+                }
+                for rd in spec.residue_dispositions:
+                    if rd.concept_id != disposition.concept_id:
+                        continue
+                    conflicts = (
+                        rd.evidence_column_id in span_ev_ids
+                        if (rd.evidence_column_id is not None and span_ev_ids)
+                        else rd.column_index in span_indices
+                    )
+                    if conflicts:
+                        raise ToolInputError(
+                            f"concept {disposition.concept_id!r} has both a SpanDisposition "
+                            f"({disposition.peripheral_span_id}) and an overlapping ResidueDisposition "
+                            f"(column {rd.evidence_column_id or rd.column_index})",
+                            code="conflicting-disposition",
+                            remediation=(
+                                "Remove the overlapping ResidueDisposition or drop the SpanDisposition "
+                                "so each peripheral span column has at most one disposition."
+                            ),
+                        )
 
 
 __all__ = [

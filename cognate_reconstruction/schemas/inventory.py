@@ -287,6 +287,23 @@ class ResidueDisposition(WorkbenchModel):
     )
 
 
+class SpanDisposition(WorkbenchModel):
+    """One explicit atomic retain/drop claim for a peripheral single-witness span."""
+
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID containing the peripheral single-witness span.",
+    )
+    peripheral_span_id: NonEmptyStr = Field(
+        description="Stable pspan-* identifier surfaced in assembly_provenance.peripheral_single_witness.",
+    )
+    action: Literal["retain", "drop"] = Field(
+        description="Whether to retain or drop the entire peripheral single-witness span (including any enclosing '+'/'-' boundary) atomically.",
+    )
+    rationale: NonEmptyStr = Field(
+        description="Historical/comparative rationale (e.g. outgroup attestation or clade-local innovation).",
+    )
+
+
 class SegmentRestoration(WorkbenchModel):
     """A segment every active child lost, restored on cited out-group evidence."""
 
@@ -486,6 +503,14 @@ class ProtoInventorySpec(WorkbenchModel):
             "per concept column)."
         ),
     )
+    span_dispositions: tuple[SpanDisposition, ...] = Field(
+        default=(),
+        description=(
+            "Optional atomic retain/drop dispositions for peripheral single-witness "
+            "spans identified by peripheral_span_id (at most one per concept_id "
+            "and peripheral_span_id)."
+        ),
+    )
     restorations: tuple[SegmentRestoration, ...] = Field(
         default=(),
         description=(
@@ -548,6 +573,14 @@ class ProtoInventorySpec(WorkbenchModel):
         if len(positions) != len(set(positions)):
             raise ValueError(
                 "a residue disposition may name each concept column only once"
+            )
+        span_keys = [
+            (item.concept_id, item.peripheral_span_id)
+            for item in self.span_dispositions
+        ]
+        if len(span_keys) != len(set(span_keys)):
+            raise ValueError(
+                "duplicate span disposition for concept_id and peripheral_span_id"
             )
         restored = [
             (item.concept_id, item.before_evidence_column_id or item.before_column_index)
@@ -675,6 +708,7 @@ class CommittedProtoInventory(WorkbenchModel):
         return not (
             self.request.commitments
             or self.request.residue_dispositions
+            or self.request.span_dispositions
             or self.request.restorations
             or self.request.unit_orders
         )
