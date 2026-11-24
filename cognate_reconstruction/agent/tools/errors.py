@@ -10,7 +10,7 @@ and importing anything from ``agent.tools`` there would close an import cycle.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 
 from cognate_reconstruction.agent.error_codes import ToolInputError
 from cognate_reconstruction.rules.parser import NoOpRuleError, parse_rule
@@ -43,6 +43,8 @@ def parse_rule_or_reject(
     dsl: str,
     *,
     rule_id: str | None = None,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
 ) -> ParsedSoundRule:
     """Parse one rule, converting a parser refusal into a coded rejection.
 
@@ -51,9 +53,48 @@ def parse_rule_or_reject(
     that does not parse and a rule that changes nothing call for different
     repairs.
     """
+    effective_classes = None if phoneme_class_mode == "off" else phoneme_classes
     try:
-        return parse_rule(dsl, rule_id=rule_id)
+        return parse_rule(
+            dsl,
+            rule_id=rule_id,
+            phoneme_classes=effective_classes,
+            phoneme_class_mode=phoneme_class_mode,
+        )
     except NoOpRuleError as error:
         raise ToolInputError(str(error), code="no-op-rule") from error
     except ValueError as error:
-        raise ToolInputError(str(error), code="dsl-parse-error") from error
+        msg = str(error)
+        if phoneme_class_mode == "off" and (
+            "phoneme classes are disabled" in msg
+            or ("phoneme class" in msg and "$" in dsl)
+        ):
+            raise ToolInputError(
+                msg,
+                code="phoneme-classes-disabled",
+                remediation=(
+                    "Phoneme classes are disabled (--phoneme-class-mode off). "
+                    "Write explicit segment disjunctions like '{p, t, k, ʔ}' "
+                    "instead of '$CLASS_ID', or enable --phoneme-class-mode model|file."
+                ),
+            ) from error
+        if (
+            "unknown phoneme class" in msg
+            or "invalid phoneme class" in msg
+            or "phoneme class reference" in msg
+        ):
+            known = sorted(phoneme_classes.keys()) if phoneme_classes else []
+            hint = (
+                f"Active phoneme classes: {[f'${cid}' for cid in known]}."
+                if known
+                else "No phoneme classes are currently defined for this node."
+            )
+            raise ToolInputError(
+                msg,
+                code="invalid-phoneme-class",
+                remediation=(
+                    f"{hint} Define classes in test_proto_assembly(phoneme_classes=...) "
+                    "in model mode, or write explicit '{a, b}' sets."
+                ),
+            ) from error
+        raise ToolInputError(msg, code="dsl-parse-error") from error

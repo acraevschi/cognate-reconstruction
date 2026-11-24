@@ -37,6 +37,8 @@ def test_sound_law(
     rule = parse_rule_or_reject(
         arguments.dsl,
         rule_id=derive_rule_id(arguments.dsl, arguments.source_child_ids),
+        phoneme_classes=context.parser_phoneme_classes(),
+        phoneme_class_mode=context.phoneme_class_mode,
     )
     selected_concepts = set(arguments.concept_ids)
     forms = tuple(

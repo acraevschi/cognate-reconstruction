@@ -129,8 +129,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="stored-hypothesis").definitions()
         ]
     )
-    assert sh_ins == "7acaad722c4778c081b11587e93a2c002a2d5b8e0281653f6d149de98372a0bc"
-    assert sh_tools == "43fdb311c30710fad371bf616cb9e288aa049b8198339a910bc3ed81e83f06bf"
+    assert sh_ins == "162b0b4683160b32d99bc63599a1b8dd9a28efa11287a8752f6f5f0c5d0f8dd9"
+    assert sh_tools == "a254a1d923be2927208a58b8be07f42c20b19ddf5603d5eb437999cdb0a7fade"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -153,8 +153,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="full-payload").definitions()
         ]
     )
-    assert full_ins == "7df9096be95e65ab331ed615b7c9cf7b3cf1207e73497de9f05c67bdf819dbe8"
-    assert full_tools == "6e31efb3728ba49dba25e1a86d9b4e6dc5e39a1deafb12b4bfa04d79db813e48"
+    assert full_ins == "822881d32e318c1b499150c2570ed1a3722588d2d3fd16ca25ab63eaf6015d47"
+    assert full_tools == "e4cc1617a73a941f06786d143bbe926c29a088ca5d22a96341f6c5dab5bd6eae"
     assert full_tools != sh_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.

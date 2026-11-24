@@ -48,6 +48,7 @@ from cognate_reconstruction.schemas.lexicon import (
     LexicalForm,
 )
 from cognate_reconstruction.schemas.lexicon import ConceptMetadata
+from cognate_reconstruction.schemas.phoneme_classes import PhonemeClassDefinition
 from cognate_reconstruction.schemas.rules import (
     AnomalyReport,
     AnchorPolicy,
@@ -1145,6 +1146,14 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
             "tokens across active children."
         ),
     )
+    active_phoneme_classes: tuple[PhonemeClassDefinition, ...] | None = Field(
+        default=None,
+        description=(
+            "Read-only node-active phoneme/grapheme class definitions loaded "
+            "from --phoneme-classes-file (populated on offset=0 in file mode; "
+            "omitted otherwise)."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_context_association_extension(self) -> SummarizeCorrespondencesResult:
@@ -1200,6 +1209,8 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
                 data.pop("attested_inventories", None)
             if data.get("union_attested_segments") is None:
                 data.pop("union_attested_segments", None)
+            if not data.get("active_phoneme_classes"):
+                data.pop("active_phoneme_classes", None)
         return data
 
 
@@ -2053,6 +2064,14 @@ class TestProtoAssemblyArgs(WorkbenchModel):
             "spans identified by peripheral_span_id."
         ),
     )
+    phoneme_classes: tuple[PhonemeClassDefinition, ...] = Field(
+        default=(),
+        description=(
+            "Model-authored phoneme/grapheme class definitions (allowed when "
+            "--phoneme-class-mode=model; referenced as $CLASS_ID in "
+            "conditioning and sound rules)."
+        ),
+    )
     concept_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
@@ -2314,6 +2333,21 @@ class TestProtoAssemblyResult(WorkbenchModel):
             "conditioned claims or cyclic columns are present."
         ),
     )
+    active_phoneme_classes: tuple[PhonemeClassDefinition, ...] | None = Field(
+        default=None,
+        description=(
+            "Node-active phoneme/grapheme class definitions used to desugar "
+            "$CLASS_ID references in this assembly; omitted when none are active."
+        ),
+    )
+    phoneme_class_warnings: tuple[NonEmptyStr, ...] | None = Field(
+        default=None,
+        description=(
+            "Non-fatal deterministic warnings for phoneme class members absent "
+            "from attested child lexicons and committed proto-segments; omitted "
+            "when none."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_split_cognate_extension(self) -> TestProtoAssemblyResult:
@@ -2347,6 +2381,10 @@ class TestProtoAssemblyResult(WorkbenchModel):
                 data.pop("split_cognate_concept_count", None)
             if data.get("conditioned_claim_diagnostics") is None:
                 data.pop("conditioned_claim_diagnostics", None)
+            if not data.get("active_phoneme_classes"):
+                data.pop("active_phoneme_classes", None)
+            if not data.get("phoneme_class_warnings"):
+                data.pop("phoneme_class_warnings", None)
         return data
 
 
@@ -2596,6 +2634,10 @@ class TestProtoAssemblyPreview(TestProtoAssemblyResult):
                 data.pop("split_cognate_concept_count", None)
             if data.get("conditioned_claim_diagnostics") is None:
                 data.pop("conditioned_claim_diagnostics", None)
+            if not data.get("active_phoneme_classes"):
+                data.pop("active_phoneme_classes", None)
+            if not data.get("phoneme_class_warnings"):
+                data.pop("phoneme_class_warnings", None)
             return model_facing_assembly_summary(data)
         return data
 
@@ -3021,6 +3063,20 @@ class NodePromptPayload(WorkbenchModel):
             "the session starts rather than discovered through a rejection."
         ),
     )
+    phoneme_classes: tuple[PhonemeClassDefinition, ...] | None = Field(
+        default=None,
+        description=(
+            "Read-only node-active phoneme/grapheme class definitions loaded "
+            "from --phoneme-classes-file (populated in file mode; omitted otherwise)."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_phoneme_classes(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("phoneme_classes"):
+            data.pop("phoneme_classes", None)
+        return data
 
 
 COMMIT_REQUIREMENT_NOTES: tuple[str, ...] = (

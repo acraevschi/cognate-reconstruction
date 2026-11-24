@@ -28,11 +28,12 @@ from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
 from cognate_reconstruction.schemas.alignment import GAP_SEGMENT_TOKENS
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.evidence import ColumnBinding, UnitOrderClaim, PieceSource
+from cognate_reconstruction.schemas.phoneme_classes import PhonemeClassDefinition
 from cognate_reconstruction.schemas.rules import (
     AnomalyReport,
     ReconstructionRule,
@@ -248,6 +249,7 @@ class CorrespondenceCommitment(WorkbenchModel):
             'Optional environment evaluated on reconstructed neighbours, using literal left/right/word-edge DSL vocabulary.'
         ),
     )
+    _deferred_conditioning: str | None = PrivateAttr(default=None)
     merges_with_set_id: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -294,6 +296,32 @@ class CorrespondenceCommitment(WorkbenchModel):
         """
         return normalize_written_gaps(value)
 
+    @model_validator(mode="wrap")
+    @classmethod
+    def _capture_deferred_class_conditioning(cls, data, handler):
+        deferred: str | None = None
+        if isinstance(data, Mapping):
+            raw_cond = data.get("conditioning")
+            if isinstance(raw_cond, str) and "$" in raw_cond:
+                normalized = normalize_conditioning_string(raw_cond)
+                if isinstance(normalized, str):
+                    deferred = normalized
+                cleaned = dict(data)
+                cleaned["conditioning"] = None
+                data = cleaned
+        obj = handler(data)
+        if deferred is not None:
+            object.__setattr__(obj, "_deferred_conditioning", deferred)
+        if obj.merges_with_set_id is not None:
+            if obj.merges_with_set_id == obj.set_id:
+                raise ValueError("a correspondence set cannot merge with itself")
+            if obj.conditioning is None and obj._deferred_conditioning is None:
+                raise ValueError(
+                    "a commitment claiming a conditioned split must carry a "
+                    "'conditioning'"
+                )
+        return obj
+
     @field_validator("conditioning", mode="before")
     @classmethod
     def accept_conditioning_string(cls, value):
@@ -311,11 +339,6 @@ class CorrespondenceCommitment(WorkbenchModel):
             return self
         if self.merges_with_set_id == self.set_id:
             raise ValueError("a correspondence set cannot merge with itself")
-        if self.conditioning is None:
-            raise ValueError(
-                "a commitment claiming a conditioned split must carry a "
-                "'conditioning'"
-            )
         return self
 
 
@@ -325,6 +348,9 @@ def claim_key(item: CorrespondenceCommitment) -> tuple[str, str | None]:
     Adding the proto segment gives a choice identity, which is what makes two
     applicable claims on one column competitors (see `CompetingChoice`).
     """
+    deferred = getattr(item, "_deferred_conditioning", None)
+    if deferred is not None:
+        return (item.set_id, deferred)
     return (
         item.set_id,
         item.conditioning.model_dump_json() if item.conditioning is not None else None,
@@ -622,6 +648,13 @@ class ProtoInventorySpec(WorkbenchModel):
             "attested by out-groups (at most one per concept position)."
         ),
     )
+    phoneme_classes: tuple[PhonemeClassDefinition, ...] = Field(
+        default=(),
+        description=(
+            "Optional named phoneme/grapheme class definitions referenced as $CLASS_ID "
+            "in conditioning and sound rules (unique by class_id)."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_inventory(self) -> ProtoInventorySpec:
@@ -694,6 +727,11 @@ class ProtoInventorySpec(WorkbenchModel):
             raise ValueError(
                 "a restoration may name each concept position only once"
             )
+        class_ids = [item.class_id for item in self.phoneme_classes]
+        if len(class_ids) != len(set(class_ids)):
+            raise ValueError(
+                "phoneme_classes must define each class_id at most once"
+            )
         return self
 
 
@@ -745,6 +783,13 @@ class CommittedProtoInventory(WorkbenchModel):
     convention `schemas/synthetic.py` already uses, so `score-synthetic`
     compares like with like across the migration.
     """
+    phoneme_classes: tuple[PhonemeClassDefinition, ...] = Field(
+        default=(),
+        description=(
+            "Phoneme/grapheme natural-class definitions persisted alongside this "
+            "committed inventory (populated from spec.phoneme_classes at commit)."
+        ),
+    )
 
     @field_validator("approved_shared_claims", mode="wrap")
     @classmethod
@@ -782,6 +827,12 @@ class CommittedProtoInventory(WorkbenchModel):
             raise ValueError("unit inventory requires its evidence revision")
         if self.evidence_contract_version == "units-v2" and self.request.shared_claims:
             raise ValueError("persisted units-v2 request must contain expanded local commitments")
+        for item in self.request.commitments:
+            deferred = getattr(item, "_deferred_conditioning", None)
+            if deferred is not None:
+                raise ValueError(
+                    f"persisted commitment {item.set_id!r} contains undesugared conditioning {deferred!r}"
+                )
         for claim in self.approved_shared_claims:
             if claim.member_set_ids is None:
                 raise ValueError("approved shared claim must carry resolved member_set_ids")

@@ -113,6 +113,11 @@ from cognate_reconstruction.schemas.historical import (
 )
 from cognate_reconstruction.schemas.metrics import MetricDistribution
 from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PHONEME_CLASS_MODES,
+    PhonemeClassFileSpec,
+    load_phoneme_classes_file,
+)
 from cognate_reconstruction.schemas.rules import AnchorPolicy
 from cognate_reconstruction.traversal import (
     CheckpointStore,
@@ -474,6 +479,7 @@ def _command_run_benchmark(args: argparse.Namespace) -> None:
             "has no seed; run the sweep without it and read the spread as the "
             "provider nondeterminism it is"
         )
+    _parse_phoneme_class_config(args)
     payload_path = resolve_payload(args.benchmark)
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -547,6 +553,11 @@ def _command_run_benchmark(args: argparse.Namespace) -> None:
                 "--peripheral-residue-policy",
                 str(args.peripheral_residue_policy),
             ]
+        phoneme_class_mode = getattr(args, "phoneme_class_mode", "off") or "off"
+        if phoneme_class_mode != "off":
+            command += ["--phoneme-class-mode", str(phoneme_class_mode)]
+        if getattr(args, "phoneme_classes_file", None):
+            command += ["--phoneme-classes-file", str(args.phoneme_classes_file)]
         for extension in getattr(args, "report_extensions", None) or ():
             command += ["--report-extension", extension]
         command += list(args.infer_arg or ())
@@ -693,6 +704,37 @@ def _parse_max_group_deviations(
     return value
 
 
+def _parse_phoneme_class_config(
+    args: argparse.Namespace,
+    *,
+    compatibility_policy: str = "operational-retry-v1",
+) -> tuple[str, Path | None, PhonemeClassFileSpec | None, str | None]:
+    """Validate `--phoneme-class-mode` / `--phoneme-classes-file` and load file spec if set."""
+    if compatibility_policy == "strict-v1":
+        return "off", None, None, None
+    mode = getattr(args, "phoneme_class_mode", "off") or "off"
+    if mode not in PHONEME_CLASS_MODES:
+        raise ValueError(
+            f"--phoneme-class-mode must be one of {PHONEME_CLASS_MODES}, got {mode!r}"
+        )
+    raw_file = getattr(args, "phoneme_classes_file", None)
+    if mode == "file" and not raw_file:
+        raise ValueError(
+            "--phoneme-classes-file PATH is required when --phoneme-class-mode=file"
+        )
+    if mode != "file" and raw_file:
+        raise ValueError(
+            "--phoneme-classes-file is only valid with --phoneme-class-mode=file"
+        )
+    if mode == "file":
+        path = Path(raw_file).expanduser()
+        raw_text = path.read_text(encoding="utf-8")
+        file_sha256 = _hash_text(raw_text)
+        spec = load_phoneme_classes_file(path)
+        return mode, path, spec, file_sha256
+    return mode, None, None, None
+
+
 def _behavioural_input_digests(
     args: argparse.Namespace,
     *,
@@ -744,6 +786,21 @@ def _behavioural_input_digests(
             _hash_json({"peripheral_residue_policy": peripheral_policy})
             if peripheral_policy != "witness_default"
             else ABSENT_COMPONENT_DIGEST
+        )
+        phoneme_class_mode, _, _, phoneme_classes_file_sha256 = (
+            _parse_phoneme_class_config(
+                args, compatibility_policy=compatibility_policy
+            )
+        )
+        digests["the phoneme class configuration"] = (
+            ABSENT_COMPONENT_DIGEST
+            if phoneme_class_mode == "off"
+            else _hash_json(
+                {
+                    "phoneme_class_mode": phoneme_class_mode,
+                    "phoneme_classes_file_sha256": phoneme_classes_file_sha256,
+                }
+            )
         )
     return digests
 
@@ -888,6 +945,11 @@ def _provider_and_configuration(
 ) -> tuple[LiteLLMProvider, str, dict[str, Any], dict[str, str]]:
     beam_policy, report_extensions = _beam_policy_and_extensions_from_args(
         args, compatibility_policy=compatibility_policy
+    )
+    phoneme_class_mode, _, _, phoneme_classes_file_sha256 = (
+        _parse_phoneme_class_config(
+            args, compatibility_policy=compatibility_policy
+        )
     )
     tied_confidence_threshold = getattr(args, "tied_confidence_threshold", None)
     if tied_confidence_threshold is not None:
@@ -1052,6 +1114,10 @@ def _provider_and_configuration(
         settings["report_extensions"] = list(report_extensions)
     if compaction_watermark_tokens is not None:
         settings["compaction_watermark_tokens"] = compaction_watermark_tokens
+    if phoneme_class_mode != "off":
+        settings["phoneme_class_mode"] = phoneme_class_mode
+        if phoneme_classes_file_sha256 is not None:
+            settings["phoneme_classes_file_sha256"] = phoneme_classes_file_sha256
     provider.reasoning_decision = {**history_record, **(
         reasoning_history.setting() if reasoning_history is not None else {"mode": "drop"})}
     retry_settings = {
@@ -1281,6 +1347,13 @@ def _with_runtime_metadata(
             metadata[key] = value
     if report_extensions:
         metadata["report_extensions"] = list(report_extensions)
+    phoneme_class_mode, _, _, phoneme_classes_file_sha256 = (
+        _parse_phoneme_class_config(args)
+    )
+    if phoneme_class_mode != "off":
+        metadata["phoneme_class_mode"] = phoneme_class_mode
+        if phoneme_classes_file_sha256 is not None:
+            metadata["phoneme_classes_file_sha256"] = phoneme_classes_file_sha256
     return metadata
 
 
@@ -1585,7 +1658,17 @@ def _command_infer(args: argparse.Namespace) -> None:
         anchor_policy=AnchorPolicy(args.anchor_policy),
         anchor_match_factor=args.anchor_match_factor,
     )
-    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(args)
+    compat_policy = (
+        checkpoint.compatibility_policy
+        if checkpoint is not None
+        else "operational-retry-v1"
+    )
+    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(
+        args, compatibility_policy=compat_policy
+    )
+    phoneme_class_mode, _, phoneme_classes_spec, _ = _parse_phoneme_class_config(
+        args, compatibility_policy=compat_policy
+    )
     service = ReconstructionService(
         AgenticNodeReconstructor(
             orchestrator,
@@ -1595,6 +1678,8 @@ def _command_infer(args: argparse.Namespace) -> None:
             tied_confidence_threshold=args.tied_confidence_threshold,
             beam_policy=beam_policy,
             report_extensions=report_extensions,
+            phoneme_class_mode=phoneme_class_mode,
+            phoneme_classes_spec=phoneme_classes_spec,
         )
     )
 
@@ -2567,6 +2652,26 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     infer.add_argument(
+        "--phoneme-class-mode",
+        choices=PHONEME_CLASS_MODES,
+        default="off",
+        help=(
+            "Phoneme class conditioning mode: 'off' (default, literal segments "
+            "and explicit disjunctions only), 'model' (agent may declare and "
+            "reference $CLASS_ID classes), or 'file' (read-only classes from "
+            "--phoneme-classes-file)."
+        ),
+    )
+    infer.add_argument(
+        "--phoneme-classes-file",
+        type=str,
+        default=None,
+        help=(
+            "Path to a JSON or YAML phoneme class specification file. Required "
+            "when --phoneme-class-mode=file and disallowed otherwise."
+        ),
+    )
+    infer.add_argument(
         "--report-extension",
         dest="report_extensions",
         action="append",
@@ -2804,6 +2909,18 @@ def _parser() -> argparse.ArgumentParser:
         choices=("witness_default", "cladistic_tie"),
         default="witness_default",
         help="Forwarded to every `infer` invocation; see `infer --peripheral-residue-policy`.",
+    )
+    sweep.add_argument(
+        "--phoneme-class-mode",
+        choices=PHONEME_CLASS_MODES,
+        default="off",
+        help="Forwarded to every `infer` invocation; see `infer --phoneme-class-mode`.",
+    )
+    sweep.add_argument(
+        "--phoneme-classes-file",
+        type=str,
+        default=None,
+        help="Forwarded to every `infer` invocation; see `infer --phoneme-classes-file`.",
     )
     sweep.add_argument(
         "--report-extension",

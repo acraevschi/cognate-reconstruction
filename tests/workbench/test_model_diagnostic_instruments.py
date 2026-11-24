@@ -229,8 +229,8 @@ def test_stage_instructions_are_separate_hashed_arms_over_the_packaged_text():
     text = stage_a_instruction_file(CASE_A, "stored-hypothesis")
     assert text.startswith(PACKAGED.rstrip("\n")) and text.endswith(block)
     digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
-    assert digest(PACKAGED).startswith("7acaad72")
-    assert digest(load_agent_instructions(inventory_protocol="full-payload")).startswith("7df9096b")
+    assert digest(PACKAGED).startswith("162b0b46")
+    assert digest(load_agent_instructions(inventory_protocol="full-payload")).startswith("822881d3")
     assert digest(text) != digest(PACKAGED)
     # B states its identification criterion, never an item, label or answer.
     assert B_TEXT.startswith(PACKAGED.rstrip("\n")) and "fewer changes" in B_TEXT

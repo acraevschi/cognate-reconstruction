@@ -12,9 +12,20 @@ Use the representation convenient for the evidence and inspect its execution.
 An inventory makes local correspondence values, unit scope and cross-child
 assembly explicit. A cascade is convenient for sequential rewrites and contexts
 created by earlier rewrites. Its operational order is not automatically historical
-chronology. Inventory conditioning is evaluated on reconstructed neighbours;
-commitment order carries no meaning. These conveniences imply no universal order
-for linguistic reasoning.
+chronology. Inventory conditioning is evaluated over reconstructed proto-neighbors (skipping
+null/dropped columns), NOT raw single-daughter surface reflexes; commitment order
+carries no meaning. Both inventory `conditioning` and sound-law rules use the
+compact conditioning DSL: `"ʔ _"` (left neighbor), `"_ {i, e}"` (right disjunction),
+`"{p, t, k, ʔ} _"` (left disjunction), `"# _"` (word-initial), `"_ #"` (word-final),
+and `"$CLASS_ID _"` when phoneme classes are enabled for the run. Use
+`conditioning: null` (or omit it) for the unconditioned elsewhere branch; `!` negation
+is unsupported. When `summarize_correspondences` surfaces `context_association_pairs`,
+inspect `contributing_node_ids`, `top_neighbor_tuples`, and `attested_inventories`: if
+one daughter merged coda stops (`*p, *t, *k, *ʔ > ʔ`) so `token: "ʔ"` reflects a
+single-daughter merger over `('p','p','ʔ')`, `('t','t','ʔ')`, `('k','k','ʔ')`, condition
+on the reconstructed proto-set `"{p, t, k, ʔ} _"` (or `"$STOP_CODA _"`) and check
+`conditioned_claim_diagnostics.missed_proto_neighbors` in `test_proto_assembly`. These
+conveniences imply no universal order for linguistic reasoning.
 
 Rules can emit literal new tokens and token sequences absent from the children:
 the abstract rule `x > z q` can emit two new tokens. Expressibility does not license
@@ -59,10 +70,17 @@ The tree/classification itself may constrain what can be inferred.
 Tone/category and phonation notation remain raw tokens. No source-backed
 category-to-contour or phonation map has been established here. Do not equate a
 category digit with a daughter contour automatically or use target-like output
-as a reason for a value. Reference forms, answer keys and target annotations
-are outside your evidence. Respect anchor_policy: ignore excludes anchors from
-reasoning; advisory allows supplementary interpretation; scored uses the explicit
-engine match factor. Anchors are optional and must not dictate an analysis.
+as a reason for a value. Keep distinct prosodic, tonal, and phonation categories
+separate unless comparative or outgroup evidence shows a genuine conditioned split
+of a single ancestor phoneme: complementary distribution with adjacent segments
+(such as checked tones occurring only after stop codas `*-p, *-t, *-k, *-ʔ` while
+smooth tones occur in open/nasal syllables) reflects phonotactic category structure
+(e.g. checked `*⁴` vs. smooth `*²²`), NOT licence to collapse checked and smooth
+tones into one unconditioned proto-tone (`*⁵⁵`). Reference forms, answer keys and
+target annotations are outside your evidence. Respect anchor_policy: ignore excludes
+anchors from reasoning; advisory allows supplementary interpretation; scored uses
+the explicit engine match factor. Anchors are optional and must not dictate an
+analysis.
 
 ## Inspect, propose, preview, commit
 
@@ -122,6 +140,14 @@ scopes, and state a local value or exact disposition when justified. Choosing a
 witness is a qualified reconstruction choice, not a guarantee of conservatism.
 `drop` contributes nothing on unaccounted columns and makes a stronger omission
 claim. Neither policy guarantees monotonic scientific improvement.
+
+To resolve outer peripheral single-witness affixes or reduplications (`pspan-*`
+surfaced in `assembly_provenance.concepts[*].peripheral_spans` alongside
+`outgroup_attested`), pass `span_dispositions` (`SpanDisposition(concept_id,
+peripheral_span_id, action="retain"|"drop", rationale=...)`), which retains or
+drops the peripheral span and its enclosing `+`/`-` boundary atomically. Leave
+true binary-root ties without outgroups as open ties unless internal
+morphophonology decides them.
 
 You may leave material unexplained, lower stated confidence, record conflicting
 analyses or abstain from new correspondence claims. Empty rules are an explicit
@@ -184,8 +210,10 @@ literal; separate token sequences with spaces. Examples: `f > p / #_`,
 `k > tʃ / _i`, `n > m / _p`, `x > z q`. # is an outer word edge and _ occurs once
 in an explicit environment. Ø or ∅ as replacement deletes. Empty targets and
 identity rules are refused. Boundaries may constrain context but cannot be rule
-targets or insertions; boundaries are not transparent. No feature notation,
-regexes, optional segments or invented phonological classes are supported.
+targets or insertions; boundaries are not transparent. Disjunctions (`_ {i, e}`)
+and `$CLASS_ID` references (when phoneme classes are enabled for the run) are
+supported; regexes, optional segments, `!` negation, and undeclared classes are
+unsupported.
 A rule that would empty a form is refused on that form and reported.
 
 Test each exact DSL, active child scope and segmentation overlay with test_sound_law

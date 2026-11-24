@@ -64,6 +64,7 @@ from cognate_reconstruction.agent.tools.inventory_evidence import (
     expand_shared_claims,
     materialize_shared_claims,
     node_inventory,
+    resolve_and_desugar_spec,
     verify_commitments,
     verify_restorations,
 )
@@ -75,6 +76,7 @@ from cognate_reconstruction.schemas.inventory import (
     ProtoInventorySpec,
     ResiduePolicy,
 )
+from cognate_reconstruction.schemas.phoneme_classes import PhonemeClassDefinition
 from cognate_reconstruction.schemas.traversal import EvidenceRelation, ReconstructionStep
 from cognate_reconstruction.traversal.assembler import (
     ProtoInventoryAssembler,
@@ -184,6 +186,7 @@ def _assemble_node_with_inventory(
         ),
         derived_rules=derived.rules,
         non_invertible_child_ids=derived.non_invertible_child_ids,
+        phoneme_classes=spec.phoneme_classes,
     )
     selected = set(concept_ids)
     lexicons = []
@@ -527,6 +530,8 @@ def assembly_result(
     concept_ids: Sequence[str] = (),
     conditioned_firing_records: Sequence[object] = (),
     cyclic_columns: Sequence[tuple[str, int]] = (),
+    active_phoneme_classes: tuple[PhonemeClassDefinition, ...] | None = None,
+    phoneme_class_warnings: tuple[str, ...] | None = None,
 ) -> TestProtoAssemblyResult:
     from cognate_reconstruction.agent.tools.commit_reconstruction import inventory_commit_requirements
     missing = inventory_commit_requirements(committed.request.commitments)
@@ -713,6 +718,12 @@ def assembly_result(
             conditioned_firing_records,
             cyclic_columns,
         ),
+        active_phoneme_classes=(
+            active_phoneme_classes if active_phoneme_classes else None
+        ),
+        phoneme_class_warnings=(
+            phoneme_class_warnings if phoneme_class_warnings else None
+        ),
     )
 
 
@@ -736,7 +747,7 @@ def test_proto_assembly(
                 "attest. Omit concept_ids to assemble all of them."
             ),
         )
-    spec = ProtoInventorySpec(
+    raw_spec = ProtoInventorySpec(
         child_node_ids=context.child_ids,
         alignment_overlay_id=arguments.alignment_overlay_id,
         commitments=arguments.commitments,
@@ -747,6 +758,12 @@ def test_proto_assembly(
         span_dispositions=arguments.span_dispositions,
         restorations=arguments.restorations,
         unit_orders=arguments.unit_orders,
+        phoneme_classes=arguments.phoneme_classes,
+    )
+    spec, registry, pc_warnings = resolve_and_desugar_spec(
+        context,
+        raw_spec,
+        segmentation_overlay_id=arguments.segmentation_overlay_id,
     )
     step, committed, recurrence_sets, firing_records, cyclic_columns = (
         _assemble_node_with_inventory(
@@ -757,6 +774,8 @@ def test_proto_assembly(
             concept_ids=arguments.concept_ids,
         )
     )
+    if context.phoneme_class_mode == "model":
+        context.latest_model_phoneme_classes = spec.phoneme_classes
     result = assembly_result(
         call_id,
         step,
@@ -769,6 +788,8 @@ def test_proto_assembly(
         concept_ids=arguments.concept_ids,
         conditioned_firing_records=firing_records,
         cyclic_columns=cyclic_columns,
+        active_phoneme_classes=registry.definitions or None,
+        phoneme_class_warnings=pc_warnings or None,
     )
     context.assembly_validations[call_id] = result
     return result
@@ -782,6 +803,11 @@ def hypothesis_digest(spec, segmentation_overlay_id):
         value["span_dispositions"] = sorted(
             (item.model_dump(mode="json") for item in spec.span_dispositions),
             key=lambda item: (item["concept_id"], item["peripheral_span_id"]),
+        )
+    if getattr(spec, "phoneme_classes", ()):
+        value["phoneme_classes"] = sorted(
+            (item.model_dump(mode="json") for item in spec.phoneme_classes),
+            key=lambda item: item["class_id"],
         )
     # Commitment order has no linguistic meaning; freeze the actual claims.
     value["commitments"] = sorted(value["commitments"], key=digest)

@@ -62,6 +62,17 @@ from cognate_reconstruction.schemas.inventory import (
     derive_set_id,
 )
 from cognate_reconstruction.schemas.metrics import MetricDistribution
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PHONEME_CLASS_MODES,
+    PhonemeClassDefinition,
+    PhonemeClassFileSpec,
+    PhonemeClassMode,
+    PhonemeClassRegistry,
+    PhonemeClassReviewHook,
+    PhonemeEntrySpec,
+    load_phoneme_classes_file,
+    serialize_proposed_phoneme_classes,
+)
 from cognate_reconstruction.schemas.lexicon import (
     CognateMembership,
     CognateMembershipInterpretation,

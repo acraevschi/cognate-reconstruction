@@ -118,18 +118,20 @@ PINNED_CONTEXTUAL_BY_WIDTH = {
     10: (33, 40),
 }
 
-# The third measure, recorded 2026-08-24, and the first pinned figure in this
-# module that is not a rule cascade at all. Beam width barely moves it — 39/39
-# from width 1 to width 10 — which is the same fact the gap assertion below
-# states from the other side: assembly has no whole-string selection step for a
-# wider beam to feed.
-PINNED_ASSEMBLY_TOP_EXACT = 39
-PINNED_ASSEMBLY_BEAM_EXACT = 39
+# The third measure, originally recorded 2026-08-24 at 39/39 under the 2-pass
+# conditioned column resolver, and updated 2026-11-24 to 42/42 when Wave 2
+# P2-Slim replaced 2-pass conditioned resolution with the monotone crisp
+# fixed-point solver (`resolve_columns`), unlocking 3 additional unattested
+# proto-forms ('1028', '1217', '1239') whose conditioned environments chain
+# sequentially across adjacent columns. Beam width remains flat (42/42 from
+# width 1 to width 10).
+PINNED_ASSEMBLY_TOP_EXACT = 42
+PINNED_ASSEMBLY_BEAM_EXACT = 42
 PINNED_ASSEMBLY_BY_WIDTH = {
-    1: (39, 39),
-    3: (39, 39),
-    5: (39, 39),
-    10: (39, 39),
+    1: (42, 42),
+    3: (42, 42),
+    5: (42, 42),
+    10: (42, 42),
 }
 
 # What the design asks this test to watch under the new architecture, in place
@@ -498,12 +500,12 @@ def test_assembly_graded_distances_and_mechanism_reports_are_recorded(
         payload, PINNED_BEAM_WIDTH, oracle="assembly"
     )
     assert result.mean_top_normalized_edit_distance == pytest.approx(
-        0.031, abs=0.005
+        0.021, abs=0.005
     )
     assert result.mean_beam_best_normalized_edit_distance == pytest.approx(
-        0.031, abs=0.005
+        0.021, abs=0.005
     )
-    assert result.mean_top_bcubed_f1 == pytest.approx(0.983, abs=0.005)
+    assert result.mean_top_bcubed_f1 == pytest.approx(0.994, abs=0.005)
     assert result.nodes_with_cross_branch_assembly == 7
     assert result.mean_cross_branch_assembly_rate > 0.5
     # Every column of every reported assembly was explained by a committed set.
@@ -769,7 +771,7 @@ PINNED_SELECTION_BAR = 38
 PINNED_OUTSIDE_THE_BAR = {
     "context_free": ("2098",),
     "contextual": ("2098", "646"),
-    "assembly": ("1439", "2098", "646"),
+    "assembly": ("1028", "1217", "1239", "1439", "2098", "646"),
 }
 
 

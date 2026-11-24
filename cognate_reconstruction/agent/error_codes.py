@@ -148,6 +148,9 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "unknown-disposition": ToolErrorCategory.PROTOCOL,
         "conflicting-disposition": ToolErrorCategory.PROTOCOL,
         "excessive-unaccounted-residue-drop": ToolErrorCategory.PROTOCOL,
+        "phoneme-classes-disabled": ToolErrorCategory.PROTOCOL,
+        "phoneme-class-locked": ToolErrorCategory.PROTOCOL,
+        "invalid-phoneme-class": ToolErrorCategory.PROTOCOL,
         # A commitment's `reflexes` differ from the cited set's own. Split
         # from the support code below on 2026-08-24: they are different
         # mistakes with different fixes — one is a mis-spelled gap, the

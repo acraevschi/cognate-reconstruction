@@ -21,7 +21,7 @@ is refused. Neither is a judgement about the linguistics.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from cognate_reconstruction.agent.context import AgentContext
@@ -47,10 +47,16 @@ from cognate_reconstruction.schemas.alignment import (
 from cognate_reconstruction.schemas.inventory import (
     AlignmentOverride,
     CorrespondenceCommitment,
+    ProtoInventorySpec,
     ResiduePolicy,
     SegmentRestoration,
     conditioning_to_env,
 )
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PhonemeClassDefinition,
+    PhonemeClassRegistry,
+)
+from cognate_reconstruction.schemas.rules import RuleEnvironment
 from cognate_reconstruction.schemas.traversal import EvidenceRelation
 from cognate_reconstruction.traversal.assembler import build_plan, resolve_columns
 from cognate_reconstruction.alignment.units import evidence_map
@@ -775,14 +781,219 @@ def _restoration_is_attested(
 __all__ = [
     "apply_alignment_overrides",
     "check_complementary_splits",
+    "desugar_conditioning_or_reject",
     "expand_shared_claims",
     "materialize_shared_claims",
     "node_alignments",
     "node_inventory",
+    "resolve_and_desugar_spec",
     "resolve_shared_claim_members",
     "verify_commitments",
     "verify_restorations",
 ]
+
+
+def desugar_conditioning_or_reject(
+    raw_conditioning: RuleEnvironment | str | None,
+    *,
+    registry: PhonemeClassRegistry,
+    mode: str,
+    fallback_code: str = "dsl-parse-error",
+) -> RuleEnvironment | None:
+    """Desugar a conditioning string or `RuleEnvironment` under the active mode/registry."""
+    if raw_conditioning is None:
+        return None
+    if isinstance(raw_conditioning, RuleEnvironment):
+        return None if raw_conditioning == RuleEnvironment() else raw_conditioning
+    parser_map = None if mode == "off" else registry.as_parser_map()
+    try:
+        return conditioning_to_env(
+            raw_conditioning,
+            phoneme_classes=parser_map,
+            phoneme_class_mode=mode,
+        )
+    except ValueError as error:
+        msg = str(error)
+        if mode == "off" and (
+            "phoneme classes are disabled" in msg
+            or ("phoneme class" in msg and "$" in raw_conditioning)
+        ):
+            raise ToolInputError(
+                msg,
+                code="phoneme-classes-disabled",
+                remediation=(
+                    "Phoneme classes are disabled (--phoneme-class-mode off). "
+                    "Write explicit segment disjunctions like '{p, t, k, ʔ} _' "
+                    "instead of '$CLASS_ID', or enable --phoneme-class-mode model|file."
+                ),
+            ) from error
+        if (
+            "unknown phoneme class" in msg
+            or "invalid phoneme class" in msg
+            or "phoneme class reference" in msg
+        ):
+            known = [f"${defn.class_id}" for defn in registry.definitions]
+            hint = (
+                f"Active phoneme classes: {known}."
+                if known
+                else "No phoneme classes are currently active."
+            )
+            raise ToolInputError(
+                msg,
+                code="invalid-phoneme-class",
+                remediation=(
+                    f"{hint} Define classes in phoneme_classes (in model mode) "
+                    "or write explicit '{a, b}' disjunctions."
+                ),
+            ) from error
+        raise ToolInputError(
+            msg,
+            code=fallback_code,
+            remediation=(
+                "Supply a valid compact conditioning environment string "
+                "(e.g. 'ʔ _', '_ {i, e}', '{p, t, k, ʔ} _', '# _', '_ #') or null."
+            ),
+        ) from error
+
+
+def resolve_and_desugar_spec(
+    context: AgentContext,
+    spec: ProtoInventorySpec,
+    *,
+    segmentation_overlay_id: str | None = None,
+    allow_locked_file_match: bool = False,
+) -> tuple[ProtoInventorySpec, PhonemeClassRegistry, tuple[str, ...]]:
+    """Enforce `phoneme_class_mode`, validate collisions, and desugar all `$CLASS_ID` refs."""
+    mode = context.phoneme_class_mode
+    if mode == "off":
+        if spec.phoneme_classes:
+            raise ToolInputError(
+                "phoneme_classes cannot be supplied when phoneme classes are "
+                "disabled (--phoneme-class-mode off)",
+                code="phoneme-classes-disabled",
+                remediation=(
+                    "Remove phoneme_classes and write explicit segment "
+                    "disjunctions like '{p, t, k, ʔ} _', or enable "
+                    "--phoneme-class-mode model."
+                ),
+            )
+        registry = PhonemeClassRegistry(
+            (),
+            node_id=context.node_id,
+            child_ids=context.child_ids,
+        )
+        resolved_classes: tuple[PhonemeClassDefinition, ...] = ()
+    elif mode == "file":
+        registry = context.active_phoneme_class_registry()
+        file_defs = registry.definitions
+        if spec.phoneme_classes:
+            canonical_incoming = tuple(
+                sorted(spec.phoneme_classes, key=lambda c: c.class_id)
+            )
+            if not (allow_locked_file_match and canonical_incoming == file_defs):
+                raise ToolInputError(
+                    "phoneme_classes are locked by --phoneme-class-mode=file "
+                    "and cannot be redefined or overwritten by the model",
+                    code="phoneme-class-locked",
+                    remediation=(
+                        "Omit phoneme_classes and drop_phoneme_class_ids; "
+                        "reference the read-only active phoneme classes supplied "
+                        "by --phoneme-classes-file via $CLASS_ID."
+                    ),
+                )
+        resolved_classes = file_defs
+    else:
+        resolved_classes = tuple(
+            sorted(spec.phoneme_classes, key=lambda c: c.class_id)
+        )
+        registry = PhonemeClassRegistry(
+            resolved_classes,
+            node_id=context.node_id,
+            child_ids=context.child_ids,
+        )
+
+    attested = context.attested_glyphs(segmentation_overlay_id)
+    if registry.definitions:
+        try:
+            registry.validate_against_glyphs(attested)
+        except ValueError as error:
+            raise ToolInputError(
+                str(error),
+                code="invalid-phoneme-class",
+                remediation=(
+                    "Rename the colliding phoneme class_id so '$CLASS_ID' does "
+                    "not match any literal attested glyph."
+                ),
+            ) from error
+
+    desugared_commitments: list[CorrespondenceCommitment] = []
+    for item in spec.commitments:
+        raw_deferred = getattr(item, "_deferred_conditioning", None)
+        if raw_deferred is not None:
+            env = desugar_conditioning_or_reject(
+                raw_deferred,
+                registry=registry,
+                mode=mode,
+                fallback_code="dsl-parse-error",
+            )
+            updated = item.model_copy(update={"conditioning": env})
+            object.__setattr__(updated, "_deferred_conditioning", None)
+            desugared_commitments.append(updated)
+        else:
+            desugared_commitments.append(item)
+
+    desugared_shared = []
+    for claim in spec.shared_claims:
+        if isinstance(claim.conditioning, str) and "$" in claim.conditioning:
+            env = desugar_conditioning_or_reject(
+                claim.conditioning,
+                registry=registry,
+                mode=mode,
+                fallback_code="invalid-shared-claim",
+            )
+            canon_dsl = env.to_dsl() if env is not None else None
+            desugared_shared.append(
+                claim.model_copy(update={"conditioning": canon_dsl})
+            )
+        else:
+            desugared_shared.append(claim)
+
+    try:
+        desugared_spec = ProtoInventorySpec.model_validate(
+            {
+                **dict(spec),
+                "commitments": tuple(desugared_commitments),
+                "shared_claims": tuple(desugared_shared),
+                "phoneme_classes": resolved_classes,
+            }
+        )
+    except ValueError as error:
+        raise ToolInputError(
+            str(error),
+            code="invalid-shared-claim",
+            remediation=(
+                "After desugaring $CLASS_ID references, each correspondence set "
+                "may be committed at most once per conditioning environment."
+            ),
+        ) from error
+
+    warnings: tuple[str, ...] = ()
+    if registry.definitions:
+        proto_glyphs = (
+            {
+                item.proto_segment
+                for item in desugared_spec.commitments
+                if item.proto_segment is not None
+            }
+            | {
+                claim.proto_segment
+                for claim in desugared_spec.shared_claims
+                if claim.proto_segment is not None
+            }
+            | {rest.proto_segment for rest in desugared_spec.restorations}
+        )
+        warnings = registry.unattested_member_warnings(attested, proto_glyphs)
+    return desugared_spec, registry, warnings
 
 
 def resolve_shared_claim_members(claim, inventory) -> tuple[str, ...]:
@@ -893,7 +1104,13 @@ def materialize_shared_claims(shared_claims, inventory):
     return tuple(materialized)
 
 
-def expand_shared_claims(spec, inventory):
+def expand_shared_claims(
+    spec,
+    inventory,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
+):
     """Expand shared claims into local commitments using their measured counts.
 
     Patterns never grant execution by tuple equality. Changed selections or
@@ -903,13 +1120,42 @@ def expand_shared_claims(spec, inventory):
 
     locals_by_id = {s.set_id: s for s in inventory.sets}
     expanded = list(spec.commitments)
+    effective_classes = None if phoneme_class_mode == "off" else phoneme_classes
     for claim in spec.shared_claims:
         resolved_members = resolve_shared_claim_members(claim, inventory)
         try:
-            claim_env = conditioning_to_env(claim.conditioning)
+            claim_env = conditioning_to_env(
+                claim.conditioning,
+                phoneme_classes=effective_classes,
+                phoneme_class_mode=phoneme_class_mode,
+            )
         except ValueError as error:
+            msg = str(error)
+            if phoneme_class_mode == "off" and "phoneme classes are disabled" in msg:
+                raise ToolInputError(
+                    msg,
+                    code="phoneme-classes-disabled",
+                    remediation=(
+                        "Phoneme classes are disabled (--phoneme-class-mode off). "
+                        "Write explicit segment disjunctions like '{p, t, k, ʔ} _' "
+                        "instead of '$CLASS_ID', or enable --phoneme-class-mode model|file."
+                    ),
+                ) from error
+            if (
+                "unknown phoneme class" in msg
+                or "invalid phoneme class" in msg
+                or "phoneme class reference" in msg
+            ):
+                raise ToolInputError(
+                    msg,
+                    code="invalid-phoneme-class",
+                    remediation=(
+                        "Define the referenced class in phoneme_classes (in model mode) "
+                        "or write explicit '{a, b}' disjunctions."
+                    ),
+                ) from error
             raise ToolInputError(
-                str(error),
+                msg,
                 code="invalid-shared-claim",
                 remediation=(
                     "Supply a valid compact conditioning environment string "

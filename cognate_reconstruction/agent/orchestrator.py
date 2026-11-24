@@ -2615,6 +2615,11 @@ class AgentOrchestrator:
         )
 
     def run(self, context: AgentContext) -> AgentRunResult:
+        file_phoneme_classes = (
+            context.active_phoneme_class_registry().definitions or None
+            if context.phoneme_class_mode == "file"
+            else None
+        )
         payload = NodePromptPayload(
             node_id=context.node_id,
             active_children=tuple(
@@ -2637,6 +2642,7 @@ class AgentOrchestrator:
                 held_out_share=context.concept_split.held_out_share,
             ),
             commit_requirements=COMMIT_REQUIREMENT_NOTES,
+            phoneme_classes=file_phoneme_classes,
         )
         messages = _MessageLog()
         messages.append(

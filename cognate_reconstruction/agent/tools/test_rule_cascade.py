@@ -35,9 +35,15 @@ def test_rule_cascade(
 ) -> TestRuleCascadeResult:
     arguments = TestRuleCascadeArgs.model_validate(raw_arguments)
     active_children = set(context.child_ids)
+    parser_classes = context.parser_phoneme_classes()
     parsed = tuple(
         ReconstructionRule(
-            rule=parse_rule_or_reject(spec.dsl, rule_id=spec.rule_id),
+            rule=parse_rule_or_reject(
+                spec.dsl,
+                rule_id=spec.rule_id,
+                phoneme_classes=parser_classes,
+                phoneme_class_mode=context.phoneme_class_mode,
+            ),
             source_child_ids=spec.source_child_ids,
             # Preview is mechanical; confidence belongs to the later commit.
             confidence=1.0,

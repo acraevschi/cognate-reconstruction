@@ -72,3 +72,33 @@
    (c) **Re-survey & preview** under the returned `segmentation_overlay_id`
        (starting a fresh preview without `base_hypothesis_id`, since overlays
        change `evidence_revision`).
+6. **Within-pattern conditioned merger recovery:** When one correspondence
+   pattern reflects two merged proto-phonemes in complementary proto-environments,
+   commit the **same** `pattern_id` twice in `shared_claims`—once with an explicit
+   conditioning environment and once with `conditioning: null` for the elsewhere
+   branch—e.g.
+   `{"pattern_id": "csp-...", "conditioning": "_ {i, e}", "proto_segment": "k", "confidence": 0.9, "rationale": "...", "directionality_rationale": "..."}`
+   plus
+   `{"pattern_id": "csp-...", "conditioning": null, "proto_segment": "tʃ", "confidence": 0.9, "rationale": "..."}`.
+7. **Prosodic category separation & proto-neighbor conditioning refinement:**
+   When `context_association_pairs` links a checked tone or phonation category to
+   stop codas (`*-p, *-t, *-k, *-ʔ`), keep distinct prosodic categories separate
+   (e.g. checked `*⁴` vs. smooth `*²²`) instead of collapsing them unconditionedly.
+   Inspect `contributing_node_ids`, `top_neighbor_tuples`, and `attested_inventories`
+   to detect single-daughter coda mergers, and read
+   `conditioned_claim_diagnostics` (`matched_columns`, `missed_proto_neighbors`,
+   `cyclic_columns`) in `test_proto_assembly` to widen a partial match like
+   `"ʔ _"` to the full proto-neighbor set `"{p, t, k, ʔ} _"` in one turn.
+8. **Incremental disposition & phoneme-class patching (`base_hypothesis_id`):**
+   - `span_dispositions` merge by `(concept_id, peripheral_span_id)` across
+     patches; remove entries with `drop_span_disposition_ids` (`pspan-*` or
+     `"<concept_id>:<pspan-*>"`).
+   - `residue_dispositions` merge by `(concept_id, evidence_column_id)` or
+     `(concept_id, column_index)`; remove entries with
+     `drop_residue_disposition_keys` (`"<concept_id>:<evidence_column_id>"` or
+     `"<concept_id>:<column_index>"`).
+   - When `--phoneme-class-mode model` is active for the run, declare or update
+     classes via `phoneme_classes` (e.g.
+     `{"class_id": "STOP_CODA", "features": ["consonantal", "stop", "coda"], "members": ["p", "t", "k", "ʔ"]}`),
+     reference `"$STOP_CODA _"` in `conditioning` or rules, and remove classes
+     across `base_hypothesis_id` patches with `drop_phoneme_class_ids`.

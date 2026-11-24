@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import Literal
 
 from cognate_reconstruction.agent.context import (
@@ -40,6 +41,12 @@ from cognate_reconstruction.schemas.traversal import (
     NodeReconstructionContext,
 )
 from cognate_reconstruction.schemas.inventory import CommittedProtoInventory
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PHONEME_CLASS_MODES,
+    PhonemeClassFileSpec,
+    PhonemeClassReviewHook,
+    serialize_proposed_phoneme_classes,
+)
 from cognate_reconstruction.agent.tools.segment_morphemes import remap_analysis
 from cognate_reconstruction.traversal.assembler import ProtoInventoryAssembler
 from cognate_reconstruction.traversal.beam import (
@@ -191,9 +198,26 @@ class AgenticNodeReconstructor:
         peripheral_residue_policy: Literal["witness_default", "cladistic_tie"] | object = _UNSET,
         beam_policy: BeamPolicy | None = None,
         report_extensions: Iterable[str] = (),
+        phoneme_class_mode: str = "off",
+        phoneme_classes_spec: PhonemeClassFileSpec | None = None,
+        phoneme_class_review_hook: PhonemeClassReviewHook | None = None,
+        proposed_phoneme_classes_dir: Path | str | None = None,
     ) -> None:
         if max_failed_nodes is not None and max_failed_nodes < 0:
             raise ValueError("max_failed_nodes must be non-negative")
+        if phoneme_class_mode not in PHONEME_CLASS_MODES:
+            raise ValueError(
+                f"phoneme_class_mode must be one of {PHONEME_CLASS_MODES}; "
+                f"got {phoneme_class_mode!r}"
+            )
+        if phoneme_class_mode == "file" and phoneme_classes_spec is None:
+            raise ValueError(
+                "phoneme_classes_spec is required when phoneme_class_mode='file'"
+            )
+        if phoneme_class_mode != "file" and phoneme_classes_spec is not None:
+            raise ValueError(
+                "phoneme_classes_spec is only valid when phoneme_class_mode='file'"
+            )
         if isinstance(report_extensions, (str, bytes)):
             raise ValueError(
                 "report_extensions must be a collection of extension names, not a bare string"
@@ -333,6 +357,14 @@ class AgenticNodeReconstructor:
         self.survey_child_beam_top_k = self.beam_policy.survey_child_beam_top_k
         self.peripheral_residue_policy = self.beam_policy.peripheral_residue_policy
         self.report_extensions = resolved_extensions
+        self.phoneme_class_mode = phoneme_class_mode
+        self.phoneme_classes_spec = phoneme_classes_spec
+        self.phoneme_class_review_hook = phoneme_class_review_hook
+        self.proposed_phoneme_classes_dir = (
+            Path(proposed_phoneme_classes_dir)
+            if proposed_phoneme_classes_dir is not None
+            else None
+        )
         self.tied_confidence_threshold = (
             tied_confidence_threshold
             if tied_confidence_threshold is not None
@@ -447,6 +479,8 @@ class AgenticNodeReconstructor:
             survey_child_beam_top_k=self.survey_child_beam_top_k,
             beam_policy=self.beam_policy,
             report_extensions=self.report_extensions,
+            phoneme_class_mode=self.phoneme_class_mode,
+            file_phoneme_classes=self.phoneme_classes_spec,
         )
         try:
             run_result = self.orchestrator.run(context)
@@ -477,6 +511,19 @@ class AgenticNodeReconstructor:
             for child in child_beams
         )
         if isinstance(committed, CommittedProtoInventory):
+            reviewed_committed = self._finalize_node_phoneme_classes(
+                parent_node_id,
+                committed,
+            )
+            if reviewed_committed is not committed:
+                committed = reviewed_committed
+                run_result = AgentRunResult(
+                    reconstruction=committed,
+                    trajectory=run_result.trajectory.model_copy(
+                        update={"committed_reconstruction": committed}
+                    ),
+                    inspected_concept_ids=run_result.inspected_concept_ids,
+                )
             overrides = context.alignment_overrides(
                 committed.request.alignment_overlay_id
             )
@@ -516,6 +563,47 @@ class AgenticNodeReconstructor:
             parent_node_id, committed
         )
         return step
+
+    def _finalize_node_phoneme_classes(
+        self,
+        node_id: str,
+        committed: CommittedProtoInventory,
+    ) -> CommittedProtoInventory:
+        """Persist proposed model-mode phoneme classes and invoke any configured review hook."""
+        if self.phoneme_class_mode != "model":
+            return committed
+        committed_classes = committed.phoneme_classes or committed.request.phoneme_classes
+        if not committed_classes:
+            return committed
+        if (
+            self.proposed_phoneme_classes_dir is None
+            and self.phoneme_class_review_hook is None
+        ):
+            return committed
+        proposed = PhonemeClassFileSpec(classes=committed_classes)
+        artifact_path: Path | None = None
+        if self.proposed_phoneme_classes_dir is not None:
+            artifact_path = serialize_proposed_phoneme_classes(
+                proposed,
+                self.proposed_phoneme_classes_dir
+                / f"{node_id}_proposed_phoneme_classes.json",
+            )
+        if self.phoneme_class_review_hook is None:
+            return committed
+        approved = self.phoneme_class_review_hook.review_proposed_classes(
+            node_id=node_id,
+            proposed=proposed,
+            artifact_path=artifact_path,
+        )
+        approved_classes = approved.resolved_classes()
+        return committed.model_copy(
+            update={
+                "phoneme_classes": approved_classes,
+                "request": committed.request.model_copy(
+                    update={"phoneme_classes": approved_classes}
+                ),
+            }
+        )
 
     def _report_degraded_correspondence_maps(
         self,
@@ -649,6 +737,7 @@ def _held_out_unaccounted_rate(
         span_dispositions=committed.request.span_dispositions,
         restorations=committed.request.restorations,
         unit_orders=committed.request.unit_orders,
+        phoneme_classes=committed.phoneme_classes or committed.request.phoneme_classes,
     )
     return held_out_unaccounted_column_rate(
         context,

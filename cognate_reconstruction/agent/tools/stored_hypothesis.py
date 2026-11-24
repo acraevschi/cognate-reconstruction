@@ -15,8 +15,10 @@ from cognate_reconstruction.agent.schemas import (
 from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.agent.tools.inventory_evidence import (
     column_bindings,
+    desugar_conditioning_or_reject,
     expand_shared_claims,
     node_inventory,
+    resolve_and_desugar_spec,
 )
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.evidence import digest
@@ -30,6 +32,10 @@ from cognate_reconstruction.schemas.inventory import (
     SpanDisposition,
     conditioning_to_env,
     normalize_conditioning_string,
+)
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PhonemeClassDefinition,
+    PhonemeClassRegistry,
 )
 from cognate_reconstruction.schemas.rules import RuleEnvironment
 
@@ -151,6 +157,10 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
         default=(),
         description="Residue disposition keys ('<concept_id>:<evidence_column_id>' or '<concept_id>:<column_index>') to remove from base_hypothesis_id's residue_dispositions.",
     )
+    drop_phoneme_class_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Class IDs to remove from base_hypothesis_id's phoneme_classes in model mode.",
+    )
     residue_policy: ResiduePolicy | None = Field(
         default=None,
         description=(
@@ -177,6 +187,7 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
                 or self.drop_pattern_ids
                 or self.drop_span_disposition_ids
                 or self.drop_residue_disposition_keys
+                or self.drop_phoneme_class_ids
             ):
                 return self
             if not self.model_fields_set & {"choices", "commitments", "shared_claims"}:
@@ -273,19 +284,18 @@ def _conditioning_key(environment: RuleEnvironment | str | None) -> str | None:
 def _choice_to_commitment(
     choice: LocalCorrespondenceChoice,
     item,
+    *,
+    registry: PhonemeClassRegistry | None = None,
+    mode: str = "off",
 ) -> CorrespondenceCommitment:
     choice_data = dict(choice)
-    try:
-        choice_data["conditioning"] = conditioning_to_env(choice.conditioning)
-    except ValueError as error:
-        raise ToolInputError(
-            str(error),
-            code="dsl-parse-error",
-            remediation=(
-                "Supply a valid compact conditioning environment string "
-                "(e.g. 'ʔ _', '_ {i, e}', '{p, t, k, ʔ} _', '# _', '_ #') or null."
-            ),
-        ) from error
+    active_registry = registry if registry is not None else PhonemeClassRegistry(())
+    choice_data["conditioning"] = desugar_conditioning_or_reject(
+        choice.conditioning,
+        registry=active_registry,
+        mode=mode,
+        fallback_code="dsl-parse-error",
+    )
     return CorrespondenceCommitment(
         reflexes=item.segments,
         support=item.support,
@@ -558,13 +568,19 @@ def _finalize_stored_assembly_result(
     from cognate_reconstruction.agent.tools.proto_assembly import test_proto_assembly
 
     result = test_proto_assembly(full, context, call_id)
-    spec = ProtoInventorySpec(
+    raw_spec = ProtoInventorySpec(
         child_node_ids=context.child_ids,
         **{
             k: v
             for k, v in dict(full).items()
             if k not in {"concept_ids", "detail", "segmentation_overlay_id"}
         },
+    )
+    spec, _registry, _warnings = resolve_and_desugar_spec(
+        context,
+        raw_spec,
+        segmentation_overlay_id=full.segmentation_overlay_id,
+        allow_locked_file_match=True,
     )
     drop_issue = _drop_residue_commit_issue(
         context,
@@ -749,6 +765,40 @@ def _patch_span_dispositions(
     return tuple(patched)
 
 
+def _patch_phoneme_classes(
+    base: tuple[PhonemeClassDefinition, ...],
+    incoming: tuple[PhonemeClassDefinition, ...],
+    drop_ids: tuple[str, ...],
+) -> tuple[PhonemeClassDefinition, ...]:
+    incoming_ids = [defn.class_id for defn in incoming]
+    if len(incoming_ids) != len(set(incoming_ids)):
+        raise ToolInputError(
+            "phoneme_classes contains duplicate class_id entries",
+            code="invalid-phoneme-class",
+            remediation="Define each class_id at most once per call.",
+        )
+    by_id: dict[str, PhonemeClassDefinition] = {
+        defn.class_id: defn for defn in base
+    }
+    if drop_ids:
+        missing = [cid for cid in drop_ids if cid not in by_id]
+        if missing:
+            raise ToolInputError(
+                f"unknown phoneme class ID(s) in drop_phoneme_class_ids: {missing}",
+                code="invalid-phoneme-class",
+                remediation=(
+                    f"Valid class_ids on base_hypothesis_id: {sorted(by_id)}."
+                    if by_id
+                    else "base_hypothesis_id defines no phoneme_classes."
+                ),
+            )
+        for cid in drop_ids:
+            by_id.pop(cid, None)
+    for defn in incoming:
+        by_id[defn.class_id] = defn
+    return tuple(by_id[cid] for cid in sorted(by_id))
+
+
 def _validate_stored_assembly_args(raw_arguments) -> StoredAssemblyArgs:
     if isinstance(raw_arguments, StoredAssemblyArgs):
         return raw_arguments
@@ -775,25 +825,90 @@ def test_stored_assembly(raw_arguments, context, call_id):
 
     args = _validate_stored_assembly_args(raw_arguments)
     prior_witness = _prior_witness_hypothesis(context)
+    mode = context.phoneme_class_mode
+    if mode == "off" and (args.phoneme_classes or args.drop_phoneme_class_ids):
+        raise ToolInputError(
+            "phoneme_classes and drop_phoneme_class_ids cannot be supplied when "
+            "phoneme classes are disabled (--phoneme-class-mode off)",
+            code="phoneme-classes-disabled",
+            remediation=(
+                "Remove phoneme_classes / drop_phoneme_class_ids and write "
+                "explicit segment disjunctions like '{p, t, k, ʔ} _', or enable "
+                "--phoneme-class-mode model."
+            ),
+        )
+    if mode == "file" and (args.phoneme_classes or args.drop_phoneme_class_ids):
+        raise ToolInputError(
+            "phoneme_classes are locked by --phoneme-class-mode=file and cannot "
+            "be redefined or dropped by the model",
+            code="phoneme-class-locked",
+            remediation=(
+                "Omit phoneme_classes and drop_phoneme_class_ids; reference the "
+                "read-only active phoneme classes supplied by "
+                "--phoneme-classes-file via $CLASS_ID."
+            ),
+        )
     if args.base_hypothesis_id is None:
         if (
             args.drop_set_ids
             or args.drop_pattern_ids
             or args.drop_span_disposition_ids
             or args.drop_residue_disposition_keys
+            or args.drop_phoneme_class_ids
         ):
             raise ToolInputError(
-                "drop_set_ids, drop_pattern_ids, drop_span_disposition_ids, and "
-                "drop_residue_disposition_keys require base_hypothesis_id",
+                "drop_set_ids, drop_pattern_ids, drop_span_disposition_ids, "
+                "drop_residue_disposition_keys, and drop_phoneme_class_ids "
+                "require base_hypothesis_id",
                 code="invalid-hypothesis-patch",
                 remediation=(
                     "Pass base_hypothesis_id from an earlier same-session "
-                    "test_proto_assembly call to drop sets, patterns, or "
-                    "dispositions incrementally, or omit drop_* fields when "
-                    "starting a fresh hypothesis."
+                    "test_proto_assembly call to drop sets, patterns, "
+                    "dispositions, or phoneme classes incrementally, or omit "
+                    "drop_* fields when starting a fresh hypothesis."
                 ),
             )
         assert args.residue_policy is not None
+        if mode == "model":
+            fresh_ids = [defn.class_id for defn in args.phoneme_classes]
+            if len(fresh_ids) != len(set(fresh_ids)):
+                raise ToolInputError(
+                    "phoneme_classes contains duplicate class_id entries",
+                    code="invalid-phoneme-class",
+                    remediation="Define each class_id at most once per call.",
+                )
+            full_phoneme_classes = tuple(
+                sorted(args.phoneme_classes, key=lambda c: c.class_id)
+            )
+            active_registry = PhonemeClassRegistry(
+                full_phoneme_classes,
+                node_id=context.node_id,
+                child_ids=context.child_ids,
+            )
+        elif mode == "file":
+            full_phoneme_classes = ()
+            active_registry = context.active_phoneme_class_registry()
+        else:
+            full_phoneme_classes = ()
+            active_registry = PhonemeClassRegistry(
+                (),
+                node_id=context.node_id,
+                child_ids=context.child_ids,
+            )
+        if active_registry.definitions:
+            try:
+                active_registry.validate_against_glyphs(
+                    context.attested_glyphs(args.segmentation_overlay_id)
+                )
+            except ValueError as error:
+                raise ToolInputError(
+                    str(error),
+                    code="invalid-phoneme-class",
+                    remediation=(
+                        "Rename the colliding phoneme class_id so '$CLASS_ID' "
+                        "does not match any literal attested glyph."
+                    ),
+                ) from error
         sets, _ = node_inventory(
             context,
             segmentation_overlay_id=args.segmentation_overlay_id,
@@ -814,7 +929,14 @@ def test_stored_assembly(raw_arguments, context, call_id):
                         "shared_claims."
                     ),
                 )
-            resolved.append(_choice_to_commitment(choice, item))
+            resolved.append(
+                _choice_to_commitment(
+                    choice,
+                    item,
+                    registry=active_registry,
+                    mode=mode,
+                )
+            )
         full = TestProtoAssemblyArgs(
             unit_orders=args.unit_orders,
             shared_claims=args.shared_claims,
@@ -824,6 +946,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
             residue_witness_child_id=args.residue_witness_child_id,
             residue_dispositions=args.residue_dispositions,
             span_dispositions=args.span_dispositions,
+            phoneme_classes=full_phoneme_classes,
             concept_ids=args.concept_ids,
             segmentation_overlay_id=args.segmentation_overlay_id,
             alignment_overlay_id=args.alignment_overlay_id,
@@ -945,8 +1068,60 @@ def test_stored_assembly(raw_arguments, context, call_id):
             ),
         )
 
+    if mode == "model":
+        patched_phoneme_classes = _patch_phoneme_classes(
+            base_spec.phoneme_classes,
+            args.phoneme_classes if "phoneme_classes" in explicit else (),
+            args.drop_phoneme_class_ids,
+        )
+        active_registry = PhonemeClassRegistry(
+            patched_phoneme_classes,
+            node_id=context.node_id,
+            child_ids=context.child_ids,
+        )
+        full_phoneme_classes = patched_phoneme_classes
+    elif mode == "file":
+        active_registry = context.active_phoneme_class_registry()
+        full_phoneme_classes = ()
+    else:
+        active_registry = PhonemeClassRegistry(
+            (),
+            node_id=context.node_id,
+            child_ids=context.child_ids,
+        )
+        full_phoneme_classes = ()
+
+    if active_registry.definitions:
+        try:
+            active_registry.validate_against_glyphs(
+                context.attested_glyphs(segmentation_overlay_id)
+            )
+        except ValueError as error:
+            raise ToolInputError(
+                str(error),
+                code="invalid-phoneme-class",
+                remediation=(
+                    "Rename the colliding phoneme class_id so '$CLASS_ID' does "
+                    "not match any literal attested glyph."
+                ),
+            ) from error
+
     by_id = {s.set_id: s for s in sets.sets}
-    incoming_local: list[CorrespondenceCommitment] = list(args.commitments)
+    incoming_local: list[CorrespondenceCommitment] = []
+    for item in args.commitments:
+        raw_deferred = getattr(item, "_deferred_conditioning", None)
+        if raw_deferred is not None:
+            env = desugar_conditioning_or_reject(
+                raw_deferred,
+                registry=active_registry,
+                mode=mode,
+                fallback_code="dsl-parse-error",
+            )
+            updated = item.model_copy(update={"conditioning": env})
+            object.__setattr__(updated, "_deferred_conditioning", None)
+            incoming_local.append(updated)
+        else:
+            incoming_local.append(item)
     for choice in args.choices:
         item = by_id.get(choice.set_id)
         if item is None:
@@ -958,13 +1133,36 @@ def test_stored_assembly(raw_arguments, context, call_id):
                     "IDs for choices; csp-* patterns belong in shared_claims."
                 ),
             )
-        incoming_local.append(_choice_to_commitment(choice, item))
+        incoming_local.append(
+            _choice_to_commitment(
+                choice,
+                item,
+                registry=active_registry,
+                mode=mode,
+            )
+        )
+
+    incoming_shared: list[SharedCorrespondenceClaim] = []
+    for claim in args.shared_claims:
+        if isinstance(claim.conditioning, str) and "$" in claim.conditioning:
+            env = desugar_conditioning_or_reject(
+                claim.conditioning,
+                registry=active_registry,
+                mode=mode,
+                fallback_code="invalid-shared-claim",
+            )
+            canon_dsl = env.to_dsl() if env is not None else None
+            incoming_shared.append(
+                claim.model_copy(update={"conditioning": canon_dsl})
+            )
+        else:
+            incoming_shared.append(claim)
 
     # Validate that incoming claims do not overlap with themselves in the same call.
     incoming_check_spec = ProtoInventorySpec(
         child_node_ids=context.child_ids,
         commitments=tuple(incoming_local),
-        shared_claims=args.shared_claims,
+        shared_claims=tuple(incoming_shared),
         residue_dispositions=args.residue_dispositions,
         span_dispositions=args.span_dispositions,
         residue_policy=ResiduePolicy.DROP,
@@ -995,7 +1193,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
                 next_shared.append(carved)
         patched_shared = next_shared
 
-    for incoming_claim in args.shared_claims:
+    for incoming_claim in incoming_shared:
         ckey = _conditioning_key(incoming_claim.conditioning)
         claimed_members = _resolved_shared_members(incoming_claim, patterns_by_id)
         patched_local = [
@@ -1060,6 +1258,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
         residue_witness_child_id=residue_witness_child_id,
         residue_dispositions=residue_dispositions,
         span_dispositions=span_dispositions,
+        phoneme_classes=full_phoneme_classes,
         concept_ids=args.concept_ids,
         segmentation_overlay_id=segmentation_overlay_id,
         alignment_overlay_id=alignment_overlay_id,
@@ -1165,7 +1364,12 @@ def commit_stored_hypothesis(raw_arguments, context, call_id):
         and args.node_id == context.node_id
         and tuple(args.inventory.child_node_ids) == tuple(context.child_ids)
     ):
-        spec = args.inventory
+        spec, _registry, _warnings = resolve_and_desugar_spec(
+            context,
+            args.inventory,
+            segmentation_overlay_id=args.segmentation_overlay_id,
+            allow_locked_file_match=True,
+        )
         expected = hypothesis_digest(spec, args.segmentation_overlay_id)
         witnesses = context_evidence_digest(context)
         has_matching_preview = any(

@@ -546,6 +546,12 @@ def summarize_correspondences(
         attested_inventories = tuple(child_inventories)
         union_attested_segments = tuple(sorted(union_segments))
 
+    active_phoneme_classes = None
+    if arguments.offset == 0 and context.phoneme_class_mode == "file":
+        file_registry = context.active_phoneme_class_registry()
+        if file_registry.definitions:
+            active_phoneme_classes = file_registry.definitions
+
     return SummarizeCorrespondencesResult(
         evidence_revision=alignment_map.evidence_revision,
         work=work,
@@ -575,4 +581,5 @@ def summarize_correspondences(
         split_cognate_concept_count=split_cognate_concept_count,
         attested_inventories=attested_inventories,
         union_attested_segments=union_attested_segments,
+        active_phoneme_classes=active_phoneme_classes,
     )

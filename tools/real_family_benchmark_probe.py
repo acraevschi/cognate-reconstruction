@@ -80,6 +80,10 @@ from cognate_reconstruction.schemas.historical import HistoricalFormRole
 from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
 from cognate_reconstruction.schemas.inventory import CommittedProtoInventory
 from cognate_reconstruction.schemas.lexicon import LexicalForm
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PHONEME_CLASS_MODES,
+    load_phoneme_classes_file,
+)
 from cognate_reconstruction.schemas.rules import AnchorPolicy
 from cognate_reconstruction.schemas.traversal import ReconstructionStep
 from cognate_reconstruction.synthesis.diagnostics import build_explicit_case, load_explicit_case
@@ -691,6 +695,8 @@ class BenchmarkProfile:
     manifest_filename: str
     report_extensions: tuple[str, ...] = ()
     beam_policy: BeamPolicy = DEFAULT_LIVE_BEAM_POLICY
+    phoneme_class_mode: str = "off"
+    phoneme_classes_file: str | None = None
 
 
 def _normalize_report_extensions(raw: Sequence[str]) -> tuple[str, ...]:
@@ -797,6 +803,8 @@ def resolve_benchmark_profile(
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
     beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
     definition: str | Path | None = None,
     ignore_frozen_manifest: bool = False,
 ) -> BenchmarkProfile:
@@ -933,6 +941,48 @@ def resolve_benchmark_profile(
     else:
         resolved_beam_policy = DEFAULT_LIVE_BEAM_POLICY
 
+    manifest_pclass_mode = (
+        manifest_upgrades.get("phoneme_class_mode")
+        if isinstance(manifest_upgrades, Mapping)
+        else None
+    )
+    if phoneme_class_mode is not None:
+        resolved_phoneme_class_mode = str(phoneme_class_mode)
+    elif isinstance(manifest_pclass_mode, str) and manifest_pclass_mode:
+        resolved_phoneme_class_mode = manifest_pclass_mode
+    else:
+        resolved_phoneme_class_mode = "off"
+    if resolved_phoneme_class_mode not in PHONEME_CLASS_MODES:
+        raise ValueError(
+            f"Unsupported phoneme_class_mode {resolved_phoneme_class_mode!r}; "
+            f"expected one of {PHONEME_CLASS_MODES}"
+        )
+
+    manifest_pclass_file = (
+        manifest_upgrades.get("phoneme_classes_file")
+        if isinstance(manifest_upgrades, Mapping)
+        else None
+    )
+    if phoneme_classes_file is not None:
+        resolved_phoneme_classes_file: str | None = str(phoneme_classes_file)
+    elif (
+        resolved_phoneme_class_mode == "file"
+        and isinstance(manifest_pclass_file, str)
+        and manifest_pclass_file
+    ):
+        resolved_phoneme_classes_file = manifest_pclass_file
+    else:
+        resolved_phoneme_classes_file = None
+
+    if resolved_phoneme_class_mode == "file" and not resolved_phoneme_classes_file:
+        raise ValueError(
+            "--phoneme-classes-file PATH is required when phoneme_class_mode='file'"
+        )
+    if resolved_phoneme_class_mode != "file" and resolved_phoneme_classes_file is not None:
+        raise ValueError(
+            "--phoneme-classes-file is only valid with phoneme_class_mode='file'"
+        )
+
     default_run_prefix = (
         "b06b"
         if resolved_stage == "B06" and experiment_dir.name.lower().startswith("b06b-")
@@ -995,6 +1045,8 @@ def resolve_benchmark_profile(
         manifest_filename=f"manifest.{resolved_stage.lower()}-{resolved_family}.json",
         report_extensions=resolved_report_extensions,
         beam_policy=resolved_beam_policy,
+        phoneme_class_mode=resolved_phoneme_class_mode,
+        phoneme_classes_file=resolved_phoneme_classes_file,
     )
 
 
@@ -1083,7 +1135,13 @@ def source_manifest() -> dict[str, Any]:
     }
 
 
-def behavioural_digests(protocol: str, instructions_path: Path | None = None) -> dict[str, str]:
+def behavioural_digests(
+    protocol: str,
+    instructions_path: Path | None = None,
+    *,
+    phoneme_class_mode: str = "off",
+    phoneme_classes_file: str | None = None,
+) -> dict[str, str]:
     from types import SimpleNamespace
     from cognate_reconstruction import cli
 
@@ -1091,6 +1149,8 @@ def behavioural_digests(protocol: str, instructions_path: Path | None = None) ->
         inventory_protocol=protocol,
         agent_instructions=str(instructions_path) if instructions_path else None,
         anchors=None,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     return cli._behavioural_input_digests(args)
 
@@ -1104,6 +1164,8 @@ def first_node_prompt(
     tied_confidence_threshold: float | None = TIED_CONFIDENCE_THRESHOLD,
     beam_policy: BeamPolicy | None = None,
     report_extensions: Sequence[str] = (),
+    phoneme_class_mode: str = "off",
+    phoneme_classes_file: str | None = None,
 ) -> dict[str, Any]:
     """Digest of the exact first request a session at `node_id` receives (`$0` scripted peek)."""
     captured: dict[str, dict[str, Any]] = {}
@@ -1144,6 +1206,11 @@ def first_node_prompt(
                 ),
             )
 
+    phoneme_classes_spec = (
+        load_phoneme_classes_file(Path(phoneme_classes_file).expanduser())
+        if phoneme_class_mode == "file" and phoneme_classes_file
+        else None
+    )
     service = ReconstructionService(
         AgenticNodeReconstructor(
             AgentOrchestrator(
@@ -1157,6 +1224,8 @@ def first_node_prompt(
             tied_confidence_threshold=tied_confidence_threshold,
             beam_policy=beam_policy,
             report_extensions=tuple(report_extensions),
+            phoneme_class_mode=phoneme_class_mode,
+            phoneme_classes_spec=phoneme_classes_spec,
         )
     )
     try:
@@ -1206,6 +1275,8 @@ def _common_semantic_infer_flags(
     payload_filename: str = "burmish.payload.json",
     report_extensions: Sequence[str] = (),
     beam_policy: BeamPolicy = DEFAULT_LIVE_BEAM_POLICY,
+    phoneme_class_mode: str = "off",
+    phoneme_classes_file: str | None = None,
 ) -> list[str]:
     resolved_payload = payload_path or (inputs_dir / payload_filename)
     normalized_extensions = _normalize_report_extensions(report_extensions)
@@ -1246,6 +1317,11 @@ def _common_semantic_infer_flags(
         if beam_policy.tied_confidence_threshold is not None
         else []
     )
+    pclass_flags: list[str] = []
+    if phoneme_class_mode != "off":
+        pclass_flags.extend(["--phoneme-class-mode", phoneme_class_mode])
+        if phoneme_classes_file:
+            pclass_flags.extend(["--phoneme-classes-file", phoneme_classes_file])
     return [
         "--input",
         str(resolved_payload),
@@ -1279,6 +1355,7 @@ def _common_semantic_infer_flags(
         "--reasoning-history",
         "auto",
         *p3_flags,
+        *pclass_flags,
         *extension_flags,
     ]
 
@@ -1296,6 +1373,8 @@ def stage1_argv(
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
     beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1306,6 +1385,8 @@ def stage1_argv(
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
         beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     inputs_dir = experiment_dir / "inputs"
     target_run = (
@@ -1323,6 +1404,8 @@ def stage1_argv(
             payload_filename=profile.payload_filename,
             report_extensions=profile.report_extensions,
             beam_policy=profile.beam_policy,
+            phoneme_class_mode=profile.phoneme_class_mode,
+            phoneme_classes_file=profile.phoneme_classes_file,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -1358,6 +1441,8 @@ def stage2_resume_argv(
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
     beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1368,6 +1453,8 @@ def stage2_resume_argv(
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
         beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     inputs_dir = experiment_dir / "inputs"
     target_run = (
@@ -1385,6 +1472,8 @@ def stage2_resume_argv(
             payload_filename=profile.payload_filename,
             report_extensions=profile.report_extensions,
             beam_policy=profile.beam_policy,
+            phoneme_class_mode=profile.phoneme_class_mode,
+            phoneme_classes_file=profile.phoneme_classes_file,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -1486,6 +1575,8 @@ def freeze(
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
     beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
     price_table_source: Path = GEMINI_PRICE_TABLE,
     include_banked_critic_baselines: bool = True,
 ) -> dict[str, Any]:
@@ -1499,6 +1590,8 @@ def freeze(
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
         beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
         definition=definition,
         ignore_frozen_manifest=True,
     )
@@ -1577,6 +1670,8 @@ def freeze(
         max_output_tokens=profile.max_output_tokens,
         report_extensions=profile.report_extensions,
         beam_policy=profile.beam_policy,
+        phoneme_class_mode=profile.phoneme_class_mode,
+        phoneme_classes_file=profile.phoneme_classes_file,
     )
     s2_argv = stage2_resume_argv(
         experiment_dir,
@@ -1587,6 +1682,8 @@ def freeze(
         max_output_tokens=profile.max_output_tokens,
         report_extensions=profile.report_extensions,
         beam_policy=profile.beam_policy,
+        phoneme_class_mode=profile.phoneme_class_mode,
+        phoneme_classes_file=profile.phoneme_classes_file,
     )
 
     try:
@@ -1635,6 +1732,11 @@ def freeze(
         or profile.beam_policy.tied_confidence_threshold != TIED_CONFIDENCE_THRESHOLD
     )
     p3_clause = f", beam_policy=[{', '.join(p3_flag_names)}]" if p3_flag_names else ""
+    pclass_clause = (
+        f", phoneme_class_mode={profile.phoneme_class_mode}"
+        if profile.phoneme_class_mode != "off"
+        else ""
+    )
     threshold_clause = (
         f"--tied-confidence-threshold {profile.beam_policy.tied_confidence_threshold}, "
         if profile.beam_policy.tied_confidence_threshold is not None
@@ -1646,7 +1748,7 @@ def freeze(
             f"10 daughters), how does {HARNESS_MODEL} ({REASONING_EFFORT} thinking, "
             f"max_tokens={profile.max_output_tokens}, protocol={profile.protocol}, "
             f"{threshold_clause}"
-            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{p3_clause}{ext_clause}) perform on "
+            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{p3_clause}{pclass_clause}{ext_clause}) perform on "
             "symbol-exact/NED metrics and R06 corpus-wide phonological contrast preservation?"
         )
         downstream_note = (
@@ -1661,7 +1763,7 @@ def freeze(
             f"tone categories kept 100% intact), how does {HARNESS_MODEL} "
             f"({REASONING_EFFORT} thinking, max_tokens={profile.max_output_tokens}, "
             f"{threshold_clause}"
-            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{p3_clause}{ext_clause}) perform against pre-R01 banked Gemini "
+            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{p3_clause}{pclass_clause}{ext_clause}) perform against pre-R01 banked Gemini "
             "sweeps and deterministic ceilings on both symbol-exact/NED metrics and R06 "
             "corpus-wide phonological+tonal contrast preservation?"
         )
@@ -1716,7 +1818,12 @@ def freeze(
         "model_visible": {
             "instructions_sha256": _hash_text(instructions),
             "packaged_instructions_sha256": _hash_text(packaged_base_instructions),
-            **behavioural_digests(profile.protocol, None),
+            **behavioural_digests(
+                profile.protocol,
+                None,
+                phoneme_class_mode=profile.phoneme_class_mode,
+                phoneme_classes_file=profile.phoneme_classes_file,
+            ),
             f"first_request_{profile.gate_node_id}": first_node_prompt(
                 payload,
                 instructions,
@@ -1725,6 +1832,8 @@ def freeze(
                 tied_confidence_threshold=profile.beam_policy.tied_confidence_threshold,
                 beam_policy=profile.beam_policy,
                 report_extensions=profile.report_extensions,
+                phoneme_class_mode=profile.phoneme_class_mode,
+                phoneme_classes_file=profile.phoneme_classes_file,
             ),
             "downstream_requests": downstream_note,
         },
@@ -1737,6 +1846,18 @@ def freeze(
             **(
                 {"beam_policy": profile.beam_policy.settings_dict()}
                 if has_custom_beam_policy
+                else {}
+            ),
+            **(
+                {
+                    "phoneme_class_mode": profile.phoneme_class_mode,
+                    **(
+                        {"phoneme_classes_file": profile.phoneme_classes_file}
+                        if profile.phoneme_classes_file
+                        else {}
+                    ),
+                }
+                if profile.phoneme_class_mode != "off"
                 else {}
             ),
         },
@@ -1771,6 +1892,18 @@ def freeze(
                 **(
                     {"beam_policy": profile.beam_policy.settings_dict()}
                     if has_custom_beam_policy
+                    else {}
+                ),
+                **(
+                    {
+                        "phoneme_class_mode": profile.phoneme_class_mode,
+                        **(
+                            {"phoneme_classes_file": profile.phoneme_classes_file}
+                            if profile.phoneme_classes_file
+                            else {}
+                        ),
+                    }
+                    if profile.phoneme_class_mode != "off"
                     else {}
                 ),
                 "shared_run_dir": str(target_run),
@@ -2040,6 +2173,8 @@ def run_stage1(
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
     beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
 ) -> dict[str, Any]:
     """Launch Stage 1 (`--stop-after-node <gate_node_id>`) into a clean shared `run_dir`."""
     experiment_dir = experiment_dir.resolve()
@@ -2051,6 +2186,8 @@ def run_stage1(
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
         beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     target_run = (
         run_dir or default_run_dir(experiment_dir, stage=profile.stage, family=profile.family)
@@ -2082,6 +2219,8 @@ def run_stage1(
         max_output_tokens=profile.max_output_tokens,
         report_extensions=profile.report_extensions,
         beam_policy=profile.beam_policy,
+        phoneme_class_mode=profile.phoneme_class_mode,
+        phoneme_classes_file=profile.phoneme_classes_file,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -2270,6 +2409,8 @@ def run_stage2_resume(
     max_output_tokens: int | None = None,
     report_extensions: Sequence[str] | None = None,
     beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
 ) -> dict[str, Any]:
     """Resume the Stage 1 checkpoint directory through the remaining family nodes."""
     experiment_dir = experiment_dir.resolve()
@@ -2281,6 +2422,8 @@ def run_stage2_resume(
         max_output_tokens=max_output_tokens,
         report_extensions=report_extensions,
         beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     target_run = (
         run_dir or default_run_dir(experiment_dir, stage=profile.stage, family=profile.family)
@@ -2341,6 +2484,8 @@ def run_stage2_resume(
         max_output_tokens=profile.max_output_tokens,
         report_extensions=profile.report_extensions,
         beam_policy=profile.beam_policy,
+        phoneme_class_mode=profile.phoneme_class_mode,
+        phoneme_classes_file=profile.phoneme_classes_file,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -3180,6 +3325,24 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
                 "('witness_default' or 'cladistic_tie')"
             ),
         )
+        subparser.add_argument(
+            "--phoneme-class-mode",
+            choices=PHONEME_CLASS_MODES,
+            default=None,
+            help=(
+                "Override phoneme class conditioning mode forwarded to cli.py infer "
+                "('off', 'model', or 'file'; defaults to 'off')"
+            ),
+        )
+        subparser.add_argument(
+            "--phoneme-classes-file",
+            type=str,
+            default=None,
+            help=(
+                "Path to phoneme class spec JSON/YAML forwarded to cli.py infer "
+                "(valid only with --phoneme-class-mode file)"
+            ),
+        )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -3330,6 +3493,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_output_tokens=args.max_output_tokens,
             report_extensions=args.report_extensions,
             beam_policy=_resolve_cli_beam_policy_override(args, ignore_frozen_manifest=True),
+            phoneme_class_mode=args.phoneme_class_mode,
+            phoneme_classes_file=args.phoneme_classes_file,
         )
         print(json.dumps(out, indent=2))
     elif args.command == "run-stage1":
@@ -3344,6 +3509,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_output_tokens=args.max_output_tokens,
             report_extensions=args.report_extensions,
             beam_policy=_resolve_cli_beam_policy_override(args),
+            phoneme_class_mode=args.phoneme_class_mode,
+            phoneme_classes_file=args.phoneme_classes_file,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):
@@ -3378,6 +3545,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_output_tokens=args.max_output_tokens,
             report_extensions=args.report_extensions,
             beam_policy=_resolve_cli_beam_policy_override(args),
+            phoneme_class_mode=args.phoneme_class_mode,
+            phoneme_classes_file=args.phoneme_classes_file,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):

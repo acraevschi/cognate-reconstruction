@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
 from cognate_reconstruction.agent.error_codes import ToolInputError
@@ -14,6 +15,12 @@ from cognate_reconstruction.agent.holdout import (
 )
 from cognate_reconstruction.alignment.protocol import AlignmentProvider
 from cognate_reconstruction.rules.engine import RuleEngine
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PHONEME_CLASS_MODES,
+    PhonemeClassDefinition,
+    PhonemeClassFileSpec,
+    PhonemeClassRegistry,
+)
 from cognate_reconstruction.schemas.rules import AnchorPolicy
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
 from cognate_reconstruction.schemas.lexicon import ConceptMetadata
@@ -71,6 +78,9 @@ class AgentContext:
     survey_child_beam_top_k: int | None = None
     beam_policy: BeamPolicy = field(default_factory=BeamPolicy)
     report_extensions: frozenset[str] = field(default_factory=frozenset)
+    phoneme_class_mode: str = "off"
+    file_phoneme_classes: PhonemeClassFileSpec | None = None
+    latest_model_phoneme_classes: tuple[PhonemeClassDefinition, ...] = ()
     commit: CommittedHypothesis | None = None
     held_out_share: float = DEFAULT_HELD_OUT_SHARE
     # Derived, never supplied: the split is a function of the node ID and the
@@ -145,6 +155,15 @@ class AgentContext:
                 f"unknown report extensions: {unknown_extensions}; "
                 f"allowed: {sorted(ALLOWED_REPORT_EXTENSIONS)}"
             )
+        if self.phoneme_class_mode not in PHONEME_CLASS_MODES:
+            raise ValueError(
+                f"phoneme_class_mode must be one of {PHONEME_CLASS_MODES}; "
+                f"got {self.phoneme_class_mode!r}"
+            )
+        if self.phoneme_class_mode == "file" and self.file_phoneme_classes is None:
+            raise ValueError(
+                "file_phoneme_classes is required when phoneme_class_mode='file'"
+            )
         self.concept_split = split_concepts(
             self.node_id,
             (form.concept_id for form in self.all_forms),
@@ -179,6 +198,59 @@ class AgentContext:
         if self.anchor_policy is AnchorPolicy.IGNORE:
             return ()
         return self.anchors
+
+    def active_phoneme_class_registry(
+        self,
+        extra_classes: Sequence[PhonemeClassDefinition] = (),
+    ) -> PhonemeClassRegistry:
+        """Build the node-active phoneme-class registry for the current mode."""
+        if self.phoneme_class_mode == "off":
+            return PhonemeClassRegistry(
+                (),
+                node_id=self.node_id,
+                child_ids=self.child_ids,
+            )
+        if self.phoneme_class_mode == "file":
+            resolved = (
+                self.file_phoneme_classes.resolved_classes()
+                if self.file_phoneme_classes is not None
+                else ()
+            )
+            return PhonemeClassRegistry(
+                resolved,
+                node_id=self.node_id,
+                child_ids=self.child_ids,
+            )
+        merged_by_id: dict[str, PhonemeClassDefinition] = {
+            defn.class_id: defn for defn in self.latest_model_phoneme_classes
+        }
+        for defn in extra_classes:
+            merged_by_id[defn.class_id] = defn
+        return PhonemeClassRegistry(
+            tuple(merged_by_id.values()),
+            node_id=self.node_id,
+            child_ids=self.child_ids,
+        )
+
+    def parser_phoneme_classes(
+        self,
+        extra_classes: Sequence[PhonemeClassDefinition] = (),
+    ) -> dict[str, tuple[str, ...]] | None:
+        """Return `{class_id: members}` for parser calls, or `None` when mode is `off`."""
+        if self.phoneme_class_mode == "off":
+            return None
+        return self.active_phoneme_class_registry(extra_classes).as_parser_map()
+
+    def attested_glyphs(self, overlay_id: str | None = None) -> frozenset[str]:
+        """All distinct segment/grapheme tokens attested in active child lexicons."""
+        glyphs: set[str] = set()
+        for child_id in self.child_ids:
+            lexicon = self.lexicon(child_id, overlay_id)
+            for form in lexicon.forms:
+                for token in form.segments:
+                    if token:
+                        glyphs.add(token)
+        return frozenset(glyphs)
 
     def evidence_lexicon(
         self,

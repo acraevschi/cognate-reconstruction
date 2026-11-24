@@ -777,7 +777,17 @@ def _commit_inventory(
     if spec.alignment_overlay_id is not None:
         # Raises unknown-overlay for a stale or fabricated ID.
         context.alignment_overrides(spec.alignment_overlay_id)
-    from cognate_reconstruction.agent.tools.inventory_evidence import node_inventory, expand_shared_claims
+    from cognate_reconstruction.agent.tools.inventory_evidence import (
+        expand_shared_claims,
+        node_inventory,
+        resolve_and_desugar_spec,
+    )
+    spec, registry, pc_warnings = resolve_and_desugar_spec(
+        context,
+        spec,
+        segmentation_overlay_id=arguments.segmentation_overlay_id,
+        allow_locked_file_match=True,
+    )
     sets, _ = node_inventory(context, segmentation_overlay_id=arguments.segmentation_overlay_id,
         alignment_overlay_id=spec.alignment_overlay_id, unit_orders=spec.unit_orders)
     expanded = expand_shared_claims(spec, sets)
@@ -817,6 +827,8 @@ def _commit_inventory(
             segmentation_overlay_id=arguments.segmentation_overlay_id,
             detail=AssemblyDetail.SUMMARY,
             context=context,
+            active_phoneme_classes=registry.definitions or None,
+            phoneme_class_warnings=pc_warnings or None,
         ),
         held_out_unaccounted_column_rate=held_out_unaccounted_column_rate(
             context,
@@ -865,7 +877,12 @@ def commit_reconstruction(
                 f"rule {committed.rule_id!r} targets inactive children: {unknown}",
                 code="inactive-children",
             )
-        parsed = parse_rule_or_reject(committed.dsl, rule_id=committed.rule_id)
+        parsed = parse_rule_or_reject(
+            committed.dsl,
+            rule_id=committed.rule_id,
+            phoneme_classes=context.parser_phoneme_classes(),
+            phoneme_class_mode=context.phoneme_class_mode,
+        )
         validation = _resolve_validation(
             committed,
             parsed,
