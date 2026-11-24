@@ -36,9 +36,12 @@ from collections.abc import Sequence
 
 from cognate_reconstruction.agent.context import AgentContext
 from cognate_reconstruction.agent.schemas import (
+    MAX_SPLIT_COGNATE_CONCEPTS,
     AssemblyDetail,
     AssemblyProvenanceConceptSummary,
     AssemblyProvenanceSummary,
+    DisjointUnitComponent,
+    SplitCognateConceptSummary,
     TestProtoAssemblyArgs,
     TestProtoAssemblyResult,
     UncommittedPatternSummary,
@@ -47,6 +50,7 @@ from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.alignment.correspondence_sets import (
     one_reading_per_node,
 )
+from cognate_reconstruction.alignment.units import describe_split_cognate_concepts
 from cognate_reconstruction.agent.tools.inventory_evidence import (
     check_complementary_splits,
     column_bindings,
@@ -292,6 +296,7 @@ def assembly_result(
     detail: AssemblyDetail,
     context: AgentContext | None = None,
     recurrence_sets: Sequence[CorrespondenceSet] = (),
+    concept_ids: Sequence[str] = (),
 ) -> TestProtoAssemblyResult:
     from cognate_reconstruction.agent.tools.commit_reconstruction import inventory_commit_requirements
     missing = inventory_commit_requirements(committed.request.commitments)
@@ -345,6 +350,38 @@ def assembly_result(
             pattern_total=provenance.pattern_total,
         )
 
+    split_cognate_concepts: tuple[SplitCognateConceptSummary, ...] | None = None
+    split_cognate_concept_count: int | None = None
+    if context is not None:
+        active_lexicons = tuple(
+            context.evidence_lexicon(node_id, segmentation_overlay_id)
+            for node_id in spec.child_node_ids
+        )
+        split_infos, split_total = describe_split_cognate_concepts(
+            active_lexicons,
+            spec.child_node_ids,
+            concept_ids=concept_ids or None,
+            max_concepts=MAX_SPLIT_COGNATE_CONCEPTS,
+        )
+        if split_total > 0:
+            split_cognate_concepts = tuple(
+                SplitCognateConceptSummary(
+                    concept_id=item.concept_id,
+                    component_count=item.component_count,
+                    components=tuple(
+                        DisjointUnitComponent(
+                            unit_ids=comp.unit_ids,
+                            cognate_set_ids=comp.cognate_set_ids,
+                            node_ids=comp.node_ids,
+                            form_count=comp.form_count,
+                        )
+                        for comp in item.components
+                    ),
+                )
+                for item in split_infos
+            )
+            split_cognate_concept_count = split_total
+
     reports = step.assembly_reports
     if detail is AssemblyDetail.SUMMARY:
         reports = tuple(
@@ -392,6 +429,8 @@ def assembly_result(
         boundary_change_child_ids=derived.boundary_change_child_ids,
         unspellable_reflex_child_ids=derived.unspellable_reflex_child_ids,
         assembly_provenance=assembly_provenance,
+        split_cognate_concepts=split_cognate_concepts,
+        split_cognate_concept_count=split_cognate_concept_count,
     )
 
 
@@ -442,6 +481,7 @@ def test_proto_assembly(
         detail=arguments.detail,
         context=context,
         recurrence_sets=recurrence_sets,
+        concept_ids=arguments.concept_ids,
     )
     context.assembly_validations[call_id] = result
     return result
@@ -477,15 +517,34 @@ def verify_positions(spec, alignment_map):
         *((d, d.column_index, d.evidence_column_id) for d in spec.residue_dispositions),
         *((r, r.before_column_index, r.before_evidence_column_id) for r in spec.restorations),
     ]:
-        relevant = [a for a in alignment_map.alignments if a.concept_id == item.concept_id]
+        unit_id = getattr(item, "unit_id", None)
+        relevant = [
+            a
+            for a in alignment_map.alignments
+            if a.concept_id == item.concept_id
+            and (
+                unit_id is None
+                or any(c.unit_id == unit_id for c in a.evidence_columns)
+            )
+        ]
         ids = {a.evidence_columns[index].column_id for a in relevant if index < len(a.evidence_columns)}
-        append = any(index == len(a.evidence_columns) for a in relevant)
+        append_alignments = [a for a in relevant if index == len(a.evidence_columns)]
+        append = bool(append_alignments)
+        append_end_ids = {
+            a.evidence_columns[-1].column_id
+            for a in append_alignments
+            if a.evidence_columns
+        }
         if named is not None and named not in ids:
             raise ToolInputError("position names a stale or unrelated evidence column", code="alignment-failed",
                 remediation="Use evidence_column_id/before_evidence_column_id from a full preview under these exact overlays and analysis.")
-        if named is None and (len(ids) > 1 or (append and ids)):
+        if named is None and (
+            len(ids) > 1
+            or (append and ids)
+            or (append and unit_id is None and len(append_end_ids) > 1)
+        ):
             raise ToolInputError("position index is ambiguous across candidate analyses", code="alignment-failed",
-                remediation="Name evidence_column_id for a disposition or before_evidence_column_id for a restoration from the full preview; token equality and column numbers do not select provenance.")
+                remediation="Name evidence_column_id for a disposition or before_evidence_column_id/unit_id for a restoration from the full preview; token equality and column numbers do not select provenance.")
         if not ids and not (append and hasattr(item, "before_column_index")):
             raise ToolInputError("position is outside the current evidence", code="alignment-failed",
                 remediation="Inspect this concept with a full preview and use its exact column IDs/indices.")

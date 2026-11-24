@@ -48,3 +48,20 @@
    and/or setting `limit=200`, and paginating if `next_offset` is non-null so
    `limit=50` never truncates returned hits) rather than issuing separate
    single-concept calls.
+5. When `summarize_correspondences` or `test_proto_assembly` reports
+   `split_cognate_concepts`, those concepts partition into disjoint unit
+   co-occurrence components assembled as separate competing etymon candidates
+   (never concatenated). Disjoint unit IDs may reflect distinct lexemes,
+   lexical replacement, or split cognate annotations — unify them **only** when
+   comparative inspection establishes cognacy:
+   (a) **Inspect** via `search_forms(concept_ids=[...])` or
+       `get_alignments(node_ids=[...], cognate_set_ids=[...], respect_cognate_sets=false)`
+       to read exact `form_id`s and `segments` (`summarize_correspondences(respect_cognate_sets=false)`
+       is exploratory-only because its `cs-*` IDs cannot be committed).
+   (b) **Unify** (if cognate) via `segment_morphemes`, keeping `segments`
+       unchanged and supplying `analysis_claim=[{"unit_id": "cog:<target>", "cognate_set_id": "<target>", "segment_indices": [0, ..., n-1]}]`
+       (both `unit_id` and `cognate_set_id` must match the target unit and
+       cover `0..len-1`).
+   (c) **Re-survey & preview** under the returned `segmentation_overlay_id`
+       (starting a fresh preview without `base_hypothesis_id`, since overlays
+       change `evidence_revision`).

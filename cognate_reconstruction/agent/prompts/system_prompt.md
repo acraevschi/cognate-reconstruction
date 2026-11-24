@@ -143,6 +143,17 @@ Current evidence contract is units-v2; piece representation remains units-v1.
 Known pieces, exact column IDs and source positions survive parent propagation.
 Unknown analysis stays unknown. Equal tokens in different unit scopes need distinct
 choices. Structural + and - boundaries are not ordinary phonetic segments.
+Within each concept, disjoint unit co-occurrence components (reported in
+`split_cognate_concepts` when present) are assembled as separate competing etymon
+candidates rather than concatenated; disjoint unit IDs may reflect distinct
+lexemes, lexical replacement, or split cognate annotations. Unify split cognate
+annotations only when comparative evidence establishes cognacy: inspect exact
+`form_id`s and `segments` via `search_forms` or `get_alignments(..., respect_cognate_sets=false)`,
+call `segment_morphemes` with unchanged `segments` and `analysis_claim` carrying
+both `unit_id="cog:<target>"` and `cognate_set_id="<target>"` over `0..len-1`,
+then re-survey and preview under the new `segmentation_overlay_id`.
+`summarize_correspondences(respect_cognate_sets=false)` is exploratory-only
+because its `cs-*` IDs cannot be committed.
 
 Inspect a questionable layout before accepting it. `segment_morphemes` makes a
 boundary overlay, preserving phonetic tokens; analysis_claim can explicitly state

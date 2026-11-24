@@ -13,10 +13,13 @@ from collections.abc import Mapping
 from cognate_reconstruction.agent.context import AgentContext
 from cognate_reconstruction.agent.schemas import (
     DEFAULT_MIN_CORRESPONDENCE_SUPPORT,
+    MAX_SPLIT_COGNATE_CONCEPTS,
     ColumnPosition,
+    DisjointUnitComponent,
     EvidenceScope,
     OutgroupReflex,
     SetOutgroupProfile,
+    SplitCognateConceptSummary,
     SummarizeCorrespondencesArgs,
     SummarizeCorrespondencesResult,
 )
@@ -50,7 +53,10 @@ from cognate_reconstruction.schemas.common import (
     WorkbenchModel,
 )
 from cognate_reconstruction.schemas.traversal import EvidenceRelation
-from cognate_reconstruction.alignment.units import evidence_map
+from cognate_reconstruction.alignment.units import (
+    describe_split_cognate_concepts,
+    evidence_map,
+)
 
 
 def _is_singleton_boundary(item: CorrespondenceSet) -> bool:
@@ -367,6 +373,8 @@ def summarize_correspondences(
     # anchor that changed the support counts would make recurrence depend on
     # whether one happened to be supplied.
     work = None
+    split_cognate_concepts: tuple[SplitCognateConceptSummary, ...] | None = None
+    split_cognate_concept_count: int | None = None
     try:
         if arguments.respect_cognate_sets:
             full = tuple(context.evidence_lexicon(node, arguments.segmentation_overlay_id)
@@ -379,6 +387,30 @@ def summarize_correspondences(
             if selected_concepts:
                 alignment_map = alignment_map.model_copy(update={"alignments": tuple(
                     a for a in alignment_map.alignments if a.concept_id in selected_concepts)})
+            split_infos, split_total = describe_split_cognate_concepts(
+                full,
+                node_ids,
+                concept_ids=selected_concepts or None,
+                max_concepts=MAX_SPLIT_COGNATE_CONCEPTS,
+            )
+            if split_total > 0:
+                split_cognate_concepts = tuple(
+                    SplitCognateConceptSummary(
+                        concept_id=item.concept_id,
+                        component_count=item.component_count,
+                        components=tuple(
+                            DisjointUnitComponent(
+                                unit_ids=comp.unit_ids,
+                                cognate_set_ids=comp.cognate_set_ids,
+                                node_ids=comp.node_ids,
+                                form_count=comp.form_count,
+                            )
+                            for comp in item.components
+                        ),
+                    )
+                    for item in split_infos
+                )
+                split_cognate_concept_count = split_total
         else:
             alignment_map = context.aligner.align_multiple(
                 one_reading_per_node(lexicons), respect_cognate_sets=False,
@@ -510,4 +542,6 @@ def summarize_correspondences(
         context_association_pairs=assoc_pairs,
         context_association_pair_count=assoc_pair_count,
         filter_note=filter_note,
+        split_cognate_concepts=split_cognate_concepts,
+        split_cognate_concept_count=split_cognate_concept_count,
     )

@@ -61,6 +61,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from cognate_reconstruction.alignment.environments import (
     ColumnReading,
@@ -107,7 +108,13 @@ from cognate_reconstruction.traversal.beam import (
     normalize_and_prune,
 )
 from cognate_reconstruction.traversal.reconstructor import RuleBasedReconstructor
-from cognate_reconstruction.alignment.units import align_tuple, evidence_map, MAX_UNIT_TUPLES, source_analyses
+from cognate_reconstruction.alignment.units import (
+    MAX_UNIT_TUPLES,
+    align_tuple,
+    concept_unit_components,
+    evidence_map,
+    source_analyses,
+)
 from cognate_reconstruction.traversal.beam import beam_to_lexicon
 from cognate_reconstruction.schemas.evidence import FormAnalysis, EvidencePiece, AssemblyWork, digest
 
@@ -874,6 +881,13 @@ def _choose_column_commitment(
     say in its summary that the evidence does not decide.
     """
     return min(satisfied, key=_column_resolution_key)
+
+
+@dataclass(frozen=True)
+class _ComponentDistribution:
+    """Lightweight view over one component's candidates for a single child."""
+
+    candidates: tuple[Any, ...]
 
 
 def _assemble_segments(
@@ -1666,41 +1680,37 @@ class ProtoInventoryAssembler:
             frontier = expanded if preserve_all else expanded[: self.max_candidate_tuples]
         return [partial for partial, _score in frontier]
 
-    def assemble_concept(
+    def _assemble_component(
         self,
         parent_node_id: str,
         concept_id: str,
         distributions: Sequence[tuple[str, object]],
         plan: AssemblyPlan,
         *,
-        anchors: Sequence[LexicalForm],
+        comp_unit_order: Any | None,
+        anchor_segments: Mapping[str, tuple[str, ...]],
         derived: DerivedBranchRules,
         cache: dict[tuple, tuple[tuple[str | None, ...], ...]],
-    ) -> tuple[list[RawCandidate], dict[tuple[str, ...], ConceptAssembly]]:
-        """Assemble every candidate tuple of one concept into a parent form.
-
-        Returns the raw candidates for `normalize_and_prune` and, per distinct
-        assembled form, the report for the highest-scoring tuple that produced
-        it. Keyed by form rather than by tuple because two tuples can assemble
-        to one string, `normalize_and_prune` merges their mass, and the merged
-        form can then outrank the single best tuple — so the caller has to look
-        the report up by the form the beam actually reports, or the report and
-        the beam would describe different reconstructions.
-
-        A concept fewer than two children attest is passed
-        through unchanged: there is no correspondence to read, the reflex tuple
-        could match no set, and every column would fall to a residue policy whose
-        witness may not even be the attesting child. Today's identity does the
-        same thing, and it only ever emits forms some child actually produced.
-        """
-        anchor_segments = {anchor.form_id: anchor.segments for anchor in anchors}
+    ) -> tuple[
+        list[RawCandidate],
+        dict[tuple[tuple[str, ...], str], tuple[float, ConceptAssembly]],
+        dict[tuple[tuple[str, ...], str], list[float]],
+        dict[tuple[tuple[str, ...], str], tuple[float, int]],
+    ]:
+        """Assemble all candidate tuples within one connected unit component."""
         raw: list[RawCandidate] = []
-        best: dict[tuple[str, ...], tuple[float, ConceptAssembly]] = {}
+        best: dict[tuple[tuple[str, ...], str], tuple[float, ConceptAssembly]] = {}
+        base_scores_by_key: dict[tuple[tuple[str, ...], str], list[float]] = {}
+        best_col_stats: dict[tuple[tuple[str, ...], str], tuple[float, int]] = {}
         pass_through = len(distributions) < 2
-        analyses_by_id = {candidate.candidate_id: candidate.analysis
-                          for _, distribution in distributions for candidate in distribution.candidates}
-        self.work_counts = getattr(self, "work_counts", {"candidate_tuples": 0, "alignment_calls": 0, "cache_hits": 0})
-        for candidate_tuple in self._candidate_tuples(distributions, preserve_all=plan.contract_version != "legacy"):
+        analyses_by_id = {
+            candidate.candidate_id: candidate.analysis
+            for _, distribution in distributions
+            for candidate in distribution.candidates
+        }
+        for candidate_tuple in self._candidate_tuples(
+            distributions, preserve_all=plan.contract_version != "legacy"
+        ):
             self.work_counts["candidate_tuples"] += 1
             analysis = None
             evidence_columns = ()
@@ -1717,21 +1727,43 @@ class ProtoInventoryAssembler:
                 outcome_variants: tuple[tuple[ColumnOutcome, ...], ...] = ((),)
             else:
                 if plan.contract_version == "units-v2":
-                    forms = tuple(LexicalForm(form_id=candidate_id, variety_id=child_id,
-                        concept_id=concept_id, segments=segments, analysis=analyses_by_id[candidate_id])
-                        for child_id, candidate_id, segments, _ in candidate_tuple)
-                    forms = tuple(f.model_copy(update={"analysis": source_analyses(f)[0]}) for f in forms)
-                    reading = align_tuple(forms, plan.child_node_ids, self.aligner,
-                        unit_order=next((c for c in plan.unit_orders if c.concept_id == concept_id), None),
-                        overrides=plan.overrides.get(concept_id, ()), overlay_ids=plan.overlay_ids,
-                        cache=cache, counters=self.work_counts)
+                    forms = tuple(
+                        LexicalForm(
+                            form_id=candidate_id,
+                            variety_id=child_id,
+                            concept_id=concept_id,
+                            segments=segments,
+                            analysis=analyses_by_id[candidate_id],
+                        )
+                        for child_id, candidate_id, segments, _ in candidate_tuple
+                    )
+                    forms = tuple(
+                        f.model_copy(update={"analysis": source_analyses(f)[0]})
+                        for f in forms
+                    )
+                    reading = align_tuple(
+                        forms,
+                        plan.child_node_ids,
+                        self.aligner,
+                        unit_order=comp_unit_order,
+                        overrides=plan.overrides.get(concept_id, ()),
+                        overlay_ids=plan.overlay_ids,
+                        cache=cache,
+                        counters=self.work_counts,
+                    )
                     rows = tuple(member.aligned_segments for member in reading.members)
                     evidence_columns = reading.evidence_columns
                 else:
                     forms = ()
-                    rows = self.align_candidate_tuple(concept_id, segments_by_child, plan, cache)
-                base_outcomes, stats = resolve_columns(rows, concept_id, plan, evidence_columns=evidence_columns)
-                active_restorations = _restorations_for(plan, concept_id, evidence_columns)
+                    rows = self.align_candidate_tuple(
+                        concept_id, segments_by_child, plan, cache
+                    )
+                base_outcomes, stats = resolve_columns(
+                    rows, concept_id, plan, evidence_columns=evidence_columns
+                )
+                active_restorations = _restorations_for(
+                    plan, concept_id, evidence_columns
+                )
                 truncation_counter = [0]
                 outcome_variants = _expand_tied_outcomes(
                     base_outcomes,
@@ -1755,18 +1787,29 @@ class ProtoInventoryAssembler:
                 else:
                     assembled = _assemble_segments(outcomes, active_restorations)
                     column_mass = sum(outcome.log_mass for outcome in outcomes) + (
-                        RESTORATION_LOG_MASS
-                        * len(active_restorations)
+                        RESTORATION_LOG_MASS * len(active_restorations)
                     )
                 if plan.contract_version == "units-v2" and assembled:
                     if pass_through:
                         analysis = analyses_by_id[candidate_tuple[0][1]]
                     else:
-                        analysis = _assembled_analysis(outcomes, evidence_columns,
-                            active_restorations, forms)
-                        analysis = analysis.model_copy(update={"order_status":
-                            "model_claim" if any(c.concept_id == concept_id for c in plan.unit_orders)
-                            else "unresolved" if len(analysis.pieces) > 1 else "source"})
+                        analysis = _assembled_analysis(
+                            outcomes,
+                            evidence_columns,
+                            active_restorations,
+                            forms,
+                        )
+                        analysis = analysis.model_copy(
+                            update={
+                                "order_status": (
+                                    "model_claim"
+                                    if comp_unit_order is not None
+                                    else "unresolved"
+                                    if len(analysis.pieces) > 1
+                                    else "source"
+                                )
+                            }
+                        )
                 if not assembled:
                     # Every column reconstructed nothing. When the base variant
                     # (variant 0) explicitly deletes the entire concept, stop so
@@ -1782,9 +1825,9 @@ class ProtoInventoryAssembler:
                         if expected == assembled
                     )
                 )
+                base_score = child_score + column_mass
                 log_score = (
-                    child_score
-                    + column_mass
+                    base_score
                     + len(matched_anchors) * self.anchor_match_log_boost
                 )
                 base_derivation_id = (
@@ -1805,7 +1848,9 @@ class ProtoInventoryAssembler:
                                 else f"{base_derivation_id}:tie{variant_index}"
                             ),
                             analysis=analysis,
-                            alignment_ids=tuple(c.column_id for c in evidence_columns),
+                            alignment_ids=tuple(
+                                c.column_id for c in evidence_columns
+                            ),
                             child_candidate_ids=tuple(
                                 candidate_id
                                 for _child, candidate_id, *_rest in candidate_tuple
@@ -1825,7 +1870,11 @@ class ProtoInventoryAssembler:
                         ),
                     )
                 )
-                report_key = (assembled, analysis.compatibility_key() if analysis else "")
+                report_key = (
+                    assembled,
+                    analysis.compatibility_key() if analysis else "",
+                )
+                base_scores_by_key.setdefault(report_key, []).append(base_score)
                 previous = best.get(report_key)
                 if previous is not None and log_score <= previous[0]:
                     continue
@@ -1851,9 +1900,16 @@ class ProtoInventoryAssembler:
                     else variant_unaccounted
                 )
                 report = ConceptAssemblyReport(
-                    unit_ids=tuple(dict.fromkeys(c.unit_id for c in evidence_columns)),
-                    unmatched_columns=tuple(o.resolution for o in outcomes
-                        if o.resolution.resolved_by == "residue_policy")[:8] if plan.contract_version == "units-v2" else (),
+                    unit_ids=tuple(
+                        dict.fromkeys(c.unit_id for c in evidence_columns)
+                    ),
+                    unmatched_columns=tuple(
+                        o.resolution
+                        for o in outcomes
+                        if o.resolution.resolved_by == "residue_policy"
+                    )[:8]
+                    if plan.contract_version == "units-v2"
+                    else (),
                     concept_id=concept_id,
                     alignment_id=_assembly_alignment_id(
                         parent_node_id, concept_id, segments_by_child, plan
@@ -1885,7 +1941,192 @@ class ProtoInventoryAssembler:
                         anchors_available=bool(anchor_segments),
                     ),
                 )
-        return raw, {form: entry[1] for form, entry in best.items()}
+                best_col_stats[report_key] = (column_mass, len(outcomes))
+        return raw, best, base_scores_by_key, best_col_stats
+
+    def assemble_concept(
+        self,
+        parent_node_id: str,
+        concept_id: str,
+        distributions: Sequence[tuple[str, object]],
+        plan: AssemblyPlan,
+        *,
+        anchors: Sequence[LexicalForm],
+        derived: DerivedBranchRules,
+        cache: dict[tuple, tuple[tuple[str | None, ...], ...]],
+    ) -> tuple[list[RawCandidate], dict[tuple[tuple[str, ...], str], ConceptAssembly]]:
+        """Assemble every candidate tuple of one concept into a parent form.
+
+        Returns the raw candidates for `normalize_and_prune` and, per distinct
+        assembled form, the report for the highest-scoring tuple that produced
+        it. Keyed by form rather than by tuple because two tuples can assemble
+        to one string, `normalize_and_prune` merges their mass, and the merged
+        form can then outrank the single best tuple — so the caller has to look
+        the report up by the form the beam actually reports, or the report and
+        the beam would describe different reconstructions.
+
+        A concept fewer than two children attest is passed
+        through unchanged: there is no correspondence to read, the reflex tuple
+        could match no set, and every column would fall to a residue policy whose
+        witness may not even be the attesting child. Today's identity does the
+        same thing, and it only ever emits forms some child actually produced.
+
+        Under `units-v2`, when a concept's child candidates partition into two
+        or more disjoint unit co-occurrence components (distinct lexemes or
+        unmerged cognate sets), each component is assembled independently as a
+        competing etymon candidate rather than concatenating disjoint units into
+        one chimeric string.
+        """
+        anchor_segments = {anchor.form_id: anchor.segments for anchor in anchors}
+        self.work_counts = getattr(
+            self,
+            "work_counts",
+            {"candidate_tuples": 0, "alignment_calls": 0, "cache_hits": 0},
+        )
+        explicit_order = next(
+            (c for c in plan.unit_orders if c.concept_id == concept_id), None
+        )
+        if plan.contract_version != "units-v2" or len(distributions) < 2:
+            raw, best, _, _ = self._assemble_component(
+                parent_node_id,
+                concept_id,
+                distributions,
+                plan,
+                comp_unit_order=explicit_order,
+                anchor_segments=anchor_segments,
+                derived=derived,
+                cache=cache,
+            )
+            return raw, {form: entry[1] for form, entry in best.items()}
+
+        def _candidate_analysis(child_id: str, candidate: Any) -> FormAnalysis:
+            if candidate.analysis is not None:
+                return candidate.analysis
+            return source_analyses(
+                LexicalForm(
+                    form_id=candidate.candidate_id,
+                    variety_id=child_id,
+                    concept_id=concept_id,
+                    segments=candidate.segments,
+                )
+            )[0]
+
+        by_child = {
+            child_id: tuple((child_id, cand) for cand in dist.candidates)
+            for child_id, dist in distributions
+            if dist.candidates
+        }
+        components = concept_unit_components(
+            by_child,
+            plan.child_node_ids,
+            get_analysis=lambda pair: _candidate_analysis(pair[0], pair[1]),
+        )
+        if len(components) <= 1:
+            raw, best, _, _ = self._assemble_component(
+                parent_node_id,
+                concept_id,
+                distributions,
+                plan,
+                comp_unit_order=explicit_order,
+                anchor_segments=anchor_segments,
+                derived=derived,
+                cache=cache,
+            )
+            return raw, {form: entry[1] for form, entry in best.items()}
+
+        merged_raw: list[RawCandidate] = []
+        merged_best: dict[tuple[tuple[str, ...], str], tuple[float, ConceptAssembly]] = {}
+        witness_child_id = (
+            plan.child_node_ids[plan.residue_witness_index]
+            if (
+                plan.residue_policy is ResiduePolicy.RETAIN_FROM_WITNESS
+                and plan.residue_witness_index is not None
+            )
+            else None
+        )
+        for comp in components:
+            comp_distributions = tuple(
+                (
+                    child_id,
+                    _ComponentDistribution(
+                        candidates=tuple(
+                            cand for _ch, cand in comp.forms_by_child[child_id]
+                        )
+                    ),
+                )
+                for child_id in comp.attesting_child_ids
+            )
+            comp_unit_order = (
+                explicit_order
+                if (
+                    explicit_order is not None
+                    and len(comp_distributions) >= 2
+                    and (comp.unit_ids & set(explicit_order.unit_ids))
+                )
+                else None
+            )
+            comp_raw, comp_best, base_scores_by_key, best_col_stats = (
+                self._assemble_component(
+                    parent_node_id,
+                    concept_id,
+                    comp_distributions,
+                    plan,
+                    comp_unit_order=comp_unit_order,
+                    anchor_segments=anchor_segments,
+                    derived=derived,
+                    cache=cache,
+                )
+            )
+            if not comp_raw:
+                continue
+            attestation_mass = max(
+                1e-12,
+                sum(
+                    cand.probability
+                    for _ch, dist in comp_distributions
+                    for cand in dist.candidates
+                ),
+            )
+            grouped_base_scores = {
+                rk: _logsumexp(scores)
+                for rk, scores in base_scores_by_key.items()
+            }
+            winning_key = min(
+                grouped_base_scores,
+                key=lambda rk: (-grouped_base_scores[rk], rk[0], rk[1]),
+            )
+            max_base_m = grouped_base_scores[winning_key]
+            if len(comp_distributions) < 2:
+                evidence_quality_m = RESIDUE_COLUMN_LOG_MASS
+            else:
+                top_col_mass, top_col_count = best_col_stats[winning_key]
+                evidence_quality_m = (
+                    top_col_mass / top_col_count
+                    if top_col_count > 0
+                    else RESIDUE_COLUMN_LOG_MASS
+                )
+            witness_tie_break_m = (
+                RESIDUE_TIE_SECONDARY_PENALTY
+                if (
+                    witness_child_id is not None
+                    and witness_child_id in comp.attesting_child_ids
+                )
+                else 0.0
+            )
+            delta_m = (
+                -max_base_m
+                + math.log(attestation_mass)
+                + evidence_quality_m
+                + witness_tie_break_m
+            )
+            for assembled, log_score, derivation in comp_raw:
+                merged_raw.append((assembled, log_score + delta_m, derivation))
+            for rk, (score, assembly) in comp_best.items():
+                shifted_score = score + delta_m
+                prev = merged_best.get(rk)
+                if prev is None or shifted_score > prev[0]:
+                    merged_best[rk] = (shifted_score, assembly)
+        return merged_raw, {form: entry[1] for form, entry in merged_best.items()}
 
     def reconstruct(
         self,
@@ -2184,10 +2425,18 @@ class ProtoInventoryAssembler:
 
 def _restorations_for(plan, concept_id, evidence_columns):
     named = {column.column_id: index for index, column in enumerate(evidence_columns)}
+    comp_units = {column.unit_id for column in evidence_columns}
     found = {}
     for position, restoration in plan.restorations.get(concept_id, {}).items():
+        if (
+            evidence_columns
+            and restoration.unit_id is not None
+            and restoration.unit_id not in comp_units
+        ):
+            continue
         if isinstance(position, int):
-            found[position] = restoration
+            if not evidence_columns or position <= len(evidence_columns):
+                found[position] = restoration
         elif position in named:
             found[named[position]] = restoration
     return found

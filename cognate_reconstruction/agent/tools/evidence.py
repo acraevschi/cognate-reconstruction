@@ -21,6 +21,7 @@ from cognate_reconstruction.agent.schemas import (
     SegmentPosition,
 )
 from cognate_reconstruction.agent.tools.errors import ToolInputError
+from cognate_reconstruction.alignment.units import matches_cognate_set_filter
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     WorkbenchModel,
@@ -332,8 +333,8 @@ def search_forms(
                 continue
             if query and query not in _concept_text(concept):
                 continue
-            if selected_cognates and not (
-                selected_cognates & set(form.cognate_set_ids)
+            if selected_cognates and not matches_cognate_set_filter(
+                form, selected_cognates
             ):
                 continue
             sequence = (

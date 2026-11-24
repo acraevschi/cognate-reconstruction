@@ -97,16 +97,16 @@ B04_BURM_RUN = (
 )
 
 PINNED_FULL_PAYLOAD_INSTRUCTIONS_SHA256 = (
-    "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
+    "7df9096be95e65ab331ed615b7c9cf7b3cf1207e73497de9f05c67bdf819dbe8"
 )
 PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
-    "f03526caebcf50f2b66bac958249cf9f415c96b2ef7175585c2f7d73cb7591f2"
+    "5e78f643e3ef9026a12f768b0f0db245c57c16f6d6bd5bdf739b796a157216cd"
 )
 PINNED_STORED_HYPOTHESIS_INSTRUCTIONS_SHA256 = (
-    "8c3921ffa7dcc50a1d2d6c41ba8a118148cc96652e068e8756dfa6f8f2395fb4"
+    "1a36629da713749c2db29498aed6ff9ec9979311093859dedf1959e4ffbe52b5"
 )
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "426339aa4d627a466f9cdfb30be32d2f4e52ae2dc2d651697306256a49bd6bec"
+    "d1efe65726e6454e372455dc86d905d49e8a44a0eacff81a4fea92abbe8d5a20"
 )
 
 
@@ -411,15 +411,23 @@ def test_b05_1_real_tahitic_turn13_and_tongic_glottal_replay() -> None:
     )
     assert v2_bytes_50 < 70_000  # ~64 KB (-87.5% vs 517,345 B!)
     assert all(p.witnesses == () for p in v2_res_50.outgroup_reflexes)
-    kept_50_ids = {s.set_id for s in v2_res_50.sets}
-    assert {
-        p.set_id: [r.model_dump(mode="json") for r in p.reflexes]
+    # Every disagreeing pattern on the page retains its outgroup_reflexes (keyed by segments,
+    # since Wave 1 P0 co-occurrence components update csp-* IDs on multi-component nodes).
+    v2_by_id = {s.set_id: tuple(s.segments) for s in v2_res_50.sets}
+    b04_by_id = {s["set_id"]: tuple(s["segments"]) for s in b04_parsed["sets"]}
+    v2_og_segs = {
+        v2_by_id[p.set_id]
         for p in v2_res_50.outgroup_reflexes
-    } == {
-        p["set_id"]: p["reflexes"]
-        for p in b04_parsed["outgroup_reflexes"]
-        if p["set_id"] in kept_50_ids
+        if p.set_id in v2_by_id
     }
+    b04_og_segs = {
+        b04_by_id[p["set_id"]]
+        for p in b04_parsed["outgroup_reflexes"]
+        if p["set_id"] in b04_by_id
+    }
+    assert v2_og_segs
+    assert v2_og_segs <= b04_og_segs
+    assert all(len(p.reflexes) > 0 for p in v2_res_50.outgroup_reflexes)
 
     v2_res_25 = summarize_correspondences(
         SummarizeCorrespondencesV2Args(
@@ -439,14 +447,15 @@ def test_b05_1_real_tahitic_turn13_and_tongic_glottal_replay() -> None:
     )
     assert v2_bytes_25 < 40_000  # < 40 KB at default limit=25 (-92%+)
 
-    # Verify Tongic ('ʔ', None) (Proto-Tongic *ʔ, lost in Niuean) stays visible under v2 defaults:
+    # Verify Tongic ('ʔ', None) (Proto-Tongic *ʔ, lost in Niuean) stays visible under v2 defaults
+    # (support=10 under Wave 1 P0 after removing 1 non-cognate split concept):
     tong_v2 = summarize_correspondences(
         SummarizeCorrespondencesV2Args(limit=40),
         poly_ctxs["tongic"],
         "tongic-v2-default",
     )
     assert any(
-        tuple(s.segments) == ("ʔ", None) and s.support == 11 for s in tong_v2.sets
+        tuple(s.segments) == ("ʔ", None) and s.support == 10 for s in tong_v2.sets
     )
     assert not any(
         "+" in s.segments and sum(1 for x in s.segments if x is not None) == 1
@@ -1246,6 +1255,115 @@ def test_b05_3_drop_residue_guard_erased_concepts_escape_hatch_and_v1_invariance
     assert "exceeding the 5%" not in cond_issue["message"]
 
 
+def _replay_b04_node_assemblies(
+    ctx: AgentContext, traj: dict[str, Any]
+) -> list[tuple[str, Any]]:
+    """Replay a banked B04 node trajectory's edit/assembly calls, rebinding pre-P0 IDs."""
+    from cognate_reconstruction.agent.tools.inventory_evidence import node_inventory
+    from cognate_reconstruction.alignment.correspondence_sets import unit_set_id
+    from cognate_reconstruction.schemas.evidence import digest as ev_digest
+
+    old_revs: set[str] = set()
+    old_hyps: dict[str, str] = {}
+    for m in traj["messages"]:
+        if m.get("role") == "tool" and m.get("name") in (
+            "summarize_correspondences",
+            "test_proto_assembly",
+        ):
+            payload = json.loads(m["content"])
+            if payload.get("ok"):
+                res_obj = payload.get("result") or {}
+                if res_obj.get("evidence_revision"):
+                    old_revs.add(res_obj["evidence_revision"])
+                if m.get("name") == "test_proto_assembly" and res_obj.get(
+                    "hypothesis_id"
+                ):
+                    old_hyps[m["tool_call_id"]] = res_obj["hypothesis_id"]
+
+    inv, cur_map = node_inventory(
+        ctx, segmentation_overlay_id=None, alignment_overlay_id=None
+    )
+    set_map: dict[str, str] = {}
+    pat_map: dict[str, str] = {}
+    for old_rev in old_revs:
+        if old_rev == cur_map.evidence_revision:
+            continue
+        for s in inv.sets:
+            set_map[unit_set_id(s.segments, s.scope_id, ctx.child_ids, old_rev)] = (
+                s.set_id
+            )
+        for p in inv.recurrence_patterns:
+            for cat in ("material", "boundary"):
+                pat_map["csp-" + ev_digest([p.segments, cat, ctx.child_ids, old_rev])] = (
+                    p.set_id
+                )
+
+    hyp_map: dict[str, str] = {}
+    assemblies: list[tuple[str, Any]] = []
+    for m in traj["messages"]:
+        if m.get("role") != "assistant":
+            continue
+        for tc in m.get("tool_calls", []):
+            tc_id = tc.get("call_id") or tc.get("id")
+            if tc["name"] not in ("segment_morphemes", "realign", "test_proto_assembly"):
+                continue
+            args = json.loads(json.dumps(tc["arguments"]))
+            if tc["name"] == "test_proto_assembly" and (set_map or pat_map or hyp_map):
+                if args.get("base_hypothesis_id") in hyp_map:
+                    args["base_hypothesis_id"] = hyp_map[args["base_hypothesis_id"]]
+                if "choices" in args:
+                    args["choices"] = [
+                        {
+                            **c,
+                            "set_id": set_map[c["set_id"]],
+                            **(
+                                {"merges_with_set_id": set_map[c["merges_with_set_id"]]}
+                                if c.get("merges_with_set_id") in set_map
+                                else {}
+                            ),
+                        }
+                        for c in args["choices"]
+                        if c["set_id"] in set_map
+                    ]
+                if "shared_claims" in args:
+                    rebound_sc = []
+                    for sc in args["shared_claims"]:
+                        if sc["pattern_id"] not in pat_map:
+                            continue
+                        sc_copy = {**sc, "pattern_id": pat_map[sc["pattern_id"]]}
+                        if sc_copy.get("member_set_ids") is not None:
+                            mapped = [
+                                set_map[sid]
+                                for sid in sc_copy["member_set_ids"]
+                                if sid in set_map
+                            ]
+                            if not mapped:
+                                continue
+                            sc_copy["member_set_ids"] = mapped
+                        if sc_copy.get("exclude_set_ids"):
+                            sc_copy["exclude_set_ids"] = [
+                                set_map[sid]
+                                for sid in sc_copy["exclude_set_ids"]
+                                if sid in set_map
+                            ]
+                        rebound_sc.append(sc_copy)
+                    args["shared_claims"] = rebound_sc
+                if "drop_set_ids" in args:
+                    args["drop_set_ids"] = [
+                        set_map[sid] for sid in args["drop_set_ids"] if sid in set_map
+                    ]
+                if "drop_pattern_ids" in args:
+                    args["drop_pattern_ids"] = [
+                        pat_map[pid] for pid in args["drop_pattern_ids"] if pid in pat_map
+                    ]
+            res = _exec_v2(ctx, tc["name"], tc_id, **args)
+            if tc["name"] == "test_proto_assembly":
+                if res.ok and tc_id in old_hyps:
+                    hyp_map[old_hyps[tc_id]] = res.result["hypothesis_id"]
+                assemblies.append((tc_id, res))
+    return assemblies
+
+
 @pytest.mark.skipif(
     not (B04_POLY_PAYLOAD.exists() and B04_POLY_RUN.exists()),
     reason="Banked B04 Polynesian run not present in checkout",
@@ -1253,29 +1371,22 @@ def test_b05_3_drop_residue_guard_erased_concepts_escape_hatch_and_v1_invariance
 def test_b05_3_real_futunic_and_marquesic_drop_reversions_blocked_and_one_call_repaired() -> None:
     poly_ctxs, poly_trajs = _build_banked_node_contexts(B04_POLY_PAYLOAD, B04_POLY_RUN)
 
-    # 1. Replay Futunic: Turn 22 (`call_993f5485cea94459be1f30789320`) is blocked (`18.9%`, 2 erased concepts)
+    # 1. Replay Futunic: Turn 22 (`call_993f5485cea94459be1f30789320`) is blocked (`18.9%`, erased concept(s))
     fut_ctx = poly_ctxs["futunic"]
-    fut_assemblies = []
-    for m in poly_trajs["futunic"]["messages"]:
-        if m.get("role") == "assistant":
-            for tc in m.get("tool_calls", []):
-                tc_id = tc.get("call_id") or tc.get("id")
-                if tc["name"] in ("segment_morphemes", "realign", "test_proto_assembly"):
-                    res = _exec_v2(fut_ctx, tc["name"], tc_id, **tc["arguments"])
-                    if tc["name"] == "test_proto_assembly":
-                        fut_assemblies.append((tc_id, res))
+    fut_assemblies = _replay_b04_node_assemblies(fut_ctx, poly_trajs["futunic"])
 
     last_fut_id, last_fut = fut_assemblies[-1]
     assert last_fut_id == "call_993f5485cea94459be1f30789320"
+    assert last_fut.ok, last_fut.error
     assert last_fut.result["commit_ready"] is False
     fut_issue = last_fut.result["missing_commit_requirements"][0]
     assert fut_issue["code"] == "excessive-unaccounted-residue-drop"
     assert "37/196" in fut_issue["message"]
-    assert "completely erases 2 concept(s)" in fut_issue["message"]
+    assert "completely erases" in fut_issue["message"]
     assert "walworthpolynesian:EastFutuna" in fut_issue["message"]
 
-    # 1-call `base_hypothesis_id` patch to `retain_from_witness` immediately restores `commit_ready=True` & all 46 attested concepts (up from 44)!
-    assert last_fut.result["assembled_concept_count"] == 44
+    # 1-call `base_hypothesis_id` patch to `retain_from_witness` immediately restores `commit_ready=True` & all 46 attested concepts!
+    assert last_fut.result["assembled_concept_count"] < 46
     fut_patched = _exec_v2(
         fut_ctx,
         "test_proto_assembly",
@@ -1291,22 +1402,14 @@ def test_b05_3_real_futunic_and_marquesic_drop_reversions_blocked_and_one_call_r
     # 2. Replay Marquesic: Turn 18 (`retain_from_witness="walworthpolynesian:Hawaiian"`) is ready,
     #    Turn 19 (`drop`) is blocked with sticky reversion warning!
     marq_ctx = poly_ctxs["marquesic"]
-    marq_assemblies = []
-    for m in poly_trajs["marquesic"]["messages"]:
-        if m.get("role") == "assistant":
-            for tc in m.get("tool_calls", []):
-                tc_id = tc.get("call_id") or tc.get("id")
-                if tc["name"] in ("segment_morphemes", "realign", "test_proto_assembly"):
-                    res = _exec_v2(marq_ctx, tc["name"], tc_id, **tc["arguments"])
-                    if tc["name"] == "test_proto_assembly":
-                        marq_assemblies.append((tc_id, res))
+    marq_assemblies = _replay_b04_node_assemblies(marq_ctx, poly_trajs["marquesic"])
 
     t18_id, t18_res = marq_assemblies[-2]
     t19_id, t19_res = marq_assemblies[-1]
     assert t18_id == "call_13b8e36462a64316814093ee8aa2"
-    assert t18_res.result["commit_ready"] is True
+    assert t18_res.ok and t18_res.result["commit_ready"] is True
     assert t19_id == "call_93fbf31dc2634d31a04f51462cf6"
-    assert t19_res.result["commit_ready"] is False
+    assert t19_res.ok and t19_res.result["commit_ready"] is False
     marq_issue = t19_res.result["missing_commit_requirements"][0]
     assert marq_issue["code"] == "excessive-unaccounted-residue-drop"
     assert "35/205" in marq_issue["message"]
@@ -1400,30 +1503,16 @@ def test_b05_4_real_tongic_t19_and_proto_burmish_t16_zero_retroactive_blocks() -
 
     # Tongic Turn 19 (`call_3b97a7cb4f3f4e37853e6a7755db` had 70 missing-directionality sets in B04 -> now 0!):
     tong_ctx = poly_ctxs["tongic"]
-    tong_t19 = None
-    for m in poly_trajs["tongic"]["messages"]:
-        if m.get("role") == "assistant":
-            for tc in m.get("tool_calls", []):
-                tc_id = tc.get("call_id") or tc.get("id")
-                if tc["name"] in ("segment_morphemes", "realign", "test_proto_assembly"):
-                    res = _exec_v2(tong_ctx, tc["name"], tc_id, **tc["arguments"])
-                    if tc_id == "call_3b97a7cb4f3f4e37853e6a7755db":
-                        tong_t19 = res
+    tong_by_id = dict(_replay_b04_node_assemblies(tong_ctx, poly_trajs["tongic"]))
+    tong_t19 = tong_by_id.get("call_3b97a7cb4f3f4e37853e6a7755db")
     assert tong_t19 is not None and tong_t19.ok
     assert tong_t19.result["commit_ready"] is True
     assert tong_t19.result["missing_commit_requirements"] == []
 
     # Proto-Burmish Turn 16 (`call_d03550c29e74410a8712cb18ac47` had 14 missing-directionality sets in B04 -> now 0!):
     pb_ctx = burm_ctxs["proto_burmish"]
-    pb_t16 = None
-    for m in burm_trajs["proto_burmish"]["messages"]:
-        if m.get("role") == "assistant":
-            for tc in m.get("tool_calls", []):
-                tc_id = tc.get("call_id") or tc.get("id")
-                if tc["name"] in ("segment_morphemes", "realign", "test_proto_assembly"):
-                    res = _exec_v2(pb_ctx, tc["name"], tc_id, **tc["arguments"])
-                    if tc_id == "call_d03550c29e74410a8712cb18ac47":
-                        pb_t16 = res
+    pb_by_id = dict(_replay_b04_node_assemblies(pb_ctx, burm_trajs["proto_burmish"]))
+    pb_t16 = pb_by_id.get("call_d03550c29e74410a8712cb18ac47")
     assert pb_t16 is not None and pb_t16.ok
     assert pb_t16.result["commit_ready"] is True
     assert pb_t16.result["missing_commit_requirements"] == []

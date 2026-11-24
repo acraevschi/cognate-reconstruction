@@ -7,7 +7,10 @@ from cognate_reconstruction.agent.context import AgentContext
 from cognate_reconstruction.agent.schemas import GetAlignmentsArgs, GetAlignmentsResult
 from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.schemas.common import WorkbenchModel
-from cognate_reconstruction.alignment.units import evidence_map
+from cognate_reconstruction.alignment.units import (
+    evidence_map,
+    matches_cognate_set_filter,
+)
 from cognate_reconstruction.alignment.lingpy_adapter import _pairwise_map
 from cognate_reconstruction.schemas.alignment import CorrespondenceDetail
 
@@ -20,12 +23,13 @@ def get_alignments(
     arguments = GetAlignmentsArgs.model_validate(raw_arguments)
     selected = set(arguments.concept_ids)
     selected_forms = set(arguments.form_ids)
+    selected_cognates = set(arguments.cognate_set_ids)
     lexicons = []
     for node_id in arguments.node_ids:
         lexicon = context.evidence_lexicon(
             node_id, arguments.segmentation_overlay_id
         )
-        if selected or selected_forms:
+        if selected or selected_forms or selected_cognates:
             lexicon = lexicon.model_copy(
                 update={
                     "forms": tuple(
@@ -33,15 +37,22 @@ def get_alignments(
                         for form in lexicon.forms
                         if (not selected or form.concept_id in selected)
                         and (not selected_forms or form.form_id in selected_forms)
+                        and matches_cognate_set_filter(form, selected_cognates)
                     )
                 }
             )
         lexicons.append(lexicon)
+    matched_concepts = (
+        {form.concept_id for lexicon in lexicons for form in lexicon.forms}
+        if selected_cognates
+        else None
+    )
     anchors = (
         tuple(
             anchor
             for anchor in context.active_anchors
             if (not selected or anchor.concept_id in selected)
+            and (matched_concepts is None or anchor.concept_id in matched_concepts)
             and (not selected_forms or anchor.form_id in selected_forms)
         )
         if arguments.include_anchors

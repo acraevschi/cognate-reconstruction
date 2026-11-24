@@ -4192,13 +4192,33 @@ def audit_run_directory(
                             child_beams=step.input_beams,
                             aligner=LingPyAligner(),
                         )
-                        inv_sets, _ = node_inventory(
+                        inv_sets, inv_map = node_inventory(
                             ctx,
                             segmentation_overlay_id=req.segmentation_overlay_id,
                             alignment_overlay_id=req.alignment_overlay_id,
                             unit_orders=req.unit_orders,
                         )
-                        local_sets.update(s.set_id for s in inv_sets.sets)
+                        if (
+                            committed_obj.evidence_revision is not None
+                            and inv_map.evidence_revision is not None
+                            and inv_map.evidence_revision
+                            != committed_obj.evidence_revision
+                        ):
+                            from cognate_reconstruction.alignment.correspondence_sets import (
+                                unit_set_id,
+                            )
+
+                            local_sets.update(
+                                unit_set_id(
+                                    s.segments,
+                                    s.scope_id,
+                                    tuple(step.child_node_ids),
+                                    committed_obj.evidence_revision,
+                                )
+                                for s in inv_sets.sets
+                            )
+                        else:
+                            local_sets.update(s.set_id for s in inv_sets.sets)
                         node_recurrence_sets = (
                             inv_sets.recurrence_patterns or inv_sets.sets
                         )
@@ -4643,7 +4663,32 @@ def audit_run_directory(
                                 "alignment_overlay_id"
                             ),
                         )
-                        local_sets.update(s.set_id for s in inv_sets.sets)
+                        remap_preview_rev = (
+                            preview_evidence_revision
+                            if (
+                                preview_evidence_revision is not None
+                                and alignment_map.evidence_revision is not None
+                                and alignment_map.evidence_revision
+                                != preview_evidence_revision
+                            )
+                            else None
+                        )
+                        if remap_preview_rev is not None:
+                            from cognate_reconstruction.alignment.correspondence_sets import (
+                                unit_set_id,
+                            )
+
+                            local_sets.update(
+                                unit_set_id(
+                                    s.segments,
+                                    s.scope_id,
+                                    tuple(child_ids),
+                                    remap_preview_rev,
+                                )
+                                for s in inv_sets.sets
+                            )
+                        else:
+                            local_sets.update(s.set_id for s in inv_sets.sets)
                         node_recurrence_sets = (
                             inv_sets.recurrence_patterns or inv_sets.sets
                         )
@@ -4657,11 +4702,21 @@ def audit_run_directory(
                             ):
                                 b = binding_by_col_id.get(ecol.column_id)
                                 if b is not None:
+                                    sid = (
+                                        unit_set_id(
+                                            b.reflexes,
+                                            ecol.scope_id,
+                                            tuple(child_ids),
+                                            remap_preview_rev,
+                                        )
+                                        if remap_preview_rev is not None
+                                        else b.set_id
+                                    )
                                     preview_set_to_concepts.setdefault(
-                                        b.set_id, set()
+                                        sid, set()
                                     ).add(aln.concept_id)
                                     preview_set_to_columns.setdefault(
-                                        b.set_id, set()
+                                        sid, set()
                                     ).add(col_idx)
                 except Exception:
                     pass

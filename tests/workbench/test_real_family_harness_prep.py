@@ -2403,7 +2403,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert (
         digests["the agent instructions"]
-        == "8c3921ffa7dcc50a1d2d6c41ba8a118148cc96652e068e8756dfa6f8f2395fb4"
+        == "1a36629da713749c2db29498aed6ff9ec9979311093859dedf1959e4ffbe52b5"
     )
     assert (
         digests["the node commit requirements"]
@@ -2411,7 +2411,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert (
         digests["the tool schemas"]
-        == "426339aa4d627a466f9cdfb30be32d2f4e52ae2dc2d651697306256a49bd6bec"
+        == "d1efe65726e6454e372455dc86d905d49e8a44a0eacff81a4fea92abbe8d5a20"
     )
 
     r04_manifest_path = (
@@ -2431,7 +2431,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
         )
         assert (
             recomputed_sha
-            == "293c7ba6a8924c013687a0d23bad4fd44787c1c9e66e9c0b84d792f8b1b0c946"
+            == "71d0ec709730c5ea9b34ec52692a1ad25f91c740a50b966f04ece9bbf7c216e3"
         )
 
 

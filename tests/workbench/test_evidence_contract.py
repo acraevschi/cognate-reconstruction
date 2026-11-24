@@ -194,12 +194,19 @@ def test_parent_receives_the_approved_pieces_after_two_levels():
 
 
 def test_bound_work_rejects_without_discarding_a_candidate_analysis():
-    a = lex("A", *(form("A", ("p",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
-    b = lex("B", *(form("B", ("f",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
+    # Forms sharing a common unit ("root") remain in one co-occurrence component
+    # and expand to 3 x 3 = 9 candidate-analysis tuples, triggering max_tuples=4.
+    a = lex("A", *(form("A", ("p", "a"), (("root", (0,)), (f"extraA{i}", (1,))), suffix=str(i)) for i in range(3)))
+    b = lex("B", *(form("B", ("f", "a"), (("root", (0,)), (f"extraB{i}", (1,))), suffix=str(i)) for i in range(3)))
     with pytest.raises(ValueError, match="requires 9.*limit 4.*no analysis was discarded"):
         evidence_map((a, b), LingPyAligner(), max_tuples=4)
     reading, work = evidence_map((a, b), LingPyAligner())
     assert work.candidate_tuples == len(reading.alignments) == 9
+    # Disjoint single-unit etymon readings partition into 3 separate components (1+1+1 = 3 tuples, not 9).
+    da = lex("A", *(form("A", ("p",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
+    db = lex("B", *(form("B", ("f",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
+    d_reading, d_work = evidence_map((da, db), LingPyAligner(), max_tuples=4)
+    assert d_work.candidate_tuples == len(d_reading.alignments) == 3
 
 
 def test_old_checkpoint_names_the_semantic_incompatibility():
@@ -249,7 +256,7 @@ def test_realignment_is_exact_to_unit_and_analysis_and_join_remains_usable():
 
 def test_disposition_targets_an_exact_alternative_column():
     a = lex("A", form("A", ("p",), (("root", (0,)),), suffix="1"),
-                  form("A", ("p",), (("other", (0,)),), suffix="2"))
+                  form("A", ("p", "a"), (("root", (0,)), ("extra", (1,))), suffix="2"))
     ctx = context(a, lex("B", form("B", ("f",), (("root", (0,)),))))
     from cognate_reconstruction.schemas.inventory import ResidueDisposition
     blank = ProtoInventorySpec(child_node_ids=ctx.child_ids, commitments=(), residue_policy=ResiduePolicy.RETAIN_FROM_WITNESS,
@@ -258,7 +265,7 @@ def test_disposition_targets_an_exact_alternative_column():
     ambiguous = preview(ctx, blank)
     assert not ambiguous.ok and "ambiguous" in ambiguous.error.message
     reading, _ = evidence_map(ctx.child_lexicons, ctx.aligner)
-    target = next(a.evidence_columns[0].column_id for a in reading.alignments if a.evidence_columns[0].unit_id == "root")
+    target = next(a.evidence_columns[0].column_id for a in reading.alignments if len(a.evidence_columns) == 1)
     exact = blank.model_copy(update={"residue_dispositions": tuple(d.model_copy(update={"evidence_column_id": target}) for d in blank.residue_dispositions)})
     assert preview(ctx, exact, cid="exact").ok
     step, _ = assemble_node(ctx, exact, node_id="P", segmentation_overlay_id=None)

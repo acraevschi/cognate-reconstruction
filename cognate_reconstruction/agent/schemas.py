@@ -280,6 +280,12 @@ across all ten nodes in 22 KB and is what a wide survey should use.
 MAX_ALIGNMENT_FORMS = 48
 """Exact form IDs one `get_alignments` call may request."""
 
+MAX_ALIGNMENT_COGNATE_SETS = 24
+"""Distinct cognate set IDs one `get_alignments` call may request."""
+
+MAX_SPLIT_COGNATE_CONCEPTS = 25
+"""Split-cognate concepts reported before truncation in survey/preview summaries."""
+
 
 class GetAlignmentsArgs(WorkbenchModel):
     """One bounded alignment request over two or more evidence nodes.
@@ -317,8 +323,9 @@ class GetAlignmentsArgs(WorkbenchModel):
         max_length=MAX_ALIGNMENT_CONCEPTS,
         description=(
             "Distinct concept IDs to align (at most 24; required unless "
-            "form_ids is provided). Prefer small batches; select from "
-            "summarize_correspondences or search_forms.matched_concept_ids."
+            "form_ids or cognate_set_ids is provided). Prefer small batches; "
+            "select from summarize_correspondences or "
+            "search_forms.matched_concept_ids."
         ),
     )
     form_ids: tuple[NonEmptyStr, ...] = Field(
@@ -326,7 +333,17 @@ class GetAlignmentsArgs(WorkbenchModel):
         max_length=MAX_ALIGNMENT_FORMS,
         description=(
             "Distinct exact form IDs to align (at most 48; required unless "
-            "concept_ids is provided)."
+            "concept_ids or cognate_set_ids is provided)."
+        ),
+    )
+    cognate_set_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        max_length=MAX_ALIGNMENT_COGNATE_SETS,
+        description=(
+            "Distinct cognate set IDs to align (at most 24; accepts bare "
+            "'<id>' or 'cog:<id>'; required unless concept_ids or form_ids is "
+            "provided). Combine with respect_cognate_sets=false to inspect "
+            "split cognate sets side by side."
         ),
     )
     detail: CorrespondenceDetail = Field(
@@ -363,15 +380,18 @@ class GetAlignmentsArgs(WorkbenchModel):
     def validate_nodes(self) -> GetAlignmentsArgs:
         if len(set(self.node_ids)) != len(self.node_ids):
             raise ValueError("get_alignments requires distinct node IDs")
-        if not self.concept_ids and not self.form_ids:
+        if not self.concept_ids and not self.form_ids and not self.cognate_set_ids:
             raise ValueError(
-                "get_alignments requires an explicit bounded concept_ids or "
-                "form_ids selection; inspect evidence in small batches"
+                "get_alignments requires an explicit bounded concept_ids, "
+                "form_ids, or cognate_set_ids selection; inspect evidence in "
+                "small batches"
             )
         if len(set(self.concept_ids)) != len(self.concept_ids):
             raise ValueError("get_alignments concept IDs must be unique")
         if len(set(self.form_ids)) != len(self.form_ids):
             raise ValueError("get_alignments form IDs must be unique")
+        if len(set(self.cognate_set_ids)) != len(self.cognate_set_ids):
+            raise ValueError("get_alignments cognate_set_ids must be unique")
         return self
 
 
@@ -512,8 +532,8 @@ class SearchFormsArgs(WorkbenchModel):
     cognate_set_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
-            "Optional cognate set IDs; matches forms belonging to any listed "
-            "cognate set."
+            "Optional cognate set IDs (bare '<id>' or 'cog:<id>'); matches "
+            "forms carrying any listed cognate set in their active analysis."
         ),
     )
     include_boundaries: bool | None = Field(
@@ -887,6 +907,61 @@ class SetOutgroupProfile(WorkbenchModel):
     reflexes: tuple[OutgroupReflex, ...] = ()
 
 
+class DisjointUnitComponent(WorkbenchModel):
+    """One connected unit co-occurrence component within a split-cognate concept."""
+
+    unit_ids: tuple[NonEmptyStr, ...] = Field(
+        min_length=1,
+        description=(
+            "Sorted unit_ids belonging to this connected co-occurrence component."
+        ),
+    )
+    cognate_set_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Sorted explicit cognate_set_ids attested within this component's forms."
+        ),
+    )
+    node_ids: tuple[NonEmptyStr, ...] = Field(
+        min_length=1,
+        description=(
+            "Compared node_ids attesting at least one form in this component."
+        ),
+    )
+    form_count: int = Field(
+        ge=1,
+        description="Total candidate forms falling in this component.",
+    )
+
+
+class SplitCognateConceptSummary(WorkbenchModel):
+    """Descriptive summary of one concept whose forms partition into >= 2 disjoint unit co-occurrence components.
+
+    Disjoint unit components are assembled as separate competing etymon
+    candidates rather than concatenated; disjoint unit_ids may reflect
+    distinct lexemes, lexical replacement, or split cognate annotations.
+    """
+
+    concept_id: NonEmptyStr = Field(
+        description=(
+            "Concept ID whose forms partition into >= 2 disjoint unit components."
+        )
+    )
+    component_count: int = Field(
+        ge=2,
+        description=(
+            "Number of disjoint unit co-occurrence components in this concept."
+        ),
+    )
+    components: tuple[DisjointUnitComponent, ...] = Field(
+        min_length=2,
+        description=(
+            "Disjoint unit components ordered by descending attesting node "
+            "count, then sorted unit_ids."
+        ),
+    )
+
+
 class SummarizeCorrespondencesResult(WorkbenchModel):
     reading: Literal["local", "recurrence", "legacy"] = "legacy"
     count_semantics: str | None = None
@@ -998,6 +1073,24 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
             "rows were suppressed below min_support; omitted when absent."
         ),
     )
+    split_cognate_concepts: tuple[SplitCognateConceptSummary, ...] | None = Field(
+        default=None,
+        description=(
+            "Optional descriptive summary of concepts whose forms partition "
+            "into >= 2 disjoint unit co-occurrence components (assembled as "
+            "separate competing etymon candidates). Disjoint unit_ids may "
+            "reflect distinct lexemes, lexical replacement, or split cognate "
+            "annotations; omitted when zero split concepts exist."
+        ),
+    )
+    split_cognate_concept_count: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Total concepts in scope partitioning into >= 2 disjoint unit "
+            "components before truncation; omitted when zero."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_context_association_extension(self) -> SummarizeCorrespondencesResult:
@@ -1017,6 +1110,22 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
                 "context_association_pair_count cannot be smaller than "
                 "len(context_association_pairs)"
             )
+        if (self.split_cognate_concepts is None) != (
+            self.split_cognate_concept_count is None
+        ):
+            raise ValueError(
+                "split_cognate_concepts and split_cognate_concept_count "
+                "must either both be populated or both be None"
+            )
+        if (
+            self.split_cognate_concepts is not None
+            and self.split_cognate_concept_count is not None
+            and self.split_cognate_concept_count < len(self.split_cognate_concepts)
+        ):
+            raise ValueError(
+                "split_cognate_concept_count cannot be smaller than "
+                "len(split_cognate_concepts)"
+            )
         return self
 
     @model_serializer(mode="wrap")
@@ -1029,6 +1138,10 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
                 data.pop("context_association_pair_count", None)
             if data.get("filter_note") is None:
                 data.pop("filter_note", None)
+            if data.get("split_cognate_concepts") is None:
+                data.pop("split_cognate_concepts", None)
+            if data.get("split_cognate_concept_count") is None:
+                data.pop("split_cognate_concept_count", None)
         return data
 
 
@@ -1970,12 +2083,55 @@ class TestProtoAssemblyResult(WorkbenchModel):
             "uncommitted reflex patterns computed from unstripped column resolutions."
         ),
     )
+    split_cognate_concepts: tuple[SplitCognateConceptSummary, ...] | None = Field(
+        default=None,
+        description=(
+            "Optional descriptive summary of concepts whose forms partition "
+            "into >= 2 disjoint unit co-occurrence components (assembled as "
+            "separate competing etymon candidates). Disjoint unit_ids may "
+            "reflect distinct lexemes, lexical replacement, or split cognate "
+            "annotations; omitted when zero split concepts exist."
+        ),
+    )
+    split_cognate_concept_count: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Total concepts in scope partitioning into >= 2 disjoint unit "
+            "components before truncation; omitted when zero."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_split_cognate_extension(self) -> TestProtoAssemblyResult:
+        if (self.split_cognate_concepts is None) != (
+            self.split_cognate_concept_count is None
+        ):
+            raise ValueError(
+                "split_cognate_concepts and split_cognate_concept_count "
+                "must either both be populated or both be None"
+            )
+        if (
+            self.split_cognate_concepts is not None
+            and self.split_cognate_concept_count is not None
+            and self.split_cognate_concept_count < len(self.split_cognate_concepts)
+        ):
+            raise ValueError(
+                "split_cognate_concept_count cannot be smaller than "
+                "len(split_cognate_concepts)"
+            )
+        return self
 
     @model_serializer(mode="wrap")
     def _omit_absent_extensions(self, handler: Any) -> Any:
         data = handler(self)
-        if isinstance(data, dict) and data.get("assembly_provenance") is None:
-            data.pop("assembly_provenance", None)
+        if isinstance(data, dict):
+            if data.get("assembly_provenance") is None:
+                data.pop("assembly_provenance", None)
+            if data.get("split_cognate_concepts") is None:
+                data.pop("split_cognate_concepts", None)
+            if data.get("split_cognate_concept_count") is None:
+                data.pop("split_cognate_concept_count", None)
         return data
 
 
@@ -2219,6 +2375,10 @@ class TestProtoAssemblyPreview(TestProtoAssemblyResult):
         if isinstance(data, dict):
             if data.get("assembly_provenance") is None:
                 data.pop("assembly_provenance", None)
+            if data.get("split_cognate_concepts") is None:
+                data.pop("split_cognate_concepts", None)
+            if data.get("split_cognate_concept_count") is None:
+                data.pop("split_cognate_concept_count", None)
             return model_facing_assembly_summary(data)
         return data
 
@@ -2315,7 +2475,14 @@ class MorphemeSegmentation(WorkbenchModel):
 
     analysis_claim: tuple[PieceAnalysisClaim, ...] | None = Field(
         default=None,
-        description="Optional explicit cognate-unit analysis in surface order covering every position. Null preserves known analysis. This is a recorded model claim; cognacy is never inferred from spelling.",
+        description=(
+            "Optional explicit cognate-unit analysis in surface order covering "
+            "every position 0..len(segments)-1. Null preserves known analysis. "
+            "To unify split cognate annotations on a form (keeping segments "
+            "unchanged), supply BOTH unit_id='cog:<target>' and "
+            "cognate_set_id='<target>'. This is a recorded model claim; "
+            "cognacy is never inferred from spelling."
+        ),
     )
     form_id: NonEmptyStr = Field(
         description="Exact form_id of the lexical form to re-segment (each form_id may appear at most once per call)."

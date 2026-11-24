@@ -49,7 +49,11 @@ def replay_saved_calls():
     def key(row):
         return row["scope_id"], tuple(row["segments"]), tuple(row["example_concept_ids"])
     current = {key(s.model_dump(mode="json")): s.set_id for s in inventory.sets}
-    ids = {s["set_id"]: current[key(s)] for s in saved["saved_local_sets"]}
+    ids = {
+        s["set_id"]: current[key(s)]
+        for s in saved["saved_local_sets"]
+        if key(s) in current
+    }
     rows = []
     for row in saved["calls"]:
         # Exact saved arguments first: older semantic IDs are deliberately not accepted.
@@ -153,7 +157,11 @@ def measure_saved_payloads():
     inventory, _ = node_inventory(ctx, segmentation_overlay_id=None, alignment_overlay_id=None)
     key = lambda s: (s["scope_id"], tuple(s["segments"]), tuple(s["example_concept_ids"]))
     current = {key(s.model_dump(mode="json")): s.set_id for s in inventory.sets}
-    ids = {s["set_id"]: current[key(s)] for s in saved["saved_local_sets"]}
+    ids = {
+        s["set_id"]: current[key(s)]
+        for s in saved["saved_local_sets"]
+        if key(s) in current
+    }
     ready = json.loads(json.dumps(compact))
     for c in ready["choices"]:
         c.update(set_id=ids[c["set_id"]],

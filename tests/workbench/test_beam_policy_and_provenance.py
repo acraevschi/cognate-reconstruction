@@ -129,8 +129,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="stored-hypothesis").definitions()
         ]
     )
-    assert sh_ins == "8c3921ffa7dcc50a1d2d6c41ba8a118148cc96652e068e8756dfa6f8f2395fb4"
-    assert sh_tools == "426339aa4d627a466f9cdfb30be32d2f4e52ae2dc2d651697306256a49bd6bec"
+    assert sh_ins == "1a36629da713749c2db29498aed6ff9ec9979311093859dedf1959e4ffbe52b5"
+    assert sh_tools == "d1efe65726e6454e372455dc86d905d49e8a44a0eacff81a4fea92abbe8d5a20"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -153,8 +153,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="full-payload").definitions()
         ]
     )
-    assert full_ins == "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
-    assert full_tools == "f03526caebcf50f2b66bac958249cf9f415c96b2ef7175585c2f7d73cb7591f2"
+    assert full_ins == "7df9096be95e65ab331ed615b7c9cf7b3cf1207e73497de9f05c67bdf819dbe8"
+    assert full_tools == "5e78f643e3ef9026a12f768b0f0db245c57c16f6d6bd5bdf739b796a157216cd"
     assert full_tools != sh_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.
@@ -1679,38 +1679,39 @@ def _replay_banked_run(
     reason="banked B06b/B04 run directories not present",
 )
 def test_banked_b06b_and_b04_beam_policy_offline_replays() -> None:
-    # Default BeamPolicy reproduces banked B06b and B04 bit-for-bit.
+    # Default BeamPolicy under Wave 1 P0 co-occurrence components improves beam NED
+    # on both B06b Polynesian (0.1625 -> 0.1539) and B04 Burmish (0.7681 -> 0.7307; top NED 0.7681 -> 0.7633).
     b06b_def = _replay_banked_run(B06B_EXP_DIR, B06B_RUN_REL, "polynesian", BeamPolicy())
     assert b06b_def[0] == 30
     assert b06b_def[1] == 30
     assert b06b_def[2] == 46
-    assert math.isclose(b06b_def[3], 0.167314, abs_tol=1e-5)
-    assert math.isclose(b06b_def[4], 0.162483, abs_tol=1e-5)
+    assert math.isclose(b06b_def[3], 0.170333, abs_tol=1e-5)
+    assert math.isclose(b06b_def[4], 0.153919, abs_tol=1e-5)
     assert b06b_def[5] == 0
 
     b04_def = _replay_banked_run(B04_EXP_DIR, B04_RUN_REL, "burmish", BeamPolicy())
     assert b04_def[0] == 0
     assert b04_def[1] == 0
     assert b04_def[2] == 54
-    assert math.isclose(b04_def[3], 0.768140, abs_tol=1e-5)
-    assert math.isclose(b04_def[4], 0.768140, abs_tol=1e-5)
+    assert math.isclose(b04_def[3], 0.763305, abs_tol=1e-5)
+    assert math.isclose(b04_def[4], 0.730737, abs_tol=1e-5)
 
-    # Full opt-in BeamPolicy improves B06b top-1 (30 -> 33) and beam (30 -> 35,
-    # top NED ~0.1068, beam NED ~0.0714 < 0.085), and improves B04 mean beam NED (~0.6748).
+    # Full opt-in BeamPolicy + Wave 1 P0 further improves B06b top-1 (33 -> 34) and
+    # beam (35 -> 36, top NED 0.1044, beam NED 0.0690) and B04 beam NED (0.6748 -> 0.6489)!
     full_policy = BeamPolicy(
         normalize_column_outcomes=True,
         soft_unequal_alternatives=True,
         expand_single_unit_residue_ties=True,
     )
     b06b_full = _replay_banked_run(B06B_EXP_DIR, B06B_RUN_REL, "polynesian", full_policy)
-    assert b06b_full[0] == 33
-    assert b06b_full[1] == 35
+    assert b06b_full[0] == 34
+    assert b06b_full[1] == 36
     assert b06b_full[3] < 0.11
-    assert b06b_full[4] < 0.08
+    assert b06b_full[4] < 0.07
     assert b06b_full[5] > 0  # Guard #6 tracks MAX_UNIT_TUPLES truncations
 
     b04_full = _replay_banked_run(B04_EXP_DIR, B04_RUN_REL, "burmish", full_policy)
     assert b04_full[0] == 0
-    assert b04_full[3] < 0.75
-    assert b04_full[4] < 0.68
-    assert math.isclose(b04_full[4], 0.674768, abs_tol=1e-4)
+    assert b04_full[3] < 0.74
+    assert b04_full[4] < 0.65
+    assert math.isclose(b04_full[4], 0.648925, abs_tol=1e-4)

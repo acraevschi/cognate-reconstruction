@@ -59,7 +59,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="summarize_correspondences",
             description=(
-                "Survey descriptive recurrence (csp-*), or exact local sets (csu-*). Start here; inspect filters/pagination. support counts supplied etyma plus unresolved units; alternatives/source columns are separate. min_support=2 is a filter, not a sparse-value prohibition; use 1 to inspect singleton material. shared_claims must explicitly select local pattern members. Use min_attested_children>=2 with min_support=1 to inspect multi-daughter singleton correspondences without 1-daughter compound noise."
+                "Survey descriptive recurrence (csp-*), or exact local sets (csu-*). Start here; inspect filters/pagination. support counts supplied etyma plus unresolved units; alternatives/source columns are separate. min_support=2 is a filter, not a sparse-value prohibition; use 1 to inspect singleton material. shared_claims auto-expand all local members of pattern_id when member_set_ids is omitted (optionally minus exclude_set_ids). Use min_attested_children>=2 with min_support=1 to inspect multi-daughter singleton correspondences without 1-daughter compound noise. respect_cognate_sets=false is exploratory-only because its cs-* IDs cannot be committed."
             ),
             args_model=SummarizeCorrespondencesArgs,
             handler=summarize_correspondences,
@@ -69,7 +69,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="get_alignments",
             description=(
-                "Inspect n-way unit alignments and source positions for at most 24 concepts or 48 forms. Summary (default) returns n-way alignments without pairwise tables; full adds pairwise_correspondences with per-pair counts and column pointers. Select concepts from summarize_correspondences, search_forms.matched_concept_ids, or a specific evidence question."
+                "Inspect n-way unit alignments and source positions for at most 24 concepts, 48 forms, or 24 cognate_set_ids. Summary (default) returns n-way alignments without pairwise tables; full adds pairwise_correspondences with per-pair counts and column pointers. Select concepts from summarize_correspondences, search_forms.matched_concept_ids, or cognate_set_ids (with respect_cognate_sets=false to inspect split-cognate forms side by side)."
             ),
             args_model=GetAlignmentsArgs,
             handler=get_alignments,
@@ -176,7 +176,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="segment_morphemes",
             description=(
-                "Create a temporary boundary-only segmentation overlay adding, moving, or removing '+'/'-' morpheme boundaries while preserving every phonetic token in order. Pass the returned segmentation_overlay_id consistently to subsequent survey, alignment, and assembly calls."
+                "Create a temporary boundary-only segmentation or cognate-unit analysis overlay adding, moving, or removing '+'/'-' boundaries while preserving every phonetic token in order. Keeping segments unchanged with analysis_claim=[{unit_id: 'cog:<target>', cognate_set_id: '<target>', segment_indices: [0..n-1]}] unifies split cognate annotations when comparative inspection establishes cognacy. Pass the returned segmentation_overlay_id consistently to subsequent survey, alignment, and assembly calls."
             ),
             args_model=SegmentMorphemesArgs,
             handler=segment_morphemes,

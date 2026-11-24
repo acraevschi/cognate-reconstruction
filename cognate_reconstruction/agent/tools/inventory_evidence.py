@@ -608,8 +608,22 @@ def verify_restorations(
                     "cite, with its relation to this one."
                 ),
             )
-        candidates = [a for a in alignment_map.alignments if a.concept_id == restoration.concept_id
-            and (restoration.before_evidence_column_id is None or any(c.column_id == restoration.before_evidence_column_id for c in a.evidence_columns))]
+        candidates = [
+            a
+            for a in alignment_map.alignments
+            if a.concept_id == restoration.concept_id
+            and (
+                restoration.unit_id is None
+                or any(c.unit_id == restoration.unit_id for c in a.evidence_columns)
+            )
+            and (
+                restoration.before_evidence_column_id is None
+                or any(
+                    c.column_id == restoration.before_evidence_column_id
+                    for c in a.evidence_columns
+                )
+            )
+        ]
         alignment = max(candidates, key=lambda a: len(a.evidence_columns), default=None)
         if alignment is None:
             raise ToolInputError(

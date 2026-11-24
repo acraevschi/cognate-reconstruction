@@ -126,7 +126,20 @@ def segment_morphemes(
                 for piece in analysis.pieces for source in piece.sources)
             analysis = FormAnalysis(claim="model", pieces=tuple(EvidencePiece(
                 unit_id=claim.unit_id, cognate_set_id=claim.cognate_set_id,
-                kind="cognate" if claim.cognate_set_id else "unknown",
+                kind=(
+                    "cognate"
+                    if claim.cognate_set_id
+                    else "boundary"
+                    if (
+                        claim.segment_indices
+                        and all(
+                            0 <= idx < len(segmentation.segments)
+                            and segmentation.segments[idx] in MORPHOLOGICAL_BOUNDARY_TOKENS
+                            for idx in claim.segment_indices
+                        )
+                    )
+                    else "unknown"
+                ),
                 segment_indices=claim.segment_indices, sources=sources,
             ) for claim in segmentation.analysis_claim))
             try:

@@ -7,10 +7,13 @@ either in a supplied membership or explicitly unknown/structural.
 from __future__ import annotations
 
 import math
+from collections import defaultdict, deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from importlib.metadata import version
-from collections import defaultdict
 from itertools import product
+from typing import Any
 
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.evidence import (
@@ -117,6 +120,240 @@ def source_analyses(form: LexicalForm) -> tuple[FormAnalysis, ...]:
     if len(set(ids)) != len(ids):
         return unresolved_source(form, "discontinuous/repeated source unit; whole-form fallback, supply explicit occurrence analysis")
     return (FormAnalysis(pieces=tuple(pieces), claim="source"),)
+
+
+def effective_cognate_set_ids(form: LexicalForm) -> tuple[str, ...]:
+    """Return active cognate set IDs on a form, preferring `form.analysis` over raw fields.
+
+    `beam_to_lexicon` carries cognate provenance solely on `form.analysis.pieces`,
+    and `segment_morphemes(analysis_claim=...)` updates `form.analysis` without
+    mutating raw `cognate_memberships`. Reading `form.analysis.pieces` first
+    reflects active child beams and segmentation overlays accurately, falling back
+    to `form.cognate_set_ids` when `form.analysis` is absent.
+    """
+    if form.analysis is not None:
+        return tuple(
+            dict.fromkeys(
+                piece.cognate_set_id
+                for piece in form.analysis.pieces
+                if piece.cognate_set_id
+            )
+        )
+    return form.cognate_set_ids
+
+
+def matches_cognate_set_filter(
+    form: LexicalForm,
+    selected_cognates: frozenset[str] | set[str],
+) -> bool:
+    """Return True when `form` belongs to any requested cognate ID (bare `<id>` or `cog:<id>`)."""
+    if not selected_cognates:
+        return True
+    eff = effective_cognate_set_ids(form)
+    return any(
+        cid in selected_cognates or f"cog:{cid}" in selected_cognates
+        for cid in eff
+    )
+
+
+@dataclass(frozen=True)
+class UnitComponent:
+    """One connected component of co-occurring morphological/cognate units in a concept."""
+
+    unit_ids: frozenset[str]
+    ordered_unit_ids: tuple[str, ...]
+    forms_by_child: Mapping[str, tuple[Any, ...]]
+    attesting_child_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SplitConceptComponentInfo:
+    """Pure descriptive summary of one disjoint unit component within a concept."""
+
+    unit_ids: tuple[str, ...]
+    cognate_set_ids: tuple[str, ...]
+    node_ids: tuple[str, ...]
+    form_count: int
+
+
+@dataclass(frozen=True)
+class SplitConceptInfo:
+    """Pure descriptive summary of a concept whose forms partition into >= 2 disjoint components."""
+
+    concept_id: str
+    component_count: int
+    components: tuple[SplitConceptComponentInfo, ...]
+
+
+def concept_unit_components(
+    by_child: Mapping[str, Sequence[Any]],
+    child_ids: Sequence[str],
+    *,
+    get_analysis: Callable[[Any], FormAnalysis],
+) -> tuple[UnitComponent, ...]:
+    """Partition a concept's child items into exact disjoint unit co-occurrence components.
+
+    Undirected edges connect sequential `piece.unit_id`s within each item's
+    `FormAnalysis`, so every item's pieces lie wholly inside one connected
+    component (exact disjoint partition with zero form splitting or duplication).
+
+    Conservative `whole:unknown` handling:
+    - All forms `whole:unknown`: `|V| == 1` -> 1 component.
+    - All forms single-piece `kind == "whole"` with `{"whole:unknown", cog_x}` (`|V| == 2`):
+      connected into 1 component so `align_tuple`'s conservative unknown-whole
+      fallback continues to align them without asserting cognacy.
+    - `>= 2` distinct explicit `cog:*` units alongside `"whole:unknown"` (`|V| >= 3`),
+      or any polymorphemic form present: `"whole:unknown"` gets no artificial edges
+      and never transitively glues disjoint explicit units.
+    """
+    items: list[tuple[str, Any, FormAnalysis]] = []
+    for child in child_ids:
+        child_items = by_child.get(child)
+        if not child_items:
+            continue
+        for item in child_items:
+            items.append((child, item, get_analysis(item)))
+    if not items:
+        return ()
+
+    adj: dict[str, set[str]] = {}
+    first_seen: dict[str, int] = {}
+    all_whole = True
+    for _child, _item, analysis in items:
+        pieces = analysis.pieces
+        if not (len(pieces) == 1 and pieces[0].kind == "whole"):
+            all_whole = False
+        uids = [piece.unit_id for piece in pieces]
+        for uid in uids:
+            if uid not in first_seen:
+                first_seen[uid] = len(first_seen)
+                adj[uid] = set()
+        for left, right in zip(uids, uids[1:]):
+            if left != right:
+                adj[left].add(right)
+                adj[right].add(left)
+
+    if all_whole and "whole:unknown" in adj and len(adj) == 2:
+        other = next(uid for uid in adj if uid != "whole:unknown")
+        adj["whole:unknown"].add(other)
+        adj[other].add("whole:unknown")
+
+    visited: set[str] = set()
+    unit_to_comp_idx: dict[str, int] = {}
+    comp_meta: list[tuple[frozenset[str], tuple[str, ...]]] = []
+    for seed in first_seen:
+        if seed in visited:
+            continue
+        queue: deque[str] = deque([seed])
+        visited.add(seed)
+        comp_nodes: list[str] = []
+        while queue:
+            current = queue.popleft()
+            comp_nodes.append(current)
+            for nxt in sorted(adj[current], key=first_seen.__getitem__):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        ordered = tuple(sorted(comp_nodes, key=first_seen.__getitem__))
+        comp_set = frozenset(ordered)
+        comp_idx = len(comp_meta)
+        for uid in ordered:
+            unit_to_comp_idx[uid] = comp_idx
+        comp_meta.append((comp_set, ordered))
+
+    forms_by_comp: list[dict[str, list[Any]]] = [defaultdict(list) for _ in comp_meta]
+    for child, item, analysis in items:
+        comp_idx = unit_to_comp_idx[analysis.pieces[0].unit_id]
+        forms_by_comp[comp_idx][child].append(item)
+
+    components: list[UnitComponent] = []
+    for (unit_ids, ordered_unit_ids), by_ch in zip(comp_meta, forms_by_comp, strict=True):
+        attesting = tuple(ch for ch in child_ids if ch in by_ch)
+        forms_map = {ch: tuple(by_ch[ch]) for ch in attesting}
+        components.append(
+            UnitComponent(
+                unit_ids=unit_ids,
+                ordered_unit_ids=ordered_unit_ids,
+                forms_by_child=forms_map,
+                attesting_child_ids=attesting,
+            )
+        )
+    return tuple(components)
+
+
+def describe_split_cognate_concepts(
+    lexicons: Sequence[LanguageLexicon],
+    child_ids: Sequence[str],
+    *,
+    concept_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
+    max_concepts: int = 25,
+) -> tuple[tuple[SplitConceptInfo, ...], int]:
+    """Describe concepts whose forms partition into >= 2 disjoint unit co-occurrence components."""
+    from cognate_reconstruction.traversal.beam import beam_to_lexicon, make_leaf_beam
+
+    canonical = tuple(
+        beam_to_lexicon(
+            make_leaf_beam(
+                lexicon,
+                beam_width=max(
+                    1, sum(len(source_analyses(form)) for form in lexicon.forms)
+                ),
+            )
+        )
+        for lexicon in lexicons
+    )
+    canonical = expanded_lexicons(canonical)
+    ordered_children = tuple(child_ids)
+    selected = set(concept_ids) if concept_ids else None
+    by_concept: dict[str, dict[str, list[LexicalForm]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for lexicon in canonical:
+        for form in lexicon.forms:
+            if selected is not None and form.concept_id not in selected:
+                continue
+            by_concept[form.concept_id][lexicon.variety_id].append(form)
+
+    splits: list[SplitConceptInfo] = []
+    for concept, children in sorted(by_concept.items()):
+        if len(children) < 2:
+            continue
+        components = concept_unit_components(
+            children, ordered_children, get_analysis=lambda f: f.analysis
+        )
+        if len(components) < 2:
+            continue
+        comp_infos: list[SplitConceptComponentInfo] = []
+        for comp in components:
+            unit_ids = tuple(sorted(comp.unit_ids))
+            cog_ids = tuple(
+                sorted(
+                    {
+                        cid
+                        for forms in comp.forms_by_child.values()
+                        for form in forms
+                        for cid in effective_cognate_set_ids(form)
+                    }
+                )
+            )
+            form_count = sum(len(forms) for forms in comp.forms_by_child.values())
+            comp_infos.append(
+                SplitConceptComponentInfo(
+                    unit_ids=unit_ids,
+                    cognate_set_ids=cog_ids,
+                    node_ids=comp.attesting_child_ids,
+                    form_count=form_count,
+                )
+            )
+        comp_infos.sort(key=lambda item: (-len(item.node_ids), item.unit_ids))
+        splits.append(
+            SplitConceptInfo(
+                concept_id=concept,
+                component_count=len(comp_infos),
+                components=tuple(comp_infos),
+            )
+        )
+    return tuple(splits[:max_concepts]), len(splits)
 
 
 def semantic_form(form: LexicalForm) -> object:
@@ -258,16 +495,41 @@ def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids
     for lexicon in lexicons:
         for form in lexicon.forms:
             by_concept[form.concept_id][lexicon.variety_id].append(form)
+    components_by_concept: dict[str, tuple[UnitComponent, ...]] = {}
     total = 0
     projected = 0
-    for concept, children in by_concept.items():
+    for concept, children in sorted(by_concept.items()):
         if len(children) < 2:
             continue
-        count = math.prod(len(forms) for forms in children.values())
-        if count > max_tuples:
-            raise ValueError(f"concept {concept} requires {count} candidate-analysis tuples; limit {max_tuples}. Reduce the input beam explicitly or select forms with get_alignments; no analysis was discarded")
-        total += count
-        projected += count * sum(max(len(form.segments) for form in forms) for forms in children.values())
+        components = concept_unit_components(
+            children, child_ids, get_analysis=lambda f: f.analysis
+        )
+        components_by_concept[concept] = components
+        if len(components) == 1:
+            count = math.prod(len(forms) for forms in children.values())
+            if count > max_tuples:
+                raise ValueError(f"concept {concept} requires {count} candidate-analysis tuples; limit {max_tuples}. Reduce the input beam explicitly or select forms with get_alignments; no analysis was discarded")
+            total += count
+            projected += count * sum(max(len(form.segments) for form in forms) for forms in children.values())
+        else:
+            aligned_components = [
+                comp for comp in components if len(comp.attesting_child_ids) >= 2
+            ]
+            count = sum(
+                math.prod(len(comp.forms_by_child[ch]) for ch in comp.attesting_child_ids)
+                for comp in aligned_components
+            )
+            if count > max_tuples:
+                raise ValueError(f"concept {concept} requires {count} candidate-analysis tuples; limit {max_tuples}. Reduce the input beam explicitly or select forms with get_alignments; no analysis was discarded")
+            total += count
+            projected += sum(
+                math.prod(len(comp.forms_by_child[ch]) for ch in comp.attesting_child_ids)
+                * sum(
+                    max(len(form.segments) for form in comp.forms_by_child[ch])
+                    for ch in comp.attesting_child_ids
+                )
+                for comp in aligned_components
+            )
     if total > MAX_NODE_TUPLES or projected > MAX_PROJECTED_COLUMNS:
         raise ValueError(f"node requires {total} tuples and at most {projected} columns; limits {MAX_NODE_TUPLES}/{MAX_PROJECTED_COLUMNS}; no analysis was discarded")
     if len({claim.concept_id for claim in unit_orders}) != len(unit_orders):
@@ -285,19 +547,60 @@ def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids
     for concept, children in sorted(by_concept.items()):
         if len(children) < 2:
             continue
-        choices = [children[child] for child in child_ids if child in children]
-        count = math.prod(map(len, choices))
-        if count > max_tuples:
-            raise ValueError(f"concept {concept} requires {count} candidate-analysis tuples; limit {max_tuples}. "
-                             "Reduce the input beam explicitly or raise the offline limit; no analysis was discarded")
-        for forms in product(*choices):
-            counters["candidate_tuples"] += 1
-            alignments.append(align_tuple(forms, child_ids, aligner, unit_order=orders.get(concept),
-                overrides=tuple(item for item in overrides if item.concept_id == concept),
-                overlay_ids=overlay_ids, cache=cache, counters=counters))
-    revision = digest([alignment_identity(aligner), child_ids, [(l.variety_id, sorted([(f.concept_id, semantic_form(f)) for f in l.forms], key=digest)) for l in lexicons],
-                       overlay_ids, [c.model_dump(mode="json") for c in unit_orders],
-                       [o.model_dump(mode="json") for o in overrides]])
+        components = components_by_concept[concept]
+        explicit = orders.get(concept)
+        concept_overrides = tuple(item for item in overrides if item.concept_id == concept)
+        if len(components) == 1:
+            choices = [children[child] for child in child_ids if child in children]
+            count = math.prod(map(len, choices))
+            if count > max_tuples:
+                raise ValueError(f"concept {concept} requires {count} candidate-analysis tuples; limit {max_tuples}. "
+                                 "Reduce the input beam explicitly or raise the offline limit; no analysis was discarded")
+            for forms in product(*choices):
+                counters["candidate_tuples"] += 1
+                alignments.append(align_tuple(forms, child_ids, aligner, unit_order=explicit,
+                    overrides=concept_overrides,
+                    overlay_ids=overlay_ids, cache=cache, counters=counters))
+        else:
+            aligned_components = [
+                comp for comp in components if len(comp.attesting_child_ids) >= 2
+            ]
+            if explicit is not None:
+                explicit_units = set(explicit.unit_ids)
+                if not any(comp.unit_ids & explicit_units for comp in aligned_components):
+                    raise ValueError(
+                        f"unit order for {explicit.concept_id} does not match any multi-child "
+                        f"aligned component; available aligned component units are "
+                        f"{[sorted(comp.unit_ids) for comp in aligned_components]}"
+                    )
+            for comp in aligned_components:
+                comp_order = (
+                    explicit
+                    if (explicit is not None and (comp.unit_ids & set(explicit.unit_ids)))
+                    else None
+                )
+                choices = [comp.forms_by_child[child] for child in comp.attesting_child_ids]
+                for forms in product(*choices):
+                    counters["candidate_tuples"] += 1
+                    alignments.append(align_tuple(forms, child_ids, aligner, unit_order=comp_order,
+                        overrides=concept_overrides,
+                        overlay_ids=overlay_ids, cache=cache, counters=counters))
+    revision_payload: list[Any] = [
+        alignment_identity(aligner),
+        child_ids,
+        [(l.variety_id, sorted([(f.concept_id, semantic_form(f)) for f in l.forms], key=digest)) for l in lexicons],
+        overlay_ids,
+        [c.model_dump(mode="json") for c in unit_orders],
+        [o.model_dump(mode="json") for o in overrides],
+    ]
+    multi_component_partitions = [
+        (concept, [sorted(comp.unit_ids) for comp in comps])
+        for concept, comps in sorted(components_by_concept.items())
+        if len(comps) > 1
+    ]
+    if multi_component_partitions:
+        revision_payload.append(["p0_components_v1", multi_component_partitions])
+    revision = digest(revision_payload)
     return MultipleAlignmentMap(variety_ids=child_ids, alignments=tuple(alignments),
                                 pairwise_correspondences=(), detail=CorrespondenceDetail.SUMMARY,
                                 evidence_revision=revision), AssemblyWork(**counters)

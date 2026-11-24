@@ -75,10 +75,10 @@ BURMISH_PAYLOAD_PATH = (
 )
 # Canonical 13-tool schema SHA-256 after collapsing stored-hypothesis-v2 into stored-hypothesis.
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "426339aa4d627a466f9cdfb30be32d2f4e52ae2dc2d651697306256a49bd6bec"
+    "d1efe65726e6454e372455dc86d905d49e8a44a0eacff81a4fea92abbe8d5a20"
 )
 PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
-    "f03526caebcf50f2b66bac958249cf9f415c96b2ef7175585c2f7d73cb7591f2"
+    "5e78f643e3ef9026a12f768b0f0db245c57c16f6d6bd5bdf739b796a157216cd"
 )
 
 
@@ -535,14 +535,17 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
         ctx,
         "maruic-sup2-att2",
     )
-    assert rec_sup2_att1_raw.total_set_count == 320
-    assert rec_sup2_att1_raw.matched_set_count == 113
-    # B05 default `exclude_singleton_boundaries=True` drops the 4 1-daughter `+` patterns (`113 -> 109`):
-    assert rec_sup2_att1_default.matched_set_count == 109
-    # `min_attested_children=2` excludes all 67 1-daughter compound/affix patterns (`113 -> 46`)!
-    assert rec_sup2_att2.matched_set_count == 46
-    assert rec_sup2_att1_raw.matched_set_count - rec_sup2_att2.matched_set_count == 67
-    assert rec_sup2_att2.suppressed_below_min_support == 150
+    # Under Wave 1 P0 co-occurrence components, 11 split-cognate maruic concepts
+    # no longer emit 1-daughter cross-etymon noise sets (320 -> 263 total patterns).
+    assert rec_sup2_att1_raw.total_set_count == 263
+    assert rec_sup2_att1_raw.matched_set_count == 98
+    assert rec_sup2_att1_raw.split_cognate_concept_count == 11
+    # B05 default `exclude_singleton_boundaries=True` drops the 4 1-daughter `+` patterns (`98 -> 94`):
+    assert rec_sup2_att1_default.matched_set_count == 94
+    # `min_attested_children=2` excludes all 57 remaining 1-daughter compound/affix patterns (`98 -> 41`)!
+    assert rec_sup2_att2.matched_set_count == 41
+    assert rec_sup2_att1_raw.matched_set_count - rec_sup2_att2.matched_set_count == 57
+    assert rec_sup2_att2.suppressed_below_min_support == 117
 
     # 2) `reading="recurrence", min_support=1, min_attested_children=2` across all pages (`limit=40`):
     all_att2_sup1 = []
@@ -565,7 +568,7 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
             break
         offset = page.next_offset
 
-    assert len(all_att2_sup1) == 196  # 46 (support>=2) + 150 (support==1)
+    assert len(all_att2_sup1) == 158  # 41 (support>=2) + 117 (support==1)
     assert all(
         sum(1 for seg in item.segments if seg is not None) >= 2
         for item in all_att2_sup1
@@ -577,7 +580,7 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
         if item.support == 1
         and any(seg is not None and "\u0331" in seg for seg in item.segments)
     ]
-    assert len(creaky_singletons) == 24
+    assert len(creaky_singletons) == 21
 
     # 3) `reading="local", min_support=1, min_attested_children=2` also filters `csu-*` sets cleanly:
     loc_att1 = summarize_correspondences(
