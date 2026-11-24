@@ -699,30 +699,137 @@ def _restoration_is_attested(
 __all__ = [
     "apply_alignment_overrides",
     "check_complementary_splits",
+    "expand_shared_claims",
+    "materialize_shared_claims",
     "node_alignments",
     "node_inventory",
+    "resolve_shared_claim_members",
     "verify_commitments",
     "verify_restorations",
 ]
 
 
+def resolve_shared_claim_members(claim, inventory) -> tuple[str, ...]:
+    """Resolve and validate the concrete local `csu-*` member IDs for one shared claim.
+
+    - Explicit `member_set_ids`: validates every ID belongs to `claim.pattern_id`
+      and returns them in deterministic sorted order.
+    - `member_set_ids=None`: validates every `exclude_set_ids` entry belongs to
+      `claim.pattern_id`, auto-expands to `sorted(pattern.member_set_ids - exclude_set_ids)`,
+      and rejects empty results.
+    """
+    patterns = {p.set_id: p for p in inventory.recurrence_patterns}
+    locals_by_id = {s.set_id: s for s in inventory.sets}
+    pattern = patterns.get(claim.pattern_id)
+    if pattern is None:
+        if claim.pattern_id in locals_by_id:
+            raise ToolInputError(
+                f"shared claim names {claim.pattern_id!r}, which is a local csu-* "
+                "correspondence set rather than an active csp-* recurrence pattern",
+                code="unknown-correspondence-set",
+                remediation=(
+                    "Use choices (or commitments) for local csu-* set IDs, or "
+                    "re-survey summarize_correspondences(reading='recurrence') under "
+                    "these overlays/unit_orders to select an active csp-* pattern_id."
+                ),
+            )
+        raise ToolInputError(
+            f"shared claim names unknown or stale recurrence pattern {claim.pattern_id!r}, "
+            "which this node's evidence does not produce under the current overlays and unit_orders",
+            code="unknown-correspondence-set",
+            remediation=(
+                "Re-survey summarize_correspondences(reading='recurrence') under these "
+                "overlays/unit_orders and cite an active csp-* pattern_id."
+            ),
+        )
+
+    valid_members = set(pattern.member_set_ids)
+    sorted_valid = sorted(valid_members)
+    if claim.member_set_ids is not None:
+        invalid_ids = sorted(set(claim.member_set_ids) - valid_members)
+        if invalid_ids:
+            raise ToolInputError(
+                f"shared claim for pattern {claim.pattern_id!r} names invalid or stale "
+                f"member_set_ids={invalid_ids} not belonging to {claim.pattern_id!r} "
+                f"(valid_member_set_ids={sorted_valid})",
+                code="unknown-correspondence-set",
+                remediation=(
+                    f"Use only valid_member_set_ids={sorted_valid} for {claim.pattern_id!r}, "
+                    "or omit member_set_ids to auto-expand all current members of "
+                    f"{claim.pattern_id!r} (optionally passing exclude_set_ids)."
+                ),
+            )
+        return tuple(sorted(claim.member_set_ids))
+
+    invalid_excludes = sorted(set(claim.exclude_set_ids) - valid_members)
+    if invalid_excludes:
+        raise ToolInputError(
+            f"shared claim for pattern {claim.pattern_id!r} names invalid or stale "
+            f"exclude_set_ids={invalid_excludes} not belonging to {claim.pattern_id!r} "
+            f"(valid_member_set_ids={sorted_valid})",
+            code="unknown-correspondence-set",
+            remediation=(
+                f"Every entry in exclude_set_ids for {claim.pattern_id!r} must be one of "
+                f"its valid_member_set_ids={sorted_valid}."
+            ),
+        )
+    resolved = tuple(sorted(valid_members - set(claim.exclude_set_ids)))
+    if not resolved:
+        raise ToolInputError(
+            f"shared claim for pattern {claim.pattern_id!r} excludes all "
+            f"{len(valid_members)} member set(s) ({sorted_valid}), leaving no members to claim",
+            code="invalid-shared-claim",
+            remediation=(
+                f"Remove at least one set from exclude_set_ids for {claim.pattern_id!r}, "
+                "or omit this shared claim altogether."
+            ),
+        )
+    return resolved
+
+
+def materialize_shared_claims(shared_claims, inventory):
+    """Materialize concrete `member_set_ids` onto auto-expanded shared claims for persistence.
+
+    Explicit `member_set_ids` claims are preserved unchanged; auto-expanded
+    (`member_set_ids=None`) claims receive their resolved sorted `member_set_ids`
+    tuple while preserving `exclude_set_ids` for provenance.
+    """
+    from cognate_reconstruction.schemas.inventory import SharedCorrespondenceClaim
+
+    materialized = []
+    for claim in shared_claims:
+        if claim.member_set_ids is not None:
+            resolve_shared_claim_members(claim, inventory)
+            materialized.append(claim)
+            continue
+        resolved = resolve_shared_claim_members(claim, inventory)
+        fields = {
+            name: getattr(claim, name)
+            for name in SharedCorrespondenceClaim.model_fields
+        }
+        fields["member_set_ids"] = resolved
+        materialized.append(
+            SharedCorrespondenceClaim.model_validate(
+                fields,
+                context={"allow_materialized_shared_claim": True},
+            )
+        )
+    return tuple(materialized)
+
+
 def expand_shared_claims(spec, inventory):
-    """Expand only explicitly approved members, using their measured counts.
+    """Expand shared claims into local commitments using their measured counts.
 
     Patterns never grant execution by tuple equality. Changed selections or
-    claims remain part of the submitted hypothesis digest and require preview.
+    exclusions remain part of the submitted hypothesis digest and require preview.
     """
     from cognate_reconstruction.schemas.inventory import ProtoInventorySpec
-    patterns = {p.set_id: p for p in inventory.recurrence_patterns}
+
     locals_by_id = {s.set_id: s for s in inventory.sets}
     expanded = list(spec.commitments)
     for claim in spec.shared_claims:
-        pattern = patterns.get(claim.pattern_id)
-        if pattern is None or not set(claim.member_set_ids) <= set(pattern.member_set_ids):
-            raise ToolInputError("shared claim names a stale pattern or unrelated local member",
-                code="unknown-correspondence-set",
-                remediation="Re-survey reading='recurrence' under these overlays/unit_orders; explicitly choose member_set_ids. Exclude local exceptions or give them separate values.")
-        for set_id in claim.member_set_ids:
+        resolved_members = resolve_shared_claim_members(claim, inventory)
+        for set_id in resolved_members:
             local = locals_by_id[set_id]
             expanded.append(CorrespondenceCommitment(set_id=set_id, reflexes=local.segments,
                 support=local.support, proto_segment=claim.proto_segment,
@@ -733,4 +840,4 @@ def expand_shared_claims(spec, inventory):
         return ProtoInventorySpec.model_validate({**dict(spec), 'commitments': tuple(expanded), 'shared_claims': ()})
     except ValueError as error:
         raise ToolInputError(str(error), code="invalid-shared-claim",
-            remediation="Exclude exceptions from the shared member collection. A local set may carry one value per conditioning; competing environments remain expressible.") from error
+            remediation="Exclude exceptions from the shared member collection (via exclude_set_ids or an explicit member_set_ids subset). A local set may carry one value per conditioning; competing environments remain expressible.") from error

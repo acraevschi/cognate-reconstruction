@@ -23,11 +23,12 @@ assembly algorithm these models are the input to.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from cognate_reconstruction.schemas.alignment import GAP_SEGMENT_TOKENS
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
@@ -340,10 +341,12 @@ class SegmentRestoration(WorkbenchModel):
 
 
 class SharedCorrespondenceClaim(WorkbenchModel):
-    """One model-approved value over an explicit collection of local sets.
+    """One model-approved value over a recurrence pattern's local sets.
 
     A descriptive pattern is a retrieval handle, never automatic equivalence.
-    Exclude local exceptions or provide different conditioned values. Counts and
+    Omit member_set_ids to apply to all current local csu-* members of
+    pattern_id (optionally carving exceptions via exclude_set_ids or separate
+    local choices), or supply an explicit member_set_ids subset. Counts and
     reflexes are re-derived for each member, rather than retranscribed.
     """
     pattern_id: NonEmptyStr = Field(
@@ -352,12 +355,22 @@ class SharedCorrespondenceClaim(WorkbenchModel):
             "under current overlays."
         ),
     )
-    member_set_ids: tuple[NonEmptyStr, ...] = Field(
+    member_set_ids: tuple[NonEmptyStr, ...] | None = Field(
+        default=None,
         min_length=1,
         description=(
-            "Non-empty sequence of unique local csu-* IDs; must be a subset of "
-            "pattern_id's member_set_ids and must not overlap choices or commitments "
-            "under the same conditioning."
+            "Optional explicit non-empty sequence of unique local csu-* IDs belonging to pattern_id. "
+            "Omit (or set null) to auto-expand to all current local csu-* members of pattern_id "
+            "(minus exclude_set_ids). Cannot be combined with non-empty exclude_set_ids, and expanded "
+            "members must not overlap choices or commitments under the same conditioning."
+        ),
+    )
+    exclude_set_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional unique local csu-* IDs belonging to pattern_id to exclude when member_set_ids "
+            "is omitted or null (for local exceptions). Cannot be combined with explicit member_set_ids, "
+            "and must leave at least one member set."
         ),
     )
     proto_segment: NonEmptyStr | None = Field(
@@ -389,9 +402,25 @@ class SharedCorrespondenceClaim(WorkbenchModel):
     )
 
     @model_validator(mode="after")
-    def unique_members(self):
-        if len(set(self.member_set_ids)) != len(self.member_set_ids):
-            raise ValueError("shared claim must name each local set once")
+    def unique_members(self, info: ValidationInfo):
+        allow_materialized = bool(
+            isinstance(info.context, dict)
+            and info.context.get("allow_materialized_shared_claim")
+        )
+        if self.member_set_ids is not None:
+            if self.exclude_set_ids and not allow_materialized:
+                raise ValueError(
+                    "specify either member_set_ids or exclude_set_ids, not both"
+                )
+            if len(set(self.member_set_ids)) != len(self.member_set_ids):
+                raise ValueError("shared claim must name each local set once")
+        if len(set(self.exclude_set_ids)) != len(self.exclude_set_ids):
+            raise ValueError("shared claim must name each excluded local set once")
+        if self.member_set_ids is not None and self.exclude_set_ids:
+            if not set(self.member_set_ids).isdisjoint(self.exclude_set_ids):
+                raise ValueError(
+                    "shared claim member_set_ids and exclude_set_ids must be disjoint"
+                )
         return self
 
 
@@ -580,6 +609,36 @@ class CommittedProtoInventory(WorkbenchModel):
     compares like with like across the migration.
     """
 
+    @field_validator("approved_shared_claims", mode="wrap")
+    @classmethod
+    def _validate_approved_shared_claims(cls, value, handler, info: ValidationInfo):
+        if not isinstance(value, (list, tuple)):
+            return handler(value)
+        ctx = {"allow_materialized_shared_claim": True}
+        validated = []
+        for item in value:
+            if isinstance(item, SharedCorrespondenceClaim):
+                validated.append(
+                    SharedCorrespondenceClaim.model_validate(
+                        {
+                            name: getattr(item, name)
+                            for name in SharedCorrespondenceClaim.model_fields
+                        },
+                        context=ctx,
+                    )
+                )
+            elif info.mode == "json":
+                validated.append(
+                    SharedCorrespondenceClaim.model_validate_json(
+                        json.dumps(item), context=ctx
+                    )
+                )
+            else:
+                validated.append(
+                    SharedCorrespondenceClaim.model_validate(item, context=ctx)
+                )
+        return tuple(validated)
+
     @model_validator(mode="after")
     def validate_evidence_contract(self):
         if self.evidence_contract_version != "legacy" and self.evidence_revision is None:
@@ -587,6 +646,8 @@ class CommittedProtoInventory(WorkbenchModel):
         if self.evidence_contract_version == "units-v2" and self.request.shared_claims:
             raise ValueError("persisted units-v2 request must contain expanded local commitments")
         for claim in self.approved_shared_claims:
+            if claim.member_set_ids is None:
+                raise ValueError("approved shared claim must carry resolved member_set_ids")
             for set_id in claim.member_set_ids:
                 if not any(c.set_id == set_id and c.proto_segment == claim.proto_segment
                            and c.confidence == claim.confidence and c.conditioning == claim.conditioning

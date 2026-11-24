@@ -49,10 +49,12 @@ from cognate_reconstruction.alignment.correspondence_sets import (
 )
 from cognate_reconstruction.agent.tools.inventory_evidence import (
     check_complementary_splits,
+    column_bindings,
+    expand_shared_claims,
+    materialize_shared_claims,
     node_inventory,
     verify_commitments,
     verify_restorations,
-    column_bindings, expand_shared_claims,
 )
 from cognate_reconstruction.schemas.alignment import CorrespondenceSet
 from cognate_reconstruction.schemas.common import WorkbenchModel
@@ -133,7 +135,7 @@ def _assemble_node_with_inventory(
         unit_orders=spec.unit_orders,
     )
     recurrence_sets = tuple(inventory_sets.recurrence_patterns or inventory_sets.sets)
-    submitted_shared = spec.shared_claims
+    submitted_shared = materialize_shared_claims(spec.shared_claims, inventory_sets)
     spec = expand_shared_claims(spec, inventory_sets)
     verify_commitments(context, spec.commitments, inventory_sets)
     check_complementary_splits(
@@ -452,7 +454,13 @@ def hypothesis_digest(spec, segmentation_overlay_id):
     # Commitment order has no linguistic meaning; freeze the actual claims.
     value["commitments"] = sorted(value["commitments"], key=digest)
     for claim in value["shared_claims"]:
-        claim["member_set_ids"] = sorted(claim["member_set_ids"])
+        if claim.get("member_set_ids") is not None:
+            claim["member_set_ids"] = sorted(claim["member_set_ids"])
+        excludes = sorted(claim.get("exclude_set_ids") or ())
+        if excludes:
+            claim["exclude_set_ids"] = excludes
+        else:
+            claim.pop("exclude_set_ids", None)
     value["shared_claims"] = sorted(value["shared_claims"], key=digest)
     return digest([value, segmentation_overlay_id])
 

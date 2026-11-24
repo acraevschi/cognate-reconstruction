@@ -9,7 +9,10 @@
    calls together with only the delta (`shared_claims`, `choices`,
    `drop_set_ids`, `drop_pattern_ids`, or updated policy/dispositions/restorations).
    Never revert an earlier `retain_from_witness` inventory back to `drop` by
-   accident when submitting new claims.
+   accident when submitting new claims. In `shared_claims`, omit `member_set_ids`
+   to auto-expand all current local `csu-*` members of `pattern_id` instead of
+   copy-pasting `csu-*` hashes, and use `exclude_set_ids` (or a local `choice`
+   patch) to carve out exceptions.
 2. Unchanged commitments, shared claims, overlays, `unit_orders`, and residue
    settings are inherited automatically from `base_hypothesis_id`. Incoming
    `shared_claims` supersede earlier local `choices` on the same `(set_id,

@@ -3084,8 +3084,9 @@ def _collect_navigation_evidence(
     dict[str, tuple[str | None, ...]],
     set[str],
     dict[str, set[str]],
+    dict[str, tuple[str, ...]],
 ]:
-    """Extract inspected outgroup sightings, polarized sets/correspondences, surveyed local sets, and survey outgroup profiles."""
+    """Extract inspected outgroup sightings, polarized sets/correspondences, surveyed local sets, pattern memberships, and survey outgroup profiles."""
     from cognate_reconstruction.evaluation.judgment import _form_sightings
     from cognate_reconstruction.evaluation.usability import tool_exchanges
     from cognate_reconstruction.schemas.inventory import normalize_written_gaps
@@ -3098,6 +3099,7 @@ def _collect_navigation_evidence(
     survey_set_to_reflexes: dict[str, tuple[str | None, ...]] = {}
     surveyed_local_set_ids: set[str] = set()
     survey_outgroup_nodes_by_set: dict[str, set[str]] = {}
+    pattern_members: dict[str, tuple[str, ...]] = {}
 
     if trajectory is None:
         return (
@@ -3109,6 +3111,7 @@ def _collect_navigation_evidence(
             survey_set_to_reflexes,
             surveyed_local_set_ids,
             survey_outgroup_nodes_by_set,
+            pattern_members,
         )
 
     non_survey_inspection_tools = frozenset(
@@ -3120,7 +3123,6 @@ def _collect_navigation_evidence(
         }
     )
 
-    pattern_members: dict[str, tuple[str, ...]] = {}
     for ex in tool_exchanges(trajectory):
         if not ex["ok"]:
             continue
@@ -3273,6 +3275,7 @@ def _collect_navigation_evidence(
         survey_set_to_reflexes,
         surveyed_local_set_ids,
         survey_outgroup_nodes_by_set,
+        pattern_members,
     )
 
 
@@ -4056,6 +4059,7 @@ def audit_run_directory(
             survey_set_to_reflexes,
             surveyed_local_set_ids,
             survey_outgroup_nodes_by_set,
+            survey_pattern_members,
         ) = _collect_navigation_evidence(traj, ext_all_nodes)
 
         exchanges = tool_exchanges(traj) if traj is not None else []
@@ -4551,13 +4555,25 @@ def audit_run_directory(
                     )
             for sc in prev_args.get("shared_claims") or ():
                 if isinstance(sc, Mapping):
-                    for m_sid in sc.get("member_set_ids") or ():
-                        sid = str(m_sid)
+                    pid = str(sc.get("pattern_id") or "")
+                    raw_members = sc.get("member_set_ids")
+                    if raw_members is None:
+                        excludes = {
+                            str(x) for x in (sc.get("exclude_set_ids") or ()) if x
+                        }
+                        sc_members = tuple(
+                            m
+                            for m in survey_pattern_members.get(pid, ())
+                            if m not in excludes
+                        )
+                    else:
+                        sc_members = tuple(str(m) for m in raw_members if m)
+                    for sid in sc_members:
                         covered_sets.add(sid)
                         claims_to_audit.append(
                             {
                                 "set_id": sid,
-                                "pattern_id": str(sc.get("pattern_id") or ""),
+                                "pattern_id": pid,
                                 "reflexes": survey_set_to_reflexes.get(sid),
                                 "proto_segment": sc.get("proto_segment"),
                                 "confidence": float(sc.get("confidence", 1.0)),

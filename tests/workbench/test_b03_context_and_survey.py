@@ -75,10 +75,10 @@ BURMISH_PAYLOAD_PATH = (
 )
 # Canonical 13-tool schema SHA-256 after collapsing stored-hypothesis-v2 into stored-hypothesis.
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
+    "426339aa4d627a466f9cdfb30be32d2f4e52ae2dc2d651697306256a49bd6bec"
 )
 PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
-    "809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74"
+    "f03526caebcf50f2b66bac958249cf9f415c96b2ef7175585c2f7d73cb7591f2"
 )
 
 

@@ -129,8 +129,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="stored-hypothesis").definitions()
         ]
     )
-    assert sh_ins == "5d6b7593a649a81d74a260cf050ae35bd1ec4b88cf20870ce2fc2cbe0f97cc07"
-    assert sh_tools == "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
+    assert sh_ins == "8c3921ffa7dcc50a1d2d6c41ba8a118148cc96652e068e8756dfa6f8f2395fb4"
+    assert sh_tools == "426339aa4d627a466f9cdfb30be32d2f4e52ae2dc2d651697306256a49bd6bec"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -154,7 +154,7 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
         ]
     )
     assert full_ins == "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
-    assert full_tools == "809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74"
+    assert full_tools == "f03526caebcf50f2b66bac958249cf9f415c96b2ef7175585c2f7d73cb7591f2"
     assert full_tools != sh_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.
@@ -1618,8 +1618,13 @@ def _replay_banked_run(
                     claim.model_copy(
                         update={
                             "member_set_ids": tuple(
-                                old_to_new.get(sid, sid) for sid in claim.member_set_ids
-                            )
+                                old_to_new.get(sid, sid)
+                                for sid in (claim.member_set_ids or ())
+                            ),
+                            "exclude_set_ids": tuple(
+                                old_to_new.get(sid, sid)
+                                for sid in claim.exclude_set_ids
+                            ),
                         }
                     )
                     for claim in committed.approved_shared_claims

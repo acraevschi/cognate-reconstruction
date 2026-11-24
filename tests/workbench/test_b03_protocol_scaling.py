@@ -129,7 +129,7 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
     )
     assert (
         _sha256_text(sh_instructions)
-        == "5d6b7593a649a81d74a260cf050ae35bd1ec4b88cf20870ce2fc2cbe0f97cc07"
+        == "8c3921ffa7dcc50a1d2d6c41ba8a118148cc96652e068e8756dfa6f8f2395fb4"
     )
     full_instructions = load_agent_instructions(inventory_protocol="full-payload")
     assert sh_instructions != full_instructions
@@ -147,11 +147,11 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
     )
     assert (
         digests_sh["the agent instructions"]
-        == "5d6b7593a649a81d74a260cf050ae35bd1ec4b88cf20870ce2fc2cbe0f97cc07"
+        == "8c3921ffa7dcc50a1d2d6c41ba8a118148cc96652e068e8756dfa6f8f2395fb4"
     )
     assert (
         digests_sh["the tool schemas"]
-        == "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
+        == "426339aa4d627a466f9cdfb30be32d2f4e52ae2dc2d651697306256a49bd6bec"
     )
 
     digests_full = cli._behavioural_input_digests(
@@ -167,7 +167,7 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
     )
     assert (
         digests_full["the tool schemas"]
-        == "809b6dfc76d334f00bcb4620cd03004d50e70636d605d8eedd2c663f9ac0ad74"
+        == "f03526caebcf50f2b66bac958249cf9f415c96b2ef7175585c2f7d73cb7591f2"
     )
 
     r04_manifest_path = (
@@ -183,7 +183,7 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
         )
         assert (
             recomputed_sha
-            == "b1953fc03ca6000cc141b2ba1e9b686322af4142837b05726963f4c7dc4202cc"
+            == "293c7ba6a8924c013687a0d23bad4fd44787c1c9e66e9c0b84d792f8b1b0c946"
         )
 
 
@@ -232,7 +232,7 @@ def test_v2_instructions_cli_and_gemini_tool_schema_wire(
     assert digests_v2["the agent instructions"] != _sha256_text(full_instructions)
     assert (
         digests_v2["the tool schemas"]
-        == "4cd54b3f2606cd6e56ddf4e13456080f1f82af352659fff1a470ae6d3f4eeed8"
+        == "426339aa4d627a466f9cdfb30be32d2f4e52ae2dc2d651697306256a49bd6bec"
     )
 
     # Zero-arg monkeypatches of cli.load_agent_instructions remain compatible across all protocols.

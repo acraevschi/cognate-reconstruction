@@ -1802,10 +1802,12 @@ class TestProtoAssemblyArgs(WorkbenchModel):
     shared_claims: tuple[SharedCorrespondenceClaim, ...] = Field(
         default=(),
         description=(
-            "Descriptive recurrence csp-* pattern claims that explicitly "
-            "select member_set_ids to receive one shared proto_segment, "
-            "confidence, and rationale; must not overlap choices or "
-            "commitments under the same conditioning."
+            "Descriptive recurrence csp-* pattern claims assigning one "
+            "proto_segment, confidence, and rationale across pattern members. "
+            "Omit member_set_ids to auto-expand all current local csu-* members "
+            "of pattern_id (optionally carving exceptions via exclude_set_ids), "
+            "or supply an explicit member_set_ids subset; expanded members must "
+            "not overlap choices or commitments under the same conditioning."
         ),
     )
     commitments: tuple[CorrespondenceCommitment, ...] = Field(

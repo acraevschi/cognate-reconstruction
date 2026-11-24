@@ -2651,13 +2651,20 @@ def counterfactual_assembly_replay(
                         )
                         rebound_shared_claims = tuple(
                             claim.model_copy(
-                                update={"member_set_ids": mapped_members}
+                                update={
+                                    "member_set_ids": mapped_members,
+                                    "exclude_set_ids": tuple(
+                                        old_to_new_set_id[sid]
+                                        for sid in claim.exclude_set_ids
+                                        if sid in old_to_new_set_id
+                                    ),
+                                }
                             )
                             for claim in committed.approved_shared_claims
                             if (
                                 mapped_members := tuple(
                                     old_to_new_set_id[sid]
-                                    for sid in claim.member_set_ids
+                                    for sid in (claim.member_set_ids or ())
                                     if sid in old_to_new_set_id
                                 )
                             )

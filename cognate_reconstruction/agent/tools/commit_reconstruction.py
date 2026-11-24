@@ -683,7 +683,10 @@ def _resolve_assembly_validation(
     are the claims.
     """
     from cognate_reconstruction.agent.tools.proto_assembly import hypothesis_digest, context_evidence_digest
-    from cognate_reconstruction.agent.tools.inventory_evidence import node_inventory
+    from cognate_reconstruction.agent.tools.inventory_evidence import (
+        node_inventory,
+        resolve_shared_claim_members,
+    )
     # Empty/identity remains usable without a preview. Dispositions and
     # restorations are claims even when the set list is empty.
     if not (spec.commitments or spec.shared_claims or spec.residue_dispositions or spec.restorations or spec.unit_orders):
@@ -700,7 +703,11 @@ def _resolve_assembly_validation(
     named = spec.assembly_validation_call_id
     if named is not None:
         matching = [(call_id, preview) for call_id, preview in matching if call_id == named]
-    required = {item.set_id for item in spec.commitments} | {sid for claim in spec.shared_claims for sid in claim.member_set_ids}
+    required = {item.set_id for item in spec.commitments} | {
+        sid
+        for claim in spec.shared_claims
+        for sid in resolve_shared_claim_members(claim, _inventory)
+    }
     covered = set().union(*(set(preview.covered_set_ids) for _, preview in matching))
     if not matching or not required <= covered:
         raise ToolInputError("no current assembly preview validates this exact hypothesis and evidence",

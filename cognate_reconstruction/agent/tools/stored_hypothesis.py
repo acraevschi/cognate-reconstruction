@@ -191,7 +191,9 @@ def describe_inventory_input(context):
         "proto_segment (value or null), confidence, and the required explanations. Do not nest "
         "choices inside commitments or group them by concept. Full commitments instead require "
         "one exact reflex per active child (including nulls), harness support and the same "
-        "linguistic decisions. Shared claims explicitly select csp-* pattern members. "
+        "linguistic decisions. Shared claims cover csp-* pattern members: omit member_set_ids "
+        "to auto-expand all current csu-* members of pattern_id (optionally passing "
+        "exclude_set_ids), or supply an explicit member_set_ids subset. "
         "Use the current local survey IDs under the same orders/overlays; inventing IDs or support "
         "does not select evidence. To abstain, explicitly supply choices=[] or commitments=[] "
         "with the intended residue policy. No missing values, IDs or explanations are inferred."
@@ -213,6 +215,47 @@ MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE: float = 0.05
 
 def _conditioning_key(environment: RuleEnvironment | None) -> str | None:
     return environment.model_dump_json() if environment is not None else None
+
+
+def _resolved_shared_members(
+    claim: SharedCorrespondenceClaim,
+    patterns_by_id: dict,
+) -> set[str]:
+    if claim.member_set_ids is not None:
+        return set(claim.member_set_ids)
+    pattern = patterns_by_id.get(claim.pattern_id)
+    if pattern is None:
+        return set()
+    return set(pattern.member_set_ids) - set(claim.exclude_set_ids)
+
+
+def _carve_shared_claim(
+    claim: SharedCorrespondenceClaim,
+    remove_ids: set[str],
+    patterns_by_id: dict,
+) -> SharedCorrespondenceClaim | None:
+    """Remove `remove_ids` from `claim`, returning `None` if no members remain."""
+    if claim.member_set_ids is not None:
+        remaining = tuple(
+            mid for mid in claim.member_set_ids if mid not in remove_ids
+        )
+        if not remaining:
+            return None
+        return (
+            claim
+            if len(remaining) == len(claim.member_set_ids)
+            else claim.model_copy(update={"member_set_ids": remaining})
+        )
+    pattern = patterns_by_id.get(claim.pattern_id)
+    pattern_members = set(pattern.member_set_ids) if pattern is not None else set()
+    to_exclude = remove_ids & pattern_members
+    existing_excludes = set(claim.exclude_set_ids)
+    new_excludes = existing_excludes | to_exclude
+    if pattern_members <= new_excludes:
+        return None
+    if new_excludes == existing_excludes:
+        return claim
+    return claim.model_copy(update={"exclude_set_ids": tuple(sorted(new_excludes))})
 
 
 def _prior_witness_hypothesis(
@@ -547,8 +590,8 @@ def test_stored_assembly(raw_arguments, context, call_id):
                     code="unknown-correspondence-set",
                     remediation=(
                         "Survey under these exact overlays/orders. Use local "
-                        "csu-* IDs for choices; csp-* patterns need "
-                        "shared_claims with explicit members."
+                        "csu-* IDs for choices; csp-* patterns belong in "
+                        "shared_claims."
                     ),
                 )
             resolved.append(
@@ -690,8 +733,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
                 code="unknown-correspondence-set",
                 remediation=(
                     "Survey under these exact overlays/orders. Use local csu-* "
-                    "IDs for choices; csp-* patterns need shared_claims with "
-                    "explicit members."
+                    "IDs for choices; csp-* patterns belong in shared_claims."
                 ),
             )
         incoming_local.append(
@@ -711,6 +753,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
 
     patched_local: list[CorrespondenceCommitment] = list(base_spec.commitments)
     patched_shared: list[SharedCorrespondenceClaim] = list(base_spec.shared_claims)
+    patterns_by_id = {p.set_id: p for p in sets.recurrence_patterns}
 
     if args.drop_pattern_ids:
         dropped_patterns = set(args.drop_pattern_ids)
@@ -727,20 +770,14 @@ def test_stored_assembly(raw_arguments, context, call_id):
         ]
         next_shared: list[SharedCorrespondenceClaim] = []
         for claim in patched_shared:
-            remaining = tuple(
-                mid for mid in claim.member_set_ids if mid not in dropped_sets
-            )
-            if remaining:
-                next_shared.append(
-                    claim
-                    if len(remaining) == len(claim.member_set_ids)
-                    else claim.model_copy(update={"member_set_ids": remaining})
-                )
+            carved = _carve_shared_claim(claim, dropped_sets, patterns_by_id)
+            if carved is not None:
+                next_shared.append(carved)
         patched_shared = next_shared
 
     for incoming_claim in args.shared_claims:
         ckey = _conditioning_key(incoming_claim.conditioning)
-        claimed_members = set(incoming_claim.member_set_ids)
+        claimed_members = _resolved_shared_members(incoming_claim, patterns_by_id)
         patched_local = [
             item
             for item in patched_local
@@ -758,17 +795,11 @@ def test_stored_assembly(raw_arguments, context, call_id):
             ):
                 continue
             if existing_ckey == ckey:
-                remaining = tuple(
-                    mid
-                    for mid in existing.member_set_ids
-                    if mid not in claimed_members
+                carved = _carve_shared_claim(
+                    existing, claimed_members, patterns_by_id
                 )
-                if remaining:
-                    next_shared.append(
-                        existing
-                        if len(remaining) == len(existing.member_set_ids)
-                        else existing.model_copy(update={"member_set_ids": remaining})
-                    )
+                if carved is not None:
+                    next_shared.append(carved)
             else:
                 next_shared.append(existing)
         next_shared.append(incoming_claim)
@@ -779,17 +810,11 @@ def test_stored_assembly(raw_arguments, context, call_id):
         next_shared = []
         for existing in patched_shared:
             if _conditioning_key(existing.conditioning) == ckey:
-                remaining = tuple(
-                    mid
-                    for mid in existing.member_set_ids
-                    if mid != incoming_item.set_id
+                carved = _carve_shared_claim(
+                    existing, {incoming_item.set_id}, patterns_by_id
                 )
-                if remaining:
-                    next_shared.append(
-                        existing
-                        if len(remaining) == len(existing.member_set_ids)
-                        else existing.model_copy(update={"member_set_ids": remaining})
-                    )
+                if carved is not None:
+                    next_shared.append(carved)
             else:
                 next_shared.append(existing)
         patched_shared = next_shared

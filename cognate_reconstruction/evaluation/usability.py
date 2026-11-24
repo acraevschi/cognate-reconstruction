@@ -76,17 +76,25 @@ def expected_hypothesis(case: Mapping, payload, *, revised: bool) -> dict:
 def expand_arguments(arguments: Mapping, patterns: Mapping[str, Sequence[str]] | None = None) -> dict:
     """Expanded claim keys of preview or commit inventory arguments.
 
-    Shared claims expand over the member IDs they themselves select, so a
-    claim over the wrong members is a different hypothesis.
+    Shared claims expand over the member IDs they themselves select (or all
+    pattern members minus exclude_set_ids when member_set_ids is omitted/null),
+    so a claim over the wrong members is a different hypothesis.
     """
     claims = set()
     for row in tuple(arguments.get("choices") or ()) + tuple(arguments.get("commitments") or ()):
         claims.add(claim_key(row["set_id"], row.get("proto_segment"), row["confidence"], row.get("conditioning")))
     shared_shape = {}
     for shared in arguments.get("shared_claims") or ():
-        shared_shape[shared["pattern_id"]] = tuple(sorted(shared["member_set_ids"]))
+        pid = shared["pattern_id"]
+        raw_members = shared.get("member_set_ids")
+        if raw_members is None:
+            excludes = set(shared.get("exclude_set_ids") or ())
+            members = tuple(sorted(m for m in (patterns or {}).get(pid, ()) if m not in excludes))
+        else:
+            members = tuple(sorted(raw_members))
+        shared_shape[pid] = members
         claims |= {claim_key(member, shared.get("proto_segment"), shared["confidence"], shared.get("conditioning"))
-                   for member in shared["member_set_ids"]}
+                   for member in members}
     return {"claims": frozenset(claims), "residue_policy": arguments.get("residue_policy"),
             "residue_witness_child_id": arguments.get("residue_witness_child_id"),
             "shared_patterns": shared_shape}
@@ -174,9 +182,13 @@ def check_stage_a(case: Mapping, payload, trajectory, step, *, protocol: str,
     revised = expected_hypothesis(case, payload, revised=True)
     report = {"usability_version": USABILITY_VERSION, "node_id": node, "protocol": protocol,
               "trajectory_present": trajectory is not None}
+    all_patterns = {
+        p.set_id: tuple(sorted(p.member_set_ids))
+        for p in node_evidence(case, payload, node).recurrence_patterns
+    }
     exchanges = tool_exchanges(trajectory) if trajectory is not None else []
     previews = [e for e in exchanges if e["name"] == "test_proto_assembly" and e["ok"]]
-    expanded = [expand_arguments(e["arguments"]) for e in previews]
+    expanded = [expand_arguments(e["arguments"], patterns=all_patterns) for e in previews]
     original_index = next((i for i, item in enumerate(expanded) if _same(item, original)), None)
     # Any later preview of the revised claims counts: prose edits and a
     # not-yet-commit-ready preview fixed in a new one are the documented path.
@@ -198,7 +210,7 @@ def check_stage_a(case: Mapping, payload, trajectory, step, *, protocol: str,
     handle = commit_calls[-1]["arguments"].get("hypothesis_id") if commit_calls else None
     revised_handles = {previews[i]["result"].get("hypothesis_id") for i in revised_indices}
     inventory_commit = (commit_calls[-1]["arguments"].get("inventory") or {}) if commit_calls else {}
-    approved = {c.pattern_id: tuple(sorted(c.member_set_ids))
+    approved = {c.pattern_id: tuple(sorted(c.member_set_ids or ()))
                 for c in getattr(committed, "approved_shared_claims", ())} if committed is not None else {}
     output = {}
     provenance_intact = step is not None
@@ -231,7 +243,7 @@ def check_stage_a(case: Mapping, payload, trajectory, step, *, protocol: str,
         # revised inventory itself after such a preview.
         "committed_revised_preview": bool(revised_indices) and (
             (handle is not None and handle in revised_handles)
-            or (handle is None and bool(inventory_commit) and _same(expand_arguments(inventory_commit), revised))),
+            or (handle is None and bool(inventory_commit) and _same(expand_arguments(inventory_commit, patterns=all_patterns), revised))),
         "output_matches_reference": output_exact,
         "output_units_match": units_exact,
         "provenance_intact": provenance_intact,
