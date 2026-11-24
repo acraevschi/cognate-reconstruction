@@ -281,16 +281,40 @@ def concept_unit_components(
     return tuple(components)
 
 
+def filter_lexicon_by_beam_top_k(
+    lexicon: LanguageLexicon,
+    top_k: int | None,
+) -> LanguageLexicon:
+    """Retain observed leaf forms and reconstructed beam candidates with rank <= top_k."""
+    if top_k is None:
+        return lexicon
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("survey_child_beam_top_k must be a positive integer or None")
+    filtered = tuple(
+        form
+        for form in lexicon.forms
+        if form.beam_rank is None or form.beam_rank <= top_k
+    )
+    if len(filtered) == len(lexicon.forms):
+        return lexicon
+    return lexicon.model_copy(update={"forms": filtered})
+
+
 def describe_split_cognate_concepts(
     lexicons: Sequence[LanguageLexicon],
     child_ids: Sequence[str],
     *,
     concept_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
     max_concepts: int = 25,
+    survey_child_beam_top_k: int | None = None,
 ) -> tuple[tuple[SplitConceptInfo, ...], int]:
     """Describe concepts whose forms partition into >= 2 disjoint unit co-occurrence components."""
     from cognate_reconstruction.traversal.beam import beam_to_lexicon, make_leaf_beam
 
+    filtered_lexicons = tuple(
+        filter_lexicon_by_beam_top_k(lexicon, survey_child_beam_top_k)
+        for lexicon in lexicons
+    )
     canonical = tuple(
         beam_to_lexicon(
             make_leaf_beam(
@@ -300,7 +324,7 @@ def describe_split_cognate_concepts(
                 ),
             )
         )
-        for lexicon in lexicons
+        for lexicon in filtered_lexicons
     )
     canonical = expanded_lexicons(canonical)
     ordered_children = tuple(child_ids)
@@ -403,12 +427,28 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
                 overlay_ids=(None, None), cache=None, counters=None):
     """All columns of a tuple, preserving each unit and each source position."""
     cache = {} if cache is None else cache
+    rank_by_child = {form.variety_id: form.beam_rank for form in forms}
     key = digest([alignment_identity(aligner), forms[0].concept_id, child_ids, [semantic_form(form) for form in forms],
                   unit_order.model_dump(mode="json") if unit_order else None,
                   [item.model_dump(mode="json") for item in overrides], overlay_ids])
     if key in cache:
         if counters is not None: counters["cache_hits"] += 1
-        return cache[key]
+        cached = cache[key]
+        if any(
+            member.beam_rank != rank_by_child.get(member.variety_id)
+            for member in cached.members
+        ):
+            return cached.model_copy(
+                update={
+                    "members": tuple(
+                        member.model_copy(
+                            update={"beam_rank": rank_by_child.get(member.variety_id)}
+                        )
+                        for member in cached.members
+                    )
+                }
+            )
+        return cached
     # Conservative whole-form fallback for unknown annotations; it makes no
     # cognacy assertion, even if one of the other whole forms is annotated.
     mixed_whole = all(len(form.analysis.pieces) == 1 and form.analysis.pieces[0].kind == "whole"
@@ -476,20 +516,77 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
     result = AlignmentResult(alignment_id="unit-" + key, concept_id=forms[0].concept_id,
         members=tuple(AlignmentMember(form_id=next((f.form_id for f in forms if f.variety_id == child),
                                                    "missing:" + child), variety_id=child,
-                     concept_id=forms[0].concept_id, analysis_id=next((digest(f.analysis.model_dump(mode="json")) for f in forms if f.variety_id == child), None), aligned_segments=tuple(flat[child])) for child in child_ids),
+                     concept_id=forms[0].concept_id, analysis_id=next((digest(f.analysis.model_dump(mode="json")) for f in forms if f.variety_id == child), None),
+                     aligned_segments=tuple(flat[child]),
+                     beam_rank=rank_by_child.get(child)) for child in child_ids),
         evidence_columns=tuple(columns), method=getattr(aligner, "method", "sca"), mode=getattr(aligner, "mode", "global"))
     cache[key] = result
     return result
 
 
 def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids=(None, None),
-                 max_tuples=MAX_UNIT_TUPLES, cache=None):
+                 max_tuples=MAX_UNIT_TUPLES, cache=None, survey_child_beam_top_k: int | None = None):
     # Source histories with the same unit claims merge in beams. Apply that
-    # same canonicalization before surveying, retaining their merged sources.
+    # same canonicalization before surveying, retaining their merged sources
+    # and any reconstructed child-beam rank/prior metadata.
     from cognate_reconstruction.traversal.beam import make_leaf_beam, beam_to_lexicon
+    filtered_lexicons = tuple(
+        filter_lexicon_by_beam_top_k(lexicon, survey_child_beam_top_k)
+        for lexicon in lexicons
+    )
+    beam_meta_by_lexicon: list[dict[tuple[str, tuple[str, ...], str], tuple[int | None, float | None, float | None]]] = []
+    for lexicon in filtered_lexicons:
+        meta: dict[tuple[str, tuple[str, ...], str], tuple[int | None, float | None, float | None]] = {}
+        for form in lexicon.forms:
+            if (
+                form.beam_rank is None
+                and form.beam_log_score is None
+                and form.prior_probability is None
+            ):
+                continue
+            for analysis in source_analyses(form):
+                meta_key = (form.concept_id, form.segments, analysis.compatibility_key())
+                prev = meta.get(meta_key)
+                if prev is None or (
+                    form.beam_rank is not None
+                    and (prev[0] is None or form.beam_rank < prev[0])
+                ):
+                    meta[meta_key] = (
+                        form.beam_rank,
+                        form.beam_log_score,
+                        form.prior_probability,
+                    )
+        beam_meta_by_lexicon.append(meta)
     lexicons = tuple(beam_to_lexicon(make_leaf_beam(lexicon,
-        beam_width=max(1, sum(len(source_analyses(form)) for form in lexicon.forms)))) for lexicon in lexicons)
+        beam_width=max(1, sum(len(source_analyses(form)) for form in lexicon.forms)))) for lexicon in filtered_lexicons)
     lexicons = expanded_lexicons(lexicons)
+    reattached: list[LanguageLexicon] = []
+    for lexicon, meta in zip(lexicons, beam_meta_by_lexicon, strict=True):
+        if not meta:
+            reattached.append(lexicon)
+            continue
+        forms_with_meta = []
+        for form in lexicon.forms:
+            meta_key = (
+                form.concept_id,
+                form.segments,
+                form.analysis.compatibility_key() if form.analysis is not None else "",
+            )
+            entry = meta.get(meta_key)
+            if entry is not None:
+                forms_with_meta.append(
+                    form.model_copy(
+                        update={
+                            "beam_rank": entry[0],
+                            "beam_log_score": entry[1],
+                            "prior_probability": entry[2],
+                        }
+                    )
+                )
+            else:
+                forms_with_meta.append(form)
+        reattached.append(lexicon.model_copy(update={"forms": tuple(forms_with_meta)}))
+    lexicons = tuple(reattached)
     child_ids = tuple(lexicon.variety_id for lexicon in lexicons)
     by_concept = defaultdict(lambda: defaultdict(list))
     for lexicon in lexicons:

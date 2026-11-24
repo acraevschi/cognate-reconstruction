@@ -59,7 +59,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="summarize_correspondences",
             description=(
-                "Survey descriptive recurrence (csp-*), or exact local sets (csu-*). Start here; inspect filters/pagination. support counts supplied etyma plus unresolved units; alternatives/source columns are separate. min_support=2 is a filter, not a sparse-value prohibition; use 1 to inspect singleton material. shared_claims auto-expand all local members of pattern_id when member_set_ids is omitted (optionally minus exclude_set_ids). Use min_attested_children>=2 with min_support=1 to inspect multi-daughter singleton correspondences without 1-daughter compound noise. respect_cognate_sets=false is exploratory-only because its cs-* IDs cannot be committed."
+                "Survey descriptive recurrence (csp-*), or exact local sets (csu-*). Start here; inspect filters/pagination. support counts supplied etyma plus unresolved units; top1_support counts those attested in rank-1 reconstructed child tuples (equals support on leaves); alternatives/source columns are separate. min_support=2 is a filter, not a sparse-value prohibition; use 1 to inspect singleton material. shared_claims auto-expand all local members of pattern_id when member_set_ids is omitted (optionally minus exclude_set_ids). Use min_attested_children>=2 with min_support=1 to inspect multi-daughter singleton correspondences without 1-daughter compound noise. respect_cognate_sets=false is exploratory-only because its cs-* IDs cannot be committed."
             ),
             args_model=SummarizeCorrespondencesArgs,
             handler=summarize_correspondences,
@@ -69,7 +69,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="get_alignments",
             description=(
-                "Inspect n-way unit alignments and source positions for at most 24 concepts, 48 forms, or 24 cognate_set_ids. Summary (default) returns n-way alignments without pairwise tables; full adds pairwise_correspondences with per-pair counts and column pointers. Select concepts from summarize_correspondences, search_forms.matched_concept_ids, or cognate_set_ids (with respect_cognate_sets=false to inspect split-cognate forms side by side)."
+                "Inspect n-way unit alignments and source positions for at most 24 concepts, 48 forms, or 24 cognate_set_ids. Summary (default) returns n-way alignments without pairwise tables; full adds pairwise_correspondences with per-pair counts and column pointers. candidate_mode='top1' (default) aligns rank-1 candidates for reconstructed children (leaving observed leaf synonyms uncapped); pass candidate_mode='beam' or explicit form_ids to inspect lower-ranked child-beam variants. Select concepts from summarize_correspondences, search_forms.matched_concept_ids, or cognate_set_ids (with respect_cognate_sets=false to inspect split-cognate forms side by side)."
             ),
             args_model=GetAlignmentsArgs,
             handler=get_alignments,
@@ -139,7 +139,7 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
         ToolSpec(
             name="test_rule_cascade",
             description=(
-                'Preview at least one ordered, branch-scoped child-to-parent rule, intermediate effects and final forms. Each rule takes DSL and active source_child_ids; no validation_call_id belongs in this test. Its rules also count as individual validations. Empty rules are committed directly for identity.'
+                "Preview at least one ordered, branch-scoped child-to-parent rule and child convergence. detail='summary' (default) returns convergence, every exception, application counts/IDs, and bounded changed/unchanged diff samples while omitting full final_forms (still commit-compatible); use detail='full' with bounded concept_ids for full per-form outputs. Each rule takes DSL and active source_child_ids; no validation_call_id belongs in this test. Its rules also count as individual validations. Empty rules are committed directly for identity."
             ),
             args_model=TestRuleCascadeArgs,
             handler=test_rule_cascade,

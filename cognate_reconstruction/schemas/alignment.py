@@ -51,6 +51,18 @@ class AlignmentMember(WorkbenchModel):
     source_slice_unit: Literal["segment", "morpheme"] | None = None
     aligned_segments: tuple[str | None, ...]
     is_anchor: bool = False
+    beam_rank: int | None = Field(
+        default=None,
+        ge=1,
+        description="1-indexed rank in a reconstructed child beam (omitted for observed leaves).",
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_beam_rank(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("beam_rank") is None:
+            data.pop("beam_rank", None)
+        return data
 
     @model_validator(mode="after")
     def validate_membership_metadata(self) -> AlignmentMember:
@@ -242,11 +254,29 @@ class CorrespondenceSet(WorkbenchModel):
     """
     segments: tuple[str | None, ...] = Field(min_length=2)
     support: int = Field(ge=1)
+    top1_support: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Count of supplied etyma plus unresolved units attested in at least "
+            "one alignment tuple where every participating reconstructed child "
+            "uses its rank-1 candidate (observed leaves are always top-1 eligible)."
+        ),
+    )
     concept_count: int = Field(ge=1)
     example_concept_ids: tuple[NonEmptyStr, ...] = ()
 
+    @model_serializer(mode="wrap")
+    def _omit_absent_top1_support(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("top1_support") is None:
+            data.pop("top1_support", None)
+        return data
+
     @model_validator(mode="after")
     def validate_support(self) -> CorrespondenceSet:
+        if self.top1_support is not None and self.top1_support > self.support:
+            raise ValueError("top1_support cannot exceed support")
         if self.count_semantics is not None:
             if self.etymon_count is None or self.unresolved_unit_count is None or self.support != self.etymon_count + self.unresolved_unit_count:
                 raise ValueError("unit support must equal supplied etyma plus unresolved concept/unit opportunities")

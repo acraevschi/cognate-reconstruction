@@ -383,7 +383,8 @@ def summarize_correspondences(
                 unit_orders=arguments.unit_orders,
                 overrides=context.alignment_overrides(arguments.alignment_overlay_id),
                 overlay_ids=(arguments.segmentation_overlay_id, arguments.alignment_overlay_id),
-                cache=context.unit_alignment_cache)
+                cache=context.unit_alignment_cache,
+                survey_child_beam_top_k=context.survey_child_beam_top_k)
             if selected_concepts:
                 alignment_map = alignment_map.model_copy(update={"alignments": tuple(
                     a for a in alignment_map.alignments if a.concept_id in selected_concepts)})
@@ -392,6 +393,7 @@ def summarize_correspondences(
                 node_ids,
                 concept_ids=selected_concepts or None,
                 max_concepts=MAX_SPLIT_COGNATE_CONCEPTS,
+                survey_child_beam_top_k=context.survey_child_beam_top_k,
             )
             if split_total > 0:
                 split_cognate_concepts = tuple(

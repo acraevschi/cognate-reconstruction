@@ -27,12 +27,19 @@
    re-survey and start a fresh preview without `base_hypothesis_id`.
 3. Keep `summarize_correspondences` pages compact (`limit <= 25–50`, using
    `offset`/`next_offset` or `segment` filters rather than huge dumps). On
-   morpheme-sliced or compound-rich datasets, use `min_attested_children=2` with
-   `min_support=1` to inspect multi-daughter singleton correspondences (such as
-   sparse phonation, register, or tonal splits) while excluding 1-daughter
-   compound/affix noise, and use `min_attested_children=1` specifically for
-   genuine segment-vs-gap deletions (e.g. `(ʔ, Ø)`). Never reconstruct `*+` from
-   1-daughter compound boundary singletons.
+   reconstructed internal nodes, compare `top1_support` against `support` to
+   distinguish primary rank-1 correspondences from lower-ranked child-beam
+   variants; `get_alignments` defaults to `candidate_mode="top1"` (pass
+   `candidate_mode="beam"` or explicit `form_ids` when you want to inspect
+   lower-ranked beam candidates), and `test_rule_cascade` defaults to
+   `detail="summary"` (omitting full `final_forms` while staying
+   commit-compatible; use `detail="full"` with bounded `concept_ids` if needed).
+   On morpheme-sliced or compound-rich datasets, use `min_attested_children=2`
+   with `min_support=1` to inspect multi-daughter singleton correspondences
+   (such as sparse phonation, register, or tonal splits) while excluding
+   1-daughter compound/affix noise, and use `min_attested_children=1`
+   specifically for genuine segment-vs-gap deletions (e.g. `(ʔ, Ø)`). Never
+   reconstruct `*+` from 1-daughter compound boundary singletons.
 4. For strict unanimous identity retentions (`[x, x, ...] -> *x`), set
    `confidence=1.0` (sub-1.0 confidence penalizes longer reflexes in log-mass
    scoring) and omit `directionality_rationale` (directionality is required only

@@ -1245,7 +1245,13 @@ def _expand_tied_outcomes(
         if policy is not None
         else BeamPolicy(tied_confidence_threshold=threshold)
     )
-    if active_policy.is_default or not outcomes:
+    has_outcome_expansion = (
+        active_policy.normalize_column_outcomes
+        or active_policy.soft_unequal_alternatives
+        or active_policy.expand_single_unit_residue_ties
+        or active_policy.tied_confidence_threshold is not None
+    )
+    if not has_outcome_expansion or not outcomes:
         return (outcomes,)
 
     distinct_units = {
@@ -1334,18 +1340,36 @@ def _expand_tied_outcomes(
 
     # Best-first beam-pruned prefix expansion by accumulated log-mass so early
     # columns are never starved when combinations exceed MAX_UNIT_TUPLES.
-    frontier: list[tuple[tuple[int, ...], float]] = [((), 0.0)]
+    # When max_group_deviations is set, subordinate deviations (Δg = 1 per
+    # group with base_mass - choice_mass >= TIE_BREAK_EPSILON) are bounded
+    # while exact ties (Δg = 0) are never asymmetrically suppressed.
+    max_dev = active_policy.max_group_deviations
+    frontier: list[tuple[tuple[int, ...], float, int]] = [((), 0.0, 0)]
     truncated = False
     for indices, choice_count, _sig in groups:
         group_masses = [
             sum(per_column[col_idx][choice_idx].log_mass for col_idx in indices)
             for choice_idx in range(choice_count)
         ]
-        expanded = [
-            ((*partial, choice_idx), score + group_masses[choice_idx])
-            for partial, score in frontier
+        base_mass = group_masses[0]
+        is_subordinate = [
+            choice_idx != 0
+            and (base_mass - group_masses[choice_idx]) >= TIE_BREAK_EPSILON
             for choice_idx in range(choice_count)
         ]
+        expanded: list[tuple[tuple[int, ...], float, int]] = []
+        for partial, score, dev_count in frontier:
+            for choice_idx in range(choice_count):
+                next_dev = dev_count + (1 if is_subordinate[choice_idx] else 0)
+                if max_dev is not None and next_dev > max_dev:
+                    continue
+                expanded.append(
+                    (
+                        (*partial, choice_idx),
+                        score + group_masses[choice_idx],
+                        next_dev,
+                    )
+                )
         if len(expanded) > MAX_UNIT_TUPLES:
             truncated = True
             expanded.sort(key=lambda item: (-item[1], item[0]))
@@ -1359,7 +1383,7 @@ def _expand_tied_outcomes(
     frontier.sort(key=lambda item: (any(choice != 0 for choice in item[0]), -item[1], item[0]))
 
     variants: list[tuple[ColumnOutcome, ...]] = []
-    for combo, _score in frontier:
+    for combo, _score, _dev_count in frontier:
         current = list(base_variant)
         for (indices, _count, _sig), choice_index in zip(groups, combo, strict=True):
             if choice_index == 0:
@@ -1425,6 +1449,14 @@ class ConceptAssembly:
     anchors_available: bool
 
 
+@dataclass(frozen=True)
+class _CappedDistribution:
+    """Lightweight read-only top-k view over a reconstructed child's candidates."""
+
+    concept_id: str
+    candidates: tuple[Any, ...]
+
+
 class ProtoInventoryAssembler:
     """Build a parent beam from a committed inventory and the children's beams.
 
@@ -1451,6 +1483,8 @@ class ProtoInventoryAssembler:
         normalize_column_outcomes: bool | None = None,
         soft_unequal_alternatives: bool | None = None,
         expand_single_unit_residue_ties: bool | None = None,
+        survey_child_beam_top_k: int | None = None,
+        max_group_deviations: int | None = None,
     ) -> None:
         if beam_width < 1:
             raise ValueError("beam_width must be positive")
@@ -1497,6 +1531,20 @@ class ProtoInventoryAssembler:
                 raise ValueError(
                     "tied_confidence_threshold disagrees with supplied beam_policy"
                 )
+            if (
+                survey_child_beam_top_k is not None
+                and survey_child_beam_top_k != beam_policy.survey_child_beam_top_k
+            ):
+                raise ValueError(
+                    "survey_child_beam_top_k disagrees with supplied beam_policy"
+                )
+            if (
+                max_group_deviations is not None
+                and max_group_deviations != beam_policy.max_group_deviations
+            ):
+                raise ValueError(
+                    "max_group_deviations disagrees with supplied beam_policy"
+                )
             resolved_policy = beam_policy
         else:
             resolved_policy = BeamPolicy(
@@ -1504,6 +1552,8 @@ class ProtoInventoryAssembler:
                 soft_unequal_alternatives=bool(soft_unequal_alternatives),
                 expand_single_unit_residue_ties=bool(expand_single_unit_residue_ties),
                 tied_confidence_threshold=tied_confidence_threshold,
+                survey_child_beam_top_k=survey_child_beam_top_k,
+                max_group_deviations=max_group_deviations,
             )
         self.beam_width = beam_width
         self.aligner = aligner or LingPyAligner()
@@ -2161,9 +2211,18 @@ class ProtoInventoryAssembler:
                 f"{list(child_ids)}"
             )
         if inventory.evidence_contract_version == "units-v2":
-            reading, verification_work = evidence_map(tuple(beam_to_lexicon(beam) for beam in child_beams), self.aligner,
-                unit_orders=request.unit_orders, overrides=overrides,
-                overlay_ids=(request.segmentation_overlay_id, request.alignment_overlay_id), cache=verification_cache)
+            reading, verification_work = evidence_map(
+                tuple(beam_to_lexicon(beam) for beam in child_beams),
+                self.aligner,
+                unit_orders=request.unit_orders,
+                overrides=overrides,
+                overlay_ids=(
+                    request.segmentation_overlay_id,
+                    request.alignment_overlay_id,
+                ),
+                cache=verification_cache,
+                survey_child_beam_top_k=self.beam_policy.survey_child_beam_top_k,
+            )
             if reading.evidence_revision != inventory.evidence_revision:
                 raise ValueError("units-v2 evidence changed since preview; re-survey and preview these exact candidate analyses/overlays")
         plan = build_plan(
@@ -2225,14 +2284,25 @@ class ProtoInventoryAssembler:
         cross_branch_concepts = 0
         assembled_concepts = 0
         anchor_mismatches = 0
+        top_k = self.beam_policy.survey_child_beam_top_k
         for concept_id in concept_ids:
-            available = [
-                (child.node_id, distributions[concept_id])
-                for child, distributions in zip(
-                    child_beams, distributions_by_child, strict=True
-                )
-                if concept_id in distributions
-            ]
+            available = []
+            for child, distributions in zip(
+                child_beams, distributions_by_child, strict=True
+            ):
+                if concept_id not in distributions:
+                    continue
+                dist = distributions[concept_id]
+                if (
+                    top_k is not None
+                    and child.source_child_ids is not None
+                    and len(dist.candidates) > top_k
+                ):
+                    dist = _CappedDistribution(
+                        concept_id=dist.concept_id,
+                        candidates=dist.candidates[:top_k],
+                    )
+                available.append((child.node_id, dist))
             raw, assemblies = self.assemble_concept(
                 parent_node_id,
                 concept_id,

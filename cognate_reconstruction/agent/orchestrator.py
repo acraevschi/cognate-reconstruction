@@ -632,6 +632,7 @@ def _extract_read_only_summary(
         ) or list(args.get("concept_ids") or ())
         return {
             "detail": amap.get("detail") or args.get("detail", "summary"),
+            "candidate_mode": args.get("candidate_mode", "top1"),
             "node_ids": list(amap.get("variety_ids") or args.get("node_ids") or ()),
             "concept_ids": concept_ids,
             "alignment_count": len(align_list),
@@ -1786,7 +1787,7 @@ class AgentOrchestrator:
             ):
                 superseder = newest_assembly
             elif (
-                record.name == "test_proto_assembly"
+                record.name in ("test_proto_assembly", "test_sound_law")
                 and newest_cascade is not None
                 and record.index < newest_cascade.index
             ):

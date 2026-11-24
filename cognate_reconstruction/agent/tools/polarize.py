@@ -369,7 +369,8 @@ def _polarize_local(arguments, context, outside):
     try:
         reading, _ = evidence_map(lexicons, context.aligner, unit_orders=arguments.unit_orders,
             overrides=context.alignment_overrides(arguments.alignment_overlay_id),
-            overlay_ids=(arguments.segmentation_overlay_id, arguments.alignment_overlay_id), cache=context.unit_alignment_cache)
+            overlay_ids=(arguments.segmentation_overlay_id, arguments.alignment_overlay_id), cache=context.unit_alignment_cache,
+            survey_child_beam_top_k=context.survey_child_beam_top_k)
         inventory = build_correspondence_sets(reading, node_ids=arguments.child_ids)
     except ValueError as error:
         raise ToolInputError(str(error), code='alignment-failed') from error

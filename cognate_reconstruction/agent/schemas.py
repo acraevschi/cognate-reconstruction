@@ -375,6 +375,16 @@ class GetAlignmentsArgs(WorkbenchModel):
             "(bypasses cognate-unit alignment)."
         ),
     )
+    candidate_mode: Literal["top1", "beam"] = Field(
+        default="top1",
+        description=(
+            "Which reconstructed child-beam candidates to align when form_ids is "
+            "omitted: 'top1' (default) aligns only rank-1 candidates per "
+            "reconstructed child; 'beam' includes up to the configured child-beam "
+            "survey cap. Observed leaf synonyms are never filtered, and explicit "
+            "form_ids always bypass this filter."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_nodes(self) -> GetAlignmentsArgs:
@@ -398,6 +408,22 @@ class GetAlignmentsArgs(WorkbenchModel):
 class GetAlignmentsResult(WorkbenchModel):
     alignment_map: MultipleAlignmentMap
     segmentation_overlay_id: NonEmptyStr | None = None
+    filtered_candidate_count: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Number of lower-ranked reconstructed child candidates omitted by "
+            "candidate_mode (omitted when 0; pass candidate_mode='beam' or "
+            "explicit form_ids to inspect them)."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_zero_filtered_count(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("filtered_candidate_count", 0) == 0:
+            data.pop("filtered_candidate_count", None)
+        return data
 
 
 class EvidenceScope(StrEnum):
@@ -592,7 +618,8 @@ def model_facing_form(form: LexicalForm) -> dict[str, Any]:
 
     Only what is serialized changes. The harness keeps and reads the full form.
     """
-    view = form.model_dump(mode="json", exclude={"provenance"})
+    view = form.model_dump(mode="json", exclude={"provenance", "beam_log_score"})
+    view.pop("beam_log_score", None)
     if not form.cognate_memberships or _shorthand_describes(form):
         del view["cognate_memberships"]
     else:
@@ -1807,7 +1834,10 @@ class TestRuleCascadeArgs(WorkbenchModel):
     detail: AssemblyDetail = Field(
         default=AssemblyDetail.SUMMARY,
         description=(
-            'Summary retains every exception and application counts/IDs; full adds successful per-form diffs.'
+            "Summary (default) retains convergence, every exception, application "
+            "counts/IDs, and bounded changed/unchanged form diff samples while "
+            "omitting full final_forms; full adds complete per-form rule reports "
+            "and full final_forms (prefer bounded concept_ids)."
         ),
     )
 
@@ -1817,6 +1847,30 @@ class TestRuleCascadeArgs(WorkbenchModel):
         if len(rule_ids) != len(set(rule_ids)):
             raise ValueError("cascade rule IDs must be unique")
         return self
+
+
+MAX_CASCADE_CHANGED_SAMPLES = 15
+"""Maximum changed form diffs sampled in a summary `test_rule_cascade` result."""
+
+MAX_CASCADE_UNCHANGED_SAMPLES = 10
+"""Maximum unchanged form diffs sampled in a summary `test_rule_cascade` result."""
+
+
+class CascadeFormDiff(WorkbenchModel):
+    """Compact input/output segment diff for one form in a rule-cascade summary."""
+
+    child_id: NonEmptyStr = Field(description="Active child node ID owning the form.")
+    concept_id: NonEmptyStr = Field(description="Concept ID of the form.")
+    form_id: NonEmptyStr = Field(description="Exact form ID evaluated by the cascade.")
+    input_segments: tuple[NonEmptyStr, ...] = Field(
+        description="Segment sequence before running the cascade."
+    )
+    output_segments: tuple[NonEmptyStr, ...] = Field(
+        description="Segment sequence after running the cascade."
+    )
+    changed: bool = Field(
+        description="Whether the cascade modified the form's segment sequence."
+    )
 
 
 class CascadeFinalForm(WorkbenchModel):
@@ -1888,7 +1942,13 @@ class TestRuleCascadeResult(WorkbenchModel):
     # Additive rather than a replacement so every cascade result recorded before
     # 2026-08-31 still loads, and so `detail="full"` is unchanged byte for byte.
     report_summaries: tuple[CascadeRuleSummary, ...] = ()
-    final_forms: tuple[CascadeFinalForm, ...]
+    final_forms: tuple[CascadeFinalForm, ...] = ()
+    total_form_count: int | None = Field(default=None, ge=0)
+    changed_form_count: int | None = Field(default=None, ge=0)
+    unchanged_form_count: int | None = Field(default=None, ge=0)
+    changed_form_samples: tuple[CascadeFormDiff, ...] = ()
+    unchanged_form_samples: tuple[CascadeFormDiff, ...] = ()
+    final_forms_truncated: bool = False
     # Defaulted so cascade results recorded before convergence was reported stay
     # loadable inside older trajectories.
     convergence: ChildConvergenceSummary | None = None

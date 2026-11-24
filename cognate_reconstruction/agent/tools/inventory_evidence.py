@@ -81,7 +81,8 @@ def node_alignments(
             unit_orders=unit_orders,
             overrides=context.alignment_overrides(alignment_overlay_id),
             overlay_ids=(segmentation_overlay_id, alignment_overlay_id),
-            cache=context.unit_alignment_cache)
+            cache=context.unit_alignment_cache,
+            survey_child_beam_top_k=context.survey_child_beam_top_k)
     except ValueError as error:
         raise ToolInputError(str(error), code="alignment-failed",
             remediation="Re-survey with unit_orders for conflicting morphology, or realign the named unit; no analysis was inferred or discarded.") from error

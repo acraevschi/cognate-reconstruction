@@ -80,7 +80,10 @@ from cognate_reconstruction.schemas.synthetic import (
     SyntheticAnswerKey,
     SyntheticFamilyDefinition,
 )
-from cognate_reconstruction.traversal.beam import BeamPolicy
+from cognate_reconstruction.traversal.beam import (
+    DEFAULT_SURVEY_CHILD_BEAM_TOP_K,
+    BeamPolicy,
+)
 from cognate_reconstruction.synthesis import generate_family, score_run
 from cognate_reconstruction.agent.provider_config import (
     api_key_from_environment,
@@ -532,6 +535,10 @@ def _command_run_benchmark(args: argparse.Namespace) -> None:
             command.append("--soft-unequal-alternatives")
         if getattr(args, "expand_single_unit_residue_ties", False):
             command.append("--expand-single-unit-residue-ties")
+        if getattr(args, "survey_child_beam_top_k", None) is not None:
+            command += ["--survey-child-beam-top-k", str(args.survey_child_beam_top_k)]
+        if getattr(args, "max_group_deviations", None) is not None:
+            command += ["--max-group-deviations", str(args.max_group_deviations)]
         for extension in getattr(args, "report_extensions", None) or ():
             command += ["--report-extension", extension]
         command += list(args.infer_arg or ())
@@ -607,7 +614,82 @@ one.
 """
 
 
-def _behavioural_input_digests(args: argparse.Namespace) -> dict[str, str]:
+def _parse_survey_child_beam_top_k(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            "--survey-child-beam-top-k must be a positive integer or none/all/0"
+        )
+    if isinstance(raw, int):
+        if raw == 0:
+            return None
+        if raw < 0:
+            raise ValueError(
+                "--survey-child-beam-top-k must be a positive integer or none/all/0"
+            )
+        return raw
+    text = str(raw).strip().lower()
+    if text in {"none", "all", "0", "unlimited"}:
+        return None
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise ValueError(
+            "--survey-child-beam-top-k must be a positive integer or none/all/0"
+        ) from error
+    if value <= 0:
+        raise ValueError(
+            "--survey-child-beam-top-k must be a positive integer or none/all/0"
+        )
+    return value
+
+
+def _parse_max_group_deviations(
+    raw: Any,
+    *,
+    soft_unequal_alternatives: bool,
+    expand_single_unit_residue_ties: bool,
+) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            "--max-group-deviations must be a non-negative integer, auto, or none/unlimited"
+        )
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError(
+                "--max-group-deviations must be a non-negative integer, auto, or none/unlimited"
+            )
+        return raw
+    text = str(raw).strip().lower()
+    if text == "auto":
+        return (
+            1
+            if (soft_unequal_alternatives or expand_single_unit_residue_ties)
+            else None
+        )
+    if text in {"none", "unlimited"}:
+        return None
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise ValueError(
+            "--max-group-deviations must be a non-negative integer, auto, or none/unlimited"
+        ) from error
+    if value < 0:
+        raise ValueError(
+            "--max-group-deviations must be a non-negative integer, auto, or none/unlimited"
+        )
+    return value
+
+
+def _behavioural_input_digests(
+    args: argparse.Namespace,
+    *,
+    compatibility_policy: str = "operational-retry-v1",
+) -> dict[str, str]:
     """Digest the model-visible inputs that are not plain CLI scalars.
 
     These are the inputs a checkpoint hash kept missing: the instruction text
@@ -622,7 +704,7 @@ def _behavioural_input_digests(args: argparse.Namespace) -> dict[str, str]:
         getattr(args, "inventory_protocol", "stored-hypothesis")
     )
     definitions = default_tool_registry(inventory_protocol=protocol).definitions()
-    return {
+    digests = {
         "the evidence/assembly contract": _hash_json(alignment_identity(LingPyAligner())),
         "the agent instructions": _hash_text(_selected_instructions(args)),
         "the node commit requirements": _hash_json(COMMIT_REQUIREMENT_NOTES),
@@ -637,6 +719,16 @@ def _behavioural_input_digests(args: argparse.Namespace) -> dict[str, str]:
             else ABSENT_COMPONENT_DIGEST
         ),
     }
+    if compatibility_policy != "strict-v1":
+        top_k = _parse_survey_child_beam_top_k(
+            getattr(args, "survey_child_beam_top_k", DEFAULT_SURVEY_CHILD_BEAM_TOP_K)
+        )
+        digests["the child beam survey cap"] = (
+            _hash_json({"survey_child_beam_top_k": top_k})
+            if top_k is not None
+            else ABSENT_COMPONENT_DIGEST
+        )
+    return digests
 
 
 def _selected_instructions(args: argparse.Namespace) -> str:
@@ -712,6 +804,8 @@ def _resolved_temperature(requested: float | None, preset: str | None) -> float:
 
 def _beam_policy_and_extensions_from_args(
     args: argparse.Namespace,
+    *,
+    compatibility_policy: str = "operational-retry-v1",
 ) -> tuple[BeamPolicy, tuple[str, ...]]:
     tied_confidence_threshold = getattr(args, "tied_confidence_threshold", None)
     if tied_confidence_threshold is not None:
@@ -730,6 +824,18 @@ def _beam_policy_and_extensions_from_args(
     expand_single_unit_residue_ties = bool(
         getattr(args, "expand_single_unit_residue_ties", False)
     )
+    if compatibility_policy == "strict-v1":
+        survey_child_beam_top_k = None
+        max_group_deviations = None
+    else:
+        survey_child_beam_top_k = _parse_survey_child_beam_top_k(
+            getattr(args, "survey_child_beam_top_k", DEFAULT_SURVEY_CHILD_BEAM_TOP_K)
+        )
+        max_group_deviations = _parse_max_group_deviations(
+            getattr(args, "max_group_deviations", "auto"),
+            soft_unequal_alternatives=soft_unequal_alternatives,
+            expand_single_unit_residue_ties=expand_single_unit_residue_ties,
+        )
     raw_extensions = getattr(args, "report_extensions", None) or ()
     unknown = sorted(set(raw_extensions) - ALLOWED_REPORT_EXTENSIONS)
     if unknown:
@@ -743,6 +849,8 @@ def _beam_policy_and_extensions_from_args(
         soft_unequal_alternatives=soft_unequal_alternatives,
         expand_single_unit_residue_ties=expand_single_unit_residue_ties,
         tied_confidence_threshold=tied_confidence_threshold,
+        survey_child_beam_top_k=survey_child_beam_top_k,
+        max_group_deviations=max_group_deviations,
     )
     return policy, report_extensions
 
@@ -751,7 +859,9 @@ def _provider_and_configuration(
     args: argparse.Namespace,
     *, compatibility_policy: str = "operational-retry-v1",
 ) -> tuple[LiteLLMProvider, str, dict[str, Any], dict[str, str]]:
-    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(args)
+    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(
+        args, compatibility_policy=compatibility_policy
+    )
     tied_confidence_threshold = getattr(args, "tied_confidence_threshold", None)
     if tied_confidence_threshold is not None:
         tied_confidence_threshold = float(tied_confidence_threshold)
@@ -931,7 +1041,9 @@ def _provider_and_configuration(
         # Token overrides are model-visible budgets, not recovery patience.
         for key in ("allow_truncation_backoff", "truncation_max_tokens_ceiling"):
             settings[key] = give_up_settings.pop(key)
-    digests = _behavioural_input_digests(args)
+    digests = _behavioural_input_digests(
+        args, compatibility_policy=compatibility_policy
+    )
     public = {
         **settings,
         "instruction_sha256": digests["the agent instructions"],
@@ -2396,6 +2508,27 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     infer.add_argument(
+        "--survey-child-beam-top-k",
+        default=str(DEFAULT_SURVEY_CHILD_BEAM_TOP_K),
+        help=(
+            "Cap reconstructed internal child beam candidates during survey and "
+            "proto-assembly to the top K ranks (positive integer, or 'none'/'all'/'0' "
+            f"for uncapped; default {DEFAULT_SURVEY_CHILD_BEAM_TOP_K}). Observed leaf "
+            "forms are never capped. Joins configuration_sha256 when set."
+        ),
+    )
+    infer.add_argument(
+        "--max-group-deviations",
+        default="auto",
+        help=(
+            "Maximum simultaneous subordinate outcome-group deviations during "
+            "tied/soft beam expansion (non-negative integer, 'auto', or "
+            "'none'/'unlimited'; default 'auto' -> 1 when --soft-unequal-alternatives "
+            "or --expand-single-unit-residue-ties is enabled, else none). Exact "
+            "equal-mass ties have zero deviation cost and are never suppressed."
+        ),
+    )
+    infer.add_argument(
         "--report-extension",
         dest="report_extensions",
         action="append",
@@ -2617,6 +2750,16 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Forwarded to every `infer` invocation; see `infer --expand-single-unit-residue-ties`.",
+    )
+    sweep.add_argument(
+        "--survey-child-beam-top-k",
+        default=str(DEFAULT_SURVEY_CHILD_BEAM_TOP_K),
+        help="Forwarded to every `infer` invocation; see `infer --survey-child-beam-top-k`.",
+    )
+    sweep.add_argument(
+        "--max-group-deviations",
+        default="auto",
+        help="Forwarded to every `infer` invocation; see `infer --max-group-deviations`.",
     )
     sweep.add_argument(
         "--report-extension",

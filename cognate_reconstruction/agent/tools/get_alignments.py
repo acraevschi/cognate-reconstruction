@@ -9,6 +9,7 @@ from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.schemas.common import WorkbenchModel
 from cognate_reconstruction.alignment.units import (
     evidence_map,
+    filter_lexicon_by_beam_top_k,
     matches_cognate_set_filter,
 )
 from cognate_reconstruction.alignment.lingpy_adapter import _pairwise_map
@@ -25,6 +26,12 @@ def get_alignments(
     selected_forms = set(arguments.form_ids)
     selected_cognates = set(arguments.cognate_set_ids)
     lexicons = []
+    filtered_candidate_count = 0
+    rank_cap = (
+        None
+        if selected_forms
+        else (1 if arguments.candidate_mode == "top1" else context.survey_child_beam_top_k)
+    )
     for node_id in arguments.node_ids:
         lexicon = context.evidence_lexicon(
             node_id, arguments.segmentation_overlay_id
@@ -41,6 +48,10 @@ def get_alignments(
                     )
                 }
             )
+        if rank_cap is not None:
+            before_count = len(lexicon.forms)
+            lexicon = filter_lexicon_by_beam_top_k(lexicon, rank_cap)
+            filtered_candidate_count += before_count - len(lexicon.forms)
         lexicons.append(lexicon)
     matched_concepts = (
         {form.concept_id for lexicon in lexicons for form in lexicon.forms}
@@ -67,7 +78,8 @@ def get_alignments(
             alignment_map, _ = evidence_map(lexicons, context.aligner,
                 unit_orders=arguments.unit_orders,
                 overlay_ids=(arguments.segmentation_overlay_id, None),
-                cache=context.unit_alignment_cache)
+                cache=context.unit_alignment_cache,
+                survey_child_beam_top_k=None)
             alignment_map = alignment_map.model_copy(update={"detail": arguments.detail,
                 "pairwise_correspondences": tuple(_pairwise_map(left, right, alignment_map.alignments, arguments.detail)
                                                  for left, right in combinations(alignment_map.variety_ids, 2))
@@ -92,4 +104,5 @@ def get_alignments(
     return GetAlignmentsResult(
         alignment_map=alignment_map,
         segmentation_overlay_id=arguments.segmentation_overlay_id,
+        filtered_candidate_count=filtered_candidate_count,
     )

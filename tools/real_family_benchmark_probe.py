@@ -103,7 +103,7 @@ LOCAL_ONLY = (
     "tests/fixtures/failure_audit/",
 )
 
-SUPPORTED_STAGES = ("B02", "B04", "B06", "B07", "B08")
+SUPPORTED_STAGES = ("B02", "B04", "B06", "B07", "B08", "B09")
 B07_DEFAULT_REPORT_EXTENSIONS: tuple[str, ...] = (
     "assembly_provenance",
     "context_association",
@@ -134,6 +134,14 @@ B08_DEFAULT_BEAM_POLICY = BeamPolicy(
     soft_unequal_alternatives=True,
     expand_single_unit_residue_ties=True,
     tied_confidence_threshold=None,
+)
+B09_DEFAULT_BEAM_POLICY = BeamPolicy(
+    normalize_column_outcomes=True,
+    soft_unequal_alternatives=True,
+    expand_single_unit_residue_ties=True,
+    tied_confidence_threshold=None,
+    survey_child_beam_top_k=3,
+    max_group_deviations=1,
 )
 COMPACTION_WATERMARK_TOKENS = 256_000
 LOCAL_QWEN_WATERMARK_TOKENS = 96_000
@@ -785,7 +793,7 @@ def resolve_benchmark_profile(
     definition: str | Path | None = None,
     ignore_frozen_manifest: bool = False,
 ) -> BenchmarkProfile:
-    """Resolve stage (`B02`/`B04`/`B06`/`B07`/`B08`), family (`burmish`/`polynesian`), protocol, and caps."""
+    """Resolve stage (`B02`/`B04`/`B06`/`B07`/`B08`/`B09`), family (`burmish`/`polynesian`), protocol, and caps."""
     manifest = (
         None
         if ignore_frozen_manifest
@@ -796,6 +804,8 @@ def resolve_benchmark_profile(
         resolved_stage = stage.upper()
     elif isinstance(manifest, Mapping) and str(manifest.get("stage", "")).upper() in SUPPORTED_STAGES:
         resolved_stage = str(manifest["stage"]).upper()
+    elif experiment_dir.name.lower().startswith("b09"):
+        resolved_stage = "B09"
     elif experiment_dir.name.lower().startswith("b08"):
         resolved_stage = "B08"
     elif experiment_dir.name.lower().startswith("b07"):
@@ -832,7 +842,7 @@ def resolve_benchmark_profile(
         resolved_protocol = protocol
     elif isinstance(manifest, Mapping) and manifest.get("native_profile") in SUPPORTED_PROTOCOLS:
         resolved_protocol = str(manifest["native_profile"])
-    elif resolved_stage in {"B04", "B06", "B07", "B08"}:
+    elif resolved_stage in {"B04", "B06", "B07", "B08", "B09"}:
         resolved_protocol = B04_DEFAULT_PROTOCOL
     else:
         resolved_protocol = B02_DEFAULT_PROTOCOL
@@ -850,7 +860,7 @@ def resolve_benchmark_profile(
         resolved_max_output = int(max_output_tokens)
     elif isinstance(manifest_arm, Mapping) and isinstance(manifest_arm.get("max_output_tokens"), int):
         resolved_max_output = int(manifest_arm["max_output_tokens"])
-    elif resolved_stage in {"B04", "B06", "B07", "B08"}:
+    elif resolved_stage in {"B04", "B06", "B07", "B08", "B09"}:
         resolved_max_output = B04_MAX_OUTPUT_TOKENS
     else:
         resolved_max_output = MAX_OUTPUT_TOKENS
@@ -871,7 +881,7 @@ def resolve_benchmark_profile(
         resolved_report_extensions = _normalize_report_extensions(report_extensions)
     elif isinstance(manifest_extensions, (list, tuple)):
         resolved_report_extensions = _normalize_report_extensions(manifest_extensions)
-    elif resolved_stage in {"B07", "B08"}:
+    elif resolved_stage in {"B07", "B08", "B09"}:
         resolved_report_extensions = B07_DEFAULT_REPORT_EXTENSIONS
     else:
         resolved_report_extensions = ()
@@ -899,7 +909,15 @@ def resolve_benchmark_profile(
             tied_confidence_threshold=manifest_beam_policy.get(
                 "tied_confidence_threshold", None
             ),
+            survey_child_beam_top_k=manifest_beam_policy.get(
+                "survey_child_beam_top_k", None
+            ),
+            max_group_deviations=manifest_beam_policy.get(
+                "max_group_deviations", None
+            ),
         )
+    elif resolved_stage == "B09":
+        resolved_beam_policy = B09_DEFAULT_BEAM_POLICY
     elif resolved_stage == "B08":
         resolved_beam_policy = B08_DEFAULT_BEAM_POLICY
     else:
@@ -920,7 +938,7 @@ def resolve_benchmark_profile(
         payload_filename = "polynesian.payload.json"
         default_definition = POLYNESIAN_DEFINITION
         max_total_turns = POLYNESIAN_MAX_TOTAL_TURNS
-        if resolved_stage in {"B06", "B07", "B08"}:
+        if resolved_stage in {"B06", "B07", "B08", "B09"}:
             stage1_caps = dict(B06_POLYNESIAN_STAGE1_CAPS)
             stage2_caps = dict(B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.35, 0.90)
@@ -936,7 +954,7 @@ def resolve_benchmark_profile(
         payload_filename = "burmish.payload.json"
         default_definition = BURMISH_DEFINITION
         max_total_turns = MAX_TOTAL_TURNS
-        if resolved_stage in {"B04", "B06", "B07", "B08"}:
+        if resolved_stage in {"B04", "B06", "B07", "B08", "B09"}:
             stage1_caps = dict(B04_BURMISH_STAGE1_CAPS)
             stage2_caps = dict(B04_BURMISH_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.60, 1.50)
@@ -1193,6 +1211,22 @@ def _common_semantic_infer_flags(
         p3_flags.append("--soft-unequal-alternatives")
     if beam_policy.expand_single_unit_residue_ties:
         p3_flags.append("--expand-single-unit-residue-ties")
+    p3_flags.extend(
+        [
+            "--survey-child-beam-top-k",
+            (
+                str(beam_policy.survey_child_beam_top_k)
+                if beam_policy.survey_child_beam_top_k is not None
+                else "none"
+            ),
+            "--max-group-deviations",
+            (
+                str(beam_policy.max_group_deviations)
+                if beam_policy.max_group_deviations is not None
+                else "none"
+            ),
+        ]
+    )
     threshold_flags = (
         ["--tied-confidence-threshold", str(beam_policy.tied_confidence_threshold)]
         if beam_policy.tied_confidence_threshold is not None
@@ -1568,9 +1602,17 @@ def freeze(
         )
         if enabled
     ]
+    if profile.beam_policy.survey_child_beam_top_k is not None:
+        p3_flag_names.append(
+            f"--survey-child-beam-top-k {profile.beam_policy.survey_child_beam_top_k}"
+        )
+    if profile.beam_policy.max_group_deviations is not None:
+        p3_flag_names.append(
+            f"--max-group-deviations {profile.beam_policy.max_group_deviations}"
+        )
     has_p3_flags = bool(p3_flag_names)
     has_custom_beam_policy = (
-        profile.stage == "B08"
+        profile.stage in {"B08", "B09"}
         or has_p3_flags
         or profile.beam_policy.tied_confidence_threshold != TIED_CONFIDENCE_THRESHOLD
     )
@@ -2582,6 +2624,7 @@ def counterfactual_assembly_replay(
                             committed.request.segmentation_overlay_id,
                             committed.request.alignment_overlay_id,
                         ),
+                        survey_child_beam_top_k=policy.survey_child_beam_top_k,
                     )
                     if reading.evidence_revision != committed.evidence_revision:
                         new_bindings = column_bindings(reading, child_ids)
@@ -2600,6 +2643,7 @@ def counterfactual_assembly_replay(
                                     committed.request.segmentation_overlay_id,
                                     committed.request.alignment_overlay_id,
                                 ),
+                                survey_child_beam_top_k=policy.survey_child_beam_top_k,
                             )
                             live_scopes.update(
                                 col.scope_id
@@ -2970,6 +3014,8 @@ def evaluate_benchmark_run(
                 run_summary.get("expand_single_unit_residue_ties", False)
             ),
             tied_confidence_threshold=run_summary.get("tied_confidence_threshold"),
+            survey_child_beam_top_k=run_summary.get("survey_child_beam_top_k"),
+            max_group_deviations=run_summary.get("max_group_deviations"),
         ).settings_dict()
     else:
         resolved_beam_policy = None
@@ -3072,7 +3118,23 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
             default=None,
             help=(
                 "Override BeamPolicy tied_confidence_threshold in [0.0, 1.0) "
-                "(0.0 clears threshold to None; B02-B07 default 0.5, B08 defaults to None)"
+                "(0.0 clears threshold to None; B02-B07 default 0.5, B08/B09 default to None)"
+            ),
+        )
+        subparser.add_argument(
+            "--survey-child-beam-top-k",
+            default=None,
+            help=(
+                "Override BeamPolicy survey_child_beam_top_k (positive integer or "
+                "none/all/0; B02-B08 default to None, B09 defaults to 3)"
+            ),
+        )
+        subparser.add_argument(
+            "--max-group-deviations",
+            default=None,
+            help=(
+                "Override BeamPolicy max_group_deviations (non-negative integer or "
+                "none/unlimited; B02-B08 default to None, B09 defaults to 1)"
             ),
         )
 
@@ -3140,11 +3202,25 @@ def _resolve_cli_beam_policy_override(
     *,
     ignore_frozen_manifest: bool = False,
 ) -> BeamPolicy | None:
+    from cognate_reconstruction.cli import (
+        _parse_max_group_deviations,
+        _parse_survey_child_beam_top_k,
+    )
+
     norm = getattr(args, "normalize_column_outcomes", None)
     soft = getattr(args, "soft_unequal_alternatives", None)
     expand = getattr(args, "expand_single_unit_residue_ties", None)
     threshold = getattr(args, "tied_confidence_threshold", None)
-    if norm is None and soft is None and expand is None and threshold is None:
+    top_k_raw = getattr(args, "survey_child_beam_top_k", None)
+    max_dev_raw = getattr(args, "max_group_deviations", None)
+    if (
+        norm is None
+        and soft is None
+        and expand is None
+        and threshold is None
+        and top_k_raw is None
+        and max_dev_raw is None
+    ):
         return None
     if threshold is not None and (
         isinstance(threshold, bool)
@@ -3162,15 +3238,33 @@ def _resolve_cli_beam_policy_override(
         definition=getattr(args, "definition", None),
         ignore_frozen_manifest=ignore_frozen_manifest,
     ).beam_policy
+    resolved_soft = base.soft_unequal_alternatives if soft is None else bool(soft)
+    resolved_expand = (
+        base.expand_single_unit_residue_ties if expand is None else bool(expand)
+    )
+    resolved_top_k = (
+        base.survey_child_beam_top_k
+        if top_k_raw is None
+        else _parse_survey_child_beam_top_k(top_k_raw)
+    )
+    resolved_max_dev = (
+        base.max_group_deviations
+        if max_dev_raw is None
+        else _parse_max_group_deviations(
+            max_dev_raw,
+            soft_unequal_alternatives=resolved_soft,
+            expand_single_unit_residue_ties=resolved_expand,
+        )
+    )
     return BeamPolicy(
         normalize_column_outcomes=base.normalize_column_outcomes if norm is None else bool(norm),
-        soft_unequal_alternatives=base.soft_unequal_alternatives if soft is None else bool(soft),
-        expand_single_unit_residue_ties=(
-            base.expand_single_unit_residue_ties if expand is None else bool(expand)
-        ),
+        soft_unequal_alternatives=resolved_soft,
+        expand_single_unit_residue_ties=resolved_expand,
         tied_confidence_threshold=(
             base.tied_confidence_threshold if threshold is None else float(threshold)
         ),
+        survey_child_beam_top_k=resolved_top_k,
+        max_group_deviations=resolved_max_dev,
     )
 
 

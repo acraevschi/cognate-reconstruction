@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from dataclasses import replace
 
 from cognate_reconstruction.agent.context import (
     ALLOWED_REPORT_EXTENSIONS,
@@ -40,8 +41,14 @@ from cognate_reconstruction.schemas.traversal import (
 from cognate_reconstruction.schemas.inventory import CommittedProtoInventory
 from cognate_reconstruction.agent.tools.segment_morphemes import remap_analysis
 from cognate_reconstruction.traversal.assembler import ProtoInventoryAssembler
-from cognate_reconstruction.traversal.beam import BeamPolicy, beam_to_lexicon
+from cognate_reconstruction.traversal.beam import (
+    DEFAULT_SURVEY_CHILD_BEAM_TOP_K,
+    BeamPolicy,
+    beam_to_lexicon,
+)
 from cognate_reconstruction.traversal.reconstructor import RuleBasedReconstructor
+
+_UNSET = object()
 
 
 def _apply_overlay(
@@ -179,6 +186,7 @@ class AgenticNodeReconstructor:
         fail_fast: bool = False,
         max_failed_nodes: int | None = DEFAULT_MAX_FAILED_NODES,
         tied_confidence_threshold: float | None = None,
+        survey_child_beam_top_k: int | None | object = _UNSET,
         beam_policy: BeamPolicy | None = None,
         report_extensions: Iterable[str] = (),
     ) -> None:
@@ -200,6 +208,16 @@ class AgenticNodeReconstructor:
             if tied_confidence_threshold == 0.0
             else tied_confidence_threshold
         )
+        explicit_top_k = survey_child_beam_top_k is not _UNSET
+        if explicit_top_k and survey_child_beam_top_k is not None:
+            if (
+                isinstance(survey_child_beam_top_k, bool)
+                or not isinstance(survey_child_beam_top_k, int)
+                or survey_child_beam_top_k < 1
+            ):
+                raise ValueError(
+                    "survey_child_beam_top_k must be a positive integer or None"
+                )
         if beam_policy is not None:
             if not isinstance(beam_policy, BeamPolicy):
                 raise ValueError("beam_policy must be a BeamPolicy instance")
@@ -211,12 +229,26 @@ class AgenticNodeReconstructor:
                     "AgenticNodeReconstructor tied_confidence_threshold disagrees with "
                     "supplied beam_policy"
                 )
-            if assembler is not None and assembler.beam_policy != beam_policy:
+            resolved_policy = beam_policy
+            if explicit_top_k:
+                if (
+                    beam_policy.survey_child_beam_top_k is not None
+                    and beam_policy.survey_child_beam_top_k != survey_child_beam_top_k
+                ):
+                    raise ValueError(
+                        "AgenticNodeReconstructor survey_child_beam_top_k disagrees with "
+                        "supplied beam_policy"
+                    )
+                if beam_policy.survey_child_beam_top_k != survey_child_beam_top_k:
+                    resolved_policy = replace(
+                        beam_policy,
+                        survey_child_beam_top_k=survey_child_beam_top_k,  # type: ignore[arg-type]
+                    )
+            if assembler is not None and assembler.beam_policy != resolved_policy:
                 raise ValueError(
                     "supplied assembler beam_policy disagrees with "
                     "AgenticNodeReconstructor beam_policy"
                 )
-            resolved_policy = beam_policy
         elif assembler is not None:
             if (
                 tied_confidence_threshold is not None
@@ -226,10 +258,24 @@ class AgenticNodeReconstructor:
                     "supplied assembler tied_confidence_threshold disagrees with "
                     "AgenticNodeReconstructor tied_confidence_threshold"
                 )
+            if (
+                explicit_top_k
+                and assembler.beam_policy.survey_child_beam_top_k != survey_child_beam_top_k
+            ):
+                raise ValueError(
+                    "supplied assembler survey_child_beam_top_k disagrees with "
+                    "AgenticNodeReconstructor survey_child_beam_top_k"
+                )
             resolved_policy = assembler.beam_policy
         else:
+            resolved_top_k: int | None = (
+                survey_child_beam_top_k  # type: ignore[assignment]
+                if explicit_top_k
+                else DEFAULT_SURVEY_CHILD_BEAM_TOP_K
+            )
             resolved_policy = BeamPolicy(
-                tied_confidence_threshold=assembler_tied_threshold
+                tied_confidence_threshold=assembler_tied_threshold,
+                survey_child_beam_top_k=resolved_top_k,
             )
         self.orchestrator = orchestrator
         self.deterministic = deterministic or RuleBasedReconstructor()
@@ -246,6 +292,7 @@ class AgenticNodeReconstructor:
             beam_policy=resolved_policy,
         )
         self.beam_policy = self.assembler.beam_policy
+        self.survey_child_beam_top_k = self.beam_policy.survey_child_beam_top_k
         self.report_extensions = resolved_extensions
         self.tied_confidence_threshold = (
             tied_confidence_threshold
@@ -358,6 +405,7 @@ class AgenticNodeReconstructor:
                 if isinstance(item, PriorNodeInventory)
             ),
             tied_confidence_threshold=self.tied_confidence_threshold,
+            survey_child_beam_top_k=self.survey_child_beam_top_k,
             beam_policy=self.beam_policy,
             report_extensions=self.report_extensions,
         )

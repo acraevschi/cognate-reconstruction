@@ -21,6 +21,9 @@ from cognate_reconstruction.schemas.evidence import digest, merge_compatible_ana
 
 RawCandidate = tuple[tuple[str, ...], float, CandidateDerivation]
 
+DEFAULT_SURVEY_CHILD_BEAM_TOP_K = 3
+"""Default child-beam rank cap for reconstructed internal children during survey/assembly."""
+
 
 @dataclass(frozen=True)
 class BeamPolicy:
@@ -34,6 +37,8 @@ class BeamPolicy:
     soft_unequal_alternatives: bool = False
     expand_single_unit_residue_ties: bool = False
     tied_confidence_threshold: float | None = None
+    survey_child_beam_top_k: int | None = None
+    max_group_deviations: int | None = None
 
     def __post_init__(self) -> None:
         for flag_name in (
@@ -58,6 +63,18 @@ class BeamPolicy:
                 object.__setattr__(self, "tied_confidence_threshold", None)
             else:
                 object.__setattr__(self, "tied_confidence_threshold", float(threshold))
+        top_k = self.survey_child_beam_top_k
+        if top_k is not None:
+            if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+                raise ValueError(
+                    "survey_child_beam_top_k must be a positive integer or None"
+                )
+        max_dev = self.max_group_deviations
+        if max_dev is not None:
+            if isinstance(max_dev, bool) or not isinstance(max_dev, int) or max_dev < 0:
+                raise ValueError(
+                    "max_group_deviations must be a non-negative integer or None"
+                )
 
     @property
     def is_default(self) -> bool:
@@ -66,6 +83,8 @@ class BeamPolicy:
             and not self.soft_unequal_alternatives
             and not self.expand_single_unit_residue_ties
             and self.tied_confidence_threshold is None
+            and self.survey_child_beam_top_k is None
+            and self.max_group_deviations is None
         )
 
     def settings_dict(self) -> dict[str, Any]:
@@ -79,6 +98,10 @@ class BeamPolicy:
             settings["expand_single_unit_residue_ties"] = True
         if self.tied_confidence_threshold is not None:
             settings["tied_confidence_threshold"] = self.tied_confidence_threshold
+        if self.survey_child_beam_top_k is not None:
+            settings["survey_child_beam_top_k"] = self.survey_child_beam_top_k
+        if self.max_group_deviations is not None:
+            settings["max_group_deviations"] = self.max_group_deviations
         return settings
 
     def assembler_kwargs(self) -> dict[str, Any]:
@@ -88,6 +111,8 @@ class BeamPolicy:
             "soft_unequal_alternatives": self.soft_unequal_alternatives,
             "expand_single_unit_residue_ties": self.expand_single_unit_residue_ties,
             "tied_confidence_threshold": self.tied_confidence_threshold,
+            "survey_child_beam_top_k": self.survey_child_beam_top_k,
+            "max_group_deviations": self.max_group_deviations,
         }
 
 TIE_BREAK_POLICY = "segment-lexicographic"
@@ -237,6 +262,7 @@ def make_leaf_beam(lexicon: LanguageLexicon, *, beam_width: int, carry_analysis:
 
 def beam_to_lexicon(beam: NodeBeamState) -> LanguageLexicon:
     """Expose every retained candidate as a read-only node lexicon."""
+    is_reconstructed = beam.source_child_ids is not None
     return LanguageLexicon(
         variety_id=beam.node_id,
         name=beam.node_id,
@@ -247,8 +273,11 @@ def beam_to_lexicon(beam: NodeBeamState) -> LanguageLexicon:
                 concept_id=distribution.concept_id,
                 segments=candidate.segments,
                 analysis=candidate.analysis,
+                beam_rank=rank if is_reconstructed else None,
+                beam_log_score=candidate.log_score if is_reconstructed else None,
+                prior_probability=candidate.probability if is_reconstructed else None,
             )
             for distribution in beam.distributions
-            for candidate in distribution.candidates
+            for rank, candidate in enumerate(distribution.candidates, start=1)
         ),
     )

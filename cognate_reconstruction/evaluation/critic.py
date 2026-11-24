@@ -3869,6 +3869,20 @@ def audit_run_directory(
         )
 
     # Determine run_status
+    run_survey_top_k: int | None = None
+    if isinstance(summary, Mapping):
+        raw_top_k = summary.get("survey_child_beam_top_k")
+        if raw_top_k is None:
+            cfg = summary.get("configuration")
+            if isinstance(cfg, Mapping):
+                raw_top_k = cfg.get("survey_child_beam_top_k")
+        if raw_top_k is None:
+            bp = summary.get("beam_policy")
+            if isinstance(bp, Mapping):
+                raw_top_k = bp.get("survey_child_beam_top_k")
+        if isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool) and raw_top_k >= 1:
+            run_survey_top_k = raw_top_k
+
     if summary is not None and summary.get("status") == "interrupted":
         if summary.get("failure_kind") == "planned_stop":
             run_status = "planned_stop"
@@ -4191,6 +4205,7 @@ def audit_run_directory(
                             ),
                             child_beams=step.input_beams,
                             aligner=LingPyAligner(),
+                            survey_child_beam_top_k=run_survey_top_k,
                         )
                         inv_sets, inv_map = node_inventory(
                             ctx,
@@ -4653,6 +4668,7 @@ def audit_run_directory(
                             node_id=node_id,
                             child_lexicons=ch_lexs,
                             aligner=LingPyAligner(),
+                            survey_child_beam_top_k=run_survey_top_k,
                         )
                         inv_sets, alignment_map = node_inventory(
                             ctx,
@@ -5335,6 +5351,7 @@ def audit_run_directory(
                         ),
                         child_beams=step.input_beams,
                         aligner=LingPyAligner(),
+                        survey_child_beam_top_k=run_survey_top_k,
                     )
                 elif payload is not None:
                     by_var = {lex.variety_id: lex for lex in payload.lexicons}
@@ -5350,6 +5367,7 @@ def audit_run_directory(
                             node_id=node_id,
                             child_lexicons=ch_lexs,
                             aligner=LingPyAligner(),
+                            survey_child_beam_top_k=run_survey_top_k,
                         )
                 if ctx_for_rec is not None:
                     if seg_overlay_id is not None or aln_overlay_id is not None:

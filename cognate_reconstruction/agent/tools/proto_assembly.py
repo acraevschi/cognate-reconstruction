@@ -50,7 +50,10 @@ from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.alignment.correspondence_sets import (
     one_reading_per_node,
 )
-from cognate_reconstruction.alignment.units import describe_split_cognate_concepts
+from cognate_reconstruction.alignment.units import (
+    describe_split_cognate_concepts,
+    filter_lexicon_by_beam_top_k,
+)
 from cognate_reconstruction.agent.tools.inventory_evidence import (
     check_complementary_splits,
     column_bindings,
@@ -182,7 +185,9 @@ def _assemble_node_with_inventory(
     lexicons = []
     for child_id in context.child_ids:
         lexicon = context.lexicon(child_id, segmentation_overlay_id)
-        lexicons.append(lexicon)
+        lexicons.append(
+            filter_lexicon_by_beam_top_k(lexicon, context.survey_child_beam_top_k)
+        )
     beams = [make_leaf_beam(lexicon, beam_width=max(1, len(lexicon.forms) * 16))
              for lexicon in lexicons]
     if context.child_beams:
@@ -362,6 +367,7 @@ def assembly_result(
             spec.child_node_ids,
             concept_ids=concept_ids or None,
             max_concepts=MAX_SPLIT_COGNATE_CONCEPTS,
+            survey_child_beam_top_k=context.survey_child_beam_top_k,
         )
         if split_total > 0:
             split_cognate_concepts = tuple(

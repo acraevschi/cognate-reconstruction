@@ -207,11 +207,17 @@ def _unit_sets(alignment_map, columns, limit):
     # Keep local execution scopes and descriptive recurrence separate. A column
     # ID includes a complete candidate tuple; that is an execution possibility,
     # not an independent etymon. Source signatures deduplicate its repetitions.
+    col_set = set(columns)
     occurrences = {}
     for alignment in alignment_map.alignments:
         rows = _column_rows(alignment, columns)
         if rows is None:
             continue
+        is_top1 = all(
+            m.beam_rank is None or m.beam_rank == 1
+            for m in alignment.members
+            if not m.is_anchor and m.variety_id in col_set
+        )
         readings = observed_readings(rows)
         for index, evidence in enumerate(alignment.evidence_columns):
             reflexes = tuple(row[index] for row in rows)
@@ -219,22 +225,44 @@ def _unit_sets(alignment_map, columns, limit):
                 continue
             left, right = context_tokens(readings, index)
             key = (reflexes, evidence.scope_id)
-            occurrences.setdefault(key, {})[evidence.column_id] = (
-                alignment.concept_id, evidence, left, right)
+            bucket = occurrences.setdefault(key, {})
+            prev = bucket.get(evidence.column_id)
+            bucket[evidence.column_id] = (
+                alignment.concept_id,
+                evidence,
+                left,
+                right,
+                is_top1 or (prev[4] if prev is not None else False),
+            )
 
     def make_set(reflexes, scope, records, set_id, members=()):
-        concepts = tuple(dict.fromkeys(c for c, _, _, _ in records.values()))
-        etyma = {e.etymon_id for _, e, _, _ in records.values() if e.etymon_id is not None}
-        unresolved = {(c, e.unit_id) for c, e, _, _ in records.values() if e.etymon_id is None}
-        source_columns = {digest([e.unit_id, [source.model_dump(mode="json") for source in e.sources]]) for _, e, _, _ in records.values()}
+        concepts = tuple(dict.fromkeys(c for c, _, _, _, _ in records.values()))
+        etyma = {e.etymon_id for _, e, _, _, _ in records.values() if e.etymon_id is not None}
+        unresolved = {(c, e.unit_id) for c, e, _, _, _ in records.values() if e.etymon_id is None}
+        top1_etyma = {
+            e.etymon_id
+            for _, e, _, _, top1 in records.values()
+            if top1 and e.etymon_id is not None
+        }
+        top1_unresolved = {
+            (c, e.unit_id)
+            for c, e, _, _, top1 in records.values()
+            if top1 and e.etymon_id is None
+        }
+        source_columns = {
+            digest([e.unit_id, [source.model_dump(mode="json") for source in e.sources]])
+            for _, e, _, _, _ in records.values()
+        }
         return CorrespondenceSet(set_id=set_id, segments=reflexes, scope_id=scope,
-            support=len(etyma) + len(unresolved), etymon_count=len(etyma),
+            support=len(etyma) + len(unresolved),
+            top1_support=len(top1_etyma) + len(top1_unresolved),
+            etymon_count=len(etyma),
             unresolved_unit_count=len(unresolved), count_semantics=COUNT_SEMANTICS_VERSION,
             source_column_count=len(source_columns), occurrence_count=len(records),
             concept_count=len(concepts), example_concept_ids=concepts[:limit],
             example_column_ids=tuple(records)[:limit], member_set_ids=members,
-            left_context_tokens=tuple(sorted({t for _, _, left, _ in records.values() for t in left})),
-            right_context_tokens=tuple(sorted({t for _, _, _, right in records.values() for t in right})))
+            left_context_tokens=tuple(sorted({t for _, _, left, _, _ in records.values() for t in left})),
+            right_context_tokens=tuple(sorted({t for _, _, _, right, _ in records.values() for t in right})))
 
     sets = []
     aggregates = {}
@@ -242,7 +270,7 @@ def _unit_sets(alignment_map, columns, limit):
         item = make_set(reflexes, scope, records,
             unit_set_id(reflexes, scope, columns, alignment_map.evidence_revision))
         sets.append(item)
-        category = "boundary" if all(e.kind == "boundary" for _, e, _, _ in records.values()) else "material"
+        category = "boundary" if all(e.kind == "boundary" for _, e, _, _, _ in records.values()) else "material"
         entry = aggregates.setdefault((reflexes, category), ({}, []))
         entry[0].update(records)
         entry[1].append(item.set_id)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from cognate_reconstruction.agent.error_codes import ToolInputError
 from cognate_reconstruction.agent.holdout import (
@@ -68,6 +68,7 @@ class AgentContext:
     unit_alignment_cache: dict = field(default_factory=dict)
     child_beams: tuple[NodeBeamState, ...] = ()
     tied_confidence_threshold: float | None = None
+    survey_child_beam_top_k: int | None = None
     beam_policy: BeamPolicy = field(default_factory=BeamPolicy)
     report_extensions: frozenset[str] = field(default_factory=frozenset)
     commit: CommittedHypothesis | None = None
@@ -86,6 +87,12 @@ class AgentContext:
             or not (0.0 <= self.tied_confidence_threshold <= 1.0)
         ):
             raise ValueError("tied_confidence_threshold must be in [0, 1]")
+        if self.survey_child_beam_top_k is not None and (
+            isinstance(self.survey_child_beam_top_k, bool)
+            or not isinstance(self.survey_child_beam_top_k, int)
+            or self.survey_child_beam_top_k < 1
+        ):
+            raise ValueError("survey_child_beam_top_k must be a positive integer or None")
         if not isinstance(self.beam_policy, BeamPolicy):
             raise ValueError("beam_policy must be a BeamPolicy instance")
         normalized_threshold = (
@@ -106,14 +113,27 @@ class AgentContext:
                     "tied_confidence_threshold disagrees with beam_policy.tied_confidence_threshold"
                 )
             if self.beam_policy.tied_confidence_threshold is None and normalized_threshold is not None:
-                self.beam_policy = BeamPolicy(
-                    normalize_column_outcomes=self.beam_policy.normalize_column_outcomes,
-                    soft_unequal_alternatives=self.beam_policy.soft_unequal_alternatives,
-                    expand_single_unit_residue_ties=self.beam_policy.expand_single_unit_residue_ties,
+                self.beam_policy = replace(
+                    self.beam_policy,
                     tied_confidence_threshold=normalized_threshold,
                 )
         elif self.beam_policy.tied_confidence_threshold is not None:
             self.tied_confidence_threshold = self.beam_policy.tied_confidence_threshold
+        if self.survey_child_beam_top_k is not None:
+            if (
+                self.beam_policy.survey_child_beam_top_k is not None
+                and self.beam_policy.survey_child_beam_top_k != self.survey_child_beam_top_k
+            ):
+                raise ValueError(
+                    "survey_child_beam_top_k disagrees with beam_policy.survey_child_beam_top_k"
+                )
+            if self.beam_policy.survey_child_beam_top_k is None:
+                self.beam_policy = replace(
+                    self.beam_policy,
+                    survey_child_beam_top_k=self.survey_child_beam_top_k,
+                )
+        elif self.beam_policy.survey_child_beam_top_k is not None:
+            self.survey_child_beam_top_k = self.beam_policy.survey_child_beam_top_k
         if isinstance(self.report_extensions, (str, bytes)):
             raise ValueError(
                 "report_extensions must be a collection of extension names, not a bare string"
