@@ -1262,3 +1262,103 @@ benchmarking**:
       (`-96.35%`) on `K=5` banked beams / `16,455 B` (`-96.44%`) on `B09`
       replayed beams and `T9 get_alignments` `295,913 B -> 27,406 B`
       (`-90.74%`); and improved `burmic` `R06 F1` `0.3913 -> 0.4231`.
+14. **Wave 2 — Post-B08 comparative-method upgrades (P3 + P2-Slim + --phoneme-class-mode), PhonemeClassReviewHook seam, & banked replays (offline — completed 2026-11-24):**
+    - **Landed Wave 2 atomic commits (`$0` live spend, independent `gemini-4-carbon-medium` reviews `PASS` with `0` open defects; `1,105` passing tests across the full suite [`1,101` excluding local `test_failure_audit.py`], including `43` new Wave 2 tests):**
+      - `85867f7` (`P3`): fixed all 3 peripheral single-witness span tie bugs in
+        [`assembler.py`](../cognate_reconstruction/traversal/assembler.py) &
+        [`assembly_provenance.py`](../cognate_reconstruction/traversal/assembly_provenance.py)
+        — multi-unit `+`-bounded outer span expansion, atomic
+        `peripheral_residue_policy="cladistic_tie"` `log(1/d)/L` vs
+        `log((d-1)/d)/L` scoring with `Δg = 0` at `d = 2` under
+        `max_group_deviations=1`, and atomic enclosing `+`/`-` boundary lock-step
+        toggles; incremental key-based `residue_dispositions` +
+        `span_dispositions` patching across `base_hypothesis_id` with
+        `drop_residue_disposition_keys` / `drop_span_disposition_ids`;
+        summary-visible `pspan-*` `peripheral_spans` + factual
+        `outgroup_lexicons` attestation metadata;
+        `--peripheral-residue-policy {witness_default,cladistic_tie}`; `20`
+        tests in
+        [`test_wave2_p3_peripheral_spans.py`](../tests/workbench/test_wave2_p3_peripheral_spans.py).
+      - `218c2ed` (`P2-Slim`): single canonical `ContextExpression.slots:
+        tuple[tuple[NonEmptyStr, ...], ...]` IR in `RuleEnvironment` preserving
+        100% `stage-a-usability-v1` JSON compatibility; compact
+        `NonEmptyStr | None` `conditioning` on `LocalCorrespondenceChoice` &
+        `SharedCorrespondenceClaim` with zero 3-way `anyOf` unions; `{a, b}`
+        disjunctions + `!` negation removal across
+        [`rules/parser.py`](../cognate_reconstruction/rules/parser.py),
+        [`rules/engine.py`](../cognate_reconstruction/rules/engine.py),
+        [`alignment/environments.py`](../cognate_reconstruction/alignment/environments.py),
+        and `_child_environment` slot projection; bounded $O(W^2)$ crisp
+        monotone fixed-point `resolve_columns` preserving lower-confidence
+        `UNDECIDED` rivals + deterministic cycle-breaker + `_check_one_split`
+        `resolved_by == "conditioned_set"` sync + outlier elsewhere protection;
+        survey-to-assembly neighbor bridge with
+        `ContextAssociationPair.contributing_node_ids` + `top_neighbor_tuples`,
+        `attested_inventories` / `union_attested_segments`, and
+        `conditioned_claim_diagnostics`; unlocked `+3` genuine unattested
+        proto-forms `'1028'`, `'1217'`, `'1239'` outside the selection bar in
+        the Polynesian deterministic `assembly` oracle, raising ceiling
+        `39/46 -> 42/46` = `91.30%`, `NED` `0.031 -> 0.021`; `13` tests in
+        [`test_wave2_p2_conditioned_laws.py`](../tests/workbench/test_wave2_p2_conditioned_laws.py).
+      - `434a519` (`Phoneme classes & prompts`): `PhonemeClassDefinition`,
+        `PhonemeClassFileSpec` JSON/YAML class-first & phoneme-first loader,
+        `PhonemeClassRegistry`, `--phoneme-class-mode off|model|file` +
+        `--phoneme-classes-file PATH` hashed into
+        `_behavioural_input_digests["the phoneme class configuration"]`,
+        deterministic `$CLASS_ID` desugaring into canonical `RuleEnvironment`
+        slots across `test_proto_assembly`, `commit_reconstruction`,
+        `test_sound_law`, and `test_rule_cascade`, extensible
+        `PhonemeClassReviewHook` protocol +
+        `<node_id>_proposed_phoneme_classes.json` serialization seam in
+        `AgenticNodeReconstructor` for a future interactive
+        `--phoneme-class-mode model-review` pause/approve flow, and Wave 2
+        prompt updates in
+        [`system_prompt.md`](../cognate_reconstruction/agent/prompts/system_prompt.md)
+        &
+        [`stored_hypothesis.md`](../cognate_reconstruction/agent/prompts/stored_hypothesis.md);
+        `10` tests in
+        [`test_wave2_phoneme_classes.py`](../tests/workbench/test_wave2_phoneme_classes.py).
+    - **Canonical post-Wave-2 SHA-256 digests:**
+      - `stored-hypothesis` (and alias `stored-hypothesis-v2`):
+        `instruction_sha256` =
+        `162b0b4683160b32d99bc63599a1b8dd9a28efa11287a8752f6f5f0c5d0f8dd9`,
+        `tool_schema_sha256` =
+        `a254a1d923be2927208a58b8be07f42c20b19ddf5603d5eb437999cdb0a7fade`
+      - `full-payload`: `instruction_sha256` =
+        `822881d32e318c1b499150c2570ed1a3722588d2d3fd16ca25ab63eaf6015d47`,
+        `tool_schema_sha256` =
+        `e4cc1617a73a941f06786d143bbe926c29a088ca5d22a96341f6c5dab5bd6eae`
+      - Unchanged contracts: `the evidence/assembly contract` (`b1f459e7…`) &
+        `the node commit requirements` (`1ddfc0fc…`)
+      - Baseline `configuration_sha256`: `r04` =
+        `7bacfa6a00e80d066153ba4c4b2cb9943234d9b3ba0f25fc26207d7993842571`,
+        `b02` =
+        `2c38d6db28647a1355dc4f895aff5aba299f5d73c589fd7b773b2a6a00c3b7cb`,
+        `b08` =
+        `94dc2ee89c543e0f70444252c1846c7b884b2c42ea5d8cafe370e4aa67ea9e95`.
+    - **`$0` counterfactual replay on banked checkpoints (`h-banked-replay`):**
+      - **Polynesian (`B07` `7/7` & `B06b` `7/7`, `N=46`):** Under
+        `b09_cladistic_tie` (`k=3, g=1, peripheral_residue_policy="cladistic_tie"`),
+        `B07` `proto_polynesian` reaches **`32/46` (`69.57%`) top exact /
+        `37/46` (`80.43%`) beam exact** (`mean_top_ned = 0.1214`,
+        `mean_beam_ned = 0.0599`, `R06 F1 = 0.8228`, cutting root survey tuples
+        `494 -> 236` = `-52.2%`; `B06b` reaches `34/46 = 73.91%` top /
+        `37/46 = 80.43%` beam, `R06 F1 = 0.8436`), resolving all `4` `B07`
+        `tongic` witness-graft regressions (`1203` `*loa` Top-1 `0.6809`, `671`
+        `*ʔone` Top-1 `0.2842`, `1485` `*lalo` Top-1 `0.4617`, `1237` `*fea`
+        Beam #2) while retaining `658` `*ʔuha`, `1209` `*au`, `1233` `*poː`, and
+        `1920` `*miti`.
+      - **Burmish (`B08` `3/3` & `B07` `3/3`):** On `B08`, `p3_cladistic_tie`
+        lifts `proto_burmish` (`N=54`) to `6/54` (`11.11%`) segment-only top /
+        **`12/54` (`22.22%`) segment-only beam exact** (`beam_ned = 0.6086`,
+        `R06 F1 = 0.4962`) and `burmic` (`N=37`) to `2/37` full exact /
+        **`R06 F1 = 0.4472`**, while `b09_cladistic_tie` (`k=3, g=1`) achieves
+        the first `1/54` full-symbol beam exact match at `proto_burmish` while
+        cutting root survey tuples `1,160 -> 444` (`-61.7%`). On `burmic`,
+        `ContextAssociationPair.top_neighbor_tuples` exposes `('ʔ','ʔ','ʔ'): 6`
+        and `('p','p','ʔ'): 2` on `['⁵⁵','⁵⁵','⁴']`, previewing `"ʔ _"`
+        immediately reports `matched 6/8; missed_proto_neighbors: [{side: "left",
+        proto_token: "p", count: 2}]`, and switching to `"$STOP_CODA _"`
+        (`phoneme_class_mode="model"`, keeping checked `*⁴` vs smooth `*²²`
+        distinct) matches `8/8` (`100%`) and `5/5` (`100%`), lifting `burmic`
+        `R06 F1` to `0.4201` (`+0.0288` vs live `B08`).
