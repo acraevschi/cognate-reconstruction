@@ -1362,3 +1362,59 @@ benchmarking**:
         (`phoneme_class_mode="model"`, keeping checked `*⁴` vs smooth `*²²`
         distinct) matches `8/8` (`100%`) and `5/5` (`100%`), lifting `burmic`
         `R06 F1` to `0.4201` (`+0.0288` vs live `B08`).
+15. **`B09` — Full-tree live Burmish & Polynesian benchmarks on `gemini/gemini-3.8-flash` under Wave 1 + Wave 2 (`cladistic_tie` + `--phoneme-class-mode model`) (completed 2026-11-25):**
+    Driver commit `0eca878` (`tools/real_family_benchmark_probe.py`,
+    `tests/workbench/test_b07_benchmark_driver.py`) enabled
+    `peripheral_residue_policy="cladistic_tie"` and `phoneme_class_mode="model"`
+    on the `B09` stage profile alongside Wave 1 (`P4a`, `P0`, `P1`
+    `survey_child_beam_top_k=3`, `max_group_deviations=1`) under tight cached
+    spend caps (`$1.75 -> $4.50` Burmish, `$1.75 -> $6.50` Polynesian;
+    `configuration_sha256 = 00cefefef769380711c076e6ea1a0767747d72a3d9df8e8da7e7073bd897e0a0`).
+    Both full-tree serial staged runs (`Stage 1 -> $0 gate-stage1 -> Stage 2
+    --resume`) committed **`10/10` internal nodes (`3/3` Burmish + `7/7`
+    Polynesian) without fallback, truncation, or unknown-cost requests** at a
+    combined certified spend of **`US$6.863502` (`$6.8635`) cached** (`$26.1890`
+    uncached), with `live_beam_matches_b09_cladistic_tie_replay == True`
+    (`rebound_nodes == {}`) across all `10/10` nodes:
+    - **`B09` Burmish (`runs/experiments/b09-burmish-gemini-benchmark`, [report](research/real_family_benchmark_b09_burmish.md), [results](research/real_family_benchmark_b09_burmish_results.json)):**
+      Committed `3/3` nodes (`75` turns / `75` requests, `1` self-repaired
+      validation error, `0` HTTP retries, `100%` tones preserved, **`0` `R07`
+      critic defects [`0/0/0`]**, `53/54/54` multi-candidate concepts) at
+      **`US$3.018263` (`$3.0183`) cached** (`$0.5030` Stage 1 `maruic` in `11`
+      turns committing `355` sets via `P4a` auto-expansion, cutting `maruic`
+      unaccounted columns `79.97% -> 40.31%`; `79.45%` cache hit, `271,237` peak
+      input tokens, `1,136.71 s` wall; `proto_burmish` survey tuples cut `789 ->
+      432` [`-45.2%`] under `k=3`). Achieved the **first full-symbol exact hits
+      in the benchmark series on `proto_burmish` (`2/54 = 3.70%` beam exact:
+      `1350` `*mjuk⁴`, `1442` `*jap⁴`) and first top-1 full-symbol exact hit on
+      `burmic` (`1/37 = 2.70%` `1382` `*ap⁴`; `2/37 = 5.41%` beam exact)**,
+      improving `proto_burmish` `mean_top_ned` `0.7371 -> 0.6971`,
+      `mean_beam_ned` `0.6613 -> 0.6067`, `segment_only_top_exact` `6/54 -> 8/54`
+      (`14.81%`), `segment_only_beam_exact` `10/54 -> 11/54` (`20.37%`), and
+      jumping **`R06` `corpus_bcubed_f1` `+13.4 pp` at `proto_burmish` (`0.4060
+      -> 0.5401`) and `+12.5 pp` at `burmic` (`0.3913 -> 0.5162`)** (`3`
+      `span_dispositions` committed live; `0` conditioned claims / `0`
+      `phoneme_classes` authored live, confirming via 5-regime `$0` replay that
+      `P4a` coverage + `P3` multi-candidate beam propagation + `cladistic_tie`
+      drove the contrast leap while `P2-Slim` conditioned splits remain untapped
+      headroom).
+    - **`B09` Polynesian (`runs/experiments/b09-polynesian-gemini-benchmark`, [report](research/real_family_benchmark_b09_polynesian.md), [results](research/real_family_benchmark_b09_polynesian_results.json)):**
+      Committed **`7/7` nodes** (`160` turns / `160` requests, `8` self-repaired
+      validation errors, **`0` HTTP 429 retries** vs `10` in `B08`, `2` mild
+      `R07` critic defects) at a record-low **`US$3.845238` (`$3.8452`) cached**
+      (`-15.0%` vs `B06b`'s `$4.5230`, `-27.5%` vs `B07`'s `$5.3034`, `-50.8%` vs
+      `B08`'s `4/7` `$7.8142` halt; **`89.79%` cache hit**, `2,391.02 s` wall).
+      `P1` (`k=3`, `g<=1`, `get_alignments(candidate_mode="top1")` `<= 27,776 B`
+      vs `295,913 B` in `B08`) clamped peak prompt tokens to **`257,479`** (vs
+      `585,531` in `B08`, only `3` watermark triggers total) and resolved
+      `central_eastern` in **`19` turns (`$0.4394`, `0` compactions, `6.03%`
+      unaccounted columns)** vs `2x 36/36`-turn stalls in `B08`. At
+      `proto_polynesian` (`N=46`), live `beam_exact` rose **`+10.87 pp` to
+      `36/46` (`78.26%`, `mean_beam_ned = 0.0745` [`-46.5%` vs `B07`'s
+      `0.1392`])**, with `30/46` (`65.22%`) top exact (`mean_top_ned = 0.1580`),
+      `R06 F1 = 0.7691`, root unaccounted columns cut `37.40% -> 27.80%`, and
+      `peripheral_single_witness` root misses collapsed **`11 -> 1`** (`66`
+      `pspan-*` surfaced, `26` `span_dispositions` and `2`
+      `residue_dispositions` committed via `base_hypothesis_id` merging on `6/7`
+      nodes, fixing `671` `*ʔone` and `1203` `*loa`; `0` conditioned claims /
+      `0` `phoneme_classes` authored live).
