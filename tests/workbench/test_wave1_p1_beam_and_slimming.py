@@ -590,26 +590,35 @@ def test_reconstructor_cli_resume_and_b09_profile(
         tied_confidence_threshold=None,
         survey_child_beam_top_k=3,
         max_group_deviations=1,
+        peripheral_residue_policy="cladistic_tie",
     )
     assert probe.B08_DEFAULT_BEAM_POLICY.survey_child_beam_top_k is None
     assert probe.B08_DEFAULT_BEAM_POLICY.max_group_deviations is None
+    assert probe.B08_DEFAULT_BEAM_POLICY.peripheral_residue_policy == "witness_default"
 
     b09_dir = tmp_path / "b09-polynesian-gemini-benchmark"
     b09_prof = probe.resolve_benchmark_profile(b09_dir)
     assert b09_prof.stage == "B09"
     assert b09_prof.family == "polynesian"
     assert b09_prof.beam_policy == probe.B09_DEFAULT_BEAM_POLICY
+    assert b09_prof.phoneme_class_mode == "model"
     assert b09_prof.report_extensions == ("assembly_provenance", "context_association")
+
+    b08_prof = probe.resolve_benchmark_profile(tmp_path / "b08-polynesian-gemini-benchmark")
+    assert b08_prof.beam_policy == probe.B08_DEFAULT_BEAM_POLICY
+    assert b08_prof.phoneme_class_mode == "off"
 
     monkeypatch.setenv("GEMINI_API_KEY", "offline-b09-key")
     b09_s1 = parser.parse_args([*probe.stage1_argv(b09_dir)[3:], "--no-preflight"])
     b09_pol, _ = cli._beam_policy_and_extensions_from_args(b09_s1)
     assert b09_pol == probe.B09_DEFAULT_BEAM_POLICY
+    assert b09_s1.phoneme_class_mode == "model"
 
     b08_dir = tmp_path / "b08-polynesian-gemini-benchmark"
     b08_s1 = parser.parse_args([*probe.stage1_argv(b08_dir)[3:], "--no-preflight"])
     b08_pol, _ = cli._beam_policy_and_extensions_from_args(b08_s1)
     assert b08_pol == probe.B08_DEFAULT_BEAM_POLICY
+    assert b08_s1.phoneme_class_mode == "off"
 
 
 # ---------------------------------------------------------------------------

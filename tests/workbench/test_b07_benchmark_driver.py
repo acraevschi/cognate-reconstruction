@@ -1025,3 +1025,453 @@ def test_b08_cli_beam_policy_override_and_multilevel_replay(
     assert replay["node_deltas"]["tongic"]["live_beam_matches_tied_0_5_replay"] is False
     assert replay["node_deltas"]["proto_polynesian"]["live_beam_matches_tied_0_5_replay"] is False
 
+
+def test_b09_resolve_benchmark_profile_defaults_and_validation(tmp_path: Path) -> None:
+    assert "B09" in probe.SUPPORTED_STAGES
+    assert probe.B09_DEFAULT_PHONEME_CLASS_MODE == "model"
+    assert probe.B09_DEFAULT_BEAM_POLICY == BeamPolicy(
+        normalize_column_outcomes=True,
+        soft_unequal_alternatives=True,
+        expand_single_unit_residue_ties=True,
+        tied_confidence_threshold=None,
+        survey_child_beam_top_k=3,
+        max_group_deviations=1,
+        peripheral_residue_policy="cladistic_tie",
+    )
+
+    burm_dir = tmp_path / "b09-burmish-gemini-benchmark"
+    burm = probe.resolve_benchmark_profile(burm_dir)
+    assert burm.stage == "B09"
+    assert burm.family == "burmish"
+    assert burm.protocol == "stored-hypothesis"
+    assert burm.max_output_tokens == 49_152
+    assert burm.report_extensions == ("assembly_provenance", "context_association")
+    assert burm.beam_policy == probe.B09_DEFAULT_BEAM_POLICY
+    assert burm.beam_policy.peripheral_residue_policy == "cladistic_tie"
+    assert burm.beam_policy.survey_child_beam_top_k == 3
+    assert burm.beam_policy.max_group_deviations == 1
+    assert burm.phoneme_class_mode == "model"
+    assert burm.gate_node_id == "maruic"
+    assert burm.run_id == "b09-burmish-gemini"
+    assert burm.manifest_filename == "manifest.b09-burmish.json"
+    assert burm.stage1_caps == probe.B09_BURMISH_STAGE1_CAPS
+    assert burm.stage2_caps == probe.B09_BURMISH_STAGE2_CUMULATIVE_CAPS
+    assert burm.stage1_caps["max_total_cost_usd"] == 1.75
+    assert burm.stage2_caps["max_total_cost_usd"] == 4.50
+    assert burm.expected_stage1_cached_range == (0.60, 1.50)
+    assert burm.expected_stage2_cached_range == (2.00, 4.00)
+
+    poly_dir = tmp_path / "b09-polynesian-gemini-benchmark"
+    poly = probe.resolve_benchmark_profile(poly_dir)
+    assert poly.stage == "B09"
+    assert poly.family == "polynesian"
+    assert poly.protocol == "stored-hypothesis"
+    assert poly.max_output_tokens == 49_152
+    assert poly.report_extensions == ("assembly_provenance", "context_association")
+    assert poly.beam_policy == probe.B09_DEFAULT_BEAM_POLICY
+    assert poly.beam_policy.peripheral_residue_policy == "cladistic_tie"
+    assert poly.beam_policy.survey_child_beam_top_k == 3
+    assert poly.beam_policy.max_group_deviations == 1
+    assert poly.phoneme_class_mode == "model"
+    assert poly.gate_node_id == "tongic"
+    assert poly.run_id == "b09-polynesian-gemini"
+    assert poly.manifest_filename == "manifest.b09-polynesian.json"
+    assert poly.stage1_caps == probe.B09_POLYNESIAN_STAGE1_CAPS
+    assert poly.stage2_caps == probe.B09_POLYNESIAN_STAGE2_CUMULATIVE_CAPS
+    assert poly.stage1_caps["max_total_cost_usd"] == 1.75
+    assert poly.stage2_caps["max_total_cost_usd"] == 6.50
+    assert poly.expected_stage1_cached_range == (0.35, 0.90)
+    assert poly.expected_stage2_cached_range == (3.50, 5.50)
+
+    # B02-B08 invariance: phoneme_class_mode="off", witness_default, unchanged caps
+    for stage_name, dir_name, expected_policy in (
+        ("B02", "b02-burmish-gemini-benchmark", probe.DEFAULT_LIVE_BEAM_POLICY),
+        ("B04", "b04-burmish-gemini-benchmark", probe.DEFAULT_LIVE_BEAM_POLICY),
+        ("B06", "b06-polynesian-gemini-benchmark", probe.DEFAULT_LIVE_BEAM_POLICY),
+        ("B07", "b07-polynesian-gemini-benchmark", probe.DEFAULT_LIVE_BEAM_POLICY),
+        ("B08", "b08-burmish-gemini-benchmark", probe.B08_DEFAULT_BEAM_POLICY),
+        ("B08", "b08-polynesian-gemini-benchmark", probe.B08_DEFAULT_BEAM_POLICY),
+    ):
+        old_prof = probe.resolve_benchmark_profile(tmp_path / dir_name)
+        assert old_prof.stage == stage_name
+        assert old_prof.beam_policy == expected_policy
+        assert old_prof.beam_policy.peripheral_residue_policy == "witness_default"
+        assert old_prof.phoneme_class_mode == "off"
+
+
+@pytest.mark.parametrize(
+    ("family", "dir_name", "expected_gate_node", "expected_s1_cap", "expected_s2_cap"),
+    [
+        ("burmish", "b09-burmish-gemini-benchmark", "maruic", 1.75, 4.50),
+        ("polynesian", "b09-polynesian-gemini-benchmark", "tongic", 1.75, 6.50),
+    ],
+)
+def test_b09_stage_argv_freeze_and_config_sha(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    dir_name: str,
+    expected_gate_node: str,
+    expected_s1_cap: float,
+    expected_s2_cap: float,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-b09-test-key")
+    exp_dir = tmp_path / dir_name
+
+    for argv in (probe.stage1_argv(exp_dir), probe.stage2_resume_argv(exp_dir)):
+        assert "--normalize-column-outcomes" in argv
+        assert "--soft-unequal-alternatives" in argv
+        assert "--expand-single-unit-residue-ties" in argv
+        assert "--tied-confidence-threshold" not in argv
+        assert _extract_flag_values(argv, "--peripheral-residue-policy") == ["cladistic_tie"]
+        assert _extract_flag_values(argv, "--phoneme-class-mode") == ["model"]
+        assert _extract_flag_values(argv, "--survey-child-beam-top-k") == ["3"]
+        assert _extract_flag_values(argv, "--max-group-deviations") == ["1"]
+
+    freeze_info = probe.freeze(exp_dir, include_banked_critic_baselines=False)
+    assert freeze_info["budget_ceiling"]["within_10_usd_hard_ceiling"] is True
+    assert freeze_info["budget_ceiling"]["stage1_cost_cap_usd"] == expected_s1_cap
+    assert freeze_info["budget_ceiling"]["stage2_cumulative_cost_cap_usd"] == expected_s2_cap
+
+    manifest_path = exp_dir / f"manifest.b09-{family}.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["stage"] == "B09"
+    assert manifest["runtime_upgrades"]["phoneme_class_mode"] == "model"
+    assert manifest["runtime_upgrades"]["beam_policy"] == probe.B09_DEFAULT_BEAM_POLICY.settings_dict()
+    arm_name = f"{family}-gemini"
+    assert manifest["arm"][arm_name]["phoneme_class_mode"] == "model"
+    assert manifest["arm"][arm_name]["beam_policy"] == probe.B09_DEFAULT_BEAM_POLICY.settings_dict()
+
+    s1_dry = probe.run_stage1(exp_dir, dry_run=True)
+    assert s1_dry["dry_run"] is True
+    assert _extract_flag_values(s1_dry["argv"], "--stop-after-node") == [expected_gate_node]
+    assert _extract_flag_values(s1_dry["argv"], "--max-total-cost-usd") == [f"{expected_s1_cap:.2f}"]
+
+    run_dir = Path(s1_dry["run_dir"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    CheckpointStore(run_dir / "checkpoint.json").save(
+        FamilyCheckpoint(
+            run_id=manifest["arm"][arm_name]["run_id"],
+            input_sha256="dummy-input-sha",
+            configuration_sha256="dummy-cfg-sha",
+            normalized_tree_sha256="dummy-tree-sha",
+        )
+    )
+    (run_dir / "run_summary.json").write_text(
+        json.dumps(
+            {
+                "run_id": manifest["arm"][arm_name]["run_id"],
+                "configuration_sha256": "dummy-cfg-sha",
+                "usage": {
+                    "usage_accounting_version": "abrupt-loss-v1",
+                    "reported_cost_usd": 0.5,
+                    "responses_without_cost": 0,
+                    "effort_counts_known": True,
+                    "history_complete": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "trajectories.jsonl").write_text("", encoding="utf-8")
+
+    s2_dry = probe.run_stage2_resume(exp_dir, dry_run=True, require_gate=False)
+    assert s2_dry["dry_run"] is True
+    assert "--resume" in s2_dry["argv"]
+    assert _extract_flag_values(s2_dry["argv"], "--max-total-cost-usd") == [f"{expected_s2_cap:.2f}"]
+
+    parser = cli._parser()
+    s1_args = parser.parse_args([*s1_dry["argv"][3:], "--no-preflight"])
+    s2_args = parser.parse_args([*s2_dry["argv"][3:], "--no-preflight"])
+    s2_resume_config_args = copy.copy(s2_args)
+    s2_resume_config_args.max_run_seconds = s1_args.max_run_seconds
+    s2_resume_config_args.max_total_cost_usd = s1_args.max_total_cost_usd
+
+    _, s1_sha, s1_public, s1_components = cli._provider_and_configuration(s1_args)
+    _, s2_sha, s2_public, s2_components = cli._provider_and_configuration(s2_resume_config_args)
+    assert s1_sha == s2_sha
+    assert s1_public == s2_public
+    assert s1_components == s2_components
+    assert s1_public["phoneme_class_mode"] == "model"
+    assert s1_public["peripheral_residue_policy"] == "cladistic_tie"
+    assert s1_public["survey_child_beam_top_k"] == 3
+    assert s1_public["max_group_deviations"] == 1
+
+
+def test_b09_freeze_override_roundtrip_and_offline_rehearsal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-b09-mini-key")
+
+    payload = WorkbenchPayload(
+        newick=(
+            "(('walworthpolynesian:Tongan','walworthpolynesian:Niuean')tongic,"
+            "('walworthpolynesian:Samoan','walworthpolynesian:Maori')nuclear_polynesian)"
+            "proto_polynesian;"
+        ),
+        concepts=(ConceptMetadata(concept_id="c01", gloss="WATER"),),
+        lexicons=(
+            LanguageLexicon(
+                variety_id="walworthpolynesian:Tongan",
+                name="Tongan",
+                forms=(
+                    LexicalForm(
+                        form_id="walworthpolynesian:Tongan:c01",
+                        variety_id="walworthpolynesian:Tongan",
+                        concept_id="c01",
+                        segments=("p", "a"),
+                        cognate_set_id="cog1",
+                    ),
+                ),
+            ),
+            LanguageLexicon(
+                variety_id="walworthpolynesian:Niuean",
+                name="Niuean",
+                forms=(
+                    LexicalForm(
+                        form_id="walworthpolynesian:Niuean:c01",
+                        variety_id="walworthpolynesian:Niuean",
+                        concept_id="c01",
+                        segments=("t", "a"),
+                        cognate_set_id="cog1",
+                    ),
+                ),
+            ),
+            LanguageLexicon(
+                variety_id="walworthpolynesian:Samoan",
+                name="Samoan",
+                forms=(
+                    LexicalForm(
+                        form_id="walworthpolynesian:Samoan:c01",
+                        variety_id="walworthpolynesian:Samoan",
+                        concept_id="c01",
+                        segments=("p", "a"),
+                        cognate_set_id="cog1",
+                    ),
+                ),
+            ),
+            LanguageLexicon(
+                variety_id="walworthpolynesian:Maori",
+                name="Maori",
+                forms=(
+                    LexicalForm(
+                        form_id="walworthpolynesian:Maori:c01",
+                        variety_id="walworthpolynesian:Maori",
+                        concept_id="c01",
+                        segments=("p", "a"),
+                        cognate_set_id="cog1",
+                    ),
+                ),
+            ),
+        ),
+        historical_form_bindings=(
+            HistoricalFormBinding(
+                source_variety_id="walworthpolynesian:Polynesian",
+                node_id="proto_polynesian",
+                role=HistoricalFormRole.TARGET,
+                gold_evidence_kind=GoldEvidenceKind.RECONSTRUCTED,
+                target_validity=TargetValidity.VALIDATED,
+                forms=(
+                    LexicalForm(
+                        form_id="proto_polynesian:c01",
+                        variety_id="proto_polynesian",
+                        concept_id="c01",
+                        segments=("p", "a"),
+                    ),
+                ),
+            ),
+        ),
+    )
+    def_path = tmp_path / "mini_polynesian_b09.payload.json"
+    def_path.write_text(payload.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    # Explicit --phoneme-class-mode off and --peripheral-residue-policy witness_default on B09
+    # must survive reload from frozen manifest without reverting to "model" or "cladistic_tie".
+    exp_override = tmp_path / "b09-override-roundtrip"
+    probe.main(
+        [
+            "freeze",
+            "--experiment-dir",
+            str(exp_override),
+            "--definition",
+            str(def_path),
+            "--stage",
+            "B09",
+            "--family",
+            "polynesian",
+            "--phoneme-class-mode",
+            "off",
+            "--peripheral-residue-policy",
+            "witness_default",
+        ]
+    )
+    override_manifest = json.loads(
+        (exp_override / "manifest.b09-polynesian.json").read_text(encoding="utf-8")
+    )
+    assert override_manifest["runtime_upgrades"]["phoneme_class_mode"] == "off"
+    assert override_manifest["arm"]["polynesian-gemini"]["phoneme_class_mode"] == "off"
+    assert "peripheral_residue_policy" not in override_manifest["runtime_upgrades"]["beam_policy"]
+
+    reloaded_override = probe.resolve_benchmark_profile(exp_override)
+    assert reloaded_override.phoneme_class_mode == "off"
+    assert reloaded_override.beam_policy.peripheral_residue_policy == "witness_default"
+    assert reloaded_override.beam_policy.survey_child_beam_top_k == 3
+    assert reloaded_override.beam_policy.max_group_deviations == 1
+    assert "--phoneme-class-mode" not in probe.stage1_argv(exp_override)
+    assert "--peripheral-residue-policy" not in probe.stage1_argv(exp_override)
+
+    # B08 manifest with default "off" still omits phoneme_class_mode
+    exp_b08 = tmp_path / "b08-invariance-check"
+    probe.main(
+        [
+            "freeze",
+            "--experiment-dir",
+            str(exp_b08),
+            "--definition",
+            str(def_path),
+            "--stage",
+            "B08",
+            "--family",
+            "polynesian",
+        ]
+    )
+    b08_manifest = json.loads(
+        (exp_b08 / "manifest.b08-polynesian.json").read_text(encoding="utf-8")
+    )
+    assert "phoneme_class_mode" not in b08_manifest["runtime_upgrades"]
+    assert "phoneme_class_mode" not in b08_manifest["arm"]["polynesian-gemini"]
+
+    # Full offline B09 Stage 1 -> gate-stage1 -> Stage 2 --resume -> evaluate
+    exp_dir = tmp_path / "b09-polynesian-rehearsal"
+    probe.main(
+        [
+            "freeze",
+            "--experiment-dir",
+            str(exp_dir),
+            "--definition",
+            str(def_path),
+            "--family",
+            "polynesian",
+        ]
+    )
+
+    def _scripted_completion(*, model, messages, tools, tool_choice, **options):
+        assert options.get("max_tokens") == 49_152
+        prompt_text = messages[1]["content"]
+        node = re.search(r'"node_id":\s*"([^"]+)"', prompt_text).group(1)
+        tool_msgs = [json.loads(m["content"]) for m in messages if m.get("role") == "tool"]
+        if len(tool_msgs) == 0:
+            call_name = "summarize_correspondences"
+            call_args = {
+                "reading": "local",
+                "min_support": 1,
+                "min_attested_children": 2,
+                "limit": 50,
+            }
+        elif len(tool_msgs) == 1:
+            sets = tool_msgs[0]["result"]["sets"]
+            if node == "tongic":
+                commit_sets = [s for s in sets if s["segments"] == ["a", "a"]]
+                call_args = {
+                    "commitments": [
+                        {
+                            "set_id": s["set_id"],
+                            "reflexes": s["segments"],
+                            "support": s["support"],
+                            "proto_segment": "a",
+                            "confidence": 1.0,
+                            "rationale": "Unanimous retention.",
+                        }
+                        for s in commit_sets
+                    ],
+                    "residue_policy": "retain_from_witness",
+                    "residue_witness_child_id": "walworthpolynesian:Tongan",
+                    "detail": "summary",
+                }
+            else:
+                call_args = {
+                    "commitments": [
+                        {
+                            "set_id": s["set_id"],
+                            "reflexes": s["segments"],
+                            "support": s["support"],
+                            "proto_segment": s["segments"][0],
+                            "confidence": 1.0 if len(set(s["segments"])) == 1 else 0.85,
+                            "rationale": "Scripted B09 test commitment.",
+                        }
+                        for s in sets
+                    ],
+                    "residue_policy": "drop",
+                    "detail": "summary",
+                }
+            call_name = "test_proto_assembly"
+        else:
+            call_name = "commit_reconstruction"
+            call_args = {
+                "node_id": node,
+                "hypothesis_id": tool_msgs[1]["result"]["hypothesis_id"],
+                "anomalies": [],
+                "summary": f"Committed {node}.",
+            }
+        return {
+            "id": f"resp-{node}-{len(tool_msgs)}",
+            "model": model,
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": f"call-{node}-{len(tool_msgs)}",
+                                "type": "function",
+                                "function": {
+                                    "name": call_name,
+                                    "arguments": json.dumps(call_args),
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 10_000,
+                "completion_tokens": 500,
+                "total_tokens": 10_500,
+                "prompt_tokens_details": {"cached_tokens": 8_000},
+                "completion_tokens_details": {"reasoning_tokens": 200},
+            },
+        }
+
+    real_provider = LiteLLMProvider
+    monkeypatch.setattr(
+        cli,
+        "LiteLLMProvider",
+        lambda model, **kw: real_provider(model, completion_fn=_scripted_completion, **kw),
+    )
+
+    run_dir = probe.default_run_dir(exp_dir)
+    cli.main(probe.stage1_argv(exp_dir, run_dir=run_dir, extra_args=("--no-preflight",))[3:])
+    probe.main(["gate-stage1", "--experiment-dir", str(exp_dir)])
+    gate_doc = json.loads((run_dir / "gate_stage1.json").read_text(encoding="utf-8"))
+    assert gate_doc["gate_version"] == "b09-stage1-gate-v1"
+    assert gate_doc["usable"] is True
+
+    cli.main(probe.stage2_resume_argv(exp_dir, run_dir=run_dir, extra_args=("--no-preflight",))[3:])
+    probe.main(["evaluate", "--experiment-dir", str(exp_dir)])
+
+    eval_doc = json.loads((run_dir / "evaluation.json").read_text(encoding="utf-8"))
+    assert eval_doc["evaluation_version"] == "b09-real-family-eval-v1"
+    assert eval_doc["stage_gate"]["usable"] is True
+    assert eval_doc["runtime_metadata"]["phoneme_class_mode"] == "model"
+    assert eval_doc["runtime_metadata"]["beam_policy"] == probe.B09_DEFAULT_BEAM_POLICY.settings_dict()
+    assert eval_doc["runtime_metadata"]["tied_confidence_threshold"] is None
+
+    replay = eval_doc["counterfactual_tied_beam_replay"]
+    assert replay["regimes"]["b09_cladistic_tie"]["rebound_nodes"] == {}
+    for nid in ("tongic", "nuclear_polynesian", "proto_polynesian"):
+        assert replay["node_deltas"][nid]["live_beam_matches_b09_cladistic_tie_replay"] is True
+
+

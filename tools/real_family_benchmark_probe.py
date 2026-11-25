@@ -146,7 +146,9 @@ B09_DEFAULT_BEAM_POLICY = BeamPolicy(
     tied_confidence_threshold=None,
     survey_child_beam_top_k=3,
     max_group_deviations=1,
+    peripheral_residue_policy="cladistic_tie",
 )
+B09_DEFAULT_PHONEME_CLASS_MODE = "model"
 P3_CLADISTIC_TIE_BEAM_POLICY = BeamPolicy(
     normalize_column_outcomes=True,
     soft_unequal_alternatives=True,
@@ -228,6 +230,38 @@ B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS = {
     "max_tool_calls": MAX_TOOL_CALLS,
     "max_run_seconds": 3750.0,
     "max_total_cost_usd": 8.50,
+}
+
+B09_BURMISH_STAGE1_CAPS = {
+    "stop_after_node": BURMISH_GATE_NODE_ID,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 1500.0,
+    "max_total_cost_usd": 1.75,
+}
+
+B09_BURMISH_STAGE2_CUMULATIVE_CAPS = {
+    "stop_after_node": None,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 3600.0,
+    "max_total_cost_usd": 4.50,
+}
+
+B09_POLYNESIAN_STAGE1_CAPS = {
+    "stop_after_node": POLYNESIAN_GATE_NODE_ID,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 1500.0,
+    "max_total_cost_usd": 1.75,
+}
+
+B09_POLYNESIAN_STAGE2_CUMULATIVE_CAPS = {
+    "stop_after_node": None,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 3750.0,
+    "max_total_cost_usd": 6.50,
 }
 
 HARD_COST_CEILING_USD = 10.00
@@ -950,6 +984,8 @@ def resolve_benchmark_profile(
         resolved_phoneme_class_mode = str(phoneme_class_mode)
     elif isinstance(manifest_pclass_mode, str) and manifest_pclass_mode:
         resolved_phoneme_class_mode = manifest_pclass_mode
+    elif resolved_stage == "B09":
+        resolved_phoneme_class_mode = B09_DEFAULT_PHONEME_CLASS_MODE
     else:
         resolved_phoneme_class_mode = "off"
     if resolved_phoneme_class_mode not in PHONEME_CLASS_MODES:
@@ -998,7 +1034,12 @@ def resolve_benchmark_profile(
         payload_filename = "polynesian.payload.json"
         default_definition = POLYNESIAN_DEFINITION
         max_total_turns = POLYNESIAN_MAX_TOTAL_TURNS
-        if resolved_stage in {"B06", "B07", "B08", "B09"}:
+        if resolved_stage == "B09":
+            stage1_caps = dict(B09_POLYNESIAN_STAGE1_CAPS)
+            stage2_caps = dict(B09_POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
+            expected_s1_range = (0.35, 0.90)
+            expected_s2_range = (3.50, 5.50)
+        elif resolved_stage in {"B06", "B07", "B08"}:
             stage1_caps = dict(B06_POLYNESIAN_STAGE1_CAPS)
             stage2_caps = dict(B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.35, 0.90)
@@ -1014,7 +1055,12 @@ def resolve_benchmark_profile(
         payload_filename = "burmish.payload.json"
         default_definition = BURMISH_DEFINITION
         max_total_turns = MAX_TOTAL_TURNS
-        if resolved_stage in {"B04", "B06", "B07", "B08", "B09"}:
+        if resolved_stage == "B09":
+            stage1_caps = dict(B09_BURMISH_STAGE1_CAPS)
+            stage2_caps = dict(B09_BURMISH_STAGE2_CUMULATIVE_CAPS)
+            expected_s1_range = (0.60, 1.50)
+            expected_s2_range = (2.00, 4.00)
+        elif resolved_stage in {"B04", "B06", "B07", "B08"}:
             stage1_caps = dict(B04_BURMISH_STAGE1_CAPS)
             stage2_caps = dict(B04_BURMISH_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.60, 1.50)
@@ -1857,7 +1903,7 @@ def freeze(
                         else {}
                     ),
                 }
-                if profile.phoneme_class_mode != "off"
+                if (profile.stage == "B09" or profile.phoneme_class_mode != "off")
                 else {}
             ),
         },
@@ -1903,7 +1949,7 @@ def freeze(
                             else {}
                         ),
                     }
-                    if profile.phoneme_class_mode != "off"
+                    if (profile.stage == "B09" or profile.phoneme_class_mode != "off")
                     else {}
                 ),
                 "shared_run_dir": str(target_run),
@@ -2748,18 +2794,7 @@ def counterfactual_assembly_replay(
             ),
         ),
         ("p3_cladistic_tie", P3_CLADISTIC_TIE_BEAM_POLICY),
-        (
-            "b09_cladistic_tie",
-            BeamPolicy(
-                normalize_column_outcomes=True,
-                soft_unequal_alternatives=True,
-                expand_single_unit_residue_ties=True,
-                tied_confidence_threshold=None,
-                survey_child_beam_top_k=3,
-                max_group_deviations=1,
-                peripheral_residue_policy="cladistic_tie",
-            ),
-        ),
+        ("b09_cladistic_tie", B09_DEFAULT_BEAM_POLICY),
     )
     policy_by_label = dict(replay_policies)
     regimes: dict[str, dict[str, ReconstructionStep]] = {}
@@ -3025,6 +3060,7 @@ def counterfactual_assembly_replay(
         s_none = regimes["single_winner_none"][nid]
         s_tied = regimes["tied_beam_0_5"][nid]
         s_p3 = regimes.get("p3_norm_soft_res", {}).get(nid)
+        s_b09 = regimes.get("b09_cladistic_tie", {}).get(nid)
         dist_none = {d.concept_id: d for d in s_none.output_beam.distributions}
         dist_tied = {d.concept_id: d for d in s_tied.output_beam.distributions}
         common = sorted(set(dist_none) & set(dist_tied))
@@ -3074,6 +3110,12 @@ def counterfactual_assembly_replay(
             if s_p3 is not None and nid in live_steps
             else None
         )
+        live_matches_b09 = (
+            live_steps[nid].output_beam.model_dump(mode="json")
+            == s_b09.output_beam.model_dump(mode="json")
+            if s_b09 is not None and nid in live_steps
+            else None
+        )
         node_deltas[nid] = {
             "low_confidence_le_0_5_commitments": low_conf_count,
             "top_candidate_changed_concepts": top_changed,
@@ -3082,6 +3124,7 @@ def counterfactual_assembly_replay(
             "p3_beam_candidates_changed_concepts": p3_beam_changed,
             "live_beam_matches_tied_0_5_replay": live_matches_tied,
             "live_beam_matches_p3_replay": live_matches_p3,
+            "live_beam_matches_b09_cladistic_tie_replay": live_matches_b09,
         }
 
     return {
@@ -3221,6 +3264,7 @@ def evaluate_benchmark_run(
             "effective_run_caps": run_summary.get("effective_run_caps"),
             "report_extensions": run_summary.get("report_extensions"),
             "beam_policy": resolved_beam_policy,
+            "phoneme_class_mode": run_summary.get("phoneme_class_mode", "off"),
         },
         "task02_evaluation": task02_report.model_dump(mode="json"),
         "tie_diagnostics": run_diagnostics["tie_diagnostics"],
@@ -3245,7 +3289,7 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
     subparser.add_argument(
         "--stage",
         choices=SUPPORTED_STAGES,
-        help="Benchmark stage profile (auto-detected from manifest or b04-*/b06-*/b07-*/b08-* experiment dir when omitted)",
+        help="Benchmark stage profile (auto-detected from manifest or b04-*/b06-*/b07-*/b08-*/b09-* experiment dir when omitted)",
     )
     subparser.add_argument(
         "--family",
@@ -3261,7 +3305,7 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
         subparser.add_argument(
             "--max-output-tokens",
             type=int,
-            help="Max output tokens override (defaults to 32768 for B02, 49152 for B04/B06/B07/B08)",
+            help="Max output tokens override (defaults to 32768 for B02, 49152 for B04/B06/B07/B08/B09)",
         )
         subparser.add_argument(
             "--report-extension",
@@ -3270,26 +3314,26 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
             choices=sorted(ALLOWED_REPORT_EXTENSIONS),
             help=(
                 "Opt-in report extension(s) to forward to cli.py infer "
-                "(repeatable; B07/B08 default to assembly_provenance and context_association)"
+                "(repeatable; B07/B08/B09 default to assembly_provenance and context_association)"
             ),
         )
         subparser.add_argument(
             "--normalize-column-outcomes",
             action=argparse.BooleanOptionalAction,
             default=None,
-            help="Override P3 BeamPolicy normalize_column_outcomes (B08 defaults to enabled)",
+            help="Override P3 BeamPolicy normalize_column_outcomes (B08/B09 default to enabled)",
         )
         subparser.add_argument(
             "--soft-unequal-alternatives",
             action=argparse.BooleanOptionalAction,
             default=None,
-            help="Override P3 BeamPolicy soft_unequal_alternatives (B08 defaults to enabled)",
+            help="Override P3 BeamPolicy soft_unequal_alternatives (B08/B09 default to enabled)",
         )
         subparser.add_argument(
             "--expand-single-unit-residue-ties",
             action=argparse.BooleanOptionalAction,
             default=None,
-            help="Override P3 BeamPolicy expand_single_unit_residue_ties (B08 defaults to enabled)",
+            help="Override P3 BeamPolicy expand_single_unit_residue_ties (B08/B09 default to enabled)",
         )
         subparser.add_argument(
             "--tied-confidence-threshold",
@@ -3322,7 +3366,8 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
             default=None,
             help=(
                 "Override BeamPolicy peripheral_residue_policy "
-                "('witness_default' or 'cladistic_tie')"
+                "('witness_default' or 'cladistic_tie'; B02-B08 default to 'witness_default', "
+                "B09 defaults to 'cladistic_tie')"
             ),
         )
         subparser.add_argument(
@@ -3331,7 +3376,7 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
             default=None,
             help=(
                 "Override phoneme class conditioning mode forwarded to cli.py infer "
-                "('off', 'model', or 'file'; defaults to 'off')"
+                "('off', 'model', or 'file'; B02-B08 default to 'off', B09 defaults to 'model')"
             ),
         )
         subparser.add_argument(

@@ -1233,7 +1233,8 @@ def test_beam_policy_default_and_cli_peripheral_residue_policy_wiring() -> None:
 
     # benchmark probe cladistic regimes exist and preserve B08/B09 defaults
     assert probe.P3_CLADISTIC_TIE_BEAM_POLICY.peripheral_residue_policy == "cladistic_tie"
-    assert probe.B09_DEFAULT_BEAM_POLICY.peripheral_residue_policy == "witness_default"
+    assert probe.B08_DEFAULT_BEAM_POLICY.peripheral_residue_policy == "witness_default"
+    assert probe.B09_DEFAULT_BEAM_POLICY.peripheral_residue_policy == "cladistic_tie"
 
 
 def test_assembly_provenance_concept_total_no_double_count_on_overflow() -> None:
