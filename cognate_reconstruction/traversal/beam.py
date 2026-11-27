@@ -155,8 +155,8 @@ is decided here, blindly and on purpose.
 
 
 def _logsumexp(values: Iterable[float]) -> float:
-    materialized = tuple(values)
-    maximum = max(materialized)
+    materialized = sorted(values)
+    maximum = materialized[-1]
     return maximum + math.log(sum(math.exp(value - maximum) for value in materialized))
 
 
@@ -227,10 +227,35 @@ def normalize_and_prune(
         grouped_derivations[key].append(derivation)
     if not grouped_scores:
         raise ValueError(f"no viable candidates for concept {concept_id!r}")
-    merged = sorted(
-        ((segments, _logsumexp(scores)) for segments, scores in grouped_scores.items()),
-        key=lambda item: (-item[1], _tie_break_key(item[0][0]), item[0][1]),
-    )[:beam_width]
+    scored = sorted(
+        ((key, _logsumexp(scores)) for key, scores in grouped_scores.items()),
+        key=lambda item: -item[1],
+    )
+    def _flush_bucket(entries: list[tuple[tuple, float]]) -> list[tuple[tuple, float]]:
+        entries.sort(key=lambda entry: (_tie_break_key(entry[0][0]), entry[0][1]))
+        if len(entries) <= 1:
+            return entries
+        # Snap tied candidates within TIE_BREAK_EPSILON to the bucket's exact
+        # mean log-score so ConceptCandidateDistribution's descending-probability
+        # invariant holds cleanly after lexicographic tie-breaking.
+        snapped = math.fsum(score for _, score in entries) / len(entries)
+        return [(key, snapped) for key, _ in entries]
+
+    bucketed: list[tuple[tuple, float]] = []
+    bucket: list[tuple[tuple, float]] = []
+    anchor_score: float | None = None
+    for item in scored:
+        if anchor_score is None or (anchor_score - item[1]) < TIE_BREAK_EPSILON:
+            if anchor_score is None:
+                anchor_score = item[1]
+            bucket.append(item)
+        else:
+            bucketed.extend(_flush_bucket(bucket))
+            bucket = [item]
+            anchor_score = item[1]
+    if bucket:
+        bucketed.extend(_flush_bucket(bucket))
+    merged = bucketed[:beam_width]
     normalizer = _logsumexp(score for _, score in merged)
     candidates = tuple(
         ReconstructionCandidate(

@@ -11,12 +11,13 @@ from cognate_reconstruction.schemas.rules import (
     ParsedSoundRule,
     ReconstructionRule,
 )
-from cognate_reconstruction.schemas.traversal import TraversalSnapshot
 from cognate_reconstruction.schemas.traversal import (
     EvidenceKind,
     EvidenceRelation,
     NodeEvidence,
     NodeReconstructionContext,
+    ReconstructionStep,
+    TraversalSnapshot,
 )
 from cognate_reconstruction.tree import (
     TreeNode,
@@ -39,6 +40,28 @@ class PlannedStop(RuntimeError):
     failure_kind = "planned_stop"
 
 
+def fallback_tainted_by_node(
+    steps: Sequence[ReconstructionStep],
+) -> dict[str, tuple[str, ...]]:
+    """Derive transitive fallback provenance from postorder traversal steps.
+
+    Returns a mapping from every tainted ``parent_node_id`` (a node that either
+    failed directly via ``failure_fallback`` or has a fallback-tainted child) to
+    the sorted tuple of direct-fallback node IDs in its subtree.
+    """
+    tainted: dict[str, tuple[str, ...]] = {}
+    for step in steps:
+        sources: set[str] = set()
+        if step.diagnostics.failure_fallback:
+            sources.add(step.parent_node_id)
+        for child_id in step.child_node_ids:
+            if child_id in tainted:
+                sources.update(tainted[child_id])
+        if sources:
+            tainted[step.parent_node_id] = tuple(sorted(sources))
+    return tainted
+
+
 class TreeTraverser:
     def __init__(
         self,
@@ -48,6 +71,8 @@ class TreeTraverser:
     ) -> None:
         self.beam_width = beam_width
         self.reconstructor = reconstructor or RuleBasedReconstructor(beam_width=beam_width)
+        self.last_fallback_tainted_nodes: frozenset[str] = frozenset()
+        self.last_fallback_tainted_sources: dict[str, tuple[str, ...]] = {}
 
     def traverse(
         self,
@@ -100,6 +125,9 @@ class TreeTraverser:
         # the failure permanent — which is exactly backwards, since loosening
         # the give-up thresholds and resuming is the recovery the stall invites.
         fallback_tainted: set[str] = set()
+        fallback_tainted_sources: dict[str, tuple[str, ...]] = {}
+        self.last_fallback_tainted_nodes = frozenset()
+        self.last_fallback_tainted_sources = {}
         for children, parent in postorder_groups(root):
             parent_id = node_ids[id(parent)]
             active_child_ids = tuple(node_ids[id(child)] for child in children)
@@ -163,10 +191,51 @@ class TreeTraverser:
                     anchors=node_anchors.get(parent_id, ()),
                     evidence_context=evidence_context,
                 )
-                if step.diagnostics.failure_fallback or any(
-                    child_id in fallback_tainted for child_id in active_child_ids
-                ):
+                descendant_fallback_sources = sorted(
+                    {
+                        source
+                        for child_id in active_child_ids
+                        if child_id in fallback_tainted_sources
+                        for source in fallback_tainted_sources[child_id]
+                    }
+                )
+                direct_fallback = bool(step.diagnostics.failure_fallback)
+                if direct_fallback or descendant_fallback_sources:
+                    all_sources = tuple(
+                        sorted(
+                            {
+                                *descendant_fallback_sources,
+                                *(
+                                    (parent_id,)
+                                    if direct_fallback
+                                    else ()
+                                ),
+                            }
+                        )
+                    )
                     fallback_tainted.add(parent_id)
+                    fallback_tainted_sources[parent_id] = all_sources
+                    self.last_fallback_tainted_nodes = frozenset(fallback_tainted)
+                    self.last_fallback_tainted_sources = dict(fallback_tainted_sources)
+                    # Defensively populate optional provenance fields on
+                    # ReconstructionDiagnostics when present in the schema,
+                    # without mutating direct `failure_fallback` on ancestors.
+                    diag_fields = type(step.diagnostics).model_fields
+                    diag_update: dict[str, object] = {}
+                    if "fallback_tainted" in diag_fields:
+                        diag_update["fallback_tainted"] = True
+                    if "fallback_tainted_descendants" in diag_fields:
+                        diag_update["fallback_tainted_descendants"] = tuple(
+                            descendant_fallback_sources
+                        )
+                    if diag_update:
+                        step = step.model_copy(
+                            update={
+                                "diagnostics": step.diagnostics.model_copy(
+                                    update=diag_update
+                                )
+                            }
+                        )
                 elif on_step_complete is not None:
                     on_step_complete(step)
             beams[id(parent)] = step.output_beam

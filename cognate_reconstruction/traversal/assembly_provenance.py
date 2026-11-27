@@ -41,6 +41,22 @@ class PeripheralSpanCandidate:
     unit_ids: tuple[str | None, ...]
     has_enclosing_boundary: bool
     stem_attested_child_count: int
+    material_unit_ids: tuple[str | None, ...] = ()
+
+
+@dataclass(frozen=True)
+class SlicedPeripheralSpan:
+    """An attestation-geometric peripheral span with >=1 column claimed by a commitment."""
+
+    concept_id: str
+    peripheral_span_id: str
+    position: Literal["prefix", "suffix"]
+    witness_child_id: str
+    span_column_indices: tuple[int, ...]
+    committed_column_indices: tuple[int, ...]
+    uncommitted_column_indices: tuple[int, ...]
+    committed_set_ids: tuple[str, ...]
+    segments: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -78,6 +94,7 @@ class ConceptAssemblyProvenance:
     has_uncommitted_multi_witness_core: bool = False
     columns_stripped: bool = False
     peripheral_spans: tuple[PeripheralSpanProvenance, ...] = ()
+    sliced_peripheral_spans: tuple[SlicedPeripheralSpan, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,6 +125,37 @@ class AssemblyProvenanceReport:
     multi_witness_uncommitted_mix_concept_count: int = 0
     uncommitted_multi_witness_core_concept_count: int = 0
     columns_stripped: bool = False
+    sliced_peripheral_spans: tuple[SlicedPeripheralSpan, ...] = ()
+
+
+def _is_boundary_only_reflexes(reflexes: Sequence[str | None]) -> bool:
+    non_null = [seg for seg in reflexes if seg is not None]
+    return bool(non_null) and all(
+        seg in MORPHOLOGICAL_BOUNDARY_TOKENS for seg in non_null
+    )
+
+
+def compute_peripheral_span_id(
+    concept_id: str,
+    position: Literal["prefix", "suffix"],
+    witness_child_id: str,
+    material_segments: Sequence[str],
+    material_unit_ids: Sequence[str | None] = (),
+) -> str:
+    """Compute a semantic, tuple-invariant ``pspan-*`` identifier for one peripheral span."""
+    span_digest = hashlib.sha256(
+        json.dumps(
+            [
+                concept_id,
+                position,
+                witness_child_id,
+                list(material_segments),
+                list(material_unit_ids),
+            ],
+            ensure_ascii=True,
+        ).encode()
+    ).hexdigest()[:12]
+    return f"pspan-{span_digest}"
 
 
 def _attested_child_indices(column: ColumnResolution) -> set[int]:
@@ -169,17 +217,47 @@ def identify_peripheral_spans(
     """Identify outer single-witness peripheral spans across an aligned column sequence.
 
     Shared deterministically across assembly, provenance reporting, and position
-    verification. Span IDs depend solely on alignment coordinates (concept ID,
-    position, witness child ID, and evidence column IDs / indices), never on
-    proto segments or witness policy.
+    verification. All-gap columns are skipped uniformly while mapping returned
+    ``column_indices`` back to caller coordinates so all-gap columns never shift
+    or split spans. Span IDs are hashed semantically on
+    ``(concept_id, position, witness_child_id, material_segments, material_unit_ids)``
+    so the same physical affix keeps one stable ``pspan-*`` ID across candidate tuples.
     """
-    n_cols = len(reflexes_by_column)
-    if len(child_ids) < 2 or n_cols == 0:
+    if len(child_ids) < 2 or not reflexes_by_column:
         return ()
+
+    # Skip all-gap columns uniformly across ConceptAssemblyReport.columns,
+    # assembly_provenance, verify_positions, and assembler.resolve_columns.
+    non_gap_indices = [
+        idx
+        for idx, refs in enumerate(reflexes_by_column)
+        if any(r is not None for r in refs)
+    ]
+    n_cols = len(non_gap_indices)
+    if n_cols == 0:
+        return ()
+
+    compact_reflexes = [reflexes_by_column[idx] for idx in non_gap_indices]
+    compact_resolved_by = (
+        [
+            resolved_by_column[idx] if idx < len(resolved_by_column) else None
+            for idx in non_gap_indices
+        ]
+        if resolved_by_column is not None
+        else None
+    )
+    compact_unit_ids = (
+        [
+            unit_ids[idx] if idx < len(unit_ids) else None
+            for idx in non_gap_indices
+        ]
+        if unit_ids is not None
+        else None
+    )
 
     core_indices = [
         i
-        for i, refs in enumerate(reflexes_by_column)
+        for i, refs in enumerate(compact_reflexes)
         if sum(r is not None for r in refs) >= 2
     ]
     if not core_indices:
@@ -190,21 +268,21 @@ def identify_peripheral_spans(
         {
             c
             for i in core_indices
-            for c, r in enumerate(reflexes_by_column[i])
+            for c, r in enumerate(compact_reflexes[i])
             if r is not None
         }
     )
-    distinct_units = {u for u in (unit_ids or ()) if u is not None}
+    distinct_units = {u for u in (compact_unit_ids or ()) if u is not None}
     is_multi_unit = len(distinct_units) > 1
 
     def _eligible_witness(col_idx: int) -> int | None:
         if (
-            resolved_by_column is not None
-            and resolved_by_column[col_idx] != "residue_policy"
+            compact_resolved_by is not None
+            and compact_resolved_by[col_idx] != "residue_policy"
         ):
             return None
         attested = [
-            c for c, r in enumerate(reflexes_by_column[col_idx]) if r is not None
+            c for c, r in enumerate(compact_reflexes[col_idx]) if r is not None
         ]
         if len(attested) != 1:
             return None
@@ -220,20 +298,20 @@ def identify_peripheral_spans(
     i = 0
     while i < first_core:
         w = _eligible_witness(i)
-        if w is None or reflexes_by_column[i][w] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        if w is None or compact_reflexes[i][w] in MORPHOLOGICAL_BOUNDARY_TOKENS:
             i += 1
             continue
         j = i
         while (
             j < first_core
             and _eligible_witness(j) == w
-            and reflexes_by_column[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            and compact_reflexes[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
         ):
             j += 1
         if (
             j < first_core
             and _eligible_witness(j) == w
-            and reflexes_by_column[j][w] in MORPHOLOGICAL_BOUNDARY_TOKENS
+            and compact_reflexes[j][w] in MORPHOLOGICAL_BOUNDARY_TOKENS
         ):
             indices = tuple(range(i, j + 1))
             raw_spans.append(("prefix", w, indices, True))
@@ -250,7 +328,7 @@ def identify_peripheral_spans(
                 i += 1
                 continue
             w = _eligible_witness(i)
-            if w is None or reflexes_by_column[i][w] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            if w is None or compact_reflexes[i][w] in MORPHOLOGICAL_BOUNDARY_TOKENS:
                 i += 1
                 continue
             j = i
@@ -258,7 +336,7 @@ def identify_peripheral_spans(
                 j < first_core
                 and j not in claimed
                 and _eligible_witness(j) == w
-                and reflexes_by_column[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                and compact_reflexes[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
             ):
                 j += 1
             if j - i >= 2:
@@ -271,14 +349,14 @@ def identify_peripheral_spans(
     i = last_core + 1
     while i < n_cols:
         w = _eligible_witness(i)
-        if w is None or reflexes_by_column[i][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        if w is None or compact_reflexes[i][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS:
             i += 1
             continue
         j = i + 1
         while (
             j < n_cols
             and _eligible_witness(j) == w
-            and reflexes_by_column[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            and compact_reflexes[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
         ):
             j += 1
         if j > i + 1:
@@ -297,7 +375,7 @@ def identify_peripheral_spans(
                 i += 1
                 continue
             w = _eligible_witness(i)
-            if w is None or reflexes_by_column[i][w] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            if w is None or compact_reflexes[i][w] in MORPHOLOGICAL_BOUNDARY_TOKENS:
                 i += 1
                 continue
             j = i
@@ -305,7 +383,7 @@ def identify_peripheral_spans(
                 j < n_cols
                 and j not in claimed
                 and _eligible_witness(j) == w
-                and reflexes_by_column[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                and compact_reflexes[j][w] not in MORPHOLOGICAL_BOUNDARY_TOKENS
             ):
                 j += 1
             if j - i >= 2:
@@ -317,7 +395,8 @@ def identify_peripheral_spans(
     raw_spans.sort(key=lambda item: (item[2][0], item[2][-1]))
 
     candidates: list[PeripheralSpanCandidate] = []
-    for position, w, col_indices, has_enclosing_boundary in raw_spans:
+    for position, w, compact_indices, has_enclosing_boundary in raw_spans:
+        col_indices = tuple(non_gap_indices[k] for k in compact_indices)
         witness_child_id = child_ids[w]
         span_ev_col_ids = tuple(
             evidence_column_ids[k]
@@ -334,22 +413,23 @@ def identify_peripheral_spans(
         segments = tuple(
             str(reflexes_by_column[k][w]) for k in col_indices
         )
-        material_segments = tuple(
-            seg for seg in segments if seg not in MORPHOLOGICAL_BOUNDARY_TOKENS
-        )
-        col_keys = [
-            col_id if col_id is not None else f"idx:{idx}"
-            for idx, col_id in zip(col_indices, span_ev_col_ids, strict=True)
+        material_pairs = [
+            (seg, uid)
+            for seg, uid in zip(segments, span_unit_ids, strict=True)
+            if seg not in MORPHOLOGICAL_BOUNDARY_TOKENS
         ]
-        span_digest = hashlib.sha256(
-            json.dumps(
-                [concept_id, position, witness_child_id, col_keys],
-                ensure_ascii=True,
-            ).encode()
-        ).hexdigest()[:12]
+        material_segments = tuple(seg for seg, _ in material_pairs)
+        material_unit_ids = tuple(uid for _, uid in material_pairs)
+        span_id = compute_peripheral_span_id(
+            concept_id,
+            position,
+            witness_child_id,
+            material_segments,
+            material_unit_ids,
+        )
         candidates.append(
             PeripheralSpanCandidate(
-                peripheral_span_id=f"pspan-{span_digest}",
+                peripheral_span_id=span_id,
                 concept_id=concept_id,
                 position=position,
                 witness_child_index=w,
@@ -361,9 +441,67 @@ def identify_peripheral_spans(
                 unit_ids=span_unit_ids,
                 has_enclosing_boundary=has_enclosing_boundary,
                 stem_attested_child_count=stem_attested_child_count,
+                material_unit_ids=material_unit_ids,
             )
         )
     return tuple(candidates)
+
+
+def detect_sliced_peripheral_spans(
+    report: ConceptAssemblyReport,
+    child_ids: Sequence[str],
+) -> tuple[SlicedPeripheralSpan, ...]:
+    """Detect attestation-geometric peripheral spans with >=1 column claimed by a commitment."""
+    columns = report.columns
+    if not columns or len(child_ids) < 2:
+        return ()
+    span_candidates = identify_peripheral_spans(
+        report.concept_id,
+        child_ids,
+        [col.reflexes for col in columns],
+        evidence_column_ids=[col.evidence_column_id for col in columns],
+        unit_ids=[col.unit_id for col in columns],
+        resolved_by_column=None,
+        require_boundary_if_multi_unit=False,
+    )
+    sliced: list[SlicedPeripheralSpan] = []
+    for span in span_candidates:
+        committed_indices = tuple(
+            columns[idx].column_index
+            for idx in span.column_indices
+            if columns[idx].resolved_by in {"set", "conditioned_set"}
+        )
+        if not committed_indices:
+            continue
+        uncommitted_indices = tuple(
+            columns[idx].column_index
+            for idx in span.column_indices
+            if columns[idx].resolved_by not in {"set", "conditioned_set"}
+        )
+        committed_set_ids = tuple(
+            dict.fromkeys(
+                columns[idx].set_id
+                for idx in span.column_indices
+                if columns[idx].resolved_by in {"set", "conditioned_set"}
+                and columns[idx].set_id is not None
+            )
+        )
+        sliced.append(
+            SlicedPeripheralSpan(
+                concept_id=report.concept_id,
+                peripheral_span_id=span.peripheral_span_id,
+                position=span.position,
+                witness_child_id=span.witness_child_id,
+                span_column_indices=tuple(
+                    columns[idx].column_index for idx in span.column_indices
+                ),
+                committed_column_indices=committed_indices,
+                uncommitted_column_indices=uncommitted_indices,
+                committed_set_ids=committed_set_ids,
+                segments=span.segments,
+            )
+        )
+    return tuple(sliced)
 
 
 def _outgroup_form_cog_unit_ids(form: LexicalForm) -> set[str]:
@@ -501,7 +639,9 @@ def _analyze_concept(
         active_children.update(attested)
         if col.proto_segment is not None:
             emitted_columns.append(col)
-            if col.resolved_by == "residue_policy":
+            if col.resolved_by == "residue_policy" and not _is_boundary_only_reflexes(
+                col.reflexes
+            ):
                 uncommitted_emitted.append(col.column_index)
             if len(attested) == 1:
                 single_witness.append(col.column_index)
@@ -546,7 +686,43 @@ def _analyze_concept(
         if col.unit_id is not None and len(_attested_child_indices(col)) >= 2
     }
     peripheral_spans: list[PeripheralSpanProvenance] = []
+    sliced_peripheral_spans: list[SlicedPeripheralSpan] = []
     for span in span_candidates:
+        committed_indices = tuple(
+            columns[idx].column_index
+            for idx in span.column_indices
+            if columns[idx].resolved_by in {"set", "conditioned_set"}
+        )
+        if committed_indices:
+            uncommitted_indices = tuple(
+                columns[idx].column_index
+                for idx in span.column_indices
+                if columns[idx].resolved_by not in {"set", "conditioned_set"}
+            )
+            committed_set_ids = tuple(
+                dict.fromkeys(
+                    columns[idx].set_id
+                    for idx in span.column_indices
+                    if columns[idx].resolved_by in {"set", "conditioned_set"}
+                    and columns[idx].set_id is not None
+                )
+            )
+            sliced_peripheral_spans.append(
+                SlicedPeripheralSpan(
+                    concept_id=report.concept_id,
+                    peripheral_span_id=span.peripheral_span_id,
+                    position=span.position,
+                    witness_child_id=span.witness_child_id,
+                    span_column_indices=tuple(
+                        columns[idx].column_index for idx in span.column_indices
+                    ),
+                    committed_column_indices=committed_indices,
+                    uncommitted_column_indices=uncommitted_indices,
+                    committed_set_ids=committed_set_ids,
+                    segments=span.segments,
+                )
+            )
+
         emitted_residue_cols = [
             columns[idx].column_index
             for idx in span.column_indices
@@ -657,6 +833,8 @@ def _analyze_concept(
         unit_internal_committed_gap = False
         for pos in range(first_core, last_core + 1):
             col = unit_cols[pos]
+            if _is_boundary_only_reflexes(col.reflexes):
+                continue
             attested = _attested_child_indices(col)
             if col.proto_segment is not None and col.resolved_by == "residue_policy":
                 unit_core_uncommitted_emitted = True
@@ -720,6 +898,7 @@ def _analyze_concept(
         has_uncommitted_multi_witness_core=bool(uncommitted_disagreeing_core),
         columns_stripped=False,
         peripheral_spans=tuple(peripheral_spans),
+        sliced_peripheral_spans=tuple(sliced_peripheral_spans),
     )
 
 
@@ -784,6 +963,7 @@ def summarize_assembly_provenance(
             or summary.uncommitted_emitted_columns
             or summary.single_witness_columns
             or summary.peripheral_spans
+            or summary.sliced_peripheral_spans
             or (
                 summary.best_witness_coverage is not None
                 and summary.best_witness_coverage[1] < summary.emitted_column_count
@@ -796,6 +976,8 @@ def summarize_assembly_provenance(
             if col.resolved_by != "residue_policy":
                 continue
             reflexes = tuple(col.reflexes)
+            if _is_boundary_only_reflexes(reflexes):
+                continue
             cat_key = (reflexes, _pattern_category(reflexes, col.unit_id))
             pattern_concepts[cat_key].add(report.concept_id)
             pattern_columns[cat_key] += 1
@@ -864,6 +1046,11 @@ def summarize_assembly_provenance(
             1 for item in all_concepts if item.has_uncommitted_multi_witness_core
         ),
         columns_stripped=any(item.columns_stripped for item in all_concepts),
+        sliced_peripheral_spans=tuple(
+            sliced
+            for item in all_concepts
+            for sliced in item.sliced_peripheral_spans
+        ),
     )
 
 
@@ -874,7 +1061,10 @@ __all__ = [
     "ConceptAssemblyProvenance",
     "PeripheralSpanCandidate",
     "PeripheralSpanProvenance",
+    "SlicedPeripheralSpan",
     "UncommittedPatternImpact",
+    "compute_peripheral_span_id",
+    "detect_sliced_peripheral_spans",
     "identify_peripheral_spans",
     "summarize",
     "summarize_assembly_provenance",
