@@ -49,6 +49,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.rules import RuleEnvironment
 
 WORD_EDGE_TOKEN = "#"
@@ -91,13 +92,24 @@ def observed_readings(
     return tuple(observed_column_tokens(rows, index) for index in range(width))
 
 
+def _slot_mentions_boundary(slot: Sequence[str]) -> bool:
+    """Return True when an environment slot explicitly names a boundary token."""
+    return any(token in MORPHOLOGICAL_BOUNDARY_TOKENS for token in slot)
+
+
+def _is_boundary_only_reading(reading: frozenset[str]) -> bool:
+    """Return True when a non-empty column reading consists solely of boundaries."""
+    return bool(reading) and reading <= MORPHOLOGICAL_BOUNDARY_TOKENS
+
+
 def _neighbours(
     readings: Sequence[ColumnReading],
     index: int,
     *,
     forward: bool,
+    skip_boundaries: bool = True,
 ) -> tuple[list[frozenset[str]], bool]:
-    """Walk away from `index`, skipping empty columns, until a `None` is hit.
+    """Walk away from `index`, skipping empty (and optionally boundary-only) columns, until a `None` is hit.
 
     Returns the readings passed, nearest first, and whether the walk ran to the
     edge of the alignment without meeting an undecided column. A `False` second
@@ -112,9 +124,62 @@ def _neighbours(
         reading = readings[position]
         if reading is None:
             return passed, False
-        if reading:
-            passed.append(reading)
+        if not reading:
+            continue
+        if skip_boundaries and _is_boundary_only_reading(reading):
+            continue
+        passed.append(reading)
     return passed, True
+
+
+def _match_side(
+    readings: Sequence[ColumnReading],
+    index: int,
+    slots: Sequence[tuple[str, ...]],
+    *,
+    word_edge: bool,
+    forward: bool,
+) -> bool | str:
+    """Match one side of a `RuleEnvironment` away from `index`.
+
+    Skips empty columns always, and skips boundary-only columns (`+`/`-`) by
+    default unless the current environment slot explicitly names a boundary
+    token. Word-edge anchoring (`#`) skips remaining empty and boundary-only
+    columns so `# a _` anchors cleanly at the first non-boundary segment.
+    """
+    step = 1 if forward else -1
+    limit = len(readings) if forward else -1
+    cursor = index + step
+
+    ordered_slots = slots if forward else tuple(reversed(slots))
+    for slot in ordered_slots:
+        skip_boundaries = not _slot_mentions_boundary(slot)
+        while cursor != limit:
+            reading = readings[cursor]
+            if reading is None:
+                return UNDECIDED
+            if not reading or (skip_boundaries and _is_boundary_only_reading(reading)):
+                cursor += step
+                continue
+            break
+        if cursor == limit:
+            return False
+        reading = readings[cursor]
+        assert reading is not None
+        if not any(token in reading for token in slot):
+            return False
+        cursor += step
+
+    if word_edge:
+        while cursor != limit:
+            reading = readings[cursor]
+            if reading is None:
+                return UNDECIDED
+            if not reading or _is_boundary_only_reading(reading):
+                cursor += step
+                continue
+            return False
+    return True
 
 
 def environment_matches(
@@ -130,6 +195,9 @@ def environment_matches(
     assembler's pass 2 does, and that is exactly the "deciding neighbour is
     itself still ambiguous" case §4.4 of `docs/proto_inventory_design.md`
     requires to fall to residue.
+
+    Morphological boundary-only columns (`+`, `-`) are transparent by default
+    unless the matching slot explicitly names a boundary token.
     """
     left_slots = (
         environment.left.slots if environment.left is not None else ()
@@ -137,55 +205,48 @@ def environment_matches(
     right_slots = (
         environment.right.slots if environment.right is not None else ()
     )
-    undecided = False
 
-    before, before_complete = _neighbours(readings, index, forward=False)
-    after, after_complete = _neighbours(readings, index, forward=True)
-
-    if environment.word_initial:
-        if len(before) > len(left_slots):
-            return False
-        if not before_complete:
-            undecided = True
-    if environment.word_final:
-        if len(after) > len(right_slots):
-            return False
-        if not after_complete:
-            undecided = True
-
-    # `left` reads left-to-right, so its last slot is the one adjacent to the
-    # target; `before` is nearest-first, so the two are zipped in reverse.
-    for offset, slot in enumerate(reversed(left_slots)):
-        if offset >= len(before):
-            if before_complete:
-                return False
-            undecided = True
-            break
-        if not any(token in before[offset] for token in slot):
-            return False
-    for offset, slot in enumerate(right_slots):
-        if offset >= len(after):
-            if after_complete:
-                return False
-            undecided = True
-            break
-        if not any(token in after[offset] for token in slot):
-            return False
-    return UNDECIDED if undecided else True
+    left_res = _match_side(
+        readings,
+        index,
+        left_slots,
+        word_edge=environment.word_initial,
+        forward=False,
+    )
+    if left_res is False:
+        return False
+    right_res = _match_side(
+        readings,
+        index,
+        right_slots,
+        word_edge=environment.word_final,
+        forward=True,
+    )
+    if right_res is False:
+        return False
+    if left_res == UNDECIDED or right_res == UNDECIDED:
+        return UNDECIDED
+    return True
 
 
 def context_tokens(
     readings: Sequence[ColumnReading],
     index: int,
 ) -> tuple[frozenset[str], frozenset[str]]:
-    """The tokens immediately left and right of one column, edges included.
+    """The phonetic tokens immediately left and right of one column, edges included.
 
+    Skips empty columns and boundary-only (`+`, `-`) columns so statistical
+    conditioning surveys see phonetic neighbors across morphological seams.
     A word edge contributes :data:`WORD_EDGE_TOKEN` rather than nothing, so a
     set occurring only word-initially reports `{"#"}` on the left rather than an
     empty set that would read as "no information".
     """
-    before, before_complete = _neighbours(readings, index, forward=False)
-    after, after_complete = _neighbours(readings, index, forward=True)
+    before, before_complete = _neighbours(
+        readings, index, forward=False, skip_boundaries=True
+    )
+    after, after_complete = _neighbours(
+        readings, index, forward=True, skip_boundaries=True
+    )
     left = (
         before[0]
         if before

@@ -280,10 +280,10 @@ def source_analyses(form: LexicalForm) -> tuple[FormAnalysis, ...]:
                                  cognate_set_id=item.cognate_set_id,
                                  segment_indices=tuple(range(len(form.segments)))),),
         ),), claim="source") for item in whole)
-    # A single full-span slice has the same geometry as a whole membership.
+    # A single full-span slice has the same geometry as a whole membership,
+    # including when it spans an internal `+`/`-` boundary token.
     # Retain its original membership/source identity; do not infer cognacy.
-    if (len(memberships) == 1 and memberships[0].segment_indices == tuple(range(len(form.segments)))
-            and not any(t in MORPHOLOGICAL_BOUNDARY_TOKENS for t in form.segments)):
+    if len(memberships) == 1 and memberships[0].segment_indices == tuple(range(len(form.segments))):
         item = memberships[0]
         return (FormAnalysis(claim="source", pieces=(EvidencePiece(
             unit_id="cog:" + item.cognate_set_id, cognate_set_id=item.cognate_set_id,
@@ -299,38 +299,82 @@ def source_analyses(form: LexicalForm) -> tuple[FormAnalysis, ...]:
             sources=(PieceSource(form_id=form.form_id, cognate_set_id=form.cognate_set_id,
                                  segment_indices=tuple(range(len(form.segments)))),),
         ),), claim="source"),)
-    labels = {}
-    for item in memberships:
+    # Map each segment position to `(membership_idx, membership)` without
+    # stripping boundary tokens that explicitly fall inside a SEGMENT_SLICE.
+    labels: dict[int, tuple[int, Any]] = {}
+    for m_idx, item in enumerate(memberships):
         for index in item.segment_indices:
-            if form.segments[index] in MORPHOLOGICAL_BOUNDARY_TOKENS:
-                continue
             if index in labels:
                 return unresolved_source(form, "overlapping source memberships; whole-form fallback, cognacy unresolved")
-            labels[index] = item
-    pieces = []
+            labels[index] = (m_idx, item)
+    # If a single SEGMENT_SLICE membership spans across an unlabeled internal
+    # `+`/`-` boundary token (e.g., morpheme-unit slice `1:2` yielding indices
+    # `(0, 1, 3, 4)` around `+` at index 2), absorb that internal boundary into
+    # the same membership rather than splitting it into duplicate pieces.
+    seg_len = len(form.segments)
+    pos = 0
+    while pos < seg_len:
+        if pos not in labels and form.segments[pos] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            run_end = pos + 1
+            while (
+                run_end < seg_len
+                and run_end not in labels
+                and form.segments[run_end] in MORPHOLOGICAL_BOUNDARY_TOKENS
+            ):
+                run_end += 1
+            left_entry = labels.get(pos - 1)
+            right_entry = labels.get(run_end)
+            if (
+                left_entry is not None
+                and right_entry is not None
+                and left_entry[0] == right_entry[0]
+            ):
+                for b_idx in range(pos, run_end):
+                    labels[b_idx] = left_entry
+            pos = run_end
+        else:
+            pos += 1
+
+    # Pass 1: partition segments into contiguous runs and assign occurrence-
+    # indexed unit_ids (`cog:<id>`, `cog:<id>#2`, ...) for repeated cognates.
+    raw_runs: list[tuple[str, str, str | None, str | None, tuple[int, ...]]] = []
+    cog_occurrences: dict[str, int] = defaultdict(int)
     index = 0
-    while index < len(form.segments):
-        item = labels.get(index)
+    while index < seg_len:
+        entry = labels.get(index)
         end = index + 1
-        if item is not None:
-            while end < len(form.segments) and labels.get(end) == item:
+        if entry is not None:
+            m_idx, item = entry
+            while end < seg_len:
+                next_entry = labels.get(end)
+                if next_entry is None or next_entry[0] != m_idx:
+                    break
                 end += 1
-            unit_id, kind, cognate = "cog:" + item.cognate_set_id, "cognate", item.cognate_set_id
+            cog_id = item.cognate_set_id
+            cog_occurrences[cog_id] += 1
+            occ = cog_occurrences[cog_id]
+            unit_id = f"cog:{cog_id}" if occ == 1 else f"cog:{cog_id}#{occ}"
+            raw_runs.append((unit_id, "cognate", cog_id, item.membership_id, tuple(range(index, end))))
         else:
             kind = "boundary" if form.segments[index] in MORPHOLOGICAL_BOUNDARY_TOKENS else "unknown"
             # Unknown material cannot acquire cognacy from its spelling.
-            unit_id, cognate = f"{kind}:{form.form_id}:{index}", None
-            if kind == "boundary":
-                left = labels.get(index - 1)
-                right = labels.get(index + 1)
-                if left is not None and right is not None:
-                    unit_id = f"boundary:{left.cognate_set_id}:{right.cognate_set_id}:{form.segments[index]}"
-        positions = tuple(range(index, end))
+            unit_id = f"{kind}:{form.form_id}:{index}"
+            raw_runs.append((unit_id, kind, None, None, (index,)))
+        index = end
+
+    # Pass 2: canonicalize inter-cognate boundary unit_ids using the adjacent
+    # cognate pieces' unit_ids (dropping the surface `+` vs `-` distinction).
+    pieces = []
+    for run_idx, (unit_id, kind, cognate, membership_id, positions) in enumerate(raw_runs):
+        if kind == "boundary" and 0 < run_idx < len(raw_runs) - 1:
+            left_run = raw_runs[run_idx - 1]
+            right_run = raw_runs[run_idx + 1]
+            if left_run[1] == "cognate" and right_run[1] == "cognate":
+                unit_id = f"boundary:{left_run[0]}:{right_run[0]}"
         pieces.append(EvidencePiece(unit_id=unit_id, kind=kind, cognate_set_id=cognate,
             segment_indices=positions, sources=(PieceSource(
-                form_id=form.form_id, membership_id=item.membership_id if item else None,
+                form_id=form.form_id, membership_id=membership_id,
                 cognate_set_id=cognate, segment_indices=positions),)))
-        index = end
     ids = [piece.unit_id for piece in pieces]
     if len(set(ids)) != len(ids):
         return unresolved_source(form, "discontinuous/repeated source unit; whole-form fallback, supply explicit occurrence analysis")
@@ -412,14 +456,13 @@ def concept_unit_components(
     `FormAnalysis`, so every item's pieces lie wholly inside one connected
     component (exact disjoint partition with zero form splitting or duplication).
 
-    Conservative `whole:unknown` handling:
+    Strict epistemic separation of `whole:unknown` vs `cog:*`:
     - All forms `whole:unknown`: `|V| == 1` -> 1 component.
-    - All forms single-piece `kind == "whole"` with `{"whole:unknown", cog_x}` (`|V| == 2`):
-      connected into 1 component so `align_tuple`'s conservative unknown-whole
-      fallback continues to align them without asserting cognacy.
-    - `>= 2` distinct explicit `cog:*` units alongside `"whole:unknown"` (`|V| >= 3`),
-      or any polymorphemic form present: `"whole:unknown"` gets no artificial edges
-      and never transitively glues disjoint explicit units.
+    - `whole:unknown` NEVER auto-merges with `cog:*`; it remains its own
+      competing component (requiring explicit `segment_morphemes` unification
+      if cognate).
+    - Single-piece `kind == "cognate"` and `kind == "whole"` are treated
+      symmetrically with no `kind`-based cliffs.
     """
     items: list[tuple[str, Any, FormAnalysis]] = []
     for child in child_ids:
@@ -433,12 +476,8 @@ def concept_unit_components(
 
     adj: dict[str, set[str]] = {}
     first_seen: dict[str, int] = {}
-    all_whole = True
     for _child, _item, analysis in items:
-        pieces = analysis.pieces
-        if not (len(pieces) == 1 and pieces[0].kind == "whole"):
-            all_whole = False
-        uids = [piece.unit_id for piece in pieces]
+        uids = [piece.unit_id for piece in analysis.pieces]
         for uid in uids:
             if uid not in first_seen:
                 first_seen[uid] = len(first_seen)
@@ -447,11 +486,6 @@ def concept_unit_components(
             if left != right:
                 adj[left].add(right)
                 adj[right].add(left)
-
-    if all_whole and "whole:unknown" in adj and len(adj) == 2:
-        other = next(uid for uid in adj if uid != "whole:unknown")
-        adj["whole:unknown"].add(other)
-        adj[other].add("whole:unknown")
 
     visited: set[str] = set()
     unit_to_comp_idx: dict[str, int] = {}
@@ -664,17 +698,11 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
                 }
             )
         return cached
-    # Conservative whole-form fallback for unknown annotations; it makes no
-    # cognacy assertion, even if one of the other whole forms is annotated.
-    mixed_whole = all(len(form.analysis.pieces) == 1 and form.analysis.pieces[0].kind == "whole"
-                      for form in forms)
-    unknown_whole = mixed_whole and any(form.analysis.pieces[0].cognate_set_id is None for form in forms)
     entries = defaultdict(dict)
     for form in forms:
         for piece in form.analysis.pieces:
-            unit = "whole:unknown" if unknown_whole else piece.unit_id
-            entries[unit][form.variety_id] = (form, piece)
-    order = ("whole:unknown",) if unknown_whole else _unit_order(forms, unit_order)
+            entries[piece.unit_id][form.variety_id] = (form, piece)
+    order = _unit_order(forms, unit_order)
     flat = {child: [] for child in child_ids}
     columns = []
     for unit in order:
@@ -775,7 +803,7 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
                                                segment_indices=(position,)))
             columns.append(EvidenceColumn(column_id="col-" + digest([key, unit, column]),
                                           unit_id=unit, scope_id=scope,
-                                          etymon_id=next((p.cognate_set_id for _, p in present.values()), None) if not unknown_whole else None,
+                                          etymon_id=next((p.cognate_set_id for _, p in present.values()), None),
                                           kind=next(iter(present.values()))[1].kind, sources=tuple(sources)))
     # A whole-word override on several units cannot silently erase their labels.
     if any(item.unit_id is None for item in overrides) and len(order) > 1:

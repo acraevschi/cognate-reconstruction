@@ -13,7 +13,7 @@ from cognate_reconstruction.alignment.protocol import (
     AlignmentProvider,
 )
 from cognate_reconstruction.rules.contrast import cascade_contrast_reductions
-from cognate_reconstruction.rules.engine import RuleEngine
+from cognate_reconstruction.rules.engine import RuleEngine, remap_form_analysis_for_rule
 from cognate_reconstruction.schemas.alignment import (
     CorrespondenceDetail,
     CorrespondenceMap,
@@ -156,6 +156,51 @@ def _partial_signature(partial):
                 for a in partial.derivations[0].branch_analyses
                 if a.analysis is not None
             )
+        ),
+    )
+
+
+def _remap_analysis_for_reports(
+    analysis: FormAnalysis,
+    reports: Sequence[RuleApplicationReport],
+    final_segments: tuple[str, ...],
+) -> FormAnalysis | None:
+    """Preserve `FormAnalysis` piece indices across a cascade of applied rules.
+
+    Falls back to `unresolved_rules` (`whole:unknown`, retaining all original
+    sources and column_ids) only when a multi-token rule spans across two
+    distinct morpheme pieces or when a deletion empties a piece cleanly.
+    """
+    current: FormAnalysis | None = analysis
+    for report in reports:
+        if current is None:
+            break
+        result = report.results[0]
+        if not result.locations:
+            continue
+        current = remap_form_analysis_for_rule(current, report.rule, result)
+    if current is not None:
+        positions = tuple(
+            idx for piece in current.pieces for idx in piece.segment_indices
+        )
+        if positions == tuple(range(len(final_segments))):
+            return current
+    if not final_segments:
+        return None
+    return FormAnalysis(
+        claim="unresolved_rules",
+        pieces=(
+            EvidencePiece(
+                unit_id="whole:unknown",
+                kind="whole",
+                segment_indices=tuple(range(len(final_segments))),
+                sources=tuple(
+                    source for piece in analysis.pieces for source in piece.sources
+                ),
+                column_ids=tuple(
+                    column for piece in analysis.pieces for column in piece.column_ids
+                ),
+            ),
         ),
     )
 
@@ -505,10 +550,9 @@ class RuleBasedReconstructor:
                     transformed_candidates.append((candidate, transformed))
                     analysis = candidate.analysis
                     if analysis is not None and transformed.applied_rule_ids:
-                        analysis = FormAnalysis(claim="unresolved_rules", pieces=(EvidencePiece(
-                            unit_id="whole:unknown", kind="whole", segment_indices=tuple(range(len(transformed.segments))),
-                            sources=tuple(source for piece in analysis.pieces for source in piece.sources),
-                            column_ids=tuple(column for piece in analysis.pieces for column in piece.column_ids)),)) if transformed.segments else None
+                        analysis = _remap_analysis_for_reports(
+                            analysis, reports, transformed.segments
+                        )
                     analysis_outputs[(child.node_id, candidate.candidate_id, transformed.segments)] = analysis
                 # Candidates are sorted by descending mass, so the first is the
                 # form this child would report on its own.
