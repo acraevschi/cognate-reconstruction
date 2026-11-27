@@ -264,7 +264,19 @@ def _command_gemini_models(args: argparse.Namespace) -> None:
 def _write_json(path: str | Path, content: str) -> None:
     destination = Path(path).expanduser()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(content + "\n", encoding="utf-8")
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(content + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _command_models(args: argparse.Namespace) -> None:
@@ -1323,15 +1335,110 @@ def _with_reasoning_history(summary: dict, decision: dict | None) -> dict:
     return {**summary, "reasoning_history": decision}
 
 
+class _TrackExplicitStoreAction(argparse.Action):
+    """Store an option value while recording that it was explicitly supplied on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_cli_flags", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_cli_flags", explicit)
+        explicit.add(self.dest)
+
+
+class _TrackExplicitAppendAction(argparse.Action):
+    """Append an option value while recording that it was explicitly supplied on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        current = getattr(namespace, self.dest, None)
+        updated = list(current) if current is not None else []
+        updated.append(values)
+        setattr(namespace, self.dest, updated)
+        explicit = getattr(namespace, "_explicit_cli_flags", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_cli_flags", explicit)
+        explicit.add(self.dest)
+
+
+def _validate_strict_v1_resume_flags(args: argparse.Namespace) -> None:
+    """Refuse Wave 1/2 flags when resuming a legacy `strict-v1` checkpoint."""
+    explicit: set[str] = set(getattr(args, "_explicit_cli_flags", ()))
+    unsupported: list[str] = []
+
+    raw_top_k = getattr(args, "survey_child_beam_top_k", str(DEFAULT_SURVEY_CHILD_BEAM_TOP_K))
+    top_k_requested = (
+        "survey_child_beam_top_k" in explicit
+        or (
+            not explicit
+            and raw_top_k not in (None, str(DEFAULT_SURVEY_CHILD_BEAM_TOP_K), DEFAULT_SURVEY_CHILD_BEAM_TOP_K)
+        )
+    )
+    if top_k_requested:
+        parsed_top_k = _parse_survey_child_beam_top_k(raw_top_k)
+        if parsed_top_k is not None:
+            unsupported.append(f"--survey-child-beam-top-k={raw_top_k}")
+
+    raw_max_dev = getattr(args, "max_group_deviations", "auto")
+    max_dev_requested = (
+        "max_group_deviations" in explicit
+        or (not explicit and raw_max_dev not in (None, "auto"))
+    )
+    if max_dev_requested:
+        parsed_max_dev = _parse_max_group_deviations(
+            raw_max_dev,
+            soft_unequal_alternatives=bool(getattr(args, "soft_unequal_alternatives", False)),
+            expand_single_unit_residue_ties=bool(
+                getattr(args, "expand_single_unit_residue_ties", False)
+            ),
+        )
+        if parsed_max_dev is not None or str(raw_max_dev).strip().lower() not in {"none", "unlimited"}:
+            unsupported.append(f"--max-group-deviations={raw_max_dev}")
+
+    peripheral_policy = (
+        getattr(args, "peripheral_residue_policy", "witness_default")
+        or "witness_default"
+    )
+    if peripheral_policy != "witness_default":
+        unsupported.append(f"--peripheral-residue-policy={peripheral_policy}")
+
+    phoneme_class_mode = getattr(args, "phoneme_class_mode", "off") or "off"
+    if phoneme_class_mode != "off":
+        unsupported.append(f"--phoneme-class-mode={phoneme_class_mode}")
+
+    if getattr(args, "phoneme_classes_file", None):
+        unsupported.append("--phoneme-classes-file")
+
+    if getattr(args, "proposed_phoneme_classes_dir", None):
+        unsupported.append("--proposed-phoneme-classes-dir")
+
+    report_extensions = getattr(args, "report_extensions", None) or ()
+    if report_extensions:
+        unsupported.append(
+            "--report-extension=" + ",".join(sorted(set(report_extensions)))
+        )
+
+    if unsupported:
+        raise ValueError(
+            "cannot resume strict-v1 checkpoint with Wave 1/2 flags that strict-v1 "
+            f"does not execute: {', '.join(unsupported)}; omit these flags to resume "
+            "under strict-v1 semantics or start a fresh run"
+        )
+
+
 def _with_runtime_metadata(
     summary: dict,
     *,
     args: argparse.Namespace,
     decision: dict | None,
     orchestrator: AgentOrchestrator,
+    compatibility_policy: str = "operational-retry-v1",
 ) -> dict:
     enriched = _with_reasoning_history(summary, decision)
-    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(args)
+    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(
+        args, compatibility_policy=compatibility_policy
+    )
     metadata = {
         **enriched,
         "tied_confidence_threshold": getattr(args, "tied_confidence_threshold", None),
@@ -1348,7 +1455,7 @@ def _with_runtime_metadata(
     if report_extensions:
         metadata["report_extensions"] = list(report_extensions)
     phoneme_class_mode, _, _, phoneme_classes_file_sha256 = (
-        _parse_phoneme_class_config(args)
+        _parse_phoneme_class_config(args, compatibility_policy=compatibility_policy)
     )
     if phoneme_class_mode != "off":
         metadata["phoneme_class_mode"] = phoneme_class_mode
@@ -1360,18 +1467,52 @@ def _with_runtime_metadata(
 def _write_run_summary(path: Path, summary: dict, request_journal: JsonlRequestJournal | None = None) -> None:
     """Replace the run summary atomically, then mark it in the journal.
 
-    The marker tells a later resume that this summary covers every journaled
-    session so far, so it is written only once the summary is durable.
+    The summary records a `usage_journal_watermark` naming the exact number of
+    matching journal records it already covers plus a unique `marker_id`, and
+    the same `marker_id` is then appended as `USAGE_RECORDED_EVENT`. If a crash
+    occurs right between replacing `run_summary.json` and appending the journal
+    marker, `_resume_usage` recognizes the watermark and reconciles from index
+    `covered_records` instead of double-counting earlier effort.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        handle.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    temporary.replace(path)
+    summary_to_write = summary
+    marker_id: str | None = None
+    covered_records: int | None = None
     if request_journal is not None:
-        request_journal.record(USAGE_RECORDED_EVENT, usage=summary.get("usage"))
+        existing = read_request_journal(
+            request_journal.path,
+            request_journal.run_id,
+            request_journal.configuration_sha256,
+        )
+        covered_records = len(existing) if existing is not None else 0
+        marker_id = uuid.uuid4().hex
+        summary_to_write = {
+            **summary,
+            "usage_journal_watermark": {
+                "marker_id": marker_id,
+                "covered_records": covered_records,
+            },
+        }
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(summary_to_write, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if request_journal is not None:
+        request_journal.record(
+            USAGE_RECORDED_EVENT,
+            marker_id=marker_id,
+            covered_records=covered_records,
+            usage=summary.get("usage"),
+        )
 
 
 REQUEST_JOURNAL_SETTING = "request_journal"
@@ -1382,15 +1523,63 @@ in-flight effort and is treated as missing history, never as zero effort.
 """
 
 
+def _apply_summary_watermark(
+    journal: list[dict] | None,
+    saved_usage: dict,
+    watermark: object,
+) -> list[dict] | None:
+    """Close the crash window between replacing `run_summary.json` and writing `USAGE_RECORDED_EVENT`."""
+    if journal is None or not isinstance(watermark, dict):
+        return journal
+    marker_id = watermark.get("marker_id")
+    covered_records = watermark.get("covered_records")
+    if (
+        not isinstance(covered_records, int)
+        or isinstance(covered_records, bool)
+        or covered_records < 0
+        or covered_records > len(journal)
+    ):
+        return journal
+    if isinstance(marker_id, str) and any(
+        record.get("event") == USAGE_RECORDED_EVENT
+        and record.get("marker_id") == marker_id
+        for record in journal
+    ):
+        return journal
+    last_marker_index = max(
+        (
+            index
+            for index, record in enumerate(journal)
+            if record.get("event") == USAGE_RECORDED_EVENT
+        ),
+        default=-1,
+    )
+    if last_marker_index >= covered_records:
+        return journal
+    return [
+        *journal[:covered_records],
+        {
+            "event": USAGE_RECORDED_EVENT,
+            "marker_id": marker_id,
+            "covered_records": covered_records,
+            "usage": saved_usage,
+            "synthesized_from_summary": True,
+        },
+        *journal[covered_records:],
+    ]
+
+
 def _resume_usage(trajectories_path, checkpoint, checkpoint_path, summary_path,
                   run_id: str, configuration_sha256: str) -> ResumeUsage:
     """The cumulative usage a resume restores before it makes any request."""
     saved_usage = {}
+    watermark = None
     if summary_path.exists():
         saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))
         if (saved_summary.get("run_id"), saved_summary.get("configuration_sha256")) != (run_id, configuration_sha256):
             raise ValueError("resume summary belongs to another run/configuration")
         saved_usage = saved_summary.get("usage", {})
+        watermark = saved_summary.get("usage_journal_watermark")
     # Every distinct attempt's effort counts, while outcomes count each node once.
     try:
         previous = tuple({
@@ -1399,9 +1588,11 @@ def _resume_usage(trajectories_path, checkpoint, checkpoint_path, summary_path,
         }.values()) if Path(trajectories_path).exists() else ()
     except OSError:
         previous = ()
+    journal = read_request_journal(request_journal_path(checkpoint_path), run_id, configuration_sha256)
+    journal = _apply_summary_watermark(journal, saved_usage, watermark)
     return reconcile_resume_usage(
         saved_usage=saved_usage, trajectories=previous,
-        journal=read_request_journal(request_journal_path(checkpoint_path), run_id, configuration_sha256),
+        journal=journal,
         journaled=checkpoint.operational_settings.get(REQUEST_JOURNAL_SETTING) == REQUEST_JOURNAL_VERSION,
         checkpointed_node_ids=checkpoint.steps_by_node,
     )
@@ -1500,6 +1691,12 @@ def _command_infer(args: argparse.Namespace) -> None:
     changed_run_caps = False
     orig_run_caps: dict[str, Any] = {}
     curr_run_caps: dict[str, Any] = {}
+    if (
+        args.resume
+        and checkpoint is not None
+        and checkpoint.compatibility_policy == "strict-v1"
+    ):
+        _validate_strict_v1_resume_flags(args)
     if (
         args.resume
         and checkpoint is not None
@@ -1680,6 +1877,9 @@ def _command_infer(args: argparse.Namespace) -> None:
             report_extensions=report_extensions,
             phoneme_class_mode=phoneme_class_mode,
             phoneme_classes_spec=phoneme_classes_spec,
+            proposed_phoneme_classes_dir=getattr(
+                args, "proposed_phoneme_classes_dir", None
+            ),
         )
     )
 
@@ -1742,6 +1942,9 @@ def _command_infer(args: argparse.Namespace) -> None:
                     saved_summary_data.get("compaction"),
                     keep_node_ids=checkpoint.steps_by_node,
                 )
+        if request_journal is not None:
+            request_journal._drop_torn_tail()
+            request_journal._tail_checked = True
         resumed = _resume_usage(args.trajectories, checkpoint, checkpoint_store.path,
                                 summary_path, run_id, configuration_sha256)
         _warn_incomplete_history(resumed)
@@ -1763,6 +1966,7 @@ def _command_infer(args: argparse.Namespace) -> None:
                 args=args,
                 decision=decision,
                 orchestrator=orchestrator,
+                compatibility_policy=compat_policy,
             ),
             request_journal,
         )
@@ -1779,6 +1983,7 @@ def _command_infer(args: argparse.Namespace) -> None:
                     args=args,
                     decision=decision,
                     orchestrator=orchestrator,
+                    compatibility_policy=compat_policy,
                 ),
                 request_journal,
             )
@@ -1792,6 +1997,7 @@ def _command_infer(args: argparse.Namespace) -> None:
             args=args,
             decision=decision,
             orchestrator=orchestrator,
+            compatibility_policy=compat_policy,
         ),
         request_journal,
     )
@@ -2621,6 +2827,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     infer.add_argument(
         "--survey-child-beam-top-k",
+        action=_TrackExplicitStoreAction,
         default=str(DEFAULT_SURVEY_CHILD_BEAM_TOP_K),
         help=(
             "Cap reconstructed internal child beam candidates during survey and "
@@ -2631,6 +2838,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     infer.add_argument(
         "--max-group-deviations",
+        action=_TrackExplicitStoreAction,
         default="auto",
         help=(
             "Maximum simultaneous subordinate outcome-group deviations during "
@@ -2642,6 +2850,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     infer.add_argument(
         "--peripheral-residue-policy",
+        action=_TrackExplicitStoreAction,
         choices=("witness_default", "cladistic_tie"),
         default="witness_default",
         help=(
@@ -2653,6 +2862,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     infer.add_argument(
         "--phoneme-class-mode",
+        action=_TrackExplicitStoreAction,
         choices=PHONEME_CLASS_MODES,
         default="off",
         help=(
@@ -2664,6 +2874,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     infer.add_argument(
         "--phoneme-classes-file",
+        action=_TrackExplicitStoreAction,
         type=str,
         default=None,
         help=(
@@ -2672,9 +2883,20 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     infer.add_argument(
+        "--proposed-phoneme-classes-dir",
+        action=_TrackExplicitStoreAction,
+        type=str,
+        default=None,
+        help=(
+            "Optional directory where per-node proposed phoneme-class JSON "
+            "artifacts are written in --phoneme-class-mode=model. Does not "
+            "affect configuration_sha256."
+        ),
+    )
+    infer.add_argument(
         "--report-extension",
         dest="report_extensions",
-        action="append",
+        action=_TrackExplicitAppendAction,
         choices=("assembly_provenance", "context_association"),
         default=None,
         help=(

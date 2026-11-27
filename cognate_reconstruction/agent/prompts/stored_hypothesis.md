@@ -26,7 +26,10 @@
    `alignment_overlay_id`, or `unit_orders` creates a new `evidence_revision`:
    re-survey and start a fresh preview without `base_hypothesis_id`.
 3. Keep `summarize_correspondences` pages compact (`limit <= 25–50`, using
-   `offset`/`next_offset` or `segment` filters rather than huge dumps). On
+   `offset`/`next_offset` or `segment` filters rather than huge dumps).
+   Recurrence patterns cap inline `member_set_ids`; query with `pattern_id` and
+   `include_member_set_ids=true` if you need a pattern's full member list
+   (otherwise omit `member_set_ids` on `shared_claims` to auto-expand). On
    reconstructed internal nodes, compare `top1_support` against `support` to
    distinguish primary rank-1 correspondences from lower-ranked child-beam
    variants; `get_alignments` defaults to `candidate_mode="top1"` (pass
@@ -38,8 +41,9 @@
    with `min_support=1` to inspect multi-daughter singleton correspondences
    (such as sparse phonation, register, or tonal splits) while excluding
    1-daughter compound/affix noise, and use `min_attested_children=1`
-   specifically for genuine segment-vs-gap deletions (e.g. `(ʔ, Ø)`). Never
-   reconstruct `*+` from 1-daughter compound boundary singletons.
+   specifically for genuine segment-vs-gap deletions (e.g. `(ʔ, Ø)`). Morpheme
+   boundaries (`+`, `-`) are structural separators automatically synthesized
+   between morpheme units — never commit `proto_segment="+"` or `"-"`.
 4. For strict unanimous identity retentions (`[x, x, ...] -> *x`), set
    `confidence=1.0` (sub-1.0 confidence penalizes longer reflexes in log-mass
    scoring) and omit `directionality_rationale` (directionality is required only
@@ -89,15 +93,20 @@
    `conditioned_claim_diagnostics` (`matched_columns`, `missed_proto_neighbors`,
    `cyclic_columns`) in `test_proto_assembly` to widen a partial match like
    `"ʔ _"` to the full proto-neighbor set `"{p, t, k, ʔ} _"` in one turn.
-8. **Incremental disposition & phoneme-class patching (`base_hypothesis_id`):**
+8. **Incremental disposition, restoration & phoneme-class patching (`base_hypothesis_id`):**
    - `span_dispositions` merge by `(concept_id, peripheral_span_id)` across
      patches; remove entries with `drop_span_disposition_ids` (`pspan-*` or
-     `"<concept_id>:<pspan-*>"`).
+     `"<concept_id>:<pspan-*>"`). `pspan-*` IDs are stable across candidate
+     tuples, and phonological commitments strictly outrank `span_dispositions`
+     (carve a local `choice` exception if a commitment slices a peripheral span).
    - `residue_dispositions` merge by `(concept_id, evidence_column_id)` or
      `(concept_id, column_index)`; remove entries with
      `drop_residue_disposition_keys` (`"<concept_id>:<evidence_column_id>"` or
      `"<concept_id>:<column_index>"`).
-   - When `--phoneme-class-mode model` is active for the run, declare or update
+   - `restorations` patch incrementally across `base_hypothesis_id`; remove
+     entries with `drop_restoration_keys`.
+   - When `--phoneme-class-mode model` is active for the run, `phoneme_class_mode: "model"`
+     is explicitly reported in the node prompt payload: declare or update
      classes via `phoneme_classes` (e.g.
      `{"class_id": "STOP_CODA", "features": ["consonantal", "stop", "coda"], "members": ["p", "t", "k", "ʔ"]}`),
      reference `"$STOP_CODA _"` in `conditioning` or rules, and remove classes

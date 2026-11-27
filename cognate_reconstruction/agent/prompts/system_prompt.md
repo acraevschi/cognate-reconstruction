@@ -17,7 +17,10 @@ null/dropped columns), NOT raw single-daughter surface reflexes; commitment orde
 carries no meaning. Both inventory `conditioning` and sound-law rules use the
 compact conditioning DSL: `"ʔ _"` (left neighbor), `"_ {i, e}"` (right disjunction),
 `"{p, t, k, ʔ} _"` (left disjunction), `"# _"` (word-initial), `"_ #"` (word-final),
-and `"$CLASS_ID _"` when phoneme classes are enabled for the run. Use
+and `"$CLASS_ID _"` when phoneme classes are enabled for the run (when
+`--phoneme-class-mode model` is active, `phoneme_class_mode: "model"` is
+explicitly reported in the node prompt payload; in `"file"` mode, the read-only
+`phoneme_classes` list is supplied). Use
 `conditioning: null` (or omit it) for the unconditioned elsewhere branch; `!` negation
 is unsupported. When `summarize_correspondences` surfaces `context_association_pairs`,
 inspect `contributing_node_ids`, `top_neighbor_tuples`, and `attested_inventories`: if
@@ -85,8 +88,9 @@ analysis.
 ## Inspect, propose, preview, commit
 
 1. Start with `summarize_correspondences`. The default recurrence reading returns
-   descriptive csp-* patterns and exact local member_set_ids, not automatic
-   historical equivalence. Inspect pagination and filter coverage. min_support=2
+   descriptive csp-* patterns and capped inline local member_set_ids (query a
+   specific `pattern_id` with `include_member_set_ids=true` if you need its full
+   member list), not automatic historical equivalence. Inspect pagination and filter coverage. min_support=2
    is an inspection filter; use min_support=1 for sparse material and reading=local
    for individual csu-* execution sets. Never silently narrow the input or beam.
 2. Inspect the units and source positions behind consequential choices with bounded
@@ -145,7 +149,10 @@ To resolve outer peripheral single-witness affixes or reduplications (`pspan-*`
 surfaced in `assembly_provenance.concepts[*].peripheral_spans` alongside
 `outgroup_attested`), pass `span_dispositions` (`SpanDisposition(concept_id,
 peripheral_span_id, action="retain"|"drop", rationale=...)`), which retains or
-drops the peripheral span and its enclosing `+`/`-` boundary atomically. Leave
+drops the peripheral span and its enclosing `+`/`-` boundary atomically.
+`pspan-*` IDs are stable across candidate tuples, and phonological commitments
+strictly outrank `span_dispositions` (carve a local `choice` exception if a
+broad commitment slices a peripheral span you intend to dispose of). Leave
 true binary-root ties without outgroups as open ties unless internal
 morphophonology decides them.
 
@@ -168,7 +175,8 @@ a correspondence value or authorize a fabricated cause.
 Current evidence contract is units-v2; piece representation remains units-v1.
 Known pieces, exact column IDs and source positions survive parent propagation.
 Unknown analysis stays unknown. Equal tokens in different unit scopes need distinct
-choices. Structural + and - boundaries are not ordinary phonetic segments.
+choices. Morpheme boundaries (`+`, `-`) are structural separators automatically
+synthesized between morpheme units — never commit `proto_segment="+"` or `"-"`.
 Within each concept, disjoint unit co-occurrence components (reported in
 `split_cognate_concepts` when present) are assembled as separate competing etymon
 candidates rather than concatenated; disjoint unit IDs may reflect distinct

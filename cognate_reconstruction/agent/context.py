@@ -51,6 +51,7 @@ class AgentContext:
     aligner: AlignmentProvider
     anchors: tuple[LexicalForm, ...] = ()
     anchor_policy: AnchorPolicy = AnchorPolicy.ADVISORY
+    anchor_match_factor: float = 100.0
     evidence: tuple[NodeEvidence, ...] = ()
     concepts: tuple[ConceptMetadata, ...] = ()
     # Read-only hypotheses committed at nodes already completed in this run.
@@ -91,6 +92,14 @@ class AgentContext:
         ids = [lexicon.variety_id for lexicon in self.child_lexicons]
         if len(ids) < 2 or len(ids) != len(set(ids)):
             raise ValueError("an agent context needs at least two distinct children")
+        if (
+            isinstance(self.anchor_match_factor, bool)
+            or not isinstance(self.anchor_match_factor, (int, float))
+            or not math.isfinite(self.anchor_match_factor)
+            or self.anchor_match_factor < 1.0
+        ):
+            raise ValueError("anchor_match_factor must be finite and at least 1")
+        self.anchor_match_factor = float(self.anchor_match_factor)
         if self.tied_confidence_threshold is not None and (
             isinstance(self.tied_confidence_threshold, bool)
             or not math.isfinite(self.tied_confidence_threshold)
