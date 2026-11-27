@@ -1,6 +1,7 @@
 """Planned-set coverage, faithful completed-step salvage and labelled provenance."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 import json
 from typing import Any
@@ -160,6 +161,7 @@ def evaluate_run_diagnostics(
         for binding in payload.historical_form_bindings
         if binding.role is HistoricalFormRole.TARGET
     }
+    node_binding_counts = Counter(target.node_id for target in report.targets)
     tie_by_target: dict[str, dict[str, Any]] = {}
     seg_by_target: dict[str, dict[str, Any]] = {}
     tie_by_target_key: dict[str, dict[str, Any]] = {}
@@ -177,17 +179,22 @@ def evaluate_run_diagnostics(
         node_id = target.node_id
         source_variety_id = target.evaluation.source_variety_id
         target_key = f"{node_id}::{source_variety_id}"
+        by_target_label = (
+            target_key if node_binding_counts[node_id] > 1 else node_id
+        )
         step = steps.get(node_id)
-        binding = bindings_by_key.get(
-            (node_id, source_variety_id)
-        ) or bindings_by_node.get(node_id)
+        binding = bindings_by_key.get((node_id, source_variety_id)) or (
+            bindings_by_node.get(node_id)
+            if node_binding_counts[node_id] == 1
+            else None
+        )
         if binding is not None:
             tie_rep = {
                 **evaluate_target_tie_diagnostics(binding, step),
                 "source_variety_id": source_variety_id,
             }
             tie_by_target_key[target_key] = tie_rep
-            tie_by_target.setdefault(node_id, tie_rep)
+            tie_by_target[by_target_label] = tie_rep
             raw_tie_list.append(tie_rep)
             raw_tie_output_kinds.append(target.output_kind)
             if target.evaluation.target_validity is TargetValidity.VALIDATED:
@@ -199,7 +206,7 @@ def evaluate_run_diagnostics(
             "source_variety_id": source_variety_id,
         }
         seg_by_target_key[target_key] = seg_rep
-        seg_by_target.setdefault(node_id, seg_rep)
+        seg_by_target[by_target_label] = seg_rep
         raw_seg_list.append(seg_rep)
         raw_seg_output_kinds.append(target.output_kind)
         if target.evaluation.target_validity is TargetValidity.VALIDATED:
@@ -327,6 +334,14 @@ def evaluate_run(
             evaluation=e,
         ))
     validated = [t for t in targets if t.evaluation.target_validity is TargetValidity.VALIDATED]
+    target_node_counts = Counter(t.node_id for t in targets)
+    excluded_from_validated = tuple(
+        f"{t.node_id}::{t.evaluation.source_variety_id}"
+        if target_node_counts[t.node_id] > 1
+        else t.node_id
+        for t in targets
+        if t not in validated
+    )
     status = ("abandoned_no_result" if result is None else "result_written_incomplete_or_unknown"
               if any(n.status not in {"committed", "identity_fallback"} for n in operational)
               else "finished_with_fallbacks" if direct_fallbacks else "finished")
@@ -338,10 +353,10 @@ def evaluate_run(
         attempted_node_ids=tuple(sorted(set(latest))),
         completed_node_ids=tuple(sorted(completed & set(steps) - direct_fallbacks)),
         interruption_reason=(result or {}).get("interruption_reason"),
-        run_status=status, planned_node_ids=tuple(t.node_id for t in targets),
+        run_status=status, planned_node_ids=tuple(dict.fromkeys(t.node_id for t in targets)),
         targets=tuple(targets), raw_target_summary=summarize(targets),
         validated_target_summary=summarize(validated),
-        excluded_from_validated_node_ids=tuple(t.node_id for t in targets if t not in validated),
+        excluded_from_validated_node_ids=excluded_from_validated,
         notes=tuple(notes),
         operational_nodes=tuple(operational),
         selection_provenance=selection_provenance,

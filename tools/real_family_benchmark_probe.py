@@ -41,7 +41,7 @@ try:
 except ModuleNotFoundError:
     from tools import _bootstrap  # noqa: F401
 
-from cognate_reconstruction.agent.context import ALLOWED_REPORT_EXTENSIONS
+from cognate_reconstruction.agent.context import ALLOWED_REPORT_EXTENSIONS, AgentContext
 from cognate_reconstruction.agent.instructions import (
     load_agent_instructions,
     normalize_inventory_protocol,
@@ -52,7 +52,10 @@ from cognate_reconstruction.agent.providers.pricing import (
     price_for,
     priced_uncached_cost,
 )
-from cognate_reconstruction.agent.reconstructor import AgenticNodeReconstructor
+from cognate_reconstruction.agent.reconstructor import (
+    AgenticNodeReconstructor,
+    _apply_overlay,
+)
 from cognate_reconstruction.agent.schemas import (
     LLMMessage,
     LLMToolCall,
@@ -74,11 +77,17 @@ from cognate_reconstruction.evaluation.run import (
     load_result_or_summary,
     step_from_artifact,
 )
+from cognate_reconstruction.evaluation.usability import tool_exchanges
 from cognate_reconstruction.ingestion import ingest_payload
 from cognate_reconstruction.inspect_run import inspect_run
+from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.historical import HistoricalFormRole
 from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
-from cognate_reconstruction.schemas.inventory import CommittedProtoInventory
+from cognate_reconstruction.schemas.inventory import (
+    AlignmentOverride,
+    CommittedProtoInventory,
+    tolerant_legacy_deserialization,
+)
 from cognate_reconstruction.schemas.lexicon import LexicalForm
 from cognate_reconstruction.schemas.phoneme_classes import (
     PHONEME_CLASS_MODES,
@@ -92,6 +101,7 @@ from cognate_reconstruction.traversal import (
     ProtoInventoryAssembler,
     RuleBasedReconstructor,
 )
+from cognate_reconstruction.traversal.assembly_provenance import identify_peripheral_spans
 from cognate_reconstruction.traversal.beam import BeamPolicy, beam_to_lexicon, make_leaf_beam
 from cognate_reconstruction.tree import assign_node_ids, parse_newick, postorder_groups
 
@@ -381,10 +391,10 @@ DETERMINISTIC_CEILINGS_TONES_INTACT: dict[str, Any] = {
             "fallback_branches": 1,
         },
         "oracle_assembly": {
-            "top_exact": 42,
-            "top_exact_rate": 0.777778,
-            "beam_exact": 42,
-            "beam_exact_rate": 0.777778,
+            "top_exact": 48,
+            "top_exact_rate": 0.888889,
+            "beam_exact": 48,
+            "beam_exact_rate": 0.888889,
             "mean_top_ned": 0.07037,
             "mean_beam_ned": 0.07037,
             "mean_top_bcubed_f1": 0.988598,
@@ -2706,6 +2716,373 @@ def join_assembly_provenance_with_targets(
     return {"targets": targets_out, "skipped_targets": skipped_targets}
 
 
+def _replay_node_overlays(
+    node_id: str,
+    child_beams: tuple[Any, ...],
+    trajectory: Any | None,
+    *,
+    seg_overlay_id: str | None,
+    aln_overlay_id: str | None,
+    aligner: LingPyAligner,
+    survey_child_beam_top_k: int | None = None,
+) -> tuple[tuple[Any, ...], tuple[AlignmentOverride, ...], dict[str, Any]]:
+    """Replay ``segment_morphemes`` and ``realign`` tool overlays from a node trajectory."""
+    if (seg_overlay_id is None and aln_overlay_id is None) or trajectory is None:
+        return (
+            child_beams,
+            (),
+            {
+                "segmentation_overlay_id": seg_overlay_id,
+                "alignment_overlay_id": aln_overlay_id,
+                "segmentation_replayed": False,
+                "alignment_replayed": False,
+            },
+        )
+    exchanges = tool_exchanges(trajectory)
+    ctx = AgentContext(
+        node_id=node_id,
+        child_lexicons=tuple(beam_to_lexicon(b) for b in child_beams),
+        child_beams=child_beams,
+        aligner=aligner,
+        survey_child_beam_top_k=survey_child_beam_top_k,
+    )
+    overlay_reg = default_tool_registry(inventory_protocol="full-payload")
+    for ex in exchanges:
+        if not ex.get("ok"):
+            continue
+        ex_name = ex.get("name")
+        if ex_name not in ("segment_morphemes", "realign"):
+            continue
+        try:
+            overlay_reg.execute(
+                LLMToolCall(
+                    call_id=str(ex.get("call_id") or "replay-overlay"),
+                    name=str(ex_name),
+                    arguments=dict(ex.get("arguments") or {}),
+                ),
+                ctx,
+            )
+        except Exception:
+            pass
+
+    scored_children = child_beams
+    seg_replayed = False
+    if seg_overlay_id is not None and seg_overlay_id in ctx.segmentation_overlays:
+        scored_children = tuple(
+            _apply_overlay(beam, ctx, seg_overlay_id) for beam in child_beams
+        )
+        seg_replayed = True
+
+    overrides: tuple[AlignmentOverride, ...] = ()
+    aln_replayed = False
+    if aln_overlay_id is not None:
+        if aln_overlay_id in ctx.alignment_overlays:
+            overrides = ctx.alignment_overrides(aln_overlay_id)
+            aln_replayed = True
+        else:
+            # Fallback when upstream counterfactual beam shifts invalidated live joins_set_id:
+            # recover the AlignmentOverride objects directly from the accepted realign exchange.
+            matched_realign = None
+            for ex in exchanges:
+                if not ex.get("ok") or ex.get("name") != "realign":
+                    continue
+                res = ex.get("result") or {}
+                if (
+                    res.get("alignment_overlay_id") == aln_overlay_id
+                    or res.get("overlay_id") == aln_overlay_id
+                ):
+                    matched_realign = ex
+                    break
+            if matched_realign is not None:
+                raw_ovs = (matched_realign.get("arguments") or {}).get("overrides") or ()
+                recovered: list[AlignmentOverride] = []
+                for raw_ov in raw_ovs:
+                    if isinstance(raw_ov, Mapping):
+                        try:
+                            recovered.append(AlignmentOverride.model_validate(raw_ov))
+                        except Exception:
+                            pass
+                if recovered:
+                    overrides = tuple(recovered)
+                    aln_replayed = True
+
+    return (
+        scored_children,
+        overrides,
+        {
+            "segmentation_overlay_id": seg_overlay_id,
+            "alignment_overlay_id": aln_overlay_id,
+            "segmentation_replayed": seg_replayed,
+            "alignment_replayed": aln_replayed,
+            "override_count": len(overrides),
+        },
+    )
+
+
+def _legacy_peripheral_span_id(
+    concept_id: str,
+    position: str,
+    witness_child_id: str,
+    column_indices: Sequence[int],
+    evidence_column_ids: Sequence[str | None],
+) -> str:
+    """Recompute the pre-Wave-1B coordinate-hashed ``pspan-*`` identifier for legacy runs."""
+    col_keys = [
+        ev_id if ev_id is not None else f"col:{k}"
+        for k, ev_id in zip(column_indices, evidence_column_ids, strict=True)
+    ]
+    digest = hashlib.sha256(
+        json.dumps(
+            [concept_id, position, witness_child_id, col_keys],
+            ensure_ascii=True,
+        ).encode()
+    ).hexdigest()[:12]
+    return f"pspan-{digest}"
+
+
+def _alignment_reflexes_by_column(
+    aln: Any,
+    child_ids: Sequence[str],
+) -> tuple[tuple[str | None, ...], ...]:
+    """Return column-major reflexes aligned to ``child_ids`` order for an ``AlignmentResult``."""
+    members = getattr(aln, "members", ()) or ()
+    if not members:
+        return ()
+    width = len(members[0].aligned_segments)
+    by_var = {m.variety_id: m.aligned_segments for m in members}
+    return tuple(
+        tuple(by_var[cid][col_i] if cid in by_var else None for cid in child_ids)
+        for col_i in range(width)
+    )
+
+
+def _spans_index_from_reading(
+    reading: Any,
+    child_ids: Sequence[str],
+) -> tuple[
+    dict[str, set[str]],
+    dict[tuple[str, str, str, tuple[str, ...]], str],
+    dict[str, tuple[str, str, str, tuple[str, ...]]],
+]:
+    """Build span-ID lookup tables for semantic and legacy coordinate ``pspan-*`` IDs."""
+    span_ids_by_concept: dict[str, set[str]] = {}
+    sig_to_semantic_id: dict[tuple[str, str, str, tuple[str, ...]], str] = {}
+    any_id_to_sig: dict[str, tuple[str, str, str, tuple[str, ...]]] = {}
+    if reading is None:
+        return span_ids_by_concept, sig_to_semantic_id, any_id_to_sig
+    for aln in reading.alignments:
+        reflexes_by_col = _alignment_reflexes_by_column(aln, child_ids)
+        width = len(reflexes_by_col)
+        ev_col_ids = tuple(
+            ecol.column_id for ecol in aln.evidence_columns
+        ) if len(aln.evidence_columns) == width else None
+        unit_ids = tuple(
+            ecol.scope_id for ecol in aln.evidence_columns
+        ) if len(aln.evidence_columns) == width else None
+        spans = identify_peripheral_spans(
+            aln.concept_id,
+            child_ids,
+            reflexes_by_col,
+            evidence_column_ids=ev_col_ids,
+            unit_ids=unit_ids,
+            resolved_by_column=None,
+        )
+        for sp in spans:
+            material = tuple(
+                s for s in sp.segments if s not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            )
+            sig = (sp.concept_id, sp.position, sp.witness_child_id, material)
+            span_ids_by_concept.setdefault(sp.concept_id, set()).add(
+                sp.peripheral_span_id
+            )
+            sig_to_semantic_id.setdefault(sig, sp.peripheral_span_id)
+            any_id_to_sig[sp.peripheral_span_id] = sig
+            leg_id = _legacy_peripheral_span_id(
+                sp.concept_id,
+                sp.position,
+                sp.witness_child_id,
+                sp.column_indices,
+                sp.evidence_column_ids,
+            )
+            any_id_to_sig[leg_id] = sig
+    return span_ids_by_concept, sig_to_semantic_id, any_id_to_sig
+
+
+def _rebind_residue_dispositions(
+    dispositions: Sequence[Any],
+    *,
+    reading: Any,
+    live_reading: Any | None,
+    committed_bindings: Sequence[Any],
+    child_ids: Sequence[str] = (),
+) -> tuple[tuple[Any, ...], dict[str, str]]:
+    """Rebind ``ResidueDisposition`` column coordinates onto ``reading``."""
+    if not dispositions:
+        return (), {}
+    old_col_meta: dict[str, tuple[str, str | None, tuple[str | None, ...], int]] = {}
+    for b in committed_bindings:
+        cid = getattr(b, "concept_id", None)
+        col_id = getattr(b, "column_id", None)
+        if cid and col_id:
+            old_col_meta[col_id] = (
+                cid,
+                getattr(b, "scope_id", None),
+                tuple(getattr(b, "reflexes", ())),
+                int(getattr(b, "column_index", 0)),
+            )
+    if live_reading is not None:
+        for aln in live_reading.alignments:
+            order = child_ids or tuple(m.variety_id for m in aln.members)
+            reflexes_by_col = _alignment_reflexes_by_column(aln, order)
+            for col_i, ecol in enumerate(aln.evidence_columns):
+                reflexes = reflexes_by_col[col_i] if col_i < len(reflexes_by_col) else ()
+                old_col_meta.setdefault(
+                    ecol.column_id,
+                    (aln.concept_id, ecol.scope_id, reflexes, col_i),
+                )
+
+    new_cols_by_concept: dict[
+        str, list[tuple[int, str, str | None, tuple[str | None, ...]]]
+    ] = {}
+    for aln in reading.alignments:
+        order = child_ids or tuple(m.variety_id for m in aln.members)
+        reflexes_by_col = _alignment_reflexes_by_column(aln, order)
+        entries = new_cols_by_concept.setdefault(aln.concept_id, [])
+        for col_i, ecol in enumerate(aln.evidence_columns):
+            reflexes = reflexes_by_col[col_i] if col_i < len(reflexes_by_col) else ()
+            entries.append((col_i, ecol.column_id, ecol.scope_id, reflexes))
+
+    rebound: list[Any] = []
+    rebound_map: dict[str, str] = {}
+    seen_keys: set[tuple[str, int, str | None]] = set()
+    for disp in dispositions:
+        candidates = new_cols_by_concept.get(disp.concept_id, [])
+        if not candidates:
+            continue
+        if disp.evidence_column_id is not None:
+            exact_same = [
+                c for c in candidates if c[1] == disp.evidence_column_id
+            ]
+            if exact_same:
+                col_i, col_id, _, _ = exact_same[0]
+                key = (disp.concept_id, col_i, col_id)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    rebound.append(
+                        disp.model_copy(
+                            update={"column_index": col_i, "evidence_column_id": col_id}
+                        )
+                    )
+                continue
+            meta = old_col_meta.get(disp.evidence_column_id)
+            if meta is not None:
+                _cid, old_scope, old_refs, old_idx = meta
+                matched = [
+                    c
+                    for c in candidates
+                    if c[2] == old_scope and c[3] == old_refs
+                ] or [c for c in candidates if c[3] == old_refs]
+                if matched:
+                    best = min(matched, key=lambda c: abs(c[0] - old_idx))
+                    col_i, col_id, _, _ = best
+                    key = (disp.concept_id, col_i, col_id)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        rebound_map[disp.evidence_column_id] = col_id
+                        rebound.append(
+                            disp.model_copy(
+                                update={
+                                    "column_index": col_i,
+                                    "evidence_column_id": col_id,
+                                }
+                            )
+                        )
+                continue
+        else:
+            max_idx = max(c[0] for c in candidates)
+            if 0 <= disp.column_index <= max_idx:
+                key = (disp.concept_id, disp.column_index, None)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    rebound.append(disp)
+    return tuple(rebound), rebound_map
+
+
+def _rebind_span_dispositions(
+    dispositions: Sequence[Any],
+    *,
+    reading: Any,
+    live_reading: Any | None,
+    live_step: Any | None,
+    child_ids: Sequence[str],
+) -> tuple[tuple[Any, ...], dict[str, str]]:
+    """Rebind ``SpanDisposition`` ``pspan-*`` IDs (including legacy coordinate hashes) onto ``reading``."""
+    if not dispositions:
+        return (), {}
+    new_ids_by_concept, new_sig_to_id, new_any_to_sig = _spans_index_from_reading(
+        reading, child_ids
+    )
+    old_id_to_sig: dict[str, tuple[str, str, str, tuple[str, ...]]] = dict(
+        new_any_to_sig
+    )
+    if live_reading is not None:
+        _, _, live_any_to_sig = _spans_index_from_reading(live_reading, child_ids)
+        old_id_to_sig.update(live_any_to_sig)
+    if live_step is not None:
+        for rep in getattr(live_step, "assembly_reports", ()) or ():
+            if not rep.columns:
+                continue
+            reflexes_by_col = tuple(col.reflexes for col in rep.columns)
+            ev_col_ids = tuple(col.evidence_column_id for col in rep.columns)
+            unit_ids = tuple(col.unit_id for col in rep.columns)
+            spans = identify_peripheral_spans(
+                rep.concept_id,
+                child_ids,
+                reflexes_by_col,
+                evidence_column_ids=ev_col_ids,
+                unit_ids=unit_ids,
+                resolved_by_column=None,
+            )
+            for sp in spans:
+                material = tuple(
+                    s for s in sp.segments if s not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                sig = (sp.concept_id, sp.position, sp.witness_child_id, material)
+                old_id_to_sig.setdefault(sp.peripheral_span_id, sig)
+                leg_id = _legacy_peripheral_span_id(
+                    sp.concept_id,
+                    sp.position,
+                    sp.witness_child_id,
+                    sp.column_indices,
+                    sp.evidence_column_ids,
+                )
+                old_id_to_sig.setdefault(leg_id, sig)
+
+    rebound: list[Any] = []
+    rebound_map: dict[str, str] = {}
+    seen_keys: set[tuple[str, str]] = set()
+    for disp in dispositions:
+        valid_ids = new_ids_by_concept.get(disp.concept_id, set())
+        if disp.peripheral_span_id in valid_ids:
+            key = (disp.concept_id, disp.peripheral_span_id)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                rebound.append(disp)
+            continue
+        sig = old_id_to_sig.get(disp.peripheral_span_id)
+        if sig is not None:
+            new_id = new_sig_to_id.get(sig)
+            if new_id is not None:
+                key = (disp.concept_id, new_id)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    rebound_map[disp.peripheral_span_id] = new_id
+                    rebound.append(
+                        disp.model_copy(update={"peripheral_span_id": new_id})
+                    )
+    return tuple(rebound), rebound_map
+
+
 def counterfactual_assembly_replay(
     run_dir: Path,
     payload: WorkbenchPayload,
@@ -2745,28 +3122,33 @@ def counterfactual_assembly_replay(
         else (cfg.get("anchor_match_factor") if isinstance(cfg, dict) and cfg.get("anchor_match_factor") is not None else 100.0)
     )
 
-    checkpoint = (
-        CheckpointStore(run_dir / "checkpoint.json").load()
-        if (run_dir / "checkpoint.json").exists()
-        else None
-    )
-    live_steps: dict[str, ReconstructionStep] = {}
-    for raw_step in ((result_raw or {}).get("snapshot") or {}).get("steps", ()):
-        step = step_from_artifact(raw_step)
-        live_steps[step.parent_node_id] = step
-    if checkpoint is not None:
-        for node_id, step in checkpoint.steps_by_node.items():
-            live_steps.setdefault(node_id, step)
+    with tolerant_legacy_deserialization():
+        checkpoint = (
+            CheckpointStore(run_dir / "checkpoint.json").load()
+            if (run_dir / "checkpoint.json").exists()
+            else None
+        )
+        live_steps: dict[str, ReconstructionStep] = {}
+        for raw_step in ((result_raw or {}).get("snapshot") or {}).get("steps", ()):
+            step = step_from_artifact(raw_step)
+            live_steps[step.parent_node_id] = step
+        if checkpoint is not None:
+            for node_id, step in checkpoint.steps_by_node.items():
+                live_steps.setdefault(node_id, step)
 
-    trajectories = (
-        list(TrajectoryDatasetBuilder.read_jsonl(run_dir / "trajectories.jsonl"))
-        if (run_dir / "trajectories.jsonl").exists()
-        else []
-    )
-    latest_committed = {
-        t.node_id: t.committed_reconstruction
+        trajectories = (
+            list(TrajectoryDatasetBuilder.read_jsonl(run_dir / "trajectories.jsonl"))
+            if (run_dir / "trajectories.jsonl").exists()
+            else []
+        )
+    latest_completed_trajs = {
+        t.node_id: t
         for t in trajectories
         if t.completed and t.committed_reconstruction is not None
+    }
+    latest_committed = {
+        nid: t.committed_reconstruction
+        for nid, t in latest_completed_trajs.items()
     }
 
     aligner = LingPyAligner()
@@ -2824,43 +3206,88 @@ def counterfactual_assembly_replay(
             child_beams = tuple(beams[cid] for cid in child_ids)
             node_anchors = tuple(active_anchors.get(node_id, ()))
             committed = latest_committed.get(node_id)
+            node_traj = latest_completed_trajs.get(node_id)
             if isinstance(committed, CommittedProtoInventory):
                 replay_inventory = committed
+                seg_overlay_id = committed.request.segmentation_overlay_id
+                aln_overlay_id = committed.request.alignment_overlay_id
+                scored_children, overrides, overlay_info = _replay_node_overlays(
+                    node_id,
+                    child_beams,
+                    node_traj,
+                    seg_overlay_id=seg_overlay_id,
+                    aln_overlay_id=aln_overlay_id,
+                    aligner=aligner,
+                    survey_child_beam_top_k=policy.survey_child_beam_top_k,
+                )
                 if committed.evidence_contract_version == "units-v2":
                     reading, _ = evidence_map(
-                        tuple(beam_to_lexicon(b) for b in child_beams),
+                        tuple(beam_to_lexicon(b) for b in scored_children),
                         aligner,
                         unit_orders=committed.request.unit_orders,
-                        overlay_ids=(
-                            committed.request.segmentation_overlay_id,
-                            committed.request.alignment_overlay_id,
-                        ),
+                        overrides=overrides,
+                        overlay_ids=(seg_overlay_id, aln_overlay_id),
                         survey_child_beam_top_k=policy.survey_child_beam_top_k,
                     )
-                    if reading.evidence_revision != committed.evidence_revision:
-                        new_bindings = column_bindings(reading, child_ids)
-                        live_child_beams = tuple(
-                            live_steps[cid].output_beam if cid in live_steps else leaf_beams[cid]
-                            for cid in child_ids
-                            if cid in live_steps or cid in leaf_beams
+                    live_reading = None
+                    live_scopes: set[str | None] = set()
+                    live_child_beams = tuple(
+                        live_steps[cid].output_beam if cid in live_steps else leaf_beams[cid]
+                        for cid in child_ids
+                        if cid in live_steps or cid in leaf_beams
+                    )
+                    needs_rebind = reading.evidence_revision != committed.evidence_revision
+                    has_span_disps = bool(committed.request.span_dispositions)
+                    has_res_disps = bool(committed.request.residue_dispositions)
+                    if (needs_rebind or has_span_disps or has_res_disps) and len(
+                        live_child_beams
+                    ) == len(child_ids):
+                        live_scored, live_overrides, _ = _replay_node_overlays(
+                            node_id,
+                            live_child_beams,
+                            node_traj,
+                            seg_overlay_id=seg_overlay_id,
+                            aln_overlay_id=aln_overlay_id,
+                            aligner=aligner,
+                            survey_child_beam_top_k=policy.survey_child_beam_top_k,
                         )
-                        live_scopes: set[str | None] = set()
-                        if len(live_child_beams) == len(child_ids):
-                            live_reading, _ = evidence_map(
-                                tuple(beam_to_lexicon(b) for b in live_child_beams),
-                                aligner,
-                                unit_orders=committed.request.unit_orders,
-                                overlay_ids=(
-                                    committed.request.segmentation_overlay_id,
-                                    committed.request.alignment_overlay_id,
-                                ),
-                                survey_child_beam_top_k=policy.survey_child_beam_top_k,
-                            )
-                            live_scopes.update(
-                                col.scope_id
-                                for aln in live_reading.alignments
-                                for col in aln.evidence_columns
-                            )
+                        live_reading, _ = evidence_map(
+                            tuple(beam_to_lexicon(b) for b in live_scored),
+                            aligner,
+                            unit_orders=committed.request.unit_orders,
+                            overrides=live_overrides,
+                            overlay_ids=(seg_overlay_id, aln_overlay_id),
+                            survey_child_beam_top_k=policy.survey_child_beam_top_k,
+                        )
+                        live_scopes.update(
+                            col.scope_id
+                            for aln in live_reading.alignments
+                            for col in aln.evidence_columns
+                        )
+                    rebound_res_disps, rebound_res_map = _rebind_residue_dispositions(
+                        committed.request.residue_dispositions,
+                        reading=reading,
+                        live_reading=live_reading,
+                        committed_bindings=committed.column_bindings,
+                        child_ids=child_ids,
+                    )
+                    rebound_span_disps, rebound_span_map = _rebind_span_dispositions(
+                        committed.request.span_dispositions,
+                        reading=reading,
+                        live_reading=live_reading,
+                        live_step=live_steps.get(node_id),
+                        child_ids=child_ids,
+                    )
+                    if needs_rebind:
+                        new_bindings = column_bindings(reading, child_ids)
+                        scored_scopes = {
+                            piece.unit_id
+                            for beam in scored_children
+                            for dist in beam.distributions
+                            for cand in dist.candidates
+                            if cand.analysis is not None
+                            for piece in cand.analysis.pieces
+                        }
                         all_scopes = (
                             {
                                 col.scope_id
@@ -2869,6 +3296,7 @@ def counterfactual_assembly_replay(
                             }
                             | {getattr(b, "scope_id", None) for b in committed.column_bindings}
                             | live_scopes
+                            | scored_scopes
                             | {u for uo in committed.request.unit_orders for u in uo.unit_ids}
                             | source_unit_scopes
                             | {"whole:unknown", None}
@@ -2924,22 +3352,30 @@ def counterfactual_assembly_replay(
                                 )
                             )
                         )
-                        replay_inventory = CommittedProtoInventory.model_validate_json(
-                            committed.model_copy(
-                                update={
-                                    "evidence_revision": reading.evidence_revision,
-                                    "column_bindings": new_bindings,
-                                    "approved_shared_claims": rebound_shared_claims,
-                                    "request": committed.request.model_copy(
-                                        update={"commitments": rebound_commitments}
-                                    ),
-                                }
-                            ).model_dump_json()
-                        )
+                        with tolerant_legacy_deserialization():
+                            replay_inventory = CommittedProtoInventory.model_validate_json(
+                                committed.model_copy(
+                                    update={
+                                        "evidence_revision": reading.evidence_revision,
+                                        "column_bindings": new_bindings,
+                                        "approved_shared_claims": rebound_shared_claims,
+                                        "request": committed.request.model_copy(
+                                            update={
+                                                "commitments": rebound_commitments,
+                                                "residue_dispositions": rebound_res_disps,
+                                                "span_dispositions": rebound_span_disps,
+                                            }
+                                        ),
+                                    }
+                                ).model_dump_json()
+                            )
                         rebound_nodes[node_id] = {
                             "original_evidence_revision": committed.evidence_revision,
                             "rebound_evidence_revision": reading.evidence_revision,
+                            "overlay_replay": overlay_info,
                             "rebound_set_id_map": dict(old_to_new_set_id),
+                            "rebound_residue_disposition_map": dict(rebound_res_map),
+                            "rebound_span_disposition_map": dict(rebound_span_map),
                             "rebound_merges_with_pairs": [
                                 {
                                     "set_id": c.set_id,
@@ -2949,21 +3385,66 @@ def counterfactual_assembly_replay(
                                 if c.merges_with_set_id is not None
                             ],
                         }
+                    elif (
+                        rebound_res_disps != committed.request.residue_dispositions
+                        or rebound_span_disps != committed.request.span_dispositions
+                    ):
+                        with tolerant_legacy_deserialization():
+                            replay_inventory = CommittedProtoInventory.model_validate_json(
+                                committed.model_copy(
+                                    update={
+                                        "request": committed.request.model_copy(
+                                            update={
+                                                "residue_dispositions": rebound_res_disps,
+                                                "span_dispositions": rebound_span_disps,
+                                            }
+                                        ),
+                                    }
+                                ).model_dump_json()
+                            )
+                        rebound_nodes[node_id] = {
+                            "original_evidence_revision": committed.evidence_revision,
+                            "rebound_evidence_revision": reading.evidence_revision,
+                            "overlay_replay": overlay_info,
+                            "rebound_set_id_map": {},
+                            "rebound_residue_disposition_map": dict(rebound_res_map),
+                            "rebound_span_disposition_map": dict(rebound_span_map),
+                            "rebound_merges_with_pairs": [],
+                        }
                 step = asm.reconstruct(
                     node_id,
-                    child_beams,
+                    scored_children,
                     inventory=replay_inventory,
                     anomalies=replay_inventory.request.anomalies,
                     anchors=node_anchors,
+                    overrides=overrides,
                 )
+                if step.input_beams != child_beams:
+                    step = step.model_copy(update={"input_beams": child_beams})
             elif committed is not None:
-                step = rule_rec.reconstruct(
+                rule_seg_overlay_id = getattr(
+                    getattr(committed, "request", None),
+                    "segmentation_overlay_id",
+                    None,
+                )
+                scored_children, _, _ = _replay_node_overlays(
                     node_id,
                     child_beams,
+                    node_traj,
+                    seg_overlay_id=rule_seg_overlay_id,
+                    aln_overlay_id=None,
+                    aligner=aligner,
+                    survey_child_beam_top_k=policy.survey_child_beam_top_k,
+                )
+                step = rule_rec.reconstruct(
+                    node_id,
+                    scored_children,
                     rules=committed.parsed_rules,
                     anomalies=committed.request.anomalies,
                     anchors=node_anchors,
                 )
+                if step.input_beams != child_beams:
+                    step = step.model_copy(update={"input_beams": child_beams})
             elif node_id in live_steps:
                 step = rule_rec.reconstruct(node_id, child_beams, anchors=node_anchors)
                 if live_steps[node_id].diagnostics.failure_fallback:

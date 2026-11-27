@@ -232,16 +232,32 @@ def evaluate_concept_tie_diagnostics(
         }
 
     best_log_score = max(cand.log_score for cand in distribution.candidates)
-    tied_top_segments = tuple(
-        dict.fromkeys(
-            cand.segments
-            for cand in distribution.candidates
-            if abs(cand.log_score - best_log_score) < TIE_BREAK_EPSILON
-        )
+    tied_cands = tuple(
+        cand
+        for cand in distribution.candidates
+        if abs(cand.log_score - best_log_score) < TIE_BREAK_EPSILON
     )
+    mass_by_segments: dict[tuple[str, ...], float] = {}
+    for cand in tied_cands:
+        mass_by_segments[cand.segments] = (
+            mass_by_segments.get(cand.segments, 0.0) + float(cand.probability)
+        )
+    tied_top_segments = tuple(mass_by_segments.keys())
     k = len(tied_top_segments)
     gold_set = set(alternatives)
     tied_top_exact_count = sum(1 for segs in tied_top_segments if segs in gold_set)
+    total_tied_mass = sum(mass_by_segments.values())
+    if total_tied_mass > 0.0:
+        gold_tied_mass = sum(
+            mass for segs, mass in mass_by_segments.items() if segs in gold_set
+        )
+        expected_top_exact = gold_tied_mass / total_tied_mass
+    else:
+        expected_top_exact = (
+            sum(1 for cand in tied_cands if cand.segments in gold_set) / len(tied_cands)
+            if tied_cands
+            else 0.0
+        )
     is_tied_top = k >= 2
     all_slots_tied = all(
         abs(cand.log_score - best_log_score) < TIE_BREAK_EPSILON
@@ -260,7 +276,7 @@ def evaluate_concept_tie_diagnostics(
         "is_tied_top": is_tied_top,
         "is_tie_saturated": is_tie_saturated,
         "tied_top_exact_count": tied_top_exact_count,
-        "expected_top_exact": tied_top_exact_count / k if k > 0 else 0.0,
+        "expected_top_exact": expected_top_exact,
     }
 
 

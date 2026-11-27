@@ -22,13 +22,12 @@ import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-GAP = "-"
-"""The symbol standing in for an alignment gap in the B-Cubed partitions.
+GAP = "\0"
+"""Internal sentinel standing in for an alignment gap in the B-Cubed partitions.
 
-One symbol, not one per position, so every gap in a word belongs to the same
-class. That follows the shared-task implementations, which align into two
-strings padded with a literal gap character and then read those strings
-directly.
+One sentinel, not one per position, so every gap in a word belongs to the same
+class, while never colliding with literal ``-`` morpheme boundary tokens or any
+IPA phoneme symbol.
 """
 
 

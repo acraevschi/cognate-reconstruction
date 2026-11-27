@@ -127,13 +127,35 @@ def annotated_units(form):
             return None
         return [(piece.cognate_set_id, tuple(form.segments[i] for i in piece.segment_indices))
                 for piece in selected]
+    non_boundary = [i for i, token in enumerate(form.segments) if token not in BOUNDARIES]
+    if not non_boundary:
+        return None
     memberships = getattr(form, "cognate_memberships", ())
-    if not memberships:
-        return None
-    positions = [i for m in memberships for i in m.segment_indices]
-    if sorted(positions) != [i for i, token in enumerate(form.segments) if token not in BOUNDARIES]:
-        return None
-    return [(m.cognate_set_id, tuple(form.segments[i] for i in m.segment_indices)) for m in memberships]
+    if memberships:
+        whole_form = [
+            m for m in memberships
+            if getattr(m, "scope", None) == "whole_form"
+            or getattr(getattr(m, "scope", None), "value", None) == "whole_form"
+        ]
+        if whole_form:
+            # Accept a single unambiguous whole-form membership (whose segment_indices is empty);
+            # refuse multiple alternative analyses or mixed scopes.
+            if len(memberships) != 1:
+                return None
+            m = whole_form[0]
+            interp = getattr(m, "interpretation", None)
+            interp_val = getattr(interp, "value", interp)
+            if interp_val == "alternative_analysis" or m.cognate_set_id is None:
+                return None
+            return [(m.cognate_set_id, tuple(form.segments[i] for i in non_boundary))]
+        positions = [i for m in memberships for i in m.segment_indices]
+        if sorted(positions) != non_boundary:
+            return None
+        return [(m.cognate_set_id, tuple(form.segments[i] for i in m.segment_indices)) for m in memberships]
+    cognate_set_id = getattr(form, "cognate_set_id", None)
+    if cognate_set_id is not None:
+        return [(cognate_set_id, tuple(form.segments[i] for i in non_boundary))]
+    return None
 
 
 def with_unit_diagnostics(diagnostics, top, targets):
