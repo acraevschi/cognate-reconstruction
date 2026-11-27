@@ -1406,10 +1406,10 @@ def test_ties_v1_expected_top_exact_weights_by_probability_mass() -> None:
 
 def test_deterministic_ceilings_tones_intact_updated_proto_burmish() -> None:
     pb = DETERMINISTIC_CEILINGS_TONES_INTACT["proto_burmish"]["oracle_assembly"]
-    assert pb["top_exact"] == 48
-    assert pb["beam_exact"] == 48
-    assert pb["top_exact_rate"] == pytest.approx(48 / 54, abs=1e-5)
-    assert pb["beam_exact_rate"] == pytest.approx(48 / 54, abs=1e-5)
+    assert pb["top_exact"] == 49
+    assert pb["beam_exact"] == 49
+    assert pb["top_exact_rate"] == pytest.approx(49 / 54, abs=1e-5)
+    assert pb["beam_exact_rate"] == pytest.approx(49 / 54, abs=1e-5)
 
 
 def test_rebind_span_and_residue_dispositions_handles_legacy_pspan() -> None:

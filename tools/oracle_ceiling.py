@@ -906,6 +906,107 @@ def _build_contextual_rules_full(
         matches[ka] = matched_pos
         match_sets[ka] = set(matched_pos)
 
+    rewrites_at: dict[tuple[str, int], set[str]] = collections.defaultdict(set)
+    deletable_at: set[tuple[str, int]] = set()
+    for k_item, _, t_item, _, _, _ in candidate_items:
+        for pos in matches[k_item]:
+            if t_item is None:
+                deletable_at.add(pos)
+            else:
+                rewrites_at[pos].add(t_item)
+
+    left_ctx_cache: dict[tuple[str, int], list[tuple[str | None, bool]]] = {}
+    right_ctx_cache: dict[tuple[str, int], list[tuple[str | None, bool]]] = {}
+
+    def _possible_left_contexts(
+        cid: str, pos_idx: int
+    ) -> list[tuple[str | None, bool]]:
+        cached = left_ctx_cache.get((cid, pos_idx))
+        if cached is not None:
+            return cached
+        seq = seqs[cid]
+        options: list[tuple[str | None, bool]] = []
+        seen: set[tuple[str | None, bool]] = set()
+        p = pos_idx - 1
+        while True:
+            if p < 0:
+                item = (None, True)
+                if item not in seen:
+                    seen.add(item)
+                    options.append(item)
+                break
+            tok = seq[p]
+            item = (tok, False)
+            if item not in seen:
+                seen.add(item)
+                options.append(item)
+            for rw in rewrites_at.get((cid, p), ()):
+                rw_item = (rw, False)
+                if rw_item not in seen:
+                    seen.add(rw_item)
+                    options.append(rw_item)
+            if (cid, p) not in deletable_at:
+                break
+            p -= 1
+        left_ctx_cache[(cid, pos_idx)] = options
+        return options
+
+    def _possible_right_contexts(
+        cid: str, pos_idx: int
+    ) -> list[tuple[str | None, bool]]:
+        cached = right_ctx_cache.get((cid, pos_idx))
+        if cached is not None:
+            return cached
+        seq = seqs[cid]
+        length = len(seq)
+        options: list[tuple[str | None, bool]] = []
+        seen: set[tuple[str | None, bool]] = set()
+        p = pos_idx + 1
+        while True:
+            if p >= length:
+                item = (None, True)
+                if item not in seen:
+                    seen.add(item)
+                    options.append(item)
+                break
+            tok = seq[p]
+            item = (tok, False)
+            if item not in seen:
+                seen.add(item)
+                options.append(item)
+            for rw in rewrites_at.get((cid, p), ()):
+                rw_item = (rw, False)
+                if rw_item not in seen:
+                    seen.add(rw_item)
+                    options.append(rw_item)
+            if (cid, p) not in deletable_at:
+                break
+            p += 1
+        right_ctx_cache[(cid, pos_idx)] = options
+        return options
+
+    def _can_satisfy_env(pos: tuple[str, int], env: Environment) -> bool:
+        if occ_at[pos].matches(env):
+            return True
+        cid, pos_idx = pos
+        if env.word_initial or env.left is not None:
+            l_opts = _possible_left_contexts(cid, pos_idx)
+            if not any(
+                (not env.word_initial or wi)
+                and (env.left is None or tok == env.left)
+                for tok, wi in l_opts
+            ):
+                return False
+        if env.word_final or env.right is not None:
+            r_opts = _possible_right_contexts(cid, pos_idx)
+            if not any(
+                (not env.word_final or wf)
+                and (env.right is None or tok == env.right)
+                for tok, wf in r_opts
+            ):
+                return False
+        return True
+
     by_key = {item[0]: item for item in candidate_items}
     deps: dict[str, set[str | None]] = {item[0]: set() for item in candidate_items}
     for ka, sa, ta, ea, _, _ in candidate_items:
@@ -917,13 +1018,15 @@ def _build_contextual_rules_full(
             # 1. Specificity: conditioned rule of a source precedes its default.
             if sa == sb and ea is not None and eb is None:
                 deps[kb].add(ka)
-            # 2. Direct counterfeeding: ka writes ta == sb, and kb would actually
-            #    fire at an attested ka match if kb ran after ka.
+            # 2. Direct & 2-rule cooperative counterfeeding: ka writes ta == sb,
+            #    and kb would fire at an attested ka match if kb ran after ka
+            #    (either in the original context or after active neighbor
+            #    rewrites/deletions create eb's environment).
             if ta is not None and ta == sb and sa != sb:
                 if eb is None:
                     if ms_a:
                         deps[ka].add(kb)
-                elif any(occ_at[pos].matches(eb) for pos in ms_a):
+                elif any(_can_satisfy_env(pos, eb) for pos in ms_a):
                     deps[ka].add(kb)
             if ea is None:
                 continue
@@ -946,9 +1049,10 @@ def _build_contextual_rules_full(
             ):
                 deps[kb].add(ka)
                 continue
-            # 4. Context-feeding prevention: kb rewriting sb -> tb at an attested
-            #    kb match would make an adjacent sa token (not matched by ka)
-            #    satisfy ea, falsely feeding ka if kb ran first.
+            # 4. Context-feeding prevention: kb rewriting sb -> tb (or deleting
+            #    sb across contiguous deletable tokens) at an attested kb match
+            #    would make a neighbor sa token (not matched by ka) satisfy ea,
+            #    falsely feeding ka if kb ran first.
             can_feed_left = (
                 ea.left == tb
                 if tb is not None
@@ -961,63 +1065,102 @@ def _build_contextual_rules_full(
             )
             if not (can_feed_left or can_feed_right):
                 continue
+            fed_ka = False
             for cid, j in matches[kb]:
                 seq = seqs[cid]
                 length = len(seq)
-                if (
-                    can_feed_left
-                    and j + 1 < length
-                    and seq[j + 1] == sa
-                    and (cid, j + 1) not in mset_a
-                ):
-                    occ_i = occ_at[(cid, j + 1)]
-                    new_occ = (
-                        Occurrence(
+                if tb is not None:
+                    if (
+                        can_feed_left
+                        and j + 1 < length
+                        and seq[j + 1] == sa
+                        and (cid, j + 1) not in mset_a
+                    ):
+                        occ_i = occ_at[(cid, j + 1)]
+                        new_occ = Occurrence(
                             target=None,
                             left=tb,
                             right=occ_i.right,
                             word_initial=occ_i.word_initial,
                             word_final=occ_i.word_final,
                         )
-                        if tb is not None
-                        else Occurrence(
-                            target=None,
-                            left=seq[j - 1] if j > 0 else None,
-                            right=occ_i.right,
-                            word_initial=j == 0,
-                            word_final=occ_i.word_final,
-                        )
-                    )
-                    if new_occ.matches(ea):
-                        deps[kb].add(ka)
-                        break
-                if (
-                    can_feed_right
-                    and j > 0
-                    and seq[j - 1] == sa
-                    and (cid, j - 1) not in mset_a
-                ):
-                    occ_i = occ_at[(cid, j - 1)]
-                    new_occ = (
-                        Occurrence(
+                        if new_occ.matches(ea):
+                            deps[kb].add(ka)
+                            fed_ka = True
+                            break
+                    if (
+                        can_feed_right
+                        and j > 0
+                        and seq[j - 1] == sa
+                        and (cid, j - 1) not in mset_a
+                    ):
+                        occ_i = occ_at[(cid, j - 1)]
+                        new_occ = Occurrence(
                             target=None,
                             left=occ_i.left,
                             right=tb,
                             word_initial=occ_i.word_initial,
                             word_final=occ_i.word_final,
                         )
-                        if tb is not None
-                        else Occurrence(
-                            target=None,
-                            left=occ_i.left,
-                            right=seq[j + 1] if j + 1 < length else None,
-                            word_initial=occ_i.word_initial,
-                            word_final=j + 1 == length,
-                        )
-                    )
-                    if new_occ.matches(ea):
-                        deps[kb].add(ka)
-                        break
+                        if new_occ.matches(ea):
+                            deps[kb].add(ka)
+                            fed_ka = True
+                            break
+                else:
+                    if can_feed_left:
+                        # Walk right from j across contiguous deletable tokens to
+                        # any unmatched `sa`, and check left contexts exposed by
+                        # deleting j (and any contiguous deletable tokens left of j).
+                        exposed_left = _possible_left_contexts(cid, j)
+                        r = j + 1
+                        while r < length:
+                            if seq[r] == sa and (cid, r) not in mset_a:
+                                occ_r = occ_at[(cid, r)]
+                                if any(
+                                    Occurrence(
+                                        target=None,
+                                        left=tok,
+                                        right=occ_r.right,
+                                        word_initial=wi,
+                                        word_final=occ_r.word_final,
+                                    ).matches(ea)
+                                    for tok, wi in exposed_left
+                                ):
+                                    deps[kb].add(ka)
+                                    fed_ka = True
+                                    break
+                            if (cid, r) not in deletable_at:
+                                break
+                            r += 1
+                        if fed_ka:
+                            break
+                    if can_feed_right:
+                        # Symmetric: walk left from j across contiguous deletable
+                        # tokens to any unmatched `sa`, and check right contexts
+                        # exposed by deleting j (and contiguous deletable right of j).
+                        exposed_right = _possible_right_contexts(cid, j)
+                        l = j - 1
+                        while l >= 0:
+                            if seq[l] == sa and (cid, l) not in mset_a:
+                                occ_l = occ_at[(cid, l)]
+                                if any(
+                                    Occurrence(
+                                        target=None,
+                                        left=occ_l.left,
+                                        right=tok,
+                                        word_initial=occ_l.word_initial,
+                                        word_final=wf,
+                                    ).matches(ea)
+                                    for tok, wf in exposed_right
+                                ):
+                                    deps[kb].add(ka)
+                                    fed_ka = True
+                                    break
+                            if (cid, l) not in deletable_at:
+                                break
+                            l -= 1
+                        if fed_ka:
+                            break
 
     rule_support = {item[0]: item[5] for item in candidate_items}
     ordered_keys, dropped_keys = _order_sources_with_dropped(

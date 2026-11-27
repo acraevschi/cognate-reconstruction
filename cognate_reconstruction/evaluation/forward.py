@@ -1087,16 +1087,22 @@ def compute_corpus_contrast_equivalence(
             )
 
     if not corpus_columns:
+        count = len(evaluated_concepts)
+        raw_rate = exact_count / count if count else 0.0
         return {
-            "evaluated_concept_count": len(evaluated_concepts),
+            "evaluated_concept_count": count,
             "missing_prediction_count": missing_prediction_count,
-            "raw_exact_count": 0,
-            "raw_exact_rate": 0.0,
-            "exact_count": 0,
-            "exact_rate": 0.0,
-            "mean_edit_distance": None,
-            "mean_ned": None,
-            "mean_word_bcubed_f1": None,
+            "raw_exact_count": exact_count,
+            "raw_exact_rate": raw_rate,
+            "exact_count": exact_count,
+            "exact_rate": raw_rate,
+            "mean_edit_distance": (
+                statistics.fmean(edit_distances) if edit_distances else None
+            ),
+            "mean_ned": statistics.fmean(ned_values) if ned_values else None,
+            "mean_word_bcubed_f1": (
+                statistics.fmean(word_bcubed_f1s) if word_bcubed_f1s else None
+            ),
             "corpus_bcubed_precision": 0.0,
             "corpus_bcubed_recall": 0.0,
             "corpus_bcubed_f1": 0.0,

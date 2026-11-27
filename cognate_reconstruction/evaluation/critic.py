@@ -3515,30 +3515,59 @@ def _collect_outgroup_and_context_evidence(
     external_node_ids: frozenset[str],
     pattern_members: Mapping[str, tuple[str, ...]],
 ) -> tuple[
-    dict[str, dict[str, set[str]]],
-    dict[tuple[str | None, ...], dict[str, set[str]]],
+    dict[str, dict[str | None, set[str]]],
+    dict[tuple[str | None, ...], dict[str | None, set[str]]],
     list[dict[str, Any]],
+    dict[str, dict[str | None, set[str]]],
+    dict[tuple[str | None, ...], dict[str | None, set[str]]],
 ]:
-    """Extract inspected outgroup reflex segments per set/correspondence and strong context splits."""
+    """Extract inspected outgroup reflex segments per set/correspondence and strong context splits.
+
+    Returns ``(outgroup_segments_by_set, outgroup_segments_by_corr,
+    strong_context_pairs, polarize_segments_by_set, polarize_segments_by_corr)``.
+    The ``polarize_*`` maps track outgroup observations explicitly reported by
+    ``polarize`` (which includes ``segment=None`` aligned-gap counts, unlike
+    ``summarize_correspondences.outgroup_reflexes`` which omits ``None`` gaps).
+    """
     from cognate_reconstruction.evaluation.usability import tool_exchanges
     from cognate_reconstruction.schemas.inventory import normalize_written_gaps
 
-    outgroup_segments_by_set: dict[str, dict[str, set[str]]] = {}
-    outgroup_segments_by_corr: dict[tuple[str | None, ...], dict[str, set[str]]] = {}
+    outgroup_segments_by_set: dict[str, dict[str | None, set[str]]] = {}
+    outgroup_segments_by_corr: dict[tuple[str | None, ...], dict[str | None, set[str]]] = {}
+    polarize_segments_by_set: dict[str, dict[str | None, set[str]]] = {}
+    polarize_segments_by_corr: dict[tuple[str | None, ...], dict[str | None, set[str]]] = {}
     strong_context_pairs: list[dict[str, Any]] = []
     seen_context_keys: set[tuple[tuple[str, ...], str, str]] = set()
 
     if trajectory is None:
-        return outgroup_segments_by_set, outgroup_segments_by_corr, strong_context_pairs
+        return (
+            outgroup_segments_by_set,
+            outgroup_segments_by_corr,
+            strong_context_pairs,
+            polarize_segments_by_set,
+            polarize_segments_by_corr,
+        )
 
-    def _record_set_seg(sid: str, seg: str, node_ids: Sequence[str] | set[str]) -> None:
-        if not sid or not seg or not node_ids:
+    def _record_set_seg(
+        sid: str,
+        seg: str | None,
+        node_ids: Sequence[str] | set[str],
+        *,
+        from_polarize: bool = False,
+    ) -> None:
+        if not sid or (seg is not None and not seg) or not node_ids:
             return
         seg_map = outgroup_segments_by_set.setdefault(sid, {})
         seg_map.setdefault(seg, set()).update(node_ids)
+        if from_polarize:
+            pol_map = polarize_segments_by_set.setdefault(sid, {})
+            pol_map.setdefault(seg, set()).update(node_ids)
         for member_sid in pattern_members.get(sid, ()):
             m_map = outgroup_segments_by_set.setdefault(member_sid, {})
             m_map.setdefault(seg, set()).update(node_ids)
+            if from_polarize:
+                pm_map = polarize_segments_by_set.setdefault(member_sid, {})
+                pm_map.setdefault(seg, set()).update(node_ids)
 
     for ex in tool_exchanges(trajectory):
         if not ex["ok"]:
@@ -3638,7 +3667,7 @@ def _collect_outgroup_and_context_evidence(
             if arg_cids:
                 # Narrowed concept-subset polarize does not establish corpus-wide unanimity.
                 continue
-            observed_by_seg: dict[str, set[str]] = {}
+            observed_by_seg: dict[str | None, set[str]] = {}
             for nr in res.get("nodes") or ():
                 if not isinstance(nr, Mapping):
                     continue
@@ -3653,33 +3682,43 @@ def _collect_outgroup_and_context_evidence(
                         continue
                     seg = obs.get("segment")
                     cnt = obs.get("count", 0)
-                    if isinstance(seg, str) and seg and int(cnt) > 0:
+                    if int(cnt) > 0 and (seg is None or (isinstance(seg, str) and seg)):
                         observed_by_seg.setdefault(seg, set()).add(nid)
             for w in res.get("witnesses") or ():
                 if not isinstance(w, Mapping):
                     continue
                 nid = str(w.get("node_id") or "")
+                if nid not in external_node_ids or "segment" not in w:
+                    continue
                 seg = w.get("segment")
-                if nid in external_node_ids and isinstance(seg, str) and seg:
+                if seg is None or (isinstance(seg, str) and seg):
                     observed_by_seg.setdefault(seg, set()).add(nid)
             if not observed_by_seg:
                 continue
             pol_sid = res.get("set_id") or args.get("set_id")
             if isinstance(pol_sid, str) and pol_sid:
                 for seg, nids in observed_by_seg.items():
-                    _record_set_seg(pol_sid, seg, nids)
+                    _record_set_seg(pol_sid, seg, nids, from_polarize=True)
                     for m in res.get("member_set_ids") or ():
                         if isinstance(m, str) and m:
-                            _record_set_seg(m, seg, nids)
+                            _record_set_seg(m, seg, nids, from_polarize=True)
             else:
                 corr = res.get("correspondence") or args.get("correspondence")
                 if isinstance(corr, (list, tuple)):
                     corr_key = tuple(normalize_written_gaps(corr))
                     corr_map = outgroup_segments_by_corr.setdefault(corr_key, {})
+                    pol_corr_map = polarize_segments_by_corr.setdefault(corr_key, {})
                     for seg, nids in observed_by_seg.items():
                         corr_map.setdefault(seg, set()).update(nids)
+                        pol_corr_map.setdefault(seg, set()).update(nids)
 
-    return outgroup_segments_by_set, outgroup_segments_by_corr, strong_context_pairs
+    return (
+        outgroup_segments_by_set,
+        outgroup_segments_by_corr,
+        strong_context_pairs,
+        polarize_segments_by_set,
+        polarize_segments_by_corr,
+    )
 
 
 def _analysis_has_explicit_cognate_units(analysis: Any) -> bool:
@@ -4687,6 +4726,8 @@ def audit_run_directory(
             inspected_outgroup_segments_by_set,
             inspected_outgroup_segments_by_corr,
             strong_context_pairs,
+            polarize_outgroup_segments_by_set,
+            polarize_outgroup_segments_by_corr,
         ) = _collect_outgroup_and_context_evidence(
             traj, ext_all_nodes, survey_pattern_members
         )
@@ -6156,56 +6197,72 @@ def audit_run_directory(
 
             # 6c. Orphaned span_dispositions (matching 0 columns on the winning assembly tuple)
             if node_span_dispositions and active_reports:
-                reports_by_cid = {r.concept_id: r for r in active_reports}
+                reports_by_cid: dict[str, list[Any]] = {}
+                for r in active_reports:
+                    reports_by_cid.setdefault(r.concept_id, []).append(r)
                 orphaned_spans: list[dict[str, str]] = []
                 orphaned_cids: set[str] = set()
                 for sd in node_span_dispositions:
                     sd_cid = sd["concept_id"]
                     sd_span_id = sd["peripheral_span_id"]
-                    rep = reports_by_cid.get(sd_cid)
-                    if rep is None:
+                    reps = reports_by_cid.get(sd_cid)
+                    if not reps:
                         orphaned_spans.append(sd)
                         orphaned_cids.add(sd_cid)
                         continue
-                    if not rep.columns and rep.column_count > 0:
-                        # Columns stripped from summary report; cannot verify span match safely.
-                        continue
-                    spans = identify_peripheral_spans(
-                        rep.concept_id,
-                        child_ids,
-                        [col.reflexes for col in rep.columns],
-                        evidence_column_ids=[
-                            col.evidence_column_id for col in rep.columns
-                        ],
-                        unit_ids=[col.unit_id for col in rep.columns],
-                        resolved_by_column=None,
-                        require_boundary_if_multi_unit=False,
-                    )
+                    has_unverifiable_summary = False
                     matched_columns = 0
-                    for sp in spans:
-                        legacy_span_id = (
-                            "pspan-"
-                            + hashlib.sha256(
-                                json.dumps(
-                                    [
-                                        sp.concept_id,
-                                        sp.position,
-                                        sp.witness_child_id,
-                                        list(sp.evidence_column_ids),
-                                    ],
-                                    ensure_ascii=True,
-                                ).encode("utf-8")
-                            ).hexdigest()[:12]
+                    for rep in reps:
+                        if not rep.columns and rep.column_count > 0:
+                            # Columns stripped from summary report; cannot verify span match safely.
+                            has_unverifiable_summary = True
+                            continue
+                        spans = identify_peripheral_spans(
+                            rep.concept_id,
+                            child_ids,
+                            [col.reflexes for col in rep.columns],
+                            evidence_column_ids=[
+                                col.evidence_column_id for col in rep.columns
+                            ],
+                            unit_ids=[col.unit_id for col in rep.columns],
+                            resolved_by_column=None,
+                            require_boundary_if_multi_unit=False,
                         )
-                        if sd_span_id in (sp.peripheral_span_id, legacy_span_id):
-                            matched_columns = sum(
-                                1
-                                for idx in sp.column_indices
-                                if rep.columns[idx].resolved_by
-                                == "residue_disposition"
+                        for sp in spans:
+                            legacy_col_keys = [
+                                ev_id if ev_id is not None else f"col:{k}"
+                                for k, ev_id in zip(
+                                    sp.column_indices,
+                                    sp.evidence_column_ids,
+                                    strict=True,
+                                )
+                            ]
+                            legacy_span_id = (
+                                "pspan-"
+                                + hashlib.sha256(
+                                    json.dumps(
+                                        [
+                                            sp.concept_id,
+                                            sp.position,
+                                            sp.witness_child_id,
+                                            legacy_col_keys,
+                                        ],
+                                        ensure_ascii=True,
+                                    ).encode("utf-8")
+                                ).hexdigest()[:12]
                             )
+                            if sd_span_id in (sp.peripheral_span_id, legacy_span_id):
+                                matched_columns = sum(
+                                    1
+                                    for idx in sp.column_indices
+                                    if rep.columns[idx].resolved_by
+                                    == "residue_disposition"
+                                )
+                                if matched_columns > 0:
+                                    break
+                        if matched_columns > 0:
                             break
-                    if matched_columns == 0:
+                    if matched_columns == 0 and not has_unverifiable_summary:
                         orphaned_spans.append(sd)
                         orphaned_cids.add(sd_cid)
                 if orphaned_spans:
@@ -6249,6 +6306,11 @@ def audit_run_directory(
 
             seen_og_contradictions: set[tuple[str, str | None, str]] = set()
             for cl in claims_to_audit:
+                cond_val = cl.get("conditioning")
+                if cond_val is not None and str(cond_val).strip():
+                    # Unconditioned set/pattern outgroup reflexes do not apply
+                    # to a conditioned split branch (e.g. `_ i -> *p`).
+                    continue
                 ref_tuple = cl.get("reflexes")
                 if ref_tuple is None or len(set(ref_tuple)) < 2:
                     continue
@@ -6267,19 +6329,36 @@ def audit_run_directory(
 
                 sid = str(cl["set_id"])
                 pat_id = str(cl.get("pattern_id") or "")
-                og_seg_map: dict[str, set[str]] = {}
+                og_seg_map: dict[str | None, set[str]] = {}
+                pol_og_seg_map: dict[str | None, set[str]] = {}
                 for lookup_sid in (sid, pat_id):
                     if lookup_sid and lookup_sid in inspected_outgroup_segments_by_set:
                         for seg, nids in inspected_outgroup_segments_by_set[
                             lookup_sid
                         ].items():
                             og_seg_map.setdefault(seg, set()).update(nids)
+                    if lookup_sid and lookup_sid in polarize_outgroup_segments_by_set:
+                        for seg, nids in polarize_outgroup_segments_by_set[
+                            lookup_sid
+                        ].items():
+                            pol_og_seg_map.setdefault(seg, set()).update(nids)
                 if not og_seg_map and ref_tuple in inspected_outgroup_segments_by_corr:
                     for seg, nids in inspected_outgroup_segments_by_corr[
                         ref_tuple
                     ].items():
                         og_seg_map.setdefault(seg, set()).update(nids)
+                if not pol_og_seg_map and ref_tuple in polarize_outgroup_segments_by_corr:
+                    for seg, nids in polarize_outgroup_segments_by_corr[
+                        ref_tuple
+                    ].items():
+                        pol_og_seg_map.setdefault(seg, set()).update(nids)
                 if not og_seg_map:
+                    continue
+                if chosen is None and not pol_og_seg_map:
+                    # summarize_correspondences.outgroup_reflexes omits aligned
+                    # outgroup gaps (segment=None); it alone cannot establish
+                    # outgroup unanimity against *Ø unless polarize inspected
+                    # the set/correspondence and reported zero None gaps.
                     continue
 
                 all_og_segs = set(og_seg_map.keys())
