@@ -263,8 +263,8 @@ def normalize_and_prune(
                           + (":" + digest(key[1]) if key[1] else "")),
             segments=key[0],
             analysis=merge_compatible_analyses(analyses[key]),
-            probability=math.exp(score - normalizer),
-            log_score=score,
+            probability=math.exp(min(0.0, score - normalizer)),
+            log_score=min(0.0, score - normalizer),
             derivations=tuple(grouped_derivations[key]),
         )
         for key, score in merged

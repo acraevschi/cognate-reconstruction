@@ -141,13 +141,32 @@ posteriors", exactly as the rule confidences it replaces were.
 
 RESIDUE_COLUMN_LOG_MASS = math.log(RESIDUE_COLUMN_CONFIDENCE)
 RESIDUE_TIE_SECONDARY_PENALTY = 1e-6
-"""Tiny deterministic margin (> TIE_BREAK_EPSILON) keeping witness top-1 on residue ties.
+"""Tiny deterministic margin (> TIE_BREAK_EPSILON) for minimal witness tie-breaks.
 
-Secondary non-witness daughter reflexes emitted by `expand_single_unit_residue_ties`
-carry `RESIDUE_COLUMN_LOG_MASS - RESIDUE_TIE_SECONDARY_PENALTY` so top-1 always
-honors `residue_witness_child_id` while beam slots 2..beam_width retain competing
-daughter reflexes at effectively identical probability (~0.50).
+Retained for backward compatibility and tiny equal-arity component witness
+tie-breaking (`witness_tie_break_m`) without distorting ~50/50 split probabilities.
 """
+
+RESIDUE_WITNESS_SECONDARY_PENALTY = math.log(0.60 / 0.40)
+"""Modest conservative-witness prior (~60/40) for non-witness residue reflexes.
+
+Applied to non-witness reflexes in `_residue_tie_choices` and to non-`cladistic_tie`
+(`witness_default`) peripheral spans so runner-up reflexes remain strongly alive
+(~40%) in the beam while honoring `residue_witness_child_id` over minor secondary
+derivation-count jitter under `_logsumexp` marginalization.
+"""
+
+STEM_FIRST_TIE_BREAK_EPSILON = 1e-4
+"""Deterministic stem-first tie-break epsilon (> TIE_BREAK_EPSILON) for `d = 2` `cladistic_tie`.
+
+Applied to `retain` on binary (`d = 2`) peripheral spans under `cladistic_tie` so
+`drop` (the unaffixed stem) deterministically wins rank-1 over BOTH 1-daughter
+prefixes and 1-daughter suffixes without relying on Unicode code-point order, while
+keeping probabilities at 0.5000 / 0.5000 to four decimal places (< 0.01% mass shift).
+"""
+
+SINGLETON_COMPONENT_CLADISTIC_MARGIN = math.log(2.0)
+"""Minimum log-mass margin keeping 1-child singletons below multi-child cognates in `delta_m`."""
 
 RESTORATION_LOG_MASS = 0.0
 """Mass a restored segment carries: none, and deliberately.
@@ -803,6 +822,12 @@ class ColumnOutcome:
     resolution: ColumnResolution
     log_mass: float
     reading: ColumnReading
+    raw_log_mass: float | None = None
+
+    @property
+    def effective_raw_log_mass(self) -> float:
+        """Pre-normalization per-column log-mass used for cross-component quality."""
+        return self.log_mass if self.raw_log_mass is None else self.raw_log_mass
 
 
 def _residue_outcome(
@@ -1569,7 +1594,12 @@ def resolve_columns(
                     if is_unmatched_phonological
                     else None
                 )})
-            outcomes[column] = ColumnOutcome(resolution, outcome.log_mass, outcome.reading)
+            outcomes[column] = ColumnOutcome(
+                resolution,
+                outcome.log_mass,
+                outcome.reading,
+                raw_log_mass=outcome.raw_log_mass,
+            )
     ordered = tuple(outcomes[column] for column in sorted(outcomes))
     return ordered, stats
 
@@ -1711,6 +1741,7 @@ def _prune_dangling_structural_boundaries(
                     ),
                     log_mass=outcome.log_mass,
                     reading=frozenset(),
+                    raw_log_mass=outcome.raw_log_mass,
                 )
             )
         else:
@@ -1798,6 +1829,7 @@ class _ColumnChoice:
     log_mass: float
     set_id: str | None = None
     is_committed: bool = False
+    raw_log_mass: float | None = None
 
 
 def _residue_tie_choices(outcome: ColumnOutcome) -> tuple[_ColumnChoice, ...]:
@@ -1805,9 +1837,10 @@ def _residue_tie_choices(outcome: ColumnOutcome) -> tuple[_ColumnChoice, ...]:
 
     Starts with `resolution.proto_segment` (choice 0, the declared witness reflex)
     at `RESIDUE_COLUMN_LOG_MASS`, and appends every other distinct reflex attested
-    across children at `RESIDUE_COLUMN_LOG_MASS - RESIDUE_TIE_SECONDARY_PENALTY`
-    (never divided by K, and strictly below choice 0 by `> TIE_BREAK_EPSILON` so
-    lexicographic tie-breaking never overthrows `residue_witness_child_id` in top-1).
+    across children at `RESIDUE_COLUMN_LOG_MASS - RESIDUE_WITNESS_SECONDARY_PENALTY`
+    (~60/40 witness vs runner-up prior, so runner-up reflexes stay strongly alive
+    in the beam while honoring `residue_witness_child_id` over minor derivation-count
+    jitter).
     """
     resolution = outcome.resolution
     if len(set(resolution.reflexes)) <= 1:
@@ -1829,7 +1862,7 @@ def _residue_tie_choices(outcome: ColumnOutcome) -> tuple[_ColumnChoice, ...]:
             segment,
             RESIDUE_COLUMN_LOG_MASS
             if idx == 0
-            else RESIDUE_COLUMN_LOG_MASS - RESIDUE_TIE_SECONDARY_PENALTY,
+            else RESIDUE_COLUMN_LOG_MASS - RESIDUE_WITNESS_SECONDARY_PENALTY,
             set_id=None,
             is_committed=False,
         )
@@ -2031,6 +2064,7 @@ def _committed_choices(
                 choice.log_mass - normalizer,
                 set_id=choice.set_id,
                 is_committed=choice.is_committed,
+                raw_log_mass=choice.log_mass,
             )
             for choice in choices
         )
@@ -2150,20 +2184,22 @@ def _expand_tied_outcomes(
                 outcomes[span.column_indices[0]].resolution.proto_segment is not None
             )
             if active_policy.peripheral_residue_policy == "cladistic_tie":
-                retain_col_mass = math.log(1.0 / d) / span_len
                 drop_col_mass = math.log((d - 1.0) / d) / span_len
                 if d > 2:
-                    choice0_is_retain = False
-                    mass0 = drop_col_mass
-                    mass1 = retain_col_mass
+                    retain_col_mass = math.log(1.0 / d) / span_len
                 else:
-                    choice0_is_retain = is_currently_retained
-                    mass0 = retain_col_mass
-                    mass1 = drop_col_mass
+                    retain_col_mass = (
+                        math.log(1.0 / d) - STEM_FIRST_TIE_BREAK_EPSILON
+                    ) / span_len
+                choice0_is_retain = False
+                mass0 = drop_col_mass
+                mass1 = retain_col_mass
             else:
                 choice0_is_retain = is_currently_retained
                 mass0 = RESIDUE_COLUMN_LOG_MASS
-                mass1 = RESIDUE_COLUMN_LOG_MASS - RESIDUE_TIE_SECONDARY_PENALTY
+                mass1 = RESIDUE_COLUMN_LOG_MASS - (
+                    RESIDUE_WITNESS_SECONDARY_PENALTY / span_len
+                )
 
             for col_idx in span.column_indices:
                 seg = outcomes[col_idx].resolution.reflexes[w]
@@ -2200,9 +2236,14 @@ def _expand_tied_outcomes(
     base_variant: list[ColumnOutcome] = []
     for outcome, choices in zip(outcomes, per_column, strict=True):
         choice0 = choices[0]
+        choice0_raw = (
+            choice0.log_mass if choice0.raw_log_mass is None else choice0.raw_log_mass
+        )
+        outcome_raw = outcome.effective_raw_log_mass
         if (
             choice0.proto_segment != outcome.resolution.proto_segment
             or abs(choice0.log_mass - outcome.log_mass) > 1e-15
+            or abs(choice0_raw - outcome_raw) > 1e-15
         ):
             resolution = (
                 outcome.resolution.model_copy(
@@ -2221,6 +2262,7 @@ def _expand_tied_outcomes(
                     resolution=resolution,
                     log_mass=choice0.log_mass,
                     reading=reading,
+                    raw_log_mass=choice0_raw,
                 )
             )
         else:
@@ -2262,17 +2304,29 @@ def _expand_tied_outcomes(
     variant_cap = max(1, max_variants)
     frontier: list[tuple[tuple[int, ...], float, int]] = [((), 0.0, 0)]
     truncated = False
-    for indices, choice_count, _sig in groups:
+    for indices, choice_count, group_sig in groups:
         group_masses = [
             sum(per_column[col_idx][choice_idx].log_mass for col_idx in indices)
             for choice_idx in range(choice_count)
         ]
         base_mass = group_masses[0]
-        is_subordinate = [
-            choice_idx != 0
-            and (base_mass - group_masses[choice_idx]) >= TIE_BREAK_EPSILON
-            for choice_idx in range(choice_count)
-        ]
+        is_cladistic_peripheral = (
+            active_policy.peripheral_residue_policy == "cladistic_tie"
+            and isinstance(group_sig, tuple)
+            and len(group_sig) == 2
+            and group_sig[0] == "peripheral_span"
+        )
+        if is_cladistic_peripheral:
+            # Peripheral spans under `cladistic_tie` are exempt from consuming
+            # the `max_group_deviations` budget at both d = 2 and d > 2 so core
+            # phonological alternatives are never starved.
+            is_subordinate = [False] * choice_count
+        else:
+            is_subordinate = [
+                choice_idx != 0
+                and (base_mass - group_masses[choice_idx]) >= TIE_BREAK_EPSILON
+                for choice_idx in range(choice_count)
+            ]
         if len(frontier) * choice_count > variant_cap:
             # Bounded min-heap keeps memory O(variant_cap) while preserving the
             # base variant (all choice_idx == 0) unconditionally.
@@ -2370,6 +2424,11 @@ def _expand_tied_outcomes(
                         else base_resolved_by
                     )
                     set_id = None
+                chosen_raw = (
+                    chosen.log_mass
+                    if chosen.raw_log_mass is None
+                    else chosen.raw_log_mass
+                )
                 current[col_idx] = ColumnOutcome(
                     resolution=base.resolution.model_copy(
                         update={
@@ -2385,6 +2444,7 @@ def _expand_tied_outcomes(
                         if chosen.proto_segment is None
                         else frozenset({chosen.proto_segment})
                     ),
+                    raw_log_mass=chosen_raw,
                 )
         variants.append(tuple(current))
     return tuple(variants)
@@ -2411,6 +2471,42 @@ class _CappedDistribution:
 
     concept_id: str
     candidates: tuple[Any, ...]
+
+
+def _cap_and_renormalize_distribution(
+    dist: Any,
+    top_k: int,
+) -> _CappedDistribution:
+    """Truncate a child distribution to top-k and renormalize retained mass to 1.0.
+
+    Sets each retained candidate's `probability` to sum to `1.0` and `log_score`
+    to `min(0.0, math.log(prob))` without mutating the source `NodeBeamState`, so
+    wide-beam internal clades contribute `1.0` total attestation mass on par with
+    leaves.
+    """
+    retained = dist.candidates[:top_k]
+    total_prob = math.fsum(cand.probability for cand in retained)
+    if total_prob > 0.0 and all(cand.probability > 0.0 for cand in retained):
+        renormalized = []
+        for cand in retained:
+            prob = min(1.0, max(0.0, cand.probability / total_prob))
+            log_prob = min(0.0, math.log(prob))
+            renormalized.append(
+                cand.model_copy(update={"probability": prob, "log_score": log_prob})
+            )
+    else:
+        normalizer = _logsumexp(cand.log_score for cand in retained)
+        renormalized = []
+        for cand in retained:
+            log_prob = min(0.0, cand.log_score - normalizer)
+            prob = math.exp(log_prob)
+            renormalized.append(
+                cand.model_copy(update={"probability": prob, "log_score": log_prob})
+            )
+    return _CappedDistribution(
+        concept_id=dist.concept_id,
+        candidates=tuple(renormalized),
+    )
 
 
 class ProtoInventoryAssembler:
@@ -3005,6 +3101,7 @@ class ProtoInventoryAssembler:
                 if pass_through:
                     assembled = next(iter(segments_by_child.values()))
                     column_mass = 0.0
+                    raw_column_mass = 0.0
                     effective_outcomes = outcomes
                 else:
                     effective_outcomes = _prune_dangling_structural_boundaries(
@@ -3019,6 +3116,10 @@ class ProtoInventoryAssembler:
                     )
                     column_mass = sum(
                         outcome.log_mass for outcome in effective_outcomes
+                    ) + (RESTORATION_LOG_MASS * len(active_restorations))
+                    raw_column_mass = sum(
+                        outcome.effective_raw_log_mass
+                        for outcome in effective_outcomes
                     ) + (RESTORATION_LOG_MASS * len(active_restorations))
                 if plan.contract_version == "units-v2" and assembled:
                     if pass_through:
@@ -3237,7 +3338,7 @@ class ProtoInventoryAssembler:
                         cyclic_columns=tuple(stats.cyclic_columns),
                     ),
                 )
-                best_col_stats[report_key] = (column_mass, len(effective_outcomes))
+                best_col_stats[report_key] = (raw_column_mass, len(effective_outcomes))
         if bounded_mode:
             if len(bounded_keys) > max_bounded_keys:
                 top_rks = set(
@@ -3365,6 +3466,15 @@ class ProtoInventoryAssembler:
             )
             else None
         )
+        comp_entries: list[
+            tuple[
+                list[RawCandidate],
+                dict[tuple[tuple[str, ...], str], tuple[float, ConceptAssembly]],
+                float,
+                float,
+                bool,
+            ]
+        ] = []
         for comp in components:
             comp_distributions = tuple(
                 (
@@ -3417,7 +3527,8 @@ class ProtoInventoryAssembler:
                 key=lambda rk: (-grouped_base_scores[rk], rk[0], rk[1]),
             )
             max_base_m = grouped_base_scores[winning_key]
-            if len(comp_distributions) < 2:
+            is_singleton = len(comp_distributions) < 2
+            if is_singleton:
                 evidence_quality_m = RESIDUE_COLUMN_LOG_MASS
             else:
                 top_col_mass, top_col_count = best_col_stats[winning_key]
@@ -3434,11 +3545,41 @@ class ProtoInventoryAssembler:
                 )
                 else 0.0
             )
-            delta_m = (
-                -max_base_m
-                + math.log(attestation_mass)
+            target_score_m = (
+                math.log(attestation_mass)
                 + evidence_quality_m
                 + witness_tie_break_m
+            )
+            comp_entries.append(
+                (comp_raw, comp_best, max_base_m, target_score_m, is_singleton)
+            )
+
+        multi_scores = [
+            target_score
+            for _raw, _best, _max_base, target_score, is_singleton in comp_entries
+            if not is_singleton
+        ]
+        singleton_scores = [
+            target_score
+            for _raw, _best, _max_base, target_score, is_singleton in comp_entries
+            if is_singleton
+        ]
+        if multi_scores and singleton_scores:
+            min_multi_score = min(multi_scores)
+            max_singleton_score = max(singleton_scores)
+            singleton_shift = min(
+                0.0,
+                (min_multi_score - SINGLETON_COMPONENT_CLADISTIC_MARGIN)
+                - max_singleton_score,
+            )
+        else:
+            singleton_shift = 0.0
+
+        for comp_raw, comp_best, max_base_m, target_score_m, is_singleton in comp_entries:
+            delta_m = (
+                -max_base_m
+                + target_score_m
+                + (singleton_shift if is_singleton else 0.0)
             )
             for assembled, log_score, derivation in comp_raw:
                 merged_raw.append((assembled, log_score + delta_m, derivation))
@@ -3577,10 +3718,7 @@ class ProtoInventoryAssembler:
                     and child.source_child_ids is not None
                     and len(dist.candidates) > top_k
                 ):
-                    dist = _CappedDistribution(
-                        concept_id=dist.concept_id,
-                        candidates=dist.candidates[:top_k],
-                    )
+                    dist = _cap_and_renormalize_distribution(dist, top_k)
                 available.append((child.node_id, dist))
             raw, assemblies = self.assemble_concept(
                 parent_node_id,
@@ -3986,7 +4124,11 @@ def _no_child_reproduces(
 __all__ = [
     "RESIDUE_COLUMN_CONFIDENCE",
     "RESIDUE_COLUMN_LOG_MASS",
+    "RESIDUE_TIE_SECONDARY_PENALTY",
+    "RESIDUE_WITNESS_SECONDARY_PENALTY",
     "RESTORATION_LOG_MASS",
+    "SINGLETON_COMPONENT_CLADISTIC_MARGIN",
+    "STEM_FIRST_TIE_BREAK_EPSILON",
     "AssemblyPlan",
     "BeamPolicy",
     "ColumnOutcome",
