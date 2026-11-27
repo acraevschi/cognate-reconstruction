@@ -153,11 +153,20 @@ class TreeTraverser:
                             descendant_leaf_ids=descendant_ids,
                         )
                     )
+            descendant_fallback_sources = sorted(
+                {
+                    source
+                    for child_id in active_child_ids
+                    if child_id in fallback_tainted_sources
+                    for source in fallback_tainted_sources[child_id]
+                }
+            )
             evidence_context = NodeReconstructionContext(
                 parent_node_id=parent_id,
                 active_child_ids=active_child_ids,
                 available_nodes=tuple(available_nodes),
                 concepts=dataset.concepts,
+                fallback_tainted_descendants=tuple(descendant_fallback_sources),
             )
             child_beams = tuple(beams[id(child)] for child in children)
             if parent_id in resumed:
@@ -191,14 +200,6 @@ class TreeTraverser:
                     anchors=node_anchors.get(parent_id, ()),
                     evidence_context=evidence_context,
                 )
-                descendant_fallback_sources = sorted(
-                    {
-                        source
-                        for child_id in active_child_ids
-                        if child_id in fallback_tainted_sources
-                        for source in fallback_tainted_sources[child_id]
-                    }
-                )
                 direct_fallback = bool(step.diagnostics.failure_fallback)
                 if direct_fallback or descendant_fallback_sources:
                     all_sources = tuple(
@@ -218,16 +219,22 @@ class TreeTraverser:
                     self.last_fallback_tainted_nodes = frozenset(fallback_tainted)
                     self.last_fallback_tainted_sources = dict(fallback_tainted_sources)
                     # Defensively populate optional provenance fields on
-                    # ReconstructionDiagnostics when present in the schema,
-                    # without mutating direct `failure_fallback` on ancestors.
+                    # ReconstructionDiagnostics when present in the schema and
+                    # not already stamped by the reconstructor, without mutating
+                    # direct `failure_fallback` on ancestors.
                     diag_fields = type(step.diagnostics).model_fields
                     diag_update: dict[str, object] = {}
-                    if "fallback_tainted" in diag_fields:
+                    if (
+                        "fallback_tainted" in diag_fields
+                        and getattr(step.diagnostics, "fallback_tainted", False) is not True
+                    ):
                         diag_update["fallback_tainted"] = True
-                    if "fallback_tainted_descendants" in diag_fields:
-                        diag_update["fallback_tainted_descendants"] = tuple(
-                            descendant_fallback_sources
-                        )
+                    expected_desc = tuple(descendant_fallback_sources)
+                    if (
+                        "fallback_tainted_descendants" in diag_fields
+                        and getattr(step.diagnostics, "fallback_tainted_descendants", ()) != expected_desc
+                    ):
+                        diag_update["fallback_tainted_descendants"] = expected_desc
                     if diag_update:
                         step = step.model_copy(
                             update={

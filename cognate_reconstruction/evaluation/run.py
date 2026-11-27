@@ -58,7 +58,10 @@ def trajectory_from_artifact(raw):
         cleaned["reconstruction_step"] = step_from_artifact(raw["reconstruction_step"]).model_dump(
             mode="json", exclude_computed_fields=True,
         )
-    return AgentTrajectory.model_validate_json(json.dumps(cleaned))
+    return AgentTrajectory.model_validate_json(
+        json.dumps(cleaned),
+        context={"legacy_tolerant": True},
+    )
 
 
 def failure_kind(error_type: str | None) -> str | None:

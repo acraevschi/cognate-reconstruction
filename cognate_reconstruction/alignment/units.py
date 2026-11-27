@@ -754,7 +754,23 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
                         (source for source in piece.sources if source.form_id == form.form_id),
                         None,
                     )
-                    sources.append(PieceSource(form_id=form.form_id, cognate_set_id=piece.cognate_set_id,
+                    if (
+                        matched_source is None
+                        and form.beam_rank is None
+                        and form.analysis is not None
+                        and form.analysis.claim == "source"
+                        and piece.sources
+                    ):
+                        pos_sources = [
+                            source
+                            for source in piece.sources
+                            if not source.segment_indices or position in source.segment_indices
+                        ]
+                        cand_sources = pos_sources or list(piece.sources)
+                        if len({(s.form_id, s.membership_id) for s in cand_sources}) == 1:
+                            matched_source = cand_sources[0]
+                    sources.append(PieceSource(form_id=matched_source.form_id if matched_source is not None else form.form_id,
+                                               cognate_set_id=piece.cognate_set_id,
                                                membership_id=matched_source.membership_id if matched_source is not None else None,
                                                segment_indices=(position,)))
             columns.append(EvidenceColumn(column_id="col-" + digest([key, unit, column]),

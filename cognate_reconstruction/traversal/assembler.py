@@ -767,7 +767,9 @@ def build_plan(
         overlay_ids=(inventory.request.segmentation_overlay_id, inventory.request.alignment_overlay_id) if inventory else (None, None),
         contract_version=inventory.evidence_contract_version if inventory else "legacy",
         is_persisted_legacy_contract=(
-            inventory is not None and inventory.evidence_contract_version == "legacy"
+            inventory is not None
+            and inventory.evidence_contract_version == "legacy"
+            and inventory.request.assembly_validation_call_id is not None
         ),
         residue_policy=residue_policy,
         residue_witness_index=(
@@ -1183,8 +1185,15 @@ def resolve_columns(
             outcome, _ = _resolve_residue(column, reflexes)
             return outcome, False
         structural_boundary_cols.add(column)
+        ev_unit_id = (
+            evidence_columns[column].unit_id
+            if evidence_columns and column < len(evidence_columns)
+            else None
+        )
         attested_count = sum(r is not None for r in reflexes)
-        if attested_count >= 2:
+        if attested_count >= 2 or (
+            ev_unit_id is not None and ev_unit_id.startswith("boundary:")
+        ):
             proto: str | None = _canonical_structural_boundary(
                 reflexes, plan.residue_witness_index
             )

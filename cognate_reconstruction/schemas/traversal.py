@@ -50,6 +50,7 @@ class NodeReconstructionContext(WorkbenchModel):
     active_child_ids: tuple[NonEmptyStr, ...]
     available_nodes: tuple[NodeEvidence, ...]
     concepts: tuple[ConceptMetadata, ...] = ()
+    fallback_tainted_descendants: tuple[NonEmptyStr, ...] = ()
 
     @model_validator(mode="after")
     def validate_context(self) -> NodeReconstructionContext:

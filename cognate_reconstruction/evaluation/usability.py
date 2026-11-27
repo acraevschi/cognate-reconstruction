@@ -57,8 +57,14 @@ def expected_hypothesis(case: Mapping, payload, *, revised: bool) -> dict:
     claims = set()
     patterns = {}
     for shared in spec["shared_claims"]:
-        pattern = next(p for p in inventory.recurrence_patterns
-                       if list(p.segments) == shared["reflexes"])
+        pattern = next(
+            (p for p in inventory.recurrence_patterns if list(p.segments) == shared["reflexes"]),
+            None,
+        )
+        if pattern is None:
+            if all(seg in (None, "+", "-") for seg in shared["reflexes"]):
+                continue
+            raise StopIteration(f"missing recurrence pattern for {shared['reflexes']!r}")
         confidence = shared["confidence"]
         if revised and revision["label"] == shared["label"]:
             confidence = revision["to"]

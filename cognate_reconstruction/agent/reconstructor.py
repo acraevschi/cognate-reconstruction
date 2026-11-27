@@ -762,6 +762,22 @@ class AgenticNodeReconstructor:
                 # while `committed.request.segmentation_overlay_id` records the
                 # overlay used for faithful replay.
                 step = step.model_copy(update={"input_beams": child_beams})
+            tainted_descendants = (
+                tuple(evidence_context.fallback_tainted_descendants)
+                if evidence_context is not None
+                else ()
+            )
+            if tainted_descendants:
+                step = step.model_copy(
+                    update={
+                        "diagnostics": step.diagnostics.model_copy(
+                            update={
+                                "fallback_tainted": True,
+                                "fallback_tainted_descendants": tainted_descendants,
+                            }
+                        )
+                    }
+                )
             self._report_degraded_correspondence_maps(step)
             finalized = self.orchestrator.finalize(run_result, step)
             trajectory_written = True
@@ -963,10 +979,19 @@ class AgenticNodeReconstructor:
             anchors=anchors,
         )
         self._report_degraded_correspondence_maps(step)
+        tainted_descendants = (
+            tuple(evidence_context.fallback_tainted_descendants)
+            if evidence_context is not None
+            else ()
+        )
         return step.model_copy(
             update={
                 "diagnostics": step.diagnostics.model_copy(
-                    update={"failure_fallback": True}
+                    update={
+                        "failure_fallback": True,
+                        "fallback_tainted": True,
+                        "fallback_tainted_descendants": tainted_descendants,
+                    }
                 )
             }
         )

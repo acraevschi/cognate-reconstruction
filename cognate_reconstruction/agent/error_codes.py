@@ -108,6 +108,8 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "cascade-unknown": ToolErrorCategory.PROTOCOL,
         # Committed rule order, DSL, or scope differs from the tested cascade.
         "cascade-signature-mismatch": ToolErrorCategory.PROTOCOL,
+        # Cascade preview was scoped to a concept subset and cannot back a whole-node commit.
+        "cascade-scope-incomplete": ToolErrorCategory.PROTOCOL,
         # The commit names a node other than the one being reconstructed.
         "node-mismatch": ToolErrorCategory.PROTOCOL,
         # This node already has a committed reconstruction.
@@ -146,6 +148,7 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "invalid-hypothesis-patch": ToolErrorCategory.PROTOCOL,
         "unknown-peripheral-span": ToolErrorCategory.PROTOCOL,
         "unknown-disposition": ToolErrorCategory.PROTOCOL,
+        "unknown-restoration": ToolErrorCategory.PROTOCOL,
         "conflicting-disposition": ToolErrorCategory.PROTOCOL,
         "excessive-unaccounted-residue-drop": ToolErrorCategory.PROTOCOL,
         "phoneme-classes-disabled": ToolErrorCategory.PROTOCOL,
