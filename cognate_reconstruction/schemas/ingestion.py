@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+import math
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -30,9 +31,11 @@ class DistanceMatrix(WorkbenchModel):
         for i, row in enumerate(self.values):
             if len(row) != size:
                 raise ValueError("distance matrix dimensions must be square")
-            if abs(row[i]) > 1e-9:
+            if not math.isfinite(row[i]) or abs(row[i]) > 1e-9:
                 raise ValueError("distance matrix diagonal must be zero")
             for j, value in enumerate(row):
+                if not math.isfinite(value):
+                    raise ValueError("distance matrix values must be finite")
                 if value < 0 or abs(value - self.values[j][i]) > 1e-9:
                     raise ValueError("distance matrix must be non-negative and symmetric")
         return self

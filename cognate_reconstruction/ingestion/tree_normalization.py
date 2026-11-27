@@ -11,10 +11,16 @@ _UNQUOTED_LABEL = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 def _combine_lengths(upper: float | None, lower: float | None) -> float | None:
-    if upper is None and lower is None:
-        return None
-    if upper is None or lower is None:
-        return None
+    """Combine branch lengths across a collapsed unary node.
+
+    Sums both lengths when both are known, preserves the known length when only
+    one edge carries an explicit length, and returns ``None`` only when both
+    edges are unlengthed.
+    """
+    if upper is None:
+        return lower
+    if lower is None:
+        return upper
     return upper + lower
 
 
@@ -68,13 +74,12 @@ def _label(value: str | None) -> str:
 
 
 def _length(value: float | None) -> str:
-    # The ``newick`` package represents omitted lengths as 0.0, so omit zero
-    # here to preserve classification-style Glottolog trees on round-trip.
-    if value is None or value == 0.0:
+    if value is None:
         return ""
     if not math.isfinite(value) or value < 0:
         raise ValueError("Newick branch lengths must be finite and non-negative")
-    return f":{value:g}"
+    normalized = 0.0 if value == 0.0 else value
+    return f":{normalized:g}"
 
 
 def to_newick(root: TreeNode) -> str:

@@ -12,20 +12,80 @@ from cognate_reconstruction.schemas.ingestion import (
 )
 from cognate_reconstruction.schemas.historical import HistoricalFormRole
 from cognate_reconstruction.tree import (
+    TreeNode,
     assign_node_ids,
     parse_newick,
     validate_unique_leaf_labels,
 )
 
 
+def assert_targets_are_hidden(payload: WorkbenchPayload) -> None:
+    """Refuse a payload whose gold or anchor variety is readable as leaf evidence.
+
+    The one failure that silently turns a benchmark into a lookup table: if the
+    variety supplying the answer key is still a lexicon, the model can search
+    it, and every number the run produces is meaningless. Likewise, an anchor
+    variety left in as a leaf would be reconstructed as its own ancestor, and a
+    node cannot simultaneously be both a hidden target and a visible anchor.
+    """
+    present = {lexicon.variety_id for lexicon in payload.lexicons}
+    leaked_targets = sorted(
+        binding.source_variety_id
+        for binding in payload.historical_form_bindings
+        if binding.role is HistoricalFormRole.TARGET
+        and binding.source_variety_id in present
+    )
+    if leaked_targets:
+        raise ValueError(
+            "held-out target source varieties are still present in the "
+            f"lexicons and would be visible to the model: {leaked_targets}"
+        )
+    leaked_anchors = sorted(
+        binding.source_variety_id
+        for binding in payload.historical_form_bindings
+        if binding.role is HistoricalFormRole.ANCHOR
+        and binding.source_variety_id in present
+    )
+    if leaked_anchors:
+        raise ValueError(
+            "historical anchor source varieties are still present in the "
+            "lexicons and would be reconstructed as their own ancestors: "
+            f"{leaked_anchors}"
+        )
+    node_targets = {
+        binding.node_id
+        for binding in payload.historical_form_bindings
+        if binding.role is HistoricalFormRole.TARGET
+    }
+    if bound_leaves := sorted(node_targets & present):
+        raise ValueError(
+            "target node IDs collide with lexicon variety IDs, so the gold "
+            f"node is also an observed leaf: {bound_leaves}"
+        )
+    node_anchors = {
+        binding.node_id
+        for binding in payload.historical_form_bindings
+        if binding.role is HistoricalFormRole.ANCHOR
+    }
+    if anchor_leaves := sorted(node_anchors & present):
+        raise ValueError(
+            "anchor node IDs collide with lexicon variety IDs, so the anchor "
+            f"node is also an observed leaf: {anchor_leaves}"
+        )
+    if dual_role_nodes := sorted(node_targets & node_anchors):
+        raise ValueError(
+            "historical node IDs cannot hold both target and anchor roles: "
+            f"{dual_role_nodes}"
+        )
+
+
 def _validate_historical_bindings(
     payload: WorkbenchPayload,
-    normalized_newick: str,
+    root: TreeNode,
+    node_ids: dict[int, str],
 ) -> None:
     if not payload.historical_form_bindings:
         return
-    root = parse_newick(normalized_newick)
-    node_ids = assign_node_ids(root)
     nodes_by_id = {node_id: key for key, node_id in node_ids.items()}
     objects_by_key = {}
 
@@ -95,12 +155,14 @@ def _validate_historical_bindings(
 
 def ingest_payload(payload: WorkbenchPayload) -> IngestedDataset:
     """Validate a supplied tree or induce one when it is absent."""
+    assert_targets_are_hidden(payload)
     usable_lexicons = tuple(lexicon for lexicon in payload.lexicons if lexicon.forms)
     expected = {lexicon.variety_id for lexicon in usable_lexicons}
     if len(expected) < 2:
         raise ValueError("ingestion requires at least two lexicons with usable forms")
     if payload.newick is None:
         tree = induce_tree(usable_lexicons, method=payload.tree_method)
+        tree_root = parse_newick(tree.newick)
     else:
         root = parse_newick(payload.newick)
         validate_unique_leaf_labels(root)
@@ -118,7 +180,9 @@ def ingest_payload(payload: WorkbenchPayload) -> IngestedDataset:
             origin=TreeOrigin.PROVIDED,
             leaf_variety_ids=tuple(sorted(expected)),
         )
-    _validate_historical_bindings(payload, tree.newick)
+        tree_root = normalized
+    node_ids = assign_node_ids(tree_root)
+    _validate_historical_bindings(payload, tree_root, node_ids)
     return IngestedDataset(
         lexicons=usable_lexicons,
         tree=tree,
