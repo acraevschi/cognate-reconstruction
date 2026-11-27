@@ -259,7 +259,17 @@ class PhonemeClassRegistry:
         merged: list[PhonemeClassDefinition] = []
         for class_id in sorted(by_id):
             group = by_id[class_id]
-            members = tuple(sorted({m for item in group for m in item.members}))
+            distinct_members = {item.members for item in group}
+            if len(distinct_members) > 1:
+                conflict_details = "; ".join(
+                    f"scope={list(item.scope_node_ids) or ['*']} members={list(item.members)}"
+                    for item in group
+                )
+                raise ValueError(
+                    f"conflicting phoneme class definitions for class_id={class_id!r} "
+                    f"within overlapping scope: {conflict_details}"
+                )
+            members = group[0].members
             features = tuple(dict.fromkeys(f for item in group for f in item.features))
             scope_node_ids = (
                 ()
@@ -363,7 +373,26 @@ def load_phoneme_classes_file(path: Path | str) -> PhonemeClassFileSpec:
                 "install pyyaml or provide a .json file"
             ) from error
         try:
-            raw = yaml.safe_load(raw_text)
+            class _PhonemeClassYamlLoader(yaml.SafeLoader):
+                pass
+
+            _stripped_yaml_tags = frozenset(
+                {
+                    "tag:yaml.org,2002:bool",
+                    "tag:yaml.org,2002:timestamp",
+                    "tag:yaml.org,2002:int",
+                    "tag:yaml.org,2002:float",
+                }
+            )
+            _PhonemeClassYamlLoader.yaml_implicit_resolvers = {
+                key: [
+                    (tag, regexp)
+                    for tag, regexp in resolvers
+                    if tag not in _stripped_yaml_tags
+                ]
+                for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+            }
+            raw = yaml.load(raw_text, Loader=_PhonemeClassYamlLoader)
         except Exception as error:
             raise ValueError(
                 f"malformed YAML in phoneme classes file {file_path}: {error}"

@@ -5,8 +5,15 @@ from __future__ import annotations
 from enum import StrEnum
 import math
 from typing import Any, Literal
+import unicodedata
 
-from pydantic import Field, field_serializer, model_serializer, model_validator
+from pydantic import (
+    Field,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from cognate_reconstruction.schemas.evidence import FormAnalysis
 
 from cognate_reconstruction.schemas.common import (
@@ -163,6 +170,11 @@ class LexicalForm(WorkbenchModel):
         le=1.0,
         description="Normalized beam probability from a reconstructed child beam (None for observed leaves).",
     )
+
+    @field_validator("segments", mode="after")
+    @classmethod
+    def _normalize_segments_nfc(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(unicodedata.normalize("NFC", segment) for segment in value)
 
     @field_serializer("morphological_boundary_tokens", when_used="json")
     def serialize_boundary_tokens(self, value: frozenset[str]) -> list[str]:

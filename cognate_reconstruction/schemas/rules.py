@@ -24,6 +24,11 @@ from cognate_reconstruction.schemas.common import (
 )
 
 
+_FORBIDDEN_SEGMENT_DSL_CHARS: frozenset[str] = frozenset("#_>/{},!$")
+_FORBIDDEN_CONTEXT_DSL_CHARS: frozenset[str] = frozenset(">{},!$")
+_GAP_SEGMENT_TOKENS: frozenset[str] = frozenset({"Ø", "∅"})
+
+
 def _slots_agree(from_tokens: object, from_slots: object) -> bool:
     if not isinstance(from_tokens, tuple) or not isinstance(from_slots, tuple):
         return False
@@ -70,6 +75,27 @@ class SegmentExpression(WorkbenchModel):
     @field_serializer("morphological_boundary_tokens", when_used="json")
     def serialize_boundary_tokens(self, value: frozenset[str]) -> list[str]:
         return sorted_token_set(value)
+
+    @field_validator("tokens", mode="after")
+    @classmethod
+    def _validate_literal_tokens(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for token in value:
+            if any(ch.isspace() for ch in token):
+                raise ValueError(
+                    f"whitespace is not allowed inside segment expression token {token!r}"
+                )
+            if token in _GAP_SEGMENT_TOKENS:
+                raise ValueError(
+                    f"gap marker {token!r} is not allowed in SegmentExpression.tokens; "
+                    "use empty tokens=() for deletion replacements"
+                )
+            bad = sorted({ch for ch in token if ch in _FORBIDDEN_SEGMENT_DSL_CHARS})
+            if bad:
+                raise ValueError(
+                    f"segment expression token {token!r} contains reserved DSL "
+                    f"character(s) {bad}"
+                )
+        return value
 
     @model_validator(mode="after")
     def validate_boundary_vocabulary(self) -> SegmentExpression:
@@ -178,9 +204,23 @@ class ContextExpression(WorkbenchModel):
             if not slot:
                 raise ValueError("context slot must not be empty")
             for token in slot:
+                if any(ch.isspace() for ch in token):
+                    raise ValueError(
+                        f"whitespace is not allowed inside context slot token {token!r}"
+                    )
+                if token in _GAP_SEGMENT_TOKENS:
+                    raise ValueError(
+                        f"gap marker {token!r} is not allowed in context slot tokens"
+                    )
                 if "#" in token or "_" in token:
                     raise ValueError(
                         "word boundary '#' and focus '_' are not allowed in context slot tokens"
+                    )
+                bad = sorted({ch for ch in token if ch in _FORBIDDEN_CONTEXT_DSL_CHARS})
+                if bad:
+                    raise ValueError(
+                        f"context slot token {token!r} contains reserved DSL "
+                        f"character(s) {bad}"
                     )
             canonical.append(tuple(sorted(dict.fromkeys(slot))))
         return tuple(canonical)
@@ -278,9 +318,13 @@ class ParsedSoundRule(WorkbenchModel):
     def validate_target(self) -> ParsedSoundRule:
         if not self.target.tokens:
             raise ValueError("sound-rule target must not be empty")
-        if any(t in self.target.morphological_boundary_tokens for t in self.target.tokens):
+        target_boundaries = MORPHOLOGICAL_BOUNDARY_TOKENS | self.target.morphological_boundary_tokens
+        if any(t in target_boundaries for t in self.target.tokens):
             raise ValueError("morphological boundaries may constrain context but not be targets")
-        if any(t in self.replacement.morphological_boundary_tokens for t in self.replacement.tokens):
+        replacement_boundaries = (
+            MORPHOLOGICAL_BOUNDARY_TOKENS | self.replacement.morphological_boundary_tokens
+        )
+        if any(t in replacement_boundaries for t in self.replacement.tokens):
             raise ValueError("rules may not insert morphological boundaries")
         return self
 

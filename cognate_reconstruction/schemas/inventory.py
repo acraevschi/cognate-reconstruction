@@ -24,14 +24,28 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    SerializationInfo,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from cognate_reconstruction.schemas.alignment import GAP_SEGMENT_TOKENS
-from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
+from cognate_reconstruction.schemas.common import (
+    MORPHOLOGICAL_BOUNDARY_TOKENS,
+    NonEmptyStr,
+    WorkbenchModel,
+)
 from cognate_reconstruction.schemas.evidence import ColumnBinding, UnitOrderClaim, PieceSource
 from cognate_reconstruction.schemas.phoneme_classes import PhonemeClassDefinition
 from cognate_reconstruction.schemas.rules import (
@@ -104,6 +118,59 @@ def normalize_written_gaps(row: object) -> object:
         None if isinstance(item, str) and item in WRITTEN_GAP_SPELLINGS else item
         for item in row
     )
+
+
+_LEGACY_TOLERANT_DESERIALIZATION: ContextVar[bool] = ContextVar(
+    "_LEGACY_TOLERANT_DESERIALIZATION",
+    default=False,
+)
+_PROTO_SEGMENT_GAP_SPELLINGS: frozenset[str] = GAP_SEGMENT_TOKENS | frozenset(
+    {"null", "None"}
+)
+
+
+@contextmanager
+def tolerant_legacy_deserialization() -> Iterator[None]:
+    """Preserve historical proto_segment strings (e.g. legacy 'null' or '+') during replay/load."""
+    token = _LEGACY_TOLERANT_DESERIALIZATION.set(True)
+    try:
+        yield
+    finally:
+        _LEGACY_TOLERANT_DESERIALIZATION.reset(token)
+
+
+def _is_legacy_tolerant(info: ValidationInfo | None = None) -> bool:
+    if _LEGACY_TOLERANT_DESERIALIZATION.get():
+        return True
+    ctx = info.context if info is not None else None
+    return isinstance(ctx, Mapping) and bool(ctx.get("legacy_tolerant"))
+
+
+def validate_live_proto_segment(
+    value: object,
+    info: ValidationInfo | None = None,
+) -> object:
+    """Normalize live proto_segment gap spellings and reject blank or boundary tokens.
+
+    Bypassed when ``legacy_tolerant`` is active via ``info.context`` or
+    ``tolerant_legacy_deserialization()`` so banked historical checkpoints and
+    trajectories remain losslessly readable and replayable.
+    """
+    if value is None or not isinstance(value, str):
+        return value
+    if _is_legacy_tolerant(info):
+        return value
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("proto_segment cannot be empty; use null for deletion")
+    if stripped in _PROTO_SEGMENT_GAP_SPELLINGS:
+        return None
+    if stripped in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        raise ValueError(
+            "morpheme boundary tokens '+' and '-' are structural separators, "
+            "not proto-phonemes; do not commit them as proto_segment"
+        )
+    return stripped
 
 
 def conditioning_to_env(
@@ -296,11 +363,18 @@ class CorrespondenceCommitment(WorkbenchModel):
         """
         return normalize_written_gaps(value)
 
+    @field_validator("proto_segment", mode="before")
+    @classmethod
+    def _validate_proto_segment(cls, value: object, info: ValidationInfo) -> object:
+        return validate_live_proto_segment(value, info)
+
     @model_validator(mode="wrap")
     @classmethod
     def _capture_deferred_class_conditioning(cls, data, handler):
         deferred: str | None = None
-        if isinstance(data, Mapping):
+        if isinstance(data, CorrespondenceCommitment):
+            deferred = data._deferred_conditioning
+        elif isinstance(data, Mapping):
             raw_cond = data.get("conditioning")
             if isinstance(raw_cond, str) and "$" in raw_cond:
                 normalized = normalize_conditioning_string(raw_cond)
@@ -321,6 +395,32 @@ class CorrespondenceCommitment(WorkbenchModel):
                     "'conditioning'"
                 )
         return obj
+
+    @model_serializer(mode="wrap")
+    def _serialize_with_deferred_conditioning(
+        self,
+        handler: Any,
+        info: SerializationInfo,
+    ) -> Any:
+        data = handler(self)
+        if (
+            isinstance(data, dict)
+            and self._deferred_conditioning is not None
+            and self.conditioning is None
+        ):
+            excluded = info.exclude
+            is_excluded = (
+                isinstance(excluded, (set, frozenset, Mapping))
+                and "conditioning" in excluded
+            )
+            included = info.include
+            is_included = included is None or (
+                isinstance(included, (set, frozenset, Mapping))
+                and "conditioning" in included
+            )
+            if is_included and not is_excluded:
+                data["conditioning"] = self._deferred_conditioning
+        return data
 
     @field_validator("conditioning", mode="before")
     @classmethod
@@ -396,6 +496,11 @@ class ResidueDisposition(WorkbenchModel):
     explanation: NonEmptyStr = Field(
         description="Required rationale explaining why this column overrides the node's residue_policy.",
     )
+
+    @field_validator("proto_segment", mode="before")
+    @classmethod
+    def _validate_proto_segment(cls, value: object, info: ValidationInfo) -> object:
+        return validate_live_proto_segment(value, info)
 
 
 class SpanDisposition(WorkbenchModel):
@@ -529,6 +634,11 @@ class SharedCorrespondenceClaim(WorkbenchModel):
             "null/omit for unconditioned elsewhere branch."
         ),
     )
+
+    @field_validator("proto_segment", mode="before")
+    @classmethod
+    def _validate_proto_segment(cls, value: object, info: ValidationInfo) -> object:
+        return validate_live_proto_segment(value, info)
 
     @field_validator("conditioning", mode="before")
     @classmethod
@@ -796,7 +906,8 @@ class CommittedProtoInventory(WorkbenchModel):
     def _validate_approved_shared_claims(cls, value, handler, info: ValidationInfo):
         if not isinstance(value, (list, tuple)):
             return handler(value)
-        ctx = {"allow_materialized_shared_claim": True}
+        base_ctx = dict(info.context) if isinstance(info.context, Mapping) else {}
+        ctx = {**base_ctx, "allow_materialized_shared_claim": True}
         validated = []
         for item in value:
             if isinstance(item, SharedCorrespondenceClaim):
@@ -1051,4 +1162,6 @@ __all__ = [
     "derive_set_id",
     "normalize_conditioning_string",
     "normalize_written_gaps",
+    "tolerant_legacy_deserialization",
+    "validate_live_proto_segment",
 ]

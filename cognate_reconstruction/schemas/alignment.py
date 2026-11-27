@@ -462,4 +462,9 @@ class CorrespondenceInventory(WorkbenchModel):
                 raise ValueError(
                     "every correspondence set must have one segment per node"
                 )
+        for item in self.recurrence_patterns:
+            if len(item.segments) != width:
+                raise ValueError(
+                    "every recurrence pattern must have one segment per node"
+                )
         return self
