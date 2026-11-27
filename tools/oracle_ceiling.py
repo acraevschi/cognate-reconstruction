@@ -152,15 +152,25 @@ def oracle_map(forms: dict[str, tuple[str, ...]], gold: dict[str, tuple[str, ...
     counts: dict[str, collections.Counter] = collections.defaultdict(
         collections.Counter
     )
-    for concept_id, segments in forms.items():
+    for concept_id in sorted(forms):
         if concept_id not in gold:
             continue
+        segments = forms[concept_id]
         source_row, gold_row = align_pair(segments, gold[concept_id])
         for source, target in zip(source_row, gold_row, strict=True):
             if source is not None:
                 counts[source][target] += 1
     return {
-        source: counter.most_common(1)[0][0] for source, counter in counts.items()
+        source: max(
+            counter,
+            key=lambda target: (
+                counter[target],
+                target == source,
+                target is not None,
+                target or "",
+            ),
+        )
+        for source, counter in counts.items()
     }
 
 
@@ -561,9 +571,10 @@ def observe(
     gap in the alignment is not a token there.
     """
     occurrences: dict[str, list[Occurrence]] = collections.defaultdict(list)
-    for concept_id, segments in forms.items():
+    for concept_id in sorted(forms):
         if concept_id not in gold:
             continue
+        segments = forms[concept_id]
         source_row, gold_row = align_pair(segments, gold[concept_id])
         etymon_id = (
             etymon_ids.get(concept_id, concept_id)
@@ -682,16 +693,16 @@ def _conditioned_rules_with_stats(
         raise ValueError(
             f"unknown cv_rule_filter {cv_rule_filter!r}; choose from {CV_RULE_FILTERS}"
         )
-    if cv_rule_filter == "none":
-        default = collections.Counter(
-            item.target for item in occurrences
-        ).most_common(1)[0][0]
-    else:
-        raw_counts = collections.Counter(item.target for item in occurrences)
-        default = max(
-            enumerate(raw_counts),
-            key=lambda item: (raw_counts[item[1]], item[1] == source, -item[0]),
-        )[1]
+    raw_counts = collections.Counter(item.target for item in occurrences)
+    default = max(
+        raw_counts,
+        key=lambda target: (
+            raw_counts[target],
+            target == source,
+            target is not None,
+            target or "",
+        ),
+    )
     default_filtered = False
     selected = _select_conditioned_splits(
         source, occurrences, default, cv_rule_filter=cv_rule_filter
@@ -749,6 +760,151 @@ def conditioned_rules(
     return selected, default
 
 
+def _build_contextual_rules_full(
+    child_id: str,
+    forms: dict[str, tuple[str, ...]],
+    gold: dict[str, tuple[str, ...]],
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+    etymon_ids: Mapping[str, str] | None = None,
+) -> tuple[
+    list[ReconstructionRule],
+    tuple[str, ...],
+    set[str],
+    set[str],
+    dict[str, tuple[Environment, ...]],
+    dict[str, tuple[Environment, ...]],
+    dict[str, bool],
+    set[str],
+    dict[str, tuple[Environment, ...]],
+]:
+    observations = observe(forms, gold, etymon_ids=etymon_ids)
+    conditioned: dict[str, list[tuple[str | None, Environment]]] = {}
+    defaults: dict[str, str | None] = {}
+    filtered_sources: set[str] = set()
+    rejected_envs_by_source: dict[str, tuple[Environment, ...]] = {}
+    for source, occurrences in sorted(observations.items()):
+        if source in BOUNDARIES:
+            continue
+        splits, default, default_filtered, rejected_envs = _conditioned_rules_with_stats(
+            source, occurrences, cv_rule_filter=cv_rule_filter
+        )
+        if default_filtered:
+            filtered_sources.add(source)
+        if rejected_envs:
+            rejected_envs_by_source[source] = rejected_envs
+        # A boundary cannot be a replacement, though it may still condition one.
+        splits = [item for item in splits if item[0] not in BOUNDARIES]
+        if default in BOUNDARIES:
+            default = source
+        conditioned[source] = splits
+        defaults[source] = default
+
+    # Order at individual-rule granularity so:
+    # 1. conditioned rules of a source precede its unconditioned default,
+    # 2. a rule whose target is another rule's replacement runs first (counterfeeding),
+    # 3. a conditioned rule runs before any rule rewriting its left/right context token (bleeding).
+    candidate_items: list[
+        tuple[str, str, str | None, Environment | None, ReconstructionRule, int]
+    ] = []
+    for source in sorted(defaults):
+        occs = observations[source]
+        for idx, (target, environment) in enumerate(conditioned[source]):
+            if target == source:
+                continue
+            rule = _rule(child_id, _render(source, target, environment))
+            if rule is None:
+                continue
+            support = sum(
+                1 for occ in occs if occ.matches(environment) and occ.target == target
+            )
+            candidate_items.append(
+                (f"{source}#c{idx}", source, target, environment, rule, support)
+            )
+        if defaults[source] != source:
+            rule = _rule(child_id, _render(source, defaults[source], None))
+            if rule is not None:
+                support = sum(1 for occ in occs if occ.target != source)
+                candidate_items.append(
+                    (
+                        f"{source}#default",
+                        source,
+                        defaults[source],
+                        None,
+                        rule,
+                        support,
+                    )
+                )
+
+    by_key = {item[0]: item for item in candidate_items}
+    deps: dict[str, set[str | None]] = {item[0]: set() for item in candidate_items}
+    for ka, sa, ta, ea, _, _ in candidate_items:
+        ctx_tokens = (
+            {
+                tok
+                for tok in (ea.left, ea.right)
+                if tok is not None and tok != sa
+            }
+            if ea is not None
+            else set()
+        )
+        for kb, sb, _, eb, _, _ in candidate_items:
+            if ka == kb:
+                continue
+            if sa == sb and ea is not None and eb is None:
+                deps[kb].add(ka)
+            if ta is not None and ta == sb and sa != sb:
+                deps[ka].add(kb)
+            if ctx_tokens and sb in ctx_tokens:
+                deps[kb].add(ka)
+
+    rule_support = {item[0]: item[5] for item in candidate_items}
+    ordered_keys, dropped_keys = _order_sources_with_dropped(
+        deps,
+        cycle_breaking=cycle_breaking,
+        source_support=rule_support,
+    )
+    rules: list[ReconstructionRule] = []
+    active_conditioned_envs_list: dict[str, list[Environment]] = {}
+    has_active_default: dict[str, bool] = {}
+    for key in ordered_keys:
+        _, source, _, environment, rule, _ = by_key[key]
+        rules.append(rule)
+        if environment is not None:
+            active_conditioned_envs_list.setdefault(source, []).append(environment)
+        else:
+            has_active_default[source] = True
+    active_conditioned_envs = {
+        source: tuple(envs)
+        for source, envs in active_conditioned_envs_list.items()
+    }
+    dropped = tuple(sorted({by_key[key][1] for key in dropped_keys}))
+    dropped_default_sources = {
+        by_key[key][1] for key in dropped_keys if by_key[key][3] is None
+    }
+    dropped_cond_envs_list: dict[str, list[Environment]] = {}
+    for key in dropped_keys:
+        _, source, _, environment, _, _ = by_key[key]
+        if environment is not None:
+            dropped_cond_envs_list.setdefault(source, []).append(environment)
+    dropped_conditioned_envs = {
+        source: tuple(envs) for source, envs in dropped_cond_envs_list.items()
+    }
+    seen_sources = {source for source in observations if source not in BOUNDARIES}
+    return (
+        rules,
+        dropped,
+        seen_sources,
+        filtered_sources,
+        rejected_envs_by_source,
+        active_conditioned_envs,
+        has_active_default,
+        dropped_default_sources,
+        dropped_conditioned_envs,
+    )
+
+
 def _build_contextual_rules_with_meta(
     child_id: str,
     forms: dict[str, tuple[str, ...]],
@@ -766,59 +922,24 @@ def _build_contextual_rules_with_meta(
     dict[str, tuple[Environment, ...]],
     dict[str, bool],
 ]:
-    observations = observe(forms, gold, etymon_ids=etymon_ids)
-    conditioned: dict[str, list[tuple[str | None, Environment]]] = {}
-    defaults: dict[str, str | None] = {}
-    filtered_sources: set[str] = set()
-    rejected_envs_by_source: dict[str, tuple[Environment, ...]] = {}
-    for source, occurrences in observations.items():
-        if source in BOUNDARIES:
-            continue
-        splits, default, default_filtered, rejected_envs = _conditioned_rules_with_stats(
-            source, occurrences, cv_rule_filter=cv_rule_filter
-        )
-        if default_filtered:
-            filtered_sources.add(source)
-        if rejected_envs:
-            rejected_envs_by_source[source] = rejected_envs
-        # A boundary cannot be a replacement, though it may still condition one.
-        splits = [item for item in splits if item[0] not in BOUNDARIES]
-        if default in BOUNDARIES:
-            default = source
-        conditioned[source] = splits
-        defaults[source] = default
-
-    produced = {
-        source: {defaults[source], *(target for target, _ in conditioned[source])}
-        for source in defaults
-        if defaults[source] != source or conditioned[source]
-    }
-    source_support = {
-        source: sum(1 for occ in occurrences if occ.target != source)
-        for source, occurrences in observations.items()
-    }
-    ordered, dropped = _order_sources_with_dropped(
-        produced,
+    (
+        rules,
+        dropped,
+        seen_sources,
+        filtered_sources,
+        rejected_envs_by_source,
+        active_conditioned_envs,
+        has_active_default,
+        _,
+        _,
+    ) = _build_contextual_rules_full(
+        child_id,
+        forms,
+        gold,
         cycle_breaking=cycle_breaking,
-        source_support=source_support,
+        cv_rule_filter=cv_rule_filter,
+        etymon_ids=etymon_ids,
     )
-    rules: list[ReconstructionRule] = []
-    active_conditioned_envs: dict[str, tuple[Environment, ...]] = {}
-    has_active_default: dict[str, bool] = {}
-    for source in ordered:
-        cond_envs: list[Environment] = []
-        for target, environment in conditioned[source]:
-            rule = _rule(child_id, _render(source, target, environment))
-            if rule is not None:
-                rules.append(rule)
-                cond_envs.append(environment)
-        if cond_envs:
-            active_conditioned_envs[source] = tuple(cond_envs)
-        rule = _rule(child_id, _render(source, defaults[source], None))
-        if rule is not None:
-            rules.append(rule)
-            has_active_default[source] = True
-    seen_sources = {source for source in observations if source not in BOUNDARIES}
     return (
         rules,
         dropped,
@@ -878,7 +999,7 @@ def _exact(
     )
 
 
-def _branch_rules_with_meta(
+def _branch_rules_full(
     child_id: str,
     forms: dict[str, tuple[str, ...]],
     gold: dict[str, tuple[str, ...]],
@@ -897,6 +1018,8 @@ def _branch_rules_with_meta(
     dict[str, tuple[Environment, ...]],
     dict[str, tuple[Environment, ...]],
     dict[str, bool],
+    set[str],
+    dict[str, tuple[Environment, ...]],
 ]:
     if oracle == ASSEMBLY:
         raise SystemExit(
@@ -960,6 +1083,8 @@ def _branch_rules_with_meta(
             {},
             {},
             cf_has_default,
+            set(cf_dropped),
+            {},
         )
     (
         contextual,
@@ -969,7 +1094,9 @@ def _branch_rules_with_meta(
         ctx_rejected_envs,
         ctx_active_envs,
         ctx_has_default,
-    ) = _build_contextual_rules_with_meta(
+        ctx_dropped_defaults,
+        ctx_dropped_envs,
+    ) = _build_contextual_rules_full(
         child_id,
         forms,
         gold,
@@ -989,6 +1116,8 @@ def _branch_rules_with_meta(
             {},
             {},
             cf_has_default,
+            set(cf_dropped),
+            {},
         )
     return (
         contextual,
@@ -999,6 +1128,61 @@ def _branch_rules_with_meta(
         ctx_rejected_envs,
         ctx_active_envs,
         ctx_has_default,
+        ctx_dropped_defaults,
+        ctx_dropped_envs,
+    )
+
+
+def _branch_rules_with_meta(
+    child_id: str,
+    forms: dict[str, tuple[str, ...]],
+    gold: dict[str, tuple[str, ...]],
+    gold_alternatives: dict[str, tuple[tuple[str, ...], ...]],
+    oracle: str,
+    *,
+    cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+    etymon_ids: Mapping[str, str] | None = None,
+) -> tuple[
+    list[ReconstructionRule],
+    bool,
+    tuple[str, ...],
+    set[str],
+    set[str],
+    dict[str, tuple[Environment, ...]],
+    dict[str, tuple[Environment, ...]],
+    dict[str, bool],
+]:
+    (
+        rules,
+        fell_back,
+        dropped,
+        seen_sources,
+        filtered_sources,
+        rejected_envs,
+        active_envs,
+        has_default,
+        _,
+        _,
+    ) = _branch_rules_full(
+        child_id,
+        forms,
+        gold,
+        gold_alternatives,
+        oracle,
+        cycle_breaking=cycle_breaking,
+        cv_rule_filter=cv_rule_filter,
+        etymon_ids=etymon_ids,
+    )
+    return (
+        rules,
+        fell_back,
+        dropped,
+        seen_sources,
+        filtered_sources,
+        rejected_envs,
+        active_envs,
+        has_default,
     )
 
 
@@ -1121,13 +1305,14 @@ def column_targets(
                 )
                 if consumed < length:
                     wanted = gold[consumed]
-                    penalty = 0 if wanted in options[index] else 1
-                    offer(
-                        index + 1,
-                        consumed + 1,
-                        (cost + penalty, emitted - 1, tie + index),
-                        (index, consumed, wanted),
-                    )
+                    if wanted not in BOUNDARIES or wanted in options[index]:
+                        penalty = 0 if wanted in options[index] else 1
+                        offer(
+                            index + 1,
+                            consumed + 1,
+                            (cost + penalty, emitted - 1, tie + index),
+                            (index, consumed, wanted),
+                        )
             if consumed < length:
                 # A gold segment no column produced.
                 offer(
@@ -1461,6 +1646,8 @@ def build_commitments(
             alignment_overlay_id=None,
         )
         for target, environment in splits.get(reflexes, ()):
+            if target in BOUNDARIES:
+                continue
             commitments.append(
                 CorrespondenceCommitment(
                     set_id=set_id,
@@ -1476,11 +1663,14 @@ def build_commitments(
                     ),
                 )
             )
+        default_value = values[reflexes]
+        if default_value in BOUNDARIES:
+            continue
         commitments.append(
             CorrespondenceCommitment(
                 set_id=set_id,
                 reflexes=reflexes,
-                proto_segment=values[reflexes],
+                proto_segment=default_value,
                 support=support[reflexes],
                 confidence=1.0,
                 rationale=(
@@ -1816,15 +2006,20 @@ def measure(
     # `compare_to_nearest`: on Polynesian `1443` WALK carries four gold forms and
     # scoring against only the last of them is a defect of this script, not a
     # property of the harness.
-    gold = {form.concept_id: form.segments for form in binding.forms}
+    sorted_gold_forms = sorted(
+        binding.forms,
+        key=lambda form: (form.concept_id, form.segments, form.form_id),
+    )
+    gold: dict[str, tuple[str, ...]] = {}
     alternatives: dict[str, list[tuple[str, ...]]] = collections.defaultdict(list)
-    for form in binding.forms:
+    for form in sorted_gold_forms:
+        gold.setdefault(form.concept_id, form.segments)
         alternatives[form.concept_id].append(form.segments)
     gold_alternatives = {
-        # Deduplicated in order, exactly as `agent/service.py` does, so the two
-        # readings of the same binding cannot differ.
+        # Deduplicated in canonical sorted order so measure() is invariant to
+        # binding.forms iteration order.
         concept_id: tuple(dict.fromkeys(forms))
-        for concept_id, forms in alternatives.items()
+        for concept_id, forms in sorted(alternatives.items())
     }
 
     lexicons = {lexicon.variety_id: lexicon for lexicon in payload.lexicons}
@@ -2146,6 +2341,47 @@ def count_identity_fallbacks(
     return count
 
 
+def count_cycle_dropped_fallbacks(
+    test_forms: Mapping[str, Sequence[str]],
+    *,
+    seen_train_sources: set[str],
+    active_conditioned_envs: Mapping[str, Sequence[Environment]] | None = None,
+    has_active_default: Mapping[str, bool] | None = None,
+    dropped_default_sources: Collection[str] = (),
+    dropped_conditioned_envs: Mapping[str, Sequence[Environment]] | None = None,
+) -> int:
+    """Count non-boundary test tokens falling back to identity due to cycle-dropped rules."""
+    active_cond_map = active_conditioned_envs or {}
+    default_map = has_active_default or {}
+    dropped_defaults = set(dropped_default_sources)
+    dropped_cond_map = dropped_conditioned_envs or {}
+    if not dropped_defaults and not dropped_cond_map:
+        return 0
+    count = 0
+    for segments in test_forms.values():
+        seq = tuple(segments)
+        length = len(seq)
+        for index, token in enumerate(seq):
+            if token in BOUNDARIES or token not in seen_train_sources:
+                continue
+            occ = Occurrence(
+                target=None,
+                left=seq[index - 1] if index > 0 else None,
+                right=seq[index + 1] if index + 1 < length else None,
+                word_initial=index == 0,
+                word_final=index + 1 == length,
+            )
+            if any(occ.matches(env) for env in active_cond_map.get(token, ())):
+                continue
+            if default_map.get(token, False):
+                continue
+            if token in dropped_defaults or any(
+                occ.matches(env) for env in dropped_cond_map.get(token, ())
+            ):
+                count += 1
+    return count
+
+
 def _find_tree_node(root, node_ids: dict[int, str], target_node_id: str):
     stack = [root]
     while stack:
@@ -2192,13 +2428,18 @@ def measure_cv(
             f"gold node {binding.node_id!r} is not an internal node of this tree"
         )
 
-    gold = {form.concept_id: form.segments for form in binding.forms}
+    sorted_gold_forms = sorted(
+        binding.forms,
+        key=lambda form: (form.concept_id, form.segments, form.form_id),
+    )
+    gold: dict[str, tuple[str, ...]] = {}
     alternatives: dict[str, list[tuple[str, ...]]] = collections.defaultdict(list)
-    for form in binding.forms:
+    for form in sorted_gold_forms:
+        gold.setdefault(form.concept_id, form.segments)
         alternatives[form.concept_id].append(form.segments)
     gold_alternatives = {
         concept_id: tuple(dict.fromkeys(forms))
-        for concept_id, forms in alternatives.items()
+        for concept_id, forms in sorted(alternatives.items())
     }
 
     lexicons = {lexicon.variety_id: lexicon for lexicon in payload.lexicons}
@@ -2235,6 +2476,7 @@ def measure_cv(
     total_fallbacks = 0
     total_dropped_sources = 0
     total_identity_fallbacks = 0
+    total_cycle_dropped_fallbacks = 0
 
     for fold_index, test_tuple in enumerate(folds):
         test_cids = set(test_tuple)
@@ -2304,7 +2546,9 @@ def measure_cv(
                     rejected_cond_envs,
                     active_cond_envs,
                     has_active_default,
-                ) = _branch_rules_with_meta(
+                    dropped_default_sources,
+                    dropped_cond_envs,
+                ) = _branch_rules_full(
                     child_id,
                     train_child_forms,
                     train_gold,
@@ -2336,6 +2580,14 @@ def measure_cv(
                     rejected_conditioned_envs=rejected_cond_envs,
                     active_conditioned_envs=active_cond_envs,
                     has_active_default=has_active_default,
+                )
+                total_cycle_dropped_fallbacks += count_cycle_dropped_fallbacks(
+                    test_child_forms,
+                    seen_train_sources=seen_sources,
+                    active_conditioned_envs=active_cond_envs,
+                    has_active_default=has_active_default,
+                    dropped_default_sources=dropped_default_sources,
+                    dropped_conditioned_envs=dropped_cond_envs,
                 )
 
             step = reconstructor.reconstruct(parent_id, child_beams, rules=rules)
@@ -2401,6 +2653,8 @@ def measure_cv(
         "mean_top_ned": mean_top_ned,
         "mean_beam_ned": mean_beam_ned,
         "identity_fallback_count": total_identity_fallbacks,
+        "cycle_dropped_fallback_count": total_cycle_dropped_fallbacks,
+        "total_fallback_count": total_identity_fallbacks + total_cycle_dropped_fallbacks,
         "rules_written": total_rules_written,
         "branches": total_branches,
         "fallback_branches": total_fallbacks,
@@ -2464,7 +2718,9 @@ def run(
         print(
             f"cv_folds: {cv_result['cv_folds']}   clusters: {cv_result['cluster_count']}   "
             f"rule_filter: {cv_result['cv_rule_filter']}   "
-            f"identity_fallbacks: {cv_result['identity_fallback_count']}"
+            f"identity_fallbacks: {cv_result['identity_fallback_count']}   "
+            f"cycle_dropped_fallbacks: {cv_result['cycle_dropped_fallback_count']}   "
+            f"total_fallbacks: {cv_result['total_fallback_count']}"
         )
         print(
             f"  top  exact  {cv_result['top_exact']:>3}/{cv_result['evaluated_concepts']}  "

@@ -289,7 +289,9 @@ def committed_branch_rules(
                         directionality_rationale=record[3],
                     )
                 )
-    return tuple(rules), tuple(committed), tuple(failed)
+    committed_set = set(committed)
+    dedup_failed = tuple(dict.fromkeys(node for node in failed if node not in committed_set))
+    return tuple(rules), tuple(dict.fromkeys(committed)), dedup_failed
 
 
 def _functional_recovery(
@@ -331,6 +333,81 @@ def _functional_recovery(
     return hits / len(transformed)
 
 
+def _ordered_rule_matches(
+    committed: Sequence[str],
+    true_inverse_rules: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Match committed rules against true inverse rules in cascade order.
+
+    Finds a monotone non-strictly-increasing alignment of committed rules to
+    parseable true inverse rules so duplicate spellings of one step (`x > k`
+    and `x > k / _`) can both match the same true rule while out-of-order
+    cascades (`k > t` before `t > s`) cannot both be credited.
+    """
+    true_entries = [
+        (dsl, shape)
+        for dsl in true_inverse_rules
+        if (shape := rule_shape(dsl)) is not None
+    ]
+    if not committed or not true_entries:
+        return (), (), tuple(dsl for dsl, _ in true_entries)
+
+    comm_shapes = [rule_shape(dsl) for dsl in committed]
+    n = len(committed)
+    m = len(true_entries)
+    # dp[i][j] = (distinct_true_matched, total_committed_matched, matched_pairs)
+    # over committed[i:] and true_entries[j:], where j may be matched repeatedly
+    # if consecutive committed rules spell the same step, or advanced strictly.
+    # Actually simplest exact DP: state is (i, j) where we consider matching
+    # committed[i] against true_entries[j] (staying at j or advancing from j).
+    # Track matched pairs as tuples of (comm_idx, true_idx).
+    # Since true_idx is monotonically non-decreasing, distinct count increases
+    # iff true_idx != last_true_idx!
+    # State: (i, last_true_idx_plus_1) -> (distinct_true, comm_count, tuple_of_pairs)
+    dp: dict[tuple[int, int], tuple[int, int, tuple[tuple[int, int], ...]]] = {
+        (0, 0): (0, 0, ())
+    }
+    for i in range(n):
+        c_shape = comm_shapes[i]
+        next_dp: dict[tuple[int, int], tuple[int, int, tuple[tuple[int, int], ...]]] = {}
+
+        def offer(state_j: int, val: tuple[int, int, tuple[tuple[int, int], ...]]) -> None:
+            prev = next_dp.get((i + 1, state_j))
+            if prev is None or (val[0], val[1]) > (prev[0], prev[1]):
+                next_dp[(i + 1, state_j)] = val
+
+        for (_ci, last_p1), (d_cnt, c_cnt, pairs) in dp.items():
+            # Option 1: skip committed[i]
+            offer(last_p1, (d_cnt, c_cnt, pairs))
+            # Option 2: match committed[i] to true_entries[j] for j >= max(0, last_p1 - 1)
+            if c_shape is not None:
+                start_j = max(0, last_p1 - 1)
+                for j in range(start_j, m):
+                    if true_entries[j][1] == c_shape:
+                        is_new_true = (j + 1) > last_p1
+                        offer(
+                            j + 1,
+                            (
+                                d_cnt + (1 if is_new_true else 0),
+                                c_cnt + 1,
+                                (*pairs, (i, j)),
+                            ),
+                        )
+        dp = next_dp
+
+    best = max(dp.values(), key=lambda item: (item[0], item[1]))
+    matched_pairs = best[2]
+    matched_comm = tuple(committed[ci] for ci, _ in matched_pairs)
+    matched_true_indices = {ti for _, ti in matched_pairs}
+    matched_true = tuple(
+        dsl for idx, (dsl, _) in enumerate(true_entries) if idx in matched_true_indices
+    )
+    unmatched_true = tuple(
+        dsl for idx, (dsl, _) in enumerate(true_entries) if idx not in matched_true_indices
+    )
+    return matched_comm, matched_true, unmatched_true
+
+
 def score_run(
     answer_key: SyntheticAnswerKey,
     trajectories: Sequence[AgentTrajectory],
@@ -350,6 +427,7 @@ def score_run(
         if branch_rules is not None
         else committed_branch_rules(trajectories)
     )
+    failed_set = set(failed_nodes)
     by_child: dict[str, list[CommittedBranchRule]] = {}
     for rule in rules:
         by_child.setdefault(rule.child_node_id, []).append(rule)
@@ -359,17 +437,10 @@ def score_run(
         committed = tuple(
             rule.dsl for rule in by_child.get(answer.node_id, ())
         )
-        true_shapes = {
-            shape: dsl
-            for dsl in answer.inverse_rules
-            if (shape := rule_shape(dsl)) is not None
-        }
-        matched: list[str] = []
-        for dsl in committed:
-            shape = rule_shape(dsl)
-            if shape in true_shapes:
-                matched.append(dsl)
-        matched_shapes = {rule_shape(dsl) for dsl in matched}
+        matched, matched_true, unmatched_true = _ordered_rule_matches(
+            committed, answer.inverse_rules
+        )
+        parent_failed = answer.parent_node_id in failed_set
         scores.append(
             BranchScore(
                 node_id=answer.node_id,
@@ -379,22 +450,18 @@ def score_run(
                 true_forward_rules=answer.rules,
                 true_inverse_rules=answer.inverse_rules,
                 committed_rules=committed,
-                matched_rules=tuple(matched),
-                matched_true_rules=tuple(
-                    dsl
-                    for shape, dsl in true_shapes.items()
-                    if shape in matched_shapes
-                ),
-                unmatched_true_rules=tuple(
-                    dsl
-                    for shape, dsl in true_shapes.items()
-                    if shape not in matched_shapes
-                ),
-                functional_recovery_rate=_functional_recovery(
-                    answer_key,
-                    answer.node_id,
-                    answer.parent_node_id,
-                    committed,
+                matched_rules=matched,
+                matched_true_rules=matched_true,
+                unmatched_true_rules=unmatched_true,
+                functional_recovery_rate=(
+                    None
+                    if parent_failed
+                    else _functional_recovery(
+                        answer_key,
+                        answer.node_id,
+                        answer.parent_node_id,
+                        committed,
+                    )
                 ),
                 # The one directionality fact a machine can settle: the answer
                 # key gave this branch no rule, so nothing about it changed, and

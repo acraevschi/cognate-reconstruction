@@ -207,7 +207,12 @@ def measure(
     binding = select_binding(payload, root_id, gold_node_id)
     alternatives: dict[str, list[tuple[str, ...]]] = collections.defaultdict(list)
     for form in binding.forms:
-        alternatives[form.concept_id].append(form.segments)
+        target = (
+            strip_boundaries(form.segments)
+            if boundaries == "strip"
+            else form.segments
+        )
+        alternatives[form.concept_id].append(target)
     gold = {
         concept_id: tuple(dict.fromkeys(forms))
         for concept_id, forms in alternatives.items()
@@ -270,7 +275,13 @@ def measure(
             if targets is None:
                 # No gold here to aim at; carry the longest child form upward so
                 # a concept scored only at a higher node is not thrown away.
-                produced[concept_id] = [max(rows, key=len)]
+                carried_rows = (
+                    [strip_boundaries(row) for row in rows]
+                    if boundaries == "strip"
+                    else rows
+                )
+                carried_rows = [row for row in carried_rows if row] or rows
+                produced[concept_id] = [max(carried_rows, key=len)]
                 continue
             produced[concept_id] = [reaches(columns, targets)[1]]
         rows_by_node[parent_id] = produced
