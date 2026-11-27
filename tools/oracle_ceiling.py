@@ -62,16 +62,19 @@ from typing import Any, Literal
 
 import _bootstrap  # noqa: F401  (bind to this checkout; see module)
 
+from cognate_reconstruction.alignment.correspondence_sets import unit_set_id
 from cognate_reconstruction.alignment.environments import (
     WORD_EDGE_TOKEN,
     context_tokens,
     environment_matches,
     readings_from,
 )
+from cognate_reconstruction.alignment.units import evidence_map
 from cognate_reconstruction.evaluation.forward import build_etymon_cluster_split
 from cognate_reconstruction.evaluation.metrics import compare_to_nearest
 from cognate_reconstruction.rules.engine import RuleEngine
 from cognate_reconstruction.rules.parser import parse_rule, NoOpRuleError
+from cognate_reconstruction.schemas.evidence import ColumnBinding
 from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
 from cognate_reconstruction.schemas.lexicon import LexicalForm
 from cognate_reconstruction.schemas.inventory import (
@@ -90,7 +93,7 @@ from cognate_reconstruction.traversal.assembler import (
     ProtoInventoryAssembler,
     build_plan,
 )
-from cognate_reconstruction.traversal.beam import make_leaf_beam
+from cognate_reconstruction.traversal.beam import beam_to_lexicon, make_leaf_beam
 from cognate_reconstruction.traversal.reconstructor import RuleBasedReconstructor
 from cognate_reconstruction.tree import assign_node_ids, parse_newick, postorder_groups
 
@@ -1866,6 +1869,10 @@ def _oracle_inventory(
     commitments: tuple[CorrespondenceCommitment, ...],
     residue_policy: ResiduePolicy,
     residue_witness_child_id: str | None,
+    *,
+    column_bindings: tuple[ColumnBinding, ...] = (),
+    evidence_revision: str | None = None,
+    evidence_contract_version: Literal["legacy", "units-v2"] = "legacy",
 ) -> CommittedProtoInventory:
     return CommittedProtoInventory(
         request=CommitProtoInventoryArgs(
@@ -1878,8 +1885,440 @@ def _oracle_inventory(
                 "oracle inventory: one value per correspondence set, voted "
                 "against the withheld gold"
             ),
-        )
+        ),
+        column_bindings=column_bindings,
+        evidence_revision=evidence_revision,
+        evidence_contract_version=evidence_contract_version,
     )
+
+
+def _column_bindings_from_alignment_map(
+    alignment_map,
+    child_node_ids: Sequence[str],
+) -> tuple[ColumnBinding, ...]:
+    """Derive ``ColumnBinding`` entries matching ``inventory_evidence.column_bindings``."""
+    index_by_child = {child_id: idx for idx, child_id in enumerate(child_node_ids)}
+    width = len(child_node_ids)
+    bindings: dict[str, ColumnBinding] = {}
+    for alignment in alignment_map.alignments:
+        col_count = max(
+            (len(m.aligned_segments) for m in alignment.members), default=0
+        )
+        rows = [(None,) * col_count for _ in range(width)]
+        for member in alignment.members:
+            if not member.is_anchor and member.variety_id in index_by_child:
+                rows[index_by_child[member.variety_id]] = member.aligned_segments
+        for col_idx, col in enumerate(alignment.evidence_columns):
+            reflexes = tuple(
+                row[col_idx] if col_idx < len(row) else None for row in rows
+            )
+            bindings[col.column_id] = ColumnBinding(
+                column_id=col.column_id,
+                set_id=unit_set_id(
+                    reflexes,
+                    col.scope_id,
+                    tuple(child_node_ids),
+                    alignment_map.evidence_revision,
+                ),
+                reflexes=reflexes,
+            )
+    return tuple(bindings.values())
+
+
+@dataclass(frozen=True)
+class _UnitsColumnEvidence:
+    """One units-v2 alignment reading at a node, keyed by column `set_id`."""
+
+    rows: tuple[tuple[str | None, ...], ...]
+    live: tuple[tuple[int, str, tuple[str | None, ...]], ...]
+    wanted: tuple[str | None, ...]
+    scored: bool
+
+
+def _pick_gold_free_witness_child(
+    child_node_ids: Sequence[str],
+    child_beams: tuple,
+) -> str:
+    """Choose a deterministic residue witness strictly from child beam coverage (zero gold)."""
+    counts = {beam.node_id: len(beam.distributions) for beam in child_beams}
+    return max(
+        child_node_ids,
+        key=lambda cid: (counts.get(cid, 0), -list(child_node_ids).index(cid)),
+    )
+
+
+def _units_v2_column_evidence(
+    child_node_ids: Sequence[str],
+    child_beams: tuple,
+    alignment_map,
+    bindings_by_col_id: Mapping[str, ColumnBinding],
+    gold_alternatives: dict[str, tuple[tuple[str, ...], ...]],
+) -> tuple[_UnitsColumnEvidence, ...]:
+    """Align and price units-v2 columns per component against `gold_alternatives`."""
+    index_by_child = {child_id: idx for idx, child_id in enumerate(child_node_ids)}
+    width = len(child_node_ids)
+    top1_ids_by_child: dict[str, dict[str, str]] = {
+        beam.node_id: {
+            dist.concept_id: dist.candidates[0].candidate_id
+            for dist in beam.distributions
+            if dist.candidates
+        }
+        for beam in child_beams
+    }
+
+    # Prefer top-1 candidate alignments per concept while ensuring every
+    # concept/component in alignment_map has at least one reading.
+    by_concept: dict[str, list[Any]] = collections.defaultdict(list)
+    for aln in alignment_map.alignments:
+        by_concept[aln.concept_id].append(aln)
+
+    selected_alignments: list[Any] = []
+    for concept_id in sorted(by_concept):
+        alns = by_concept[concept_id]
+        top1_alns = [
+            aln
+            for aln in alns
+            if all(
+                member.is_anchor
+                or member.form_id
+                == top1_ids_by_child.get(member.variety_id, {}).get(concept_id)
+                for member in aln.members
+            )
+        ]
+        selected_alignments.extend(top1_alns if top1_alns else alns)
+
+    evidence: list[_UnitsColumnEvidence] = []
+    for aln in selected_alignments:
+        col_count = max(
+            (len(m.aligned_segments) for m in aln.members), default=0
+        )
+        rows_list = [(None,) * col_count for _ in range(width)]
+        for member in aln.members:
+            if not member.is_anchor and member.variety_id in index_by_child:
+                rows_list[index_by_child[member.variety_id]] = member.aligned_segments
+        rows = tuple(rows_list)
+        live_entries: list[tuple[int, str, tuple[str | None, ...]]] = []
+        for col_idx, ecol in enumerate(aln.evidence_columns):
+            reflexes = tuple(
+                row[col_idx] if col_idx < len(row) else None for row in rows
+            )
+            if not any(seg is not None for seg in reflexes):
+                continue
+            binding = bindings_by_col_id.get(ecol.column_id)
+            if binding is None:
+                continue
+            live_entries.append((col_idx, binding.set_id, reflexes))
+        live = tuple(live_entries)
+        targets = gold_alternatives.get(aln.concept_id)
+        if targets is None:
+            evidence.append(
+                _UnitsColumnEvidence(
+                    rows=rows, live=live, wanted=(None,) * len(live), scored=False
+                )
+            )
+            continue
+        options = [
+            frozenset(seg for seg in reflexes if seg is not None)
+            for _, _, reflexes in live
+        ]
+        _, assignment = min(
+            (column_targets(options, target) for target in targets),
+            key=lambda item: item[0],
+        )
+        evidence.append(
+            _UnitsColumnEvidence(
+                rows=rows, live=live, wanted=assignment, scored=True
+            )
+        )
+    return tuple(evidence)
+
+
+def _units_v2_unconditioned_values(
+    evidence: Sequence[_UnitsColumnEvidence],
+) -> tuple[
+    dict[str, str | None],
+    collections.Counter,
+    dict[str, tuple[str | None, ...]],
+]:
+    votes: dict[str, collections.Counter] = collections.defaultdict(
+        collections.Counter
+    )
+    support: collections.Counter = collections.Counter()
+    reflexes_by_set: dict[str, tuple[str | None, ...]] = {}
+    for item in evidence:
+        for _, set_id, reflexes in item.live:
+            support[set_id] += 1
+            reflexes_by_set.setdefault(set_id, reflexes)
+        if not item.scored:
+            continue
+        for (_, set_id, _), value in zip(item.live, item.wanted, strict=True):
+            votes[set_id][value] += 1
+    return (
+        {set_id: _pick(tally) for set_id, tally in votes.items()},
+        support,
+        reflexes_by_set,
+    )
+
+
+def _units_v2_conditioned_values(
+    evidence: Sequence[_UnitsColumnEvidence],
+    values: dict[str, str | None],
+) -> dict[str, list[tuple[str | None, RuleEnvironment]]]:
+    observations: dict[
+        str, list[tuple[tuple, int, str | None]]
+    ] = collections.defaultdict(list)
+    for item in evidence:
+        if not item.scored:
+            continue
+        width = max((len(row) for row in item.rows), default=0)
+        decided: dict[int, object] = {idx: frozenset() for idx in range(width)}
+        for col_idx, set_id, _ in item.live:
+            val = values.get(set_id)
+            decided[col_idx] = frozenset() if val is None else frozenset({val})
+        readings = readings_from(item.rows, decided)
+        for (col_idx, set_id, _), value in zip(item.live, item.wanted, strict=True):
+            observations[set_id].append((readings, col_idx, value))
+
+    splits: dict[str, list[tuple[str | None, RuleEnvironment]]] = {}
+    for set_id, seen in observations.items():
+        default = values.get(set_id)
+        exceptions = [item for item in seen if item[2] != default]
+        if not exceptions:
+            continue
+        usable: list[tuple[int, int, str, str | None, RuleEnvironment]] = []
+        for environment in _candidate_environments(seen):
+            matched = [
+                item
+                for item in seen
+                if environment_matches(environment, item[0], item[1]) is True
+            ]
+            if not matched:
+                continue
+            wanted = {item[2] for item in matched}
+            if len(wanted) != 1:
+                continue
+            target = wanted.pop()
+            if target == default:
+                continue
+            usable.append(
+                (
+                    -len(matched),
+                    -_environment_parts(environment),
+                    environment.model_dump_json(),
+                    target,
+                    environment,
+                )
+            )
+        selected: list[tuple[str | None, RuleEnvironment]] = []
+        covered: set[int] = set()
+        outstanding = {id(item) for item in exceptions}
+        for _, _, _, target, environment in sorted(usable, key=lambda x: x[:3]):
+            matched = {
+                id(item)
+                for item in exceptions
+                if environment_matches(environment, item[0], item[1]) is True
+            }
+            if not matched - covered:
+                continue
+            selected.append((target, environment))
+            covered |= matched
+            if covered >= outstanding:
+                break
+        if selected:
+            splits[set_id] = selected
+    return splits
+
+
+def _build_units_v2_commitments(
+    values: dict[str, str | None],
+    support: collections.Counter,
+    reflexes_by_set: Mapping[str, tuple[str | None, ...]],
+    splits: Mapping[str, list[tuple[str | None, RuleEnvironment]]],
+    *,
+    gold_free: bool = False,
+) -> tuple[CorrespondenceCommitment, ...]:
+    commitments: list[CorrespondenceCommitment] = []
+    for set_id in sorted(support):
+        if set_id not in values:
+            continue
+        reflexes = reflexes_by_set[set_id]
+        for target, environment in splits.get(set_id, ()):
+            if target in BOUNDARIES:
+                continue
+            commitments.append(
+                CorrespondenceCommitment(
+                    set_id=set_id,
+                    reflexes=reflexes,
+                    proto_segment=target,
+                    conditioning=environment,
+                    support=support[set_id],
+                    confidence=1.0,
+                    rationale="oracle (units-v2): a pure environment over this node's gold",
+                    directionality_rationale=(
+                        "oracle: computed from withheld gold, not a linguistic claim"
+                    ),
+                )
+            )
+        default_value = values[set_id]
+        if default_value in BOUNDARIES:
+            continue
+        commitments.append(
+            CorrespondenceCommitment(
+                set_id=set_id,
+                reflexes=reflexes,
+                proto_segment=default_value,
+                support=support[set_id],
+                confidence=1.0,
+                rationale=(
+                    "strict-internal gold-free unanimous consensus across daughters"
+                    if gold_free
+                    else "oracle (units-v2): the value reaching gold in the most columns showing this set"
+                ),
+                directionality_rationale=(
+                    "strict-internal gold-free consensus (unanimous daughter retention)"
+                    if gold_free
+                    else "oracle: computed from withheld gold, not a linguistic claim"
+                ),
+            )
+        )
+    return tuple(commitments)
+
+
+def assembly_step_units_v2(
+    parent_node_id: str,
+    child_node_ids: Sequence[str],
+    child_beams: tuple,
+    gold_alternatives: dict[str, tuple[tuple[str, ...], ...]] | None,
+    assembler: ProtoInventoryAssembler,
+):
+    """Assemble one node via ``units-v2`` partial-cognacy alignments.
+
+    When ``gold_alternatives`` is ``None`` (``--strict-internal`` on an
+    unattested internal node), builds a strictly gold-free unanimous consensus
+    inventory + deterministic witness retention so no root gold leaks downward.
+    """
+    child_lexicons = tuple(beam_to_lexicon(beam) for beam in child_beams)
+    alignment_map, _work = evidence_map(child_lexicons, assembler.aligner)
+    bindings = _column_bindings_from_alignment_map(alignment_map, child_node_ids)
+    bindings_by_col_id = {b.column_id: b for b in bindings}
+
+    if gold_alternatives is None:
+        evidence = _units_v2_column_evidence(
+            child_node_ids, child_beams, alignment_map, bindings_by_col_id, {}
+        )
+        support: collections.Counter = collections.Counter()
+        reflexes_by_set: dict[str, tuple[str | None, ...]] = {}
+        unanimous_values: dict[str, str | None] = {}
+        for item in evidence:
+            for _, set_id, reflexes in item.live:
+                support[set_id] += 1
+                reflexes_by_set.setdefault(set_id, reflexes)
+        for set_id, reflexes in reflexes_by_set.items():
+            non_null = [r for r in reflexes if r is not None and r not in BOUNDARIES]
+            if len(non_null) >= 2 and len(set(non_null)) == 1:
+                unanimous_values[set_id] = non_null[0]
+        commitments = _build_units_v2_commitments(
+            unanimous_values, support, reflexes_by_set, {}, gold_free=True
+        )
+        witness = _pick_gold_free_witness_child(child_node_ids, child_beams)
+        inventory = _oracle_inventory(
+            parent_node_id,
+            child_node_ids,
+            commitments,
+            ResiduePolicy.RETAIN_FROM_WITNESS,
+            witness,
+            column_bindings=bindings,
+            evidence_revision=alignment_map.evidence_revision,
+            evidence_contract_version="units-v2",
+        )
+        step = assembler.reconstruct(
+            parent_node_id, child_beams, inventory=inventory
+        )
+        return step, inventory, f"gold_free_consensus/retain_from_witness[{witness}]"
+
+    evidence = _units_v2_column_evidence(
+        child_node_ids,
+        child_beams,
+        alignment_map,
+        bindings_by_col_id,
+        gold_alternatives,
+    )
+    values, support, reflexes_by_set = _units_v2_unconditioned_values(evidence)
+    splits = _units_v2_conditioned_values(evidence, values)
+    shapes = [
+        (
+            "unconditioned",
+            _build_units_v2_commitments(values, support, reflexes_by_set, {}),
+        ),
+    ]
+    if splits:
+        shapes.append(
+            (
+                "conditioned",
+                _build_units_v2_commitments(
+                    values, support, reflexes_by_set, splits
+                ),
+            )
+        )
+    residues: list[tuple[ResiduePolicy, str | None]] = [
+        (ResiduePolicy.RETAIN_FROM_WITNESS, child_id) for child_id in child_node_ids
+    ] + [(ResiduePolicy.DROP, None)]
+
+    best = None
+    for shape, commitments in shapes:
+        for policy, witness in residues:
+            inventory = _oracle_inventory(
+                parent_node_id,
+                child_node_ids,
+                commitments,
+                policy,
+                witness,
+                column_bindings=bindings,
+                evidence_revision=alignment_map.evidence_revision,
+                evidence_contract_version="units-v2",
+            )
+            step = assembler.reconstruct(
+                parent_node_id, child_beams, inventory=inventory
+            )
+            scored = _score_against_gold(step, gold_alternatives)
+            if best is None or scored > best[0]:
+                label = policy.value + (
+                    f"[{witness}]" if witness is not None else ""
+                )
+                best = (scored, step, inventory, f"{shape}/{label}")
+    _, step, inventory, label = best
+    return step, inventory, label
+
+
+def assembly_step_gold_free_legacy(
+    parent_node_id: str,
+    child_node_ids: Sequence[str],
+    child_beams: tuple,
+    forms_by_child: dict[str, dict[str, tuple[str, ...]]],
+    assembler: ProtoInventoryAssembler,
+):
+    """Legacy whole-string gold-free assembly for unattested internal nodes under ``--strict-internal``."""
+    evidence = column_evidence(child_node_ids, forms_by_child, {}, assembler)
+    support: collections.Counter = collections.Counter()
+    unanimous_values: dict[tuple[str | None, ...], str | None] = {}
+    for item in evidence:
+        for _, reflexes in item.live:
+            support[reflexes] += 1
+    for reflexes in support:
+        non_null = [r for r in reflexes if r is not None and r not in BOUNDARIES]
+        if len(non_null) >= 2 and len(set(non_null)) == 1:
+            unanimous_values[reflexes] = non_null[0]
+    commitments = build_commitments(child_node_ids, unanimous_values, support, {})
+    witness = _pick_gold_free_witness_child(child_node_ids, child_beams)
+    inventory = _oracle_inventory(
+        parent_node_id,
+        child_node_ids,
+        commitments,
+        ResiduePolicy.RETAIN_FROM_WITNESS,
+        witness,
+    )
+    step = assembler.reconstruct(parent_node_id, child_beams, inventory=inventory)
+    return step, inventory, f"gold_free_consensus/retain_from_witness[{witness}]"
 
 
 def _score_against_gold(
@@ -2017,6 +2456,13 @@ class OracleMeasurement:
     oracle_ceiling_version: str = ORACLE_CEILING_VERSION_V1
     dropped_cycle_sources_count: int = 0
     dropped_cycle_sources_by_branch: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    units_v2: bool = False
+    strict_internal: bool = False
+    strict_internal_unattested_nodes: tuple[str, ...] = ()
+
+    @property
+    def evidence_contract(self) -> str:
+        return "units-v2" if self.units_v2 else "legacy_whole_string"
 
     @property
     def top_exact_rate(self) -> float:
@@ -2085,6 +2531,12 @@ class OracleMeasurement:
             "nodes_with_cross_branch_assembly": (
                 self.nodes_with_cross_branch_assembly
             ),
+            "evidence_contract": self.evidence_contract,
+            "units_v2": self.units_v2,
+            "strict_internal": self.strict_internal,
+            "strict_internal_unattested_nodes": list(
+                self.strict_internal_unattested_nodes
+            ),
         }
 
 
@@ -2150,6 +2602,26 @@ def select_binding(payload: WorkbenchPayload, root_id: str, requested: str | Non
     )
 
 
+def _extract_binding_gold(
+    binding,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[tuple[str, ...], ...]]]:
+    """Return deterministic `(gold, gold_alternatives)` maps from a target binding."""
+    sorted_gold_forms = sorted(
+        binding.forms,
+        key=lambda form: (form.concept_id, form.segments, form.form_id),
+    )
+    gold: dict[str, tuple[str, ...]] = {}
+    alternatives: dict[str, list[tuple[str, ...]]] = collections.defaultdict(list)
+    for form in sorted_gold_forms:
+        gold.setdefault(form.concept_id, form.segments)
+        alternatives[form.concept_id].append(form.segments)
+    gold_alternatives = {
+        concept_id: tuple(dict.fromkeys(forms))
+        for concept_id, forms in sorted(alternatives.items())
+    }
+    return gold, gold_alternatives
+
+
 def measure(
     payload: WorkbenchPayload,
     beam_width: int = 5,
@@ -2157,8 +2629,19 @@ def measure(
     oracle: str = CONTEXT_FREE,
     gold_node_id: str | None = None,
     cycle_breaking: Literal["drop", "greedy"] = CYCLE_BREAKING_DROP,
+    units_v2: bool = False,
+    strict_internal: bool = False,
 ) -> OracleMeasurement:
-    """Run the real reconstructor with a perfect rule set on every branch."""
+    """Run the real reconstructor with a perfect rule set on every branch.
+
+    Optional additive modes:
+    - ``units_v2=True``: enable ``carry_analysis=True`` on leaf beams and
+      align/assemble via ``units-v2`` partial-cognacy evidence contracts.
+    - ``strict_internal=True``: forbid root gold leakage to internal nodes;
+      internal nodes carrying their own target binding fit against their own
+      attested intermediate gold, while unattested internal nodes run strictly
+      gold-free.
+    """
     if oracle not in ORACLES:
         raise SystemExit(f"unknown oracle {oracle!r}; choose from {ORACLES}")
     if cycle_breaking not in CYCLE_BREAKING_MODES:
@@ -2173,6 +2656,11 @@ def measure(
     node_ids = assign_node_ids(root)
     root_id = node_ids[id(root)]
     binding = select_binding(payload, root_id, gold_node_id)
+    target_bindings_by_node = {
+        b.node_id: b
+        for b in payload.historical_form_bindings
+        if b.role.value == "target"
+    }
 
     # Two views of the same gold, and the split is deliberate. Rule construction
     # needs one aligned target per concept and a segment map is single-valued,
@@ -2181,29 +2669,21 @@ def measure(
     # `compare_to_nearest`: on Polynesian `1443` WALK carries four gold forms and
     # scoring against only the last of them is a defect of this script, not a
     # property of the harness.
-    sorted_gold_forms = sorted(
-        binding.forms,
-        key=lambda form: (form.concept_id, form.segments, form.form_id),
-    )
-    gold: dict[str, tuple[str, ...]] = {}
-    alternatives: dict[str, list[tuple[str, ...]]] = collections.defaultdict(list)
-    for form in sorted_gold_forms:
-        gold.setdefault(form.concept_id, form.segments)
-        alternatives[form.concept_id].append(form.segments)
-    gold_alternatives = {
-        # Deduplicated in canonical sorted order so measure() is invariant to
-        # binding.forms iteration order.
-        concept_id: tuple(dict.fromkeys(forms))
-        for concept_id, forms in sorted(alternatives.items())
+    gold, gold_alternatives = _extract_binding_gold(binding)
+    gold_by_node = {
+        nid: _extract_binding_gold(b)
+        for nid, b in target_bindings_by_node.items()
     }
 
     lexicons = {lexicon.variety_id: lexicon for lexicon in payload.lexicons}
     beams = {}
     forms_by_node: dict[str, dict[str, tuple[str, ...]]] = {}
     for leaf in root.get_leaves():
-        # Preserve the banked probe's whole-string reading. units-v1 controls
-        # live in evidence_contract_probe.py; these are distinct estimands.
-        beams[id(leaf)] = make_leaf_beam(lexicons[leaf.label], beam_width=beam_width, carry_analysis=False)
+        # Preserve the banked probe's whole-string reading by default; opt into
+        # `units-v2` partial cognacy with `units_v2=True` (`--units-v2`).
+        beams[id(leaf)] = make_leaf_beam(
+            lexicons[leaf.label], beam_width=beam_width, carry_analysis=units_v2
+        )
         forms_by_node[leaf.label] = {
             form.concept_id: form.segments for form in lexicons[leaf.label].forms
         }
@@ -2236,19 +2716,49 @@ def measure(
     cross_branch_rates: list[float] = []
     dropped_by_branch: list[tuple[str, tuple[str, ...]]] = []
     dropped_total = 0
+    strict_unattested_nodes: list[str] = []
     for children, parent in postorder_groups(root):
         parent_id = node_ids[id(parent)]
         child_ids = [node_ids[id(child)] for child in children]
         child_beams = tuple(beams[id(child)] for child in children)
+        if strict_internal:
+            if parent_id in gold_by_node:
+                node_gold, node_gold_alternatives = gold_by_node[parent_id]
+                node_has_gold = True
+            else:
+                node_gold, node_gold_alternatives = {}, {}
+                node_has_gold = False
+                strict_unattested_nodes.append(parent_id)
+        else:
+            node_gold, node_gold_alternatives = gold, gold_alternatives
+            node_has_gold = True
+
         if oracle == ASSEMBLY:
-            step, inventory, residue_label = assembly_step(
-                parent_id,
-                child_ids,
-                child_beams,
-                forms_by_node,
-                gold_alternatives,
-                assembler,
-            )
+            if units_v2:
+                step, inventory, residue_label = assembly_step_units_v2(
+                    parent_id,
+                    child_ids,
+                    child_beams,
+                    node_gold_alternatives if node_has_gold else None,
+                    assembler,
+                )
+            elif not node_has_gold:
+                step, inventory, residue_label = assembly_step_gold_free_legacy(
+                    parent_id,
+                    child_ids,
+                    child_beams,
+                    forms_by_node,
+                    assembler,
+                )
+            else:
+                step, inventory, residue_label = assembly_step(
+                    parent_id,
+                    child_ids,
+                    child_beams,
+                    forms_by_node,
+                    node_gold_alternatives,
+                    assembler,
+                )
             commitments_written += len(inventory.request.commitments)
             branches += len(child_ids)
             residue_choices.append(f"{parent_id}={residue_label}")
@@ -2260,22 +2770,25 @@ def measure(
             )
         else:
             rules: list[ReconstructionRule] = []
-            for child_id in child_ids:
-                built, fell_back, dropped_sources, _, _, _, _, _ = _branch_rules_with_meta(
-                    child_id,
-                    forms_by_node[child_id],
-                    gold,
-                    gold_alternatives,
-                    oracle,
-                    cycle_breaking=cycle_breaking,
-                )
-                rules.extend(built)
-                rules_written += len(built)
-                branches += 1
-                fallbacks += fell_back
-                if dropped_sources:
-                    dropped_by_branch.append((child_id, dropped_sources))
-                    dropped_total += len(dropped_sources)
+            if node_has_gold:
+                for child_id in child_ids:
+                    built, fell_back, dropped_sources, _, _, _, _, _ = _branch_rules_with_meta(
+                        child_id,
+                        forms_by_node[child_id],
+                        node_gold,
+                        node_gold_alternatives,
+                        oracle,
+                        cycle_breaking=cycle_breaking,
+                    )
+                    rules.extend(built)
+                    rules_written += len(built)
+                    branches += 1
+                    fallbacks += fell_back
+                    if dropped_sources:
+                        dropped_by_branch.append((child_id, dropped_sources))
+                        dropped_total += len(dropped_sources)
+            else:
+                branches += len(child_ids)
             step = reconstructor.reconstruct(parent_id, child_beams, rules=rules)
         beams[id(parent)] = step.output_beam
         forms_by_node[parent_id] = {
@@ -2367,6 +2880,9 @@ def measure(
         oracle_ceiling_version=_oracle_ceiling_version(cycle_breaking),
         dropped_cycle_sources_count=dropped_total,
         dropped_cycle_sources_by_branch=tuple(dropped_by_branch),
+        units_v2=units_v2,
+        strict_internal=strict_internal,
+        strict_internal_unattested_nodes=tuple(strict_unattested_nodes),
     )
 
 
@@ -2578,6 +3094,8 @@ def measure_cv(
     cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
     seed: str = "cv-v1",
     allowed_shared_affix_units: Collection[str] = (),
+    units_v2: bool = False,
+    strict_internal: bool = False,
 ) -> dict[str, Any]:
     """Etymon-cluster-disjoint K-fold cross-validation for branch-cascade oracles."""
     if oracle == ASSEMBLY or oracle not in BRANCH_ORACLES:
@@ -2603,18 +3121,11 @@ def measure_cv(
             f"gold node {binding.node_id!r} is not an internal node of this tree"
         )
 
-    sorted_gold_forms = sorted(
-        binding.forms,
-        key=lambda form: (form.concept_id, form.segments, form.form_id),
-    )
-    gold: dict[str, tuple[str, ...]] = {}
-    alternatives: dict[str, list[tuple[str, ...]]] = collections.defaultdict(list)
-    for form in sorted_gold_forms:
-        gold.setdefault(form.concept_id, form.segments)
-        alternatives[form.concept_id].append(form.segments)
-    gold_alternatives = {
-        concept_id: tuple(dict.fromkeys(forms))
-        for concept_id, forms in sorted(alternatives.items())
+    gold, gold_alternatives = _extract_binding_gold(binding)
+    gold_by_node = {
+        b.node_id: _extract_binding_gold(b)
+        for b in payload.historical_form_bindings
+        if b.role.value == "target"
     }
 
     lexicons = {lexicon.variety_id: lexicon for lexicon in payload.lexicons}
@@ -2652,6 +3163,7 @@ def measure_cv(
     total_dropped_sources = 0
     total_identity_fallbacks = 0
     total_cycle_dropped_fallbacks = 0
+    strict_unattested_nodes: list[str] = []
 
     for fold_index, test_tuple in enumerate(folds):
         test_cids = set(test_tuple)
@@ -2680,7 +3192,7 @@ def measure_cv(
         forms_by_node: dict[str, dict[str, tuple[str, ...]]] = {}
         for leaf in target_leaves:
             leaf_beam = make_leaf_beam(
-                lexicons[leaf.label], beam_width=beam_width, carry_analysis=False
+                lexicons[leaf.label], beam_width=beam_width, carry_analysis=units_v2
             )
             beams[id(leaf)] = leaf_beam.model_copy(
                 update={
@@ -2702,68 +3214,92 @@ def measure_cv(
             parent_id = node_ids[id(parent)]
             child_ids = [node_ids[id(child)] for child in children]
             child_beams = tuple(beams[id(child)] for child in children)
-            rules: list[ReconstructionRule] = []
-            for child_id in child_ids:
-                train_child_forms = {
-                    cid: segs
-                    for cid, segs in forms_by_node[child_id].items()
-                    if cid in train_cids
-                }
-                assert not (set(train_child_forms) & test_cids), (
-                    "test-concept forms must never enter train branch rule fitting"
-                )
-                (
-                    built,
-                    fell_back,
-                    dropped_sources,
-                    seen_sources,
-                    filtered_sources,
-                    rejected_cond_envs,
-                    active_cond_envs,
-                    has_active_default,
-                    dropped_default_sources,
-                    dropped_cond_envs,
-                ) = _branch_rules_full(
-                    child_id,
-                    train_child_forms,
-                    train_gold,
-                    train_gold_alt,
-                    oracle,
-                    cycle_breaking=cycle_breaking,
-                    cv_rule_filter=cv_rule_filter,
-                    etymon_ids=concept_to_etymon,
-                )
-                rules.extend(built)
-                total_rules_written += len(built)
-                total_branches += 1
-                total_fallbacks += int(fell_back)
-                total_dropped_sources += len(dropped_sources)
+            if strict_internal:
+                if parent_id in gold_by_node:
+                    raw_ng, raw_nga = gold_by_node[parent_id]
+                    node_train_gold = {
+                        cid: segs for cid, segs in raw_ng.items() if cid in train_cids
+                    }
+                    node_train_gold_alt = {
+                        cid: alts for cid, alts in raw_nga.items() if cid in train_cids
+                    }
+                    node_has_gold = True
+                else:
+                    node_train_gold = {}
+                    node_train_gold_alt = {}
+                    node_has_gold = False
+                    if fold_index == 0:
+                        strict_unattested_nodes.append(parent_id)
+            else:
+                node_train_gold = train_gold
+                node_train_gold_alt = train_gold_alt
+                node_has_gold = True
 
-                test_child_forms = {
-                    cid: segs
-                    for cid, segs in forms_by_node[child_id].items()
-                    if cid in test_cids
-                }
-                active_rule_sources = {
-                    token for rule in built for token in rule.rule.target.tokens
-                }
-                total_identity_fallbacks += count_identity_fallbacks(
-                    test_child_forms,
-                    seen_train_sources=seen_sources,
-                    filtered_sources=filtered_sources,
-                    active_rule_sources=active_rule_sources,
-                    rejected_conditioned_envs=rejected_cond_envs,
-                    active_conditioned_envs=active_cond_envs,
-                    has_active_default=has_active_default,
-                )
-                total_cycle_dropped_fallbacks += count_cycle_dropped_fallbacks(
-                    test_child_forms,
-                    seen_train_sources=seen_sources,
-                    active_conditioned_envs=active_cond_envs,
-                    has_active_default=has_active_default,
-                    dropped_default_sources=dropped_default_sources,
-                    dropped_conditioned_envs=dropped_cond_envs,
-                )
+            rules: list[ReconstructionRule] = []
+            if node_has_gold:
+                for child_id in child_ids:
+                    train_child_forms = {
+                        cid: segs
+                        for cid, segs in forms_by_node[child_id].items()
+                        if cid in train_cids
+                    }
+                    assert not (set(train_child_forms) & test_cids), (
+                        "test-concept forms must never enter train branch rule fitting"
+                    )
+                    (
+                        built,
+                        fell_back,
+                        dropped_sources,
+                        seen_sources,
+                        filtered_sources,
+                        rejected_cond_envs,
+                        active_cond_envs,
+                        has_active_default,
+                        dropped_default_sources,
+                        dropped_cond_envs,
+                    ) = _branch_rules_full(
+                        child_id,
+                        train_child_forms,
+                        node_train_gold,
+                        node_train_gold_alt,
+                        oracle,
+                        cycle_breaking=cycle_breaking,
+                        cv_rule_filter=cv_rule_filter,
+                        etymon_ids=concept_to_etymon,
+                    )
+                    rules.extend(built)
+                    total_rules_written += len(built)
+                    total_branches += 1
+                    total_fallbacks += int(fell_back)
+                    total_dropped_sources += len(dropped_sources)
+
+                    test_child_forms = {
+                        cid: segs
+                        for cid, segs in forms_by_node[child_id].items()
+                        if cid in test_cids
+                    }
+                    active_rule_sources = {
+                        token for rule in built for token in rule.rule.target.tokens
+                    }
+                    total_identity_fallbacks += count_identity_fallbacks(
+                        test_child_forms,
+                        seen_train_sources=seen_sources,
+                        filtered_sources=filtered_sources,
+                        active_rule_sources=active_rule_sources,
+                        rejected_conditioned_envs=rejected_cond_envs,
+                        active_conditioned_envs=active_cond_envs,
+                        has_active_default=has_active_default,
+                    )
+                    total_cycle_dropped_fallbacks += count_cycle_dropped_fallbacks(
+                        test_child_forms,
+                        seen_train_sources=seen_sources,
+                        active_conditioned_envs=active_cond_envs,
+                        has_active_default=has_active_default,
+                        dropped_default_sources=dropped_default_sources,
+                        dropped_conditioned_envs=dropped_cond_envs,
+                    )
+            else:
+                total_branches += len(child_ids)
 
             step = reconstructor.reconstruct(parent_id, child_beams, rules=rules)
             beams[id(parent)] = step.output_beam
@@ -2814,6 +3350,10 @@ def measure_cv(
         "gold_node_id": binding.node_id,
         "oracle": oracle,
         "oracle_ceiling_version": _oracle_ceiling_version(cycle_breaking),
+        "evidence_contract": "units-v2" if units_v2 else "legacy_whole_string",
+        "units_v2": units_v2,
+        "strict_internal": strict_internal,
+        "strict_internal_unattested_nodes": strict_unattested_nodes,
         "beam_width": beam_width,
         "cv_folds": cv_folds,
         "cluster_count": len(clusters),
@@ -2849,6 +3389,8 @@ def run(
     cycle_breaking: Literal["drop", "greedy"] | None = None,
     cv_folds: int | None = None,
     cv_rule_filter: Literal["none", "majority_min3", "ge2hit"] = "none",
+    units_v2: bool = False,
+    strict_internal: bool = False,
 ) -> int:
     resolved_cycle_breaking: Literal["drop", "greedy"] = (
         (CYCLE_BREAKING_GREEDY if cv_folds is not None else CYCLE_BREAKING_DROP)
@@ -2860,6 +3402,7 @@ def run(
     payload = WorkbenchPayload.model_validate_json(
         payload_path.read_text(encoding="utf-8")
     )
+    evidence_contract = "units-v2" if units_v2 else "legacy_whole_string"
     if cv_folds is not None:
         try:
             cv_result = measure_cv(
@@ -2870,6 +3413,8 @@ def run(
                 cv_folds=cv_folds,
                 cycle_breaking=resolved_cycle_breaking,
                 cv_rule_filter=cv_rule_filter,
+                units_v2=units_v2,
+                strict_internal=strict_internal,
             )
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
@@ -2878,7 +3423,7 @@ def run(
                 {
                     **_bootstrap.measurement_envelope(payload_path),
                     "measurement": "oracle_ceiling_cv",
-                    "evidence_contract": "legacy_whole_string",
+                    "evidence_contract": evidence_contract,
                     **cv_result,
                 }
             )
@@ -2888,7 +3433,8 @@ def run(
         print(
             f"root node: {cv_result['root_node_id']}   gold node: {cv_result['gold_node_id']}   "
             f"oracle: {cv_result['oracle']}   cycle_breaking: {cv_result['cycle_breaking']}   "
-            f"version: {cv_result['oracle_ceiling_version']}"
+            f"version: {cv_result['oracle_ceiling_version']}   "
+            f"contract: {evidence_contract}   strict_internal: {strict_internal}"
         )
         print(
             f"cv_folds: {cv_result['cv_folds']}   clusters: {cv_result['cluster_count']}   "
@@ -2916,6 +3462,8 @@ def run(
             oracle=oracle,
             gold_node_id=gold_node_id,
             cycle_breaking=resolved_cycle_breaking,
+            units_v2=units_v2,
+            strict_internal=strict_internal,
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
@@ -2944,14 +3492,17 @@ def run(
             {
                 **_bootstrap.measurement_envelope(payload_path),
                 "measurement": "oracle_ceiling",
-                "evidence_contract": "legacy_whole_string",
+                "evidence_contract": evidence_contract,
                 **result.as_dict(),
                 **({"selection_overlap": overlap} if overlap else {}),
             }
         )
         return 0
     print(f"benchmark: {payload_path}")
-    print("evidence contract: legacy whole-string oracle; units-v1 source-unit controls are a separate probe")
+    if units_v2:
+        print("evidence contract: units-v2 partial-cognacy oracle")
+    else:
+        print("evidence contract: legacy whole-string oracle; units-v1 source-unit controls are a separate probe")
     # State which source produced the number. A figure quoted from this tool is
     # meaningless without it: the script and the package it measures can come
     # from different checkouts. See tools/_bootstrap.py.
@@ -2960,6 +3511,7 @@ def run(
         f"root node: {result.root_node_id}   gold node: {result.gold_node_id}   "
         f"oracle: {result.oracle}   cycle_breaking: {result.cycle_breaking}   "
         f"version: {result.oracle_ceiling_version}"
+        + ("   strict_internal: True" if strict_internal else "")
     )
     if result.oracle == ASSEMBLY:
         print(
@@ -3125,6 +3677,22 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--units-v2",
+        action="store_true",
+        help=(
+            "Align and assemble via units-v2 partial cognacy (carry_analysis=True) "
+            "instead of legacy whole-string mode."
+        ),
+    )
+    parser.add_argument(
+        "--strict-internal",
+        action="store_true",
+        help=(
+            "Forbid root gold leakage to internal nodes: internal nodes without "
+            "their own attested intermediate target binding run strictly gold-free."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit one machine-readable object, including the measured source.",
@@ -3153,6 +3721,8 @@ def main() -> int:
         cycle_breaking=cycle_breaking,
         cv_folds=args.cv_folds,
         cv_rule_filter=args.cv_rule_filter,
+        units_v2=args.units_v2,
+        strict_internal=args.strict_internal,
     )
 
 

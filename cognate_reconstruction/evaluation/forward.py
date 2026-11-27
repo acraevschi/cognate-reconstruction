@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import re
 import statistics
 from collections.abc import Mapping, Sequence
@@ -700,6 +701,323 @@ def _display_correspondence_symbol(sym: str) -> str:
     return "Ø" if sym == GAP else sym
 
 
+_RELABEL_LOG_ODDS_LAMBDA = 0.5
+_RELABEL_MARGINAL_EPS = 0.5
+_RELABEL_BASE_ALIGN_BONUS = 0.5
+_RELABEL_LOG_ODDS_MIN = -2.0
+_RELABEL_LOG_ODDS_MAX = 3.0
+_RELABEL_GAP_PENALTY = -0.8
+_RELABEL_TIE_EPS = 1e-12
+
+
+def _align_positional_initial(
+    left: Sequence[str],
+    right: Sequence[str],
+) -> tuple[tuple[str | None, ...], tuple[str | None, ...]]:
+    """Position-proportional global alignment independent of symbol string identity."""
+    m, n = len(left), len(right)
+    if m == 0:
+        return (None,) * n, tuple(right)
+    if n == 0:
+        return tuple(left), (None,) * m
+
+    gap_pen = -0.25
+    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
+    back = [[0] * (n + 1) for _ in range(m + 1)]  # 0=diag, 1=up(del), 2=left(ins)
+    for i in range(1, m + 1):
+        dp[i][0] = i * gap_pen
+        back[i][0] = 1
+    for j in range(1, n + 1):
+        dp[0][j] = j * gap_pen
+        back[0][j] = 2
+
+    denom_m = max(1, m - 1)
+    denom_n = max(1, n - 1)
+    for i in range(1, m + 1):
+        pos_i = (i - 1) / denom_m
+        for j in range(1, n + 1):
+            pos_j = (j - 1) / denom_n
+            sub = dp[i - 1][j - 1] + (1.0 - abs(pos_i - pos_j))
+            up = dp[i - 1][j] + gap_pen
+            ins = dp[i][j - 1] + gap_pen
+            best = sub
+            choice = 0
+            if up > best + _RELABEL_TIE_EPS:
+                best = up
+                choice = 1
+            if ins > best + _RELABEL_TIE_EPS:
+                best = ins
+                choice = 2
+            dp[i][j] = best
+            back[i][j] = choice
+
+    aligned_left: list[str | None] = []
+    aligned_right: list[str | None] = []
+    i, j = m, n
+    while i > 0 or j > 0:
+        step = back[i][j]
+        if step == 0 and i > 0 and j > 0:
+            aligned_left.append(left[i - 1])
+            aligned_right.append(right[j - 1])
+            i -= 1
+            j -= 1
+        elif step == 1 and i > 0:
+            aligned_left.append(left[i - 1])
+            aligned_right.append(None)
+            i -= 1
+        else:
+            aligned_left.append(None)
+            aligned_right.append(right[j - 1])
+            j -= 1
+    return tuple(reversed(aligned_left)), tuple(reversed(aligned_right))
+
+
+def _build_correspondence_log_odds(
+    aligned_pairs: Sequence[tuple[str | None, str | None]],
+    all_left: frozenset[str],
+    all_right: frozenset[str],
+) -> dict[tuple[str, str], float]:
+    """Compute smoothed symmetric conditional log-odds (PMI) per `(left_sym, right_sym)`."""
+    pair_counts: dict[tuple[str, str], int] = {}
+    left_counts: dict[str, int] = {}
+    right_counts: dict[str, int] = {}
+    total = 0
+    for a, b in aligned_pairs:
+        if a is None or b is None:
+            continue
+        pair_counts[(a, b)] = pair_counts.get((a, b), 0) + 1
+        left_counts[a] = left_counts.get(a, 0) + 1
+        right_counts[b] = right_counts.get(b, 0) + 1
+        total += 1
+
+    v_l = max(1, len(all_left))
+    v_r = max(1, len(all_right))
+    lam = _RELABEL_LOG_ODDS_LAMBDA
+    eps = _RELABEL_MARGINAL_EPS
+
+    p_left = {
+        sym: (left_counts.get(sym, 0) + eps) / (total + eps * v_l)
+        for sym in all_left
+    }
+    p_right = {
+        sym: (right_counts.get(sym, 0) + eps) / (total + eps * v_r)
+        for sym in all_right
+    }
+
+    scores: dict[tuple[str, str], float] = {}
+    for a in all_left:
+        ca = left_counts.get(a, 0)
+        pa = p_left[a]
+        for b in all_right:
+            cb = right_counts.get(b, 0)
+            pb = p_right[b]
+            cab = pair_counts.get((a, b), 0)
+            # Symmetric Bayesian conditional log-odds against independence:
+            # unseen (ca == 0 and cb == 0) yields exact 0.0; strong co-occurrence > 0;
+            # contradicted pairs < 0. Completely invariant to symbol relabelling.
+            p_b_given_a = (cab + lam * pb) / (ca + lam)
+            p_a_given_b = (cab + lam * pa) / (cb + lam)
+            log_odds = 0.5 * (
+                math.log(p_b_given_a / pb) + math.log(p_a_given_b / pa)
+            )
+            clamped = max(
+                _RELABEL_LOG_ODDS_MIN, min(_RELABEL_LOG_ODDS_MAX, log_odds)
+            )
+            scores[(a, b)] = _RELABEL_BASE_ALIGN_BONUS + clamped
+    return scores
+
+
+def _align_correspondence_weighted(
+    left: Sequence[str],
+    right: Sequence[str],
+    score_matrix: Mapping[tuple[str, str], float],
+    *,
+    default_pair_score: float = _RELABEL_BASE_ALIGN_BONUS,
+    gap_penalty: float = _RELABEL_GAP_PENALTY,
+) -> tuple[tuple[str | None, ...], tuple[str | None, ...]]:
+    """Needleman-Wunsch global alignment maximizing learned corpus correspondence log-odds."""
+    m, n = len(left), len(right)
+    if m == 0:
+        return (None,) * n, tuple(right)
+    if n == 0:
+        return tuple(left), (None,) * m
+
+    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
+    back = [[0] * (n + 1) for _ in range(m + 1)]  # 0=diag, 1=up(del), 2=left(ins)
+    for i in range(1, m + 1):
+        dp[i][0] = i * gap_penalty
+        back[i][0] = 1
+    for j in range(1, n + 1):
+        dp[0][j] = j * gap_penalty
+        back[0][j] = 2
+
+    for i in range(1, m + 1):
+        sym_l = left[i - 1]
+        for j in range(1, n + 1):
+            sym_r = right[j - 1]
+            sub = dp[i - 1][j - 1] + score_matrix.get(
+                (sym_l, sym_r), default_pair_score
+            )
+            up = dp[i - 1][j] + gap_penalty
+            ins = dp[i][j - 1] + gap_penalty
+            best = sub
+            choice = 0
+            if up > best + _RELABEL_TIE_EPS:
+                best = up
+                choice = 1
+            if ins > best + _RELABEL_TIE_EPS:
+                best = ins
+                choice = 2
+            dp[i][j] = best
+            back[i][j] = choice
+
+    aligned_left: list[str | None] = []
+    aligned_right: list[str | None] = []
+    i, j = m, n
+    while i > 0 or j > 0:
+        step = back[i][j]
+        if step == 0 and i > 0 and j > 0:
+            aligned_left.append(left[i - 1])
+            aligned_right.append(right[j - 1])
+            i -= 1
+            j -= 1
+        elif step == 1 and i > 0:
+            aligned_left.append(left[i - 1])
+            aligned_right.append(None)
+            i -= 1
+        else:
+            aligned_left.append(None)
+            aligned_right.append(right[j - 1])
+            j -= 1
+    return tuple(reversed(aligned_left)), tuple(reversed(aligned_right))
+
+
+def _compute_corpus_bcubed_stats(
+    corpus_columns: Sequence[tuple[str, str]],
+    *,
+    missing_prediction_count: int,
+    has_gap_mismatch: bool,
+) -> tuple[float, float, float, bool]:
+    """Compute corpus-wide B-Cubed precision, recall, F1, and bijectivity."""
+    if not corpus_columns:
+        return 0.0, 0.0, 0.0, False
+
+    left_classes: dict[str, int] = {}
+    right_classes: dict[str, int] = {}
+    pair_counts: dict[tuple[str, str], int] = {}
+    left_to_rights: dict[str, set[str]] = {}
+    right_to_lefts: dict[str, set[str]] = {}
+
+    for a, b in corpus_columns:
+        left_classes[a] = left_classes.get(a, 0) + 1
+        right_classes[b] = right_classes.get(b, 0) + 1
+        pair_counts[(a, b)] = pair_counts.get((a, b), 0) + 1
+        left_to_rights.setdefault(a, set()).add(b)
+        right_to_lefts.setdefault(b, set()).add(a)
+
+    corpus_precision = statistics.fmean(
+        pair_counts[(a, b)] / left_classes[a] for a, b in corpus_columns
+    )
+    corpus_recall = statistics.fmean(
+        pair_counts[(a, b)] / right_classes[b] for a, b in corpus_columns
+    )
+    denom = corpus_precision + corpus_recall
+    corpus_f1 = (
+        (2 * corpus_precision * corpus_recall / denom) if denom else 0.0
+    )
+
+    is_bijective = (
+        missing_prediction_count == 0
+        and not has_gap_mismatch
+        and all(len(targets) == 1 for targets in left_to_rights.values())
+        and all(len(sources) == 1 for sources in right_to_lefts.values())
+    )
+    return corpus_precision, corpus_recall, corpus_f1, is_bijective
+
+
+def _align_corpus_relabel_invariant(
+    word_pairs: Sequence[tuple[tuple[str, ...], tuple[str, ...]]],
+    *,
+    max_iterations: int = 3,
+) -> tuple[list[tuple[str, str]], bool, dict[str, dict[str, int]]]:
+    """2-pass (up to 3 EM iterations) correspondence-weighted corpus alignment.
+
+    Pass 1 estimates symbol correspondence probabilities without relying on
+    string identity: equal-length pairs are paired position-by-position first,
+    falling back to position-proportional alignment when no equal-length pairs
+    exist. Subsequent EM passes re-align every word pair via Needleman-Wunsch
+    under the learned correspondence log-odds matrix until fixed point or
+    ``max_iterations``.
+    """
+    non_empty_pairs = [(inf, ref) for inf, ref in word_pairs if inf and ref]
+    all_left = frozenset(sym for inf, _ in non_empty_pairs for sym in inf)
+    all_right = frozenset(sym for _, ref in non_empty_pairs for sym in ref)
+
+    # Pass 1 seed (strictly independent of string identity)
+    eq_pairs = [(inf, ref) for inf, ref in non_empty_pairs if len(inf) == len(ref)]
+    est_pairs: list[tuple[str | None, str | None]] = []
+    if eq_pairs:
+        for inf, ref in eq_pairs:
+            est_pairs.extend(zip(inf, ref, strict=True))
+    elif non_empty_pairs:
+        for inf, ref in non_empty_pairs:
+            al, ar = _align_positional_initial(inf, ref)
+            est_pairs.extend(zip(al, ar, strict=True))
+
+    aligned_words: list[tuple[tuple[str | None, ...], tuple[str | None, ...]]] = []
+    if non_empty_pairs:
+        prev_alignments: list[tuple[tuple[str | None, ...], tuple[str | None, ...]]] | None = None
+        for _iteration in range(max(1, max_iterations)):
+            score_matrix = _build_correspondence_log_odds(
+                est_pairs, all_left, all_right
+            )
+            current_alignments: list[
+                tuple[tuple[str | None, ...], tuple[str | None, ...]]
+            ] = []
+            next_est_pairs: list[tuple[str | None, str | None]] = []
+            for inf_segs, ref_segs in word_pairs:
+                if not inf_segs:
+                    al = (None,) * len(ref_segs)
+                    ar: tuple[str | None, ...] = tuple(ref_segs)
+                elif not ref_segs:
+                    al = tuple(inf_segs)
+                    ar = (None,) * len(inf_segs)
+                else:
+                    al, ar = _align_correspondence_weighted(
+                        inf_segs, ref_segs, score_matrix
+                    )
+                    next_est_pairs.extend(zip(al, ar, strict=True))
+                current_alignments.append((al, ar))
+            aligned_words = current_alignments
+            if prev_alignments is not None and current_alignments == prev_alignments:
+                break
+            prev_alignments = current_alignments
+            est_pairs = next_est_pairs
+    else:
+        for inf_segs, ref_segs in word_pairs:
+            if not inf_segs:
+                aligned_words.append(((None,) * len(ref_segs), tuple(ref_segs)))
+            else:
+                aligned_words.append((tuple(inf_segs), (None,) * len(inf_segs)))
+
+    relabel_columns: list[tuple[str, str]] = []
+    has_gap_mismatch = False
+    correspondence_counts: dict[str, dict[str, int]] = {}
+    for al, ar in aligned_words:
+        for a, b in zip(al, ar, strict=True):
+            if (a is None) != (b is None):
+                has_gap_mismatch = True
+            left_sym = GAP if a is None else a
+            right_sym = GAP if b is None else b
+            relabel_columns.append((left_sym, right_sym))
+            left_disp = _display_correspondence_symbol(left_sym)
+            right_disp = _display_correspondence_symbol(right_sym)
+            correspondence_counts.setdefault(left_disp, {})[right_disp] = (
+                correspondence_counts.get(left_disp, {}).get(right_disp, 0) + 1
+            )
+    return relabel_columns, has_gap_mismatch, correspondence_counts
+
+
 def compute_corpus_contrast_equivalence(
     inferred_forms: Mapping[str, Sequence[str] | None],
     reference_forms: Mapping[str, Sequence[str] | None],
@@ -709,11 +1027,19 @@ def compute_corpus_contrast_equivalence(
 
     Because unanchored proto-reconstruction from daughter reflexes alone is
     identifiable only up to arbitrary proto-symbol relabelling unless anchored by
-    typology or external attestations, this function reports both:
-    - ``raw_exact_rate`` and ``mean_ned`` (which penalise unanchored symbol choice), and
-    - ``corpus_bcubed_precision``, ``corpus_bcubed_recall``, ``corpus_bcubed_f1``, and
-      ``is_bijective_relabelling`` computed over the concatenated alignment columns
-      of the entire split.
+    typology or external attestations, this function reports:
+    - ``raw_exact_rate`` and ``mean_ned`` (which penalise unanchored symbol choice),
+    - legacy string-identity Levenshtein ``corpus_bcubed_precision``,
+      ``corpus_bcubed_recall``, ``corpus_bcubed_f1``, and
+      ``is_bijective_relabelling`` (preserved intact for comparability with
+      historical ``B04``–``B09`` results), and
+    - additive 2-pass correspondence-weighted (PMI / log-odds DP)
+      ``relabel_invariant_corpus_bcubed_precision``,
+      ``relabel_invariant_corpus_bcubed_recall``,
+      ``relabel_invariant_corpus_bcubed_f1``,
+      ``relabel_invariant_is_bijective``, and
+      ``relabel_invariant_correspondence_map`` which remain invariant under
+      arbitrary bijective symbol relabelling even in the presence of indels.
     """
     evaluated_concepts: list[str] = []
     missing_prediction_count = 0
@@ -722,6 +1048,7 @@ def compute_corpus_contrast_equivalence(
     edit_distances: list[int] = []
     word_bcubed_f1s: list[float] = []
     corpus_columns: list[tuple[str, str]] = []
+    word_pairs: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
     has_gap_mismatch = False
     correspondence_counts: dict[str, dict[str, int]] = {}
 
@@ -738,6 +1065,7 @@ def compute_corpus_contrast_equivalence(
         else:
             inf_segs = _strip_boundaries(inf_raw)
         evaluated_concepts.append(cid)
+        word_pairs.append((inf_segs, ref_segs))
 
         if inf_raw is not None and inf_segs == ref_segs:
             exact_count += 1
@@ -774,37 +1102,39 @@ def compute_corpus_contrast_equivalence(
             "corpus_bcubed_f1": 0.0,
             "is_bijective_relabelling": False,
             "symbol_correspondence_map": {},
+            "relabel_invariant_corpus_bcubed_precision": 0.0,
+            "relabel_invariant_corpus_bcubed_recall": 0.0,
+            "relabel_invariant_corpus_bcubed_f1": 0.0,
+            "relabel_invariant_is_bijective": False,
+            "relabel_invariant_correspondence_map": {},
         }
 
-    left_classes: dict[str, int] = {}
-    right_classes: dict[str, int] = {}
-    pair_counts: dict[tuple[str, str], int] = {}
-    left_to_rights: dict[str, set[str]] = {}
-    right_to_lefts: dict[str, set[str]] = {}
-
-    for a, b in corpus_columns:
-        left_classes[a] = left_classes.get(a, 0) + 1
-        right_classes[b] = right_classes.get(b, 0) + 1
-        pair_counts[(a, b)] = pair_counts.get((a, b), 0) + 1
-        left_to_rights.setdefault(a, set()).add(b)
-        right_to_lefts.setdefault(b, set()).add(a)
-
-    corpus_precision = statistics.fmean(
-        pair_counts[(a, b)] / left_classes[a] for a, b in corpus_columns
-    )
-    corpus_recall = statistics.fmean(
-        pair_counts[(a, b)] / right_classes[b] for a, b in corpus_columns
-    )
-    denom = corpus_precision + corpus_recall
-    corpus_f1 = (
-        (2 * corpus_precision * corpus_recall / denom) if denom else 0.0
+    (
+        corpus_precision,
+        corpus_recall,
+        corpus_f1,
+        is_bijective,
+    ) = _compute_corpus_bcubed_stats(
+        corpus_columns,
+        missing_prediction_count=missing_prediction_count,
+        has_gap_mismatch=has_gap_mismatch,
     )
 
-    is_bijective = (
-        missing_prediction_count == 0
-        and not has_gap_mismatch
-        and all(len(targets) == 1 for targets in left_to_rights.values())
-        and all(len(sources) == 1 for sources in right_to_lefts.values())
+    (
+        relabel_columns,
+        relabel_has_gap_mismatch,
+        relabel_correspondence_map,
+    ) = _align_corpus_relabel_invariant(word_pairs)
+    (
+        relabel_precision,
+        relabel_recall,
+        relabel_f1,
+        relabel_is_bijective,
+    ) = _compute_corpus_bcubed_stats(
+        relabel_columns,
+        missing_prediction_count=missing_prediction_count,
+        has_gap_mismatch=relabel_has_gap_mismatch
+        or missing_prediction_count > 0,
     )
 
     count = len(evaluated_concepts)
@@ -824,7 +1154,74 @@ def compute_corpus_contrast_equivalence(
         "corpus_bcubed_f1": corpus_f1,
         "is_bijective_relabelling": is_bijective,
         "symbol_correspondence_map": correspondence_counts,
+        "relabel_invariant_corpus_bcubed_precision": relabel_precision,
+        "relabel_invariant_corpus_bcubed_recall": relabel_recall,
+        "relabel_invariant_corpus_bcubed_f1": relabel_f1,
+        "relabel_invariant_is_bijective": relabel_is_bijective,
+        "relabel_invariant_correspondence_map": relabel_correspondence_map,
     }
+
+
+def compute_beam_best_corpus_contrast_equivalence(
+    beam_candidates_by_concept: Mapping[
+        str, Sequence[Sequence[str] | None] | None
+    ],
+    reference_forms: Mapping[str, Sequence[str] | None],
+    concept_ids: Sequence[str],
+) -> dict[str, Any]:
+    """Compute beam-level corpus contrast equivalence alongside top-1.
+
+    For each concept with a reference form, selects the best candidate in the
+    beam by lowest normalized edit distance, then lowest edit distance, then
+    highest word-level B-Cubed F1, with deterministic tie-breaking by earlier
+    beam rank (and candidate token tuple). Returns the full
+    ``compute_corpus_contrast_equivalence`` report (including both legacy and
+    2-pass relabelling-invariant metrics) augmented with beam-selection
+    diagnostics.
+    """
+    selected_forms: dict[str, tuple[str, ...] | None] = {}
+    selected_ranks: dict[str, int | None] = {}
+    non_top1_selected_count = 0
+
+    for cid in concept_ids:
+        ref_raw = reference_forms.get(cid)
+        if ref_raw is None:
+            continue
+        ref_segs = _strip_boundaries(ref_raw)
+        raw_cands = beam_candidates_by_concept.get(cid)
+        indexed_cands: list[tuple[int, tuple[str, ...]]] = []
+        if raw_cands is not None:
+            for rank, cand in enumerate(raw_cands):
+                if cand is None:
+                    continue
+                indexed_cands.append((rank, _strip_boundaries(cand)))
+        if not indexed_cands:
+            selected_forms[cid] = None
+            selected_ranks[cid] = None
+            continue
+
+        best_rank, best_segs = min(
+            indexed_cands,
+            key=lambda item: (
+                normalized_edit_distance(item[1], ref_segs),
+                edit_distance(item[1], ref_segs),
+                -bcubed(item[1], ref_segs).f1,
+                item[0],
+                item[1],
+            ),
+        )
+        selected_forms[cid] = best_segs
+        selected_ranks[cid] = best_rank
+        if best_rank > 0:
+            non_top1_selected_count += 1
+
+    result = compute_corpus_contrast_equivalence(
+        selected_forms, reference_forms, concept_ids
+    )
+    result["selection_mode"] = "beam_best"
+    result["selected_candidate_ranks"] = selected_ranks
+    result["non_top1_selected_count"] = non_top1_selected_count
+    return result
 
 
 def _compute_complexity_report(
