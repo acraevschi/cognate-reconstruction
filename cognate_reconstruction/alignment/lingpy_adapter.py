@@ -79,6 +79,12 @@ boundaries are therefore stripped before calling LingPy SCA and deterministicall
 re-inserted into the aligned phonetic grid afterward when `include_boundaries=True`.
 """
 
+_LINGPY_LEGACY_BOUNDARY = "+"
+"""Legacy-only re-spelling of `-` when `legacy_boundary_blocks=True` replays
+frozen `contract_version == "legacy"` artifacts with LingPy's historical `+`
+block-splitting behavior.
+"""
+
 
 def _strip_boundaries(
     segments: tuple[str, ...],
@@ -467,6 +473,7 @@ class LingPyAligner:
         respect_cognate_sets: bool = True,
         correspondence_detail: CorrespondenceDetail = CorrespondenceDetail.FULL,
         include_boundaries: bool = INCLUDE_BOUNDARIES_BY_DEFAULT,
+        legacy_boundary_blocks: bool = False,
     ) -> MultipleAlignmentMap:
         """Align every concept's cognate set across `lexicons`.
 
@@ -525,64 +532,86 @@ class LingPyAligner:
             material = form_inputs + compatible_anchors
             if self.mode not in _SUPPORTED_MODES:
                 raise ValueError(f"unsupported LingPy alignment mode {self.mode!r}")
-            stripped = [_strip_boundaries(item.segments) for item in material]
-            phonetic_rows = [phon for phon, _ in stripped]
-            boundaries_by_row = [bmap for _, bmap in stripped]
-            if not include_boundaries and any(not row for row in phonetic_rows):
-                group = cognate_set_id or "unassigned"
-                raise AlignmentFailure(
-                    f"the aligner refused concept {concept_id!r} in cognate "
-                    f"set {group!r}: ValueError: empty phonetic sequence"
-                )
-            non_empty_indices = [
-                idx for idx, row in enumerate(phonetic_rows) if row
-            ]
-            if len(non_empty_indices) >= 2:
-                try:
-                    multiple = Multiple(
-                        [list(phonetic_rows[idx]) for idx in non_empty_indices]
+            if legacy_boundary_blocks and include_boundaries:
+                encoded = tuple(
+                    tuple(
+                        _LINGPY_LEGACY_BOUNDARY if seg == _LINGPY_GAP else seg
+                        for seg in item.segments
                     )
+                    for item in material
+                )
+                try:
+                    multiple = Multiple([list(row) for row in encoded])
                     multiple.prog_align(model="sca", mode=self.mode)
                 except (ArithmeticError, ValueError) as error:
-                    # LingPy raises `ZeroDivisionError` on zero self-similarity rows
-                    # and bare `ValueError` on rows containing only SCA-unknown or
-                    # empty tokens (e.g. tone `˩`, `?`, `Ø`, `0`, `*`, or
-                    # boundary-only forms when `include_boundaries=False`).
-                    # Converting both to `AlignmentFailure` names the refused group
-                    # cleanly instead of crashing `_correspondence_maps`.
                     group = cognate_set_id or "unassigned"
                     raise AlignmentFailure(
                         f"the aligner refused concept {concept_id!r} in cognate "
                         f"set {group!r}: {type(error).__name__}: {error}"
                     ) from error
-                decoded_non_empty = {
-                    idx: _decode_phonetic_row(aligned, phonetic_rows[idx])
-                    for idx, aligned in zip(
-                        non_empty_indices, multiple.alm_matrix, strict=True
-                    )
-                }
-                width = len(next(iter(decoded_non_empty.values())))
-                aligned_phonetic = [
-                    decoded_non_empty.get(idx, (None,) * width)
-                    for idx in range(len(material))
-                ]
-            elif len(non_empty_indices) == 1:
-                only_idx = non_empty_indices[0]
-                width = len(phonetic_rows[only_idx])
-                aligned_phonetic = [
-                    phonetic_rows[only_idx] if idx == only_idx else (None,) * width
-                    for idx in range(len(material))
-                ]
-            else:
-                aligned_phonetic = [() for _ in material]
-            if include_boundaries:
-                aligned_rows = _reinsert_boundaries(
-                    aligned_phonetic,
-                    boundaries_by_row,
-                    [item.segments for item in material],
+                aligned_rows = tuple(
+                    _decode_phonetic_row(aligned, item.segments)
+                    for item, aligned in zip(material, multiple.alm_matrix, strict=True)
                 )
             else:
-                aligned_rows = tuple(aligned_phonetic)
+                stripped = [_strip_boundaries(item.segments) for item in material]
+                phonetic_rows = [phon for phon, _ in stripped]
+                boundaries_by_row = [bmap for _, bmap in stripped]
+                if not include_boundaries and any(not row for row in phonetic_rows):
+                    group = cognate_set_id or "unassigned"
+                    raise AlignmentFailure(
+                        f"the aligner refused concept {concept_id!r} in cognate "
+                        f"set {group!r}: ValueError: empty phonetic sequence"
+                    )
+                non_empty_indices = [
+                    idx for idx, row in enumerate(phonetic_rows) if row
+                ]
+                if len(non_empty_indices) >= 2:
+                    try:
+                        multiple = Multiple(
+                            [list(phonetic_rows[idx]) for idx in non_empty_indices]
+                        )
+                        multiple.prog_align(model="sca", mode=self.mode)
+                    except (ArithmeticError, ValueError) as error:
+                        # LingPy raises `ZeroDivisionError` on zero self-similarity rows
+                        # and bare `ValueError` on rows containing only SCA-unknown or
+                        # empty tokens (e.g. tone `˩`, `?`, `Ø`, `0`, `*`, or
+                        # boundary-only forms when `include_boundaries=False`).
+                        # Converting both to `AlignmentFailure` names the refused group
+                        # cleanly instead of crashing `_correspondence_maps`.
+                        group = cognate_set_id or "unassigned"
+                        raise AlignmentFailure(
+                            f"the aligner refused concept {concept_id!r} in cognate "
+                            f"set {group!r}: {type(error).__name__}: {error}"
+                        ) from error
+                    decoded_non_empty = {
+                        idx: _decode_phonetic_row(aligned, phonetic_rows[idx])
+                        for idx, aligned in zip(
+                            non_empty_indices, multiple.alm_matrix, strict=True
+                        )
+                    }
+                    width = len(next(iter(decoded_non_empty.values())))
+                    aligned_phonetic = [
+                        decoded_non_empty.get(idx, (None,) * width)
+                        for idx in range(len(material))
+                    ]
+                elif len(non_empty_indices) == 1:
+                    only_idx = non_empty_indices[0]
+                    width = len(phonetic_rows[only_idx])
+                    aligned_phonetic = [
+                        phonetic_rows[only_idx] if idx == only_idx else (None,) * width
+                        for idx in range(len(material))
+                    ]
+                else:
+                    aligned_phonetic = [() for _ in material]
+                if include_boundaries:
+                    aligned_rows = _reinsert_boundaries(
+                        aligned_phonetic,
+                        boundaries_by_row,
+                        [item.segments for item in material],
+                    )
+                else:
+                    aligned_rows = tuple(aligned_phonetic)
             members = tuple(
                 AlignmentMember(
                     form_id=item.form.form_id,

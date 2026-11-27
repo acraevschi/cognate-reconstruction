@@ -2714,7 +2714,10 @@ class ProtoInventoryAssembler:
             )
             for child_id, segments in present
         ]
-        alignment_map = self.aligner.align_multiple(lexicons)
+        alignment_map = self.aligner.align_multiple(
+            lexicons,
+            legacy_boundary_blocks=plan.is_persisted_legacy_contract,
+        )
         aligned = {
             member.variety_id: member.aligned_segments
             for alignment in alignment_map.alignments
