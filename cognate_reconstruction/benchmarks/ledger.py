@@ -114,18 +114,20 @@ def _read_json(path: Path) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def _journal_identity(path: Path) -> tuple[str, str] | None:
-    """Run ID and configuration of the first readable journal record."""
+def _journal_identity(path: Path, run_id: str | None = None) -> tuple[str, str] | None:
+    """Run ID and configuration of the latest readable journal record."""
     if not path.exists():
         return None
-    for line in path.read_text(encoding="utf-8").splitlines():
+    latest: tuple[str, str] | None = None
+    for line in path.read_bytes().decode("utf-8", errors="replace").splitlines():
         try:
             record = json.loads(line)
         except ValueError:
             continue
         if isinstance(record, dict) and record.get("run_id") and record.get("configuration_sha256"):
-            return record["run_id"], record["configuration_sha256"]
-    return None
+            if run_id is None or record["run_id"] == run_id:
+                latest = (record["run_id"], record["configuration_sha256"])
+    return latest
 
 
 @dataclass
@@ -170,8 +172,7 @@ def _journal_counts(records: Iterable[Mapping]) -> _Counts:
             else:
                 counts.unknown_cost += 1
             _add_tokens(counts, end.get("input_tokens"), end.get("output_tokens"), end.get("total_tokens"))
-        elif end.get("outcome") == "abandoned" or (
-                end.get("response_state") == "unknown" and not end.get("retryable")):
+        elif end.get("outcome") == "abandoned" or end.get("response_state") == "unknown":
             counts.unknown_cost += 1
     return counts
 
@@ -209,7 +210,7 @@ def _trajectory_counts(trajectories: Iterable[AgentTrajectory]) -> _Counts:
             _add_tokens(counts, *(None, None, None) if usage is None else
                         (usage.input_tokens, usage.output_tokens, usage.total_tokens))
         failure = trajectory.provider_failure
-        if failure is not None and failure.response_state == "unknown" and not failure.retryable:
+        if failure is not None and failure.response_state == "unknown":
             counts.requests += 1
             counts.unknown_cost += 1
     return counts
@@ -232,18 +233,31 @@ def read_run_resources(run_dir: Path, checkpoint_name: str = "checkpoint.json") 
     corrupt history is refused, never read as less effort.
     """
     run_dir = Path(run_dir)
-    void = is_void(run_dir)
     present = run_dir.is_dir() and any(run_dir.iterdir())
+    # A missing/empty run dir is "not_run", never "void", even under a parent VOID.txt.
+    void = present and is_void(run_dir)
     summary = _read_json(run_dir / "run_summary.json")
     result_path = run_dir / "result.json"
     result = _read_json(result_path)
-    journal_path = request_journal_path(run_dir / checkpoint_name)
-    run_id = (summary or {}).get("run_id") or (result or {}).get("run_id") or (
-        ((result or {}).get("lifecycle_summary") or {}).get("run_id"))
-    configuration = (summary or {}).get("configuration_sha256") or (
-        ((result or {}).get("lifecycle_summary") or {}).get("configuration_sha256"))
+    checkpoint = None
+    checkpoint_path = run_dir / checkpoint_name
+    if checkpoint_path.exists():
+        from cognate_reconstruction.traversal import CheckpointStore
+        checkpoint = CheckpointStore(checkpoint_path).load()
+    journal_path = request_journal_path(checkpoint_path)
+    run_id = (
+        (summary or {}).get("run_id")
+        or (result or {}).get("run_id")
+        or ((result or {}).get("lifecycle_summary") or {}).get("run_id")
+        or (checkpoint.run_id if checkpoint is not None else None)
+    )
+    configuration = (
+        (summary or {}).get("configuration_sha256")
+        or ((result or {}).get("lifecycle_summary") or {}).get("configuration_sha256")
+        or (checkpoint.configuration_sha256 if checkpoint is not None else None)
+    )
     if run_id is None or configuration is None:
-        identity = _journal_identity(journal_path)
+        identity = _journal_identity(journal_path, run_id=run_id)
         if identity is not None:
             run_id, configuration = run_id or identity[0], configuration or identity[1]
     journal = read_request_journal(journal_path, run_id, configuration) if run_id and configuration else None
@@ -251,18 +265,12 @@ def read_run_resources(run_dir: Path, checkpoint_name: str = "checkpoint.json") 
     raw: list[AgentTrajectory] = []
     trajectories_path = run_dir / "trajectories.jsonl"
     if trajectories_path.exists():
-        raw = [t for t in TrajectoryDatasetBuilder.read_jsonl(trajectories_path)
-               if run_id is None or t.run_id == run_id]
+        all_trajectories = TrajectoryDatasetBuilder.read_jsonl(trajectories_path)
+        if run_id is None and all_trajectories:
+            run_id = all_trajectories[-1].run_id
+        raw = [t for t in all_trajectories if run_id is None or t.run_id == run_id]
     # Exact duplicate records are one session; distinct retries keep their effort.
     trajectories = tuple({t.trajectory_id: t for t in raw}.values())
-    if run_id is None and trajectories:
-        run_id = trajectories[0].run_id
-
-    checkpoint = None
-    checkpoint_path = run_dir / checkpoint_name
-    if checkpoint_path.exists():
-        from cognate_reconstruction.traversal import CheckpointStore
-        checkpoint = CheckpointStore(checkpoint_path).load()
     journaled = journal is not None or (checkpoint is not None and checkpoint.operational_settings.get(
         _REQUEST_JOURNAL_SETTING) == REQUEST_JOURNAL_VERSION)
     saved_usage = (summary or {}).get("usage") or {}
@@ -288,10 +296,10 @@ def read_run_resources(run_dir: Path, checkpoint_name: str = "checkpoint.json") 
     latest = summary if (summary or {}).get("status") == "interrupted" else (result or summary or {})
     interrupted = latest.get("status") == "interrupted"
     result_written = result_path.exists() and not interrupted
-    if void:
-        outcome = "void"
-    elif not present:
+    if not present:
         outcome = "not_run"
+    elif void:
+        outcome = "void"
     elif interrupted:
         outcome = "interrupted"
     elif not result_written:
