@@ -214,21 +214,23 @@ def test_p1_1_empty_variant0_preserves_soft_unequal_threshold_and_residue_varian
     }
 
     # 3. expand_single_unit_residue_ties=True with peripheral_residue_policy="witness_default"
-    #    where witness child A has None on (None, 't'): variant 0 is empty, variant 1 ('t',) survives!
+    #    on a pure-residue concept where witness child A does not attest c1 (no committed
+    #    stem deletion): variant 0 is empty, residue tie variants ('t',) and ('k',) survive!
     beams_res = (
-        make_leaf_beam(_lex("A", {"c1": ("x",)}), beam_width=5),
-        make_leaf_beam(_lex("B", {"c1": ("x", "t")}), beam_width=5),
+        make_leaf_beam(_lex("A", {"c_other": ("x",)}), beam_width=5),
+        make_leaf_beam(_lex("B", {"c1": ("t",), "c_other": ("x",)}), beam_width=5),
+        make_leaf_beam(_lex("C", {"c1": ("k",), "c_other": ("x",)}), beam_width=5),
     )
     inv_res = CommittedProtoInventory(
         request=CommitProtoInventoryArgs(
             node_id="P",
-            child_node_ids=("A", "B"),
+            child_node_ids=("A", "B", "C"),
             commitments=(
-                _commitment(("x", "x"), None, set_id="s-x-del", confidence=0.9),
+                _commitment(("x", "x", "x"), "x", set_id="s-x-keep", confidence=0.9),
             ),
             residue_policy=ResiduePolicy.RETAIN_FROM_WITNESS,
             residue_witness_child_id="A",
-            summary="core deleted, witness has None on residue (None, t)",
+            summary="witness A absent on pure-residue c1 (None, t, k)",
         )
     )
     step_res = ProtoInventoryAssembler(
@@ -239,10 +241,11 @@ def test_p1_1_empty_variant0_preserves_soft_unequal_threshold_and_residue_varian
             peripheral_residue_policy="witness_default",
         ),
     ).reconstruct("P", beams_res, inventory=inv_res)
-    assert len(step_res.output_beam.distributions) == 1
-    assert ("t",) in {
-        c.segments for c in step_res.output_beam.distributions[0].candidates
-    }
+    by_cid = {d.concept_id: d for d in step_res.output_beam.distributions}
+    assert "c1" in by_cid
+    c1_segs = {c.segments for c in by_cid["c1"].candidates}
+    assert ("t",) in c1_segs
+    assert ("k",) in c1_segs
 
     # 4. Control: single non-tied explicit deletion under DROP (1 variant) still deletes concept.
     inv_del = CommittedProtoInventory(

@@ -1260,11 +1260,25 @@ class AgentOrchestrator:
         ):
             raise RunBudgetExceeded("run exceeded its reported provider cost limit")
 
+    def _check_run_budget_with_pending_error(
+        self, error: ProviderError | None
+    ) -> None:
+        try:
+            self._check_run_budget()
+        except (RunBudgetExceeded, RunCancelled):
+            if (
+                error is not None
+                and error.metadata.response_state == "unknown"
+                and error.metadata.retryable
+            ):
+                self._responses_without_cost += 1
+            raise
+
     def _wait_for_retry(self, delay: float, *, deadline: float, error: ProviderError) -> None:
         # Poll cancellation and caps during backoff, even with a long Retry-After.
         remaining = delay
         while remaining > 0:
-            self._check_run_budget()
+            self._check_run_budget_with_pending_error(error)
             if self.clock_fn() >= deadline:
                 error.stop_reason = "retry_elapsed_limit"
                 if error.metadata.response_state == "unknown" and error.metadata.retryable:
@@ -1273,7 +1287,7 @@ class AgentOrchestrator:
             interval = min(remaining, 0.25)
             self.sleep_fn(interval)
             remaining -= interval
-        self._check_run_budget()
+        self._check_run_budget_with_pending_error(error)
 
     def _complete_with_retry(
         self,
@@ -1289,7 +1303,7 @@ class AgentOrchestrator:
         request_started = self.clock_fn()
         last_error = None
         for retry_index in range(self.max_retries + 1):
-            self._check_run_budget()
+            self._check_run_budget_with_pending_error(last_error)
             if last_error is not None and self.clock_fn() - request_started >= self.max_retry_seconds:
                 last_error.stop_reason = "retry_elapsed_limit"
                 if last_error.metadata.response_state == "unknown" and last_error.metadata.retryable:

@@ -143,6 +143,7 @@ def apply_alignment_overrides(
     alignment_map: MultipleAlignmentMap,
     overrides: Sequence[AlignmentOverride],
     child_ids: Sequence[str],
+    preserve_non_child_members: bool = True,
 ) -> MultipleAlignmentMap:
     """Substitute the model's columns for the aligner's, concept/unit by concept/unit.
 
@@ -223,8 +224,12 @@ def apply_alignment_overrides(
             tuple(row[col_idx] for row in child_rows)
             for col_idx in range(override_width)
         )
-        has_anchors = any(member.is_anchor for member in alignment.members)
-        if has_anchors:
+        has_profile_aligned_members = any(
+            member_idx not in overridden_by_member_idx
+            and (preserve_non_child_members or member.is_anchor)
+            for member_idx, member in enumerate(alignment.members)
+        )
+        if has_profile_aligned_members:
             from cognate_reconstruction.agent.tools.local_witnesses import (
                 align_sequence_to_profile,
             )
@@ -236,21 +241,27 @@ def apply_alignment_overrides(
                         update={"aligned_segments": overridden_by_member_idx[member_idx]}
                     )
                 )
-            elif member.is_anchor:
-                anchor_tokens = tuple(
+            elif preserve_non_child_members or member.is_anchor:
+                member_tokens = tuple(
                     s for s in member.aligned_segments if s is not None
                 )
-                mapping = align_sequence_to_profile(profile, anchor_tokens)
-                aligned_anchor = tuple(
-                    anchor_tokens[tok_idx] if tok_idx is not None else None
+                mapping = align_sequence_to_profile(profile, member_tokens)
+                aligned_member = tuple(
+                    member_tokens[tok_idx] if tok_idx is not None else None
                     for tok_idx in mapping
                 )
                 members.append(
                     member.model_copy(
-                        update={"aligned_segments": aligned_anchor}
+                        update={"aligned_segments": aligned_member}
                     )
                 )
-        rebuilt.append(alignment.model_copy(update={"members": tuple(members)}))
+        update_fields: dict[str, object] = {"members": tuple(members)}
+        if (
+            alignment.evidence_columns
+            and override_width != len(alignment.evidence_columns)
+        ):
+            update_fields["evidence_columns"] = ()
+        rebuilt.append(alignment.model_copy(update=update_fields))
     return alignment_map.model_copy(
         update={
             "alignments": tuple(rebuilt),

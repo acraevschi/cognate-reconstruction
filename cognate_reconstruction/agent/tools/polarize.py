@@ -291,7 +291,10 @@ def polarize(
         # For any alignment whose child rows changed (including width-changing
         # overrides), align outgroup sequences against the overridden child profile.
         child_only_map = apply_alignment_overrides(
-            alignment_map, overrides, context.child_ids
+            alignment_map,
+            overrides,
+            context.child_ids,
+            preserve_non_child_members=False,
         )
         child_rows_by_aln = {
             aln.alignment_id: {

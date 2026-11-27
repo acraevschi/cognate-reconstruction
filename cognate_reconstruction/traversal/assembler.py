@@ -3147,22 +3147,60 @@ class ProtoInventoryAssembler:
                             }
                         )
                 if not assembled:
-                    # Preserve deliberate whole-concept deletion ([R2-MED-2]):
-                    # stop on empty variant 0 only when no column has a
-                    # competing committed non-empty alternative (equal- or
-                    # unequal-confidence under soft_unequal_alternatives /
-                    # tied_confidence_threshold) or a RETAIN_FROM_WITNESS
-                    # residue retention alternative (cladistic_tie or
-                    # expand_single_unit_residue_ties).
+                    # Preserve deliberate whole-concept deletion ([R2-MED-2],
+                    # Carbon #2 P1 #3): stop on empty variant 0 unless either
+                    # (a) a committed column has a genuine competing non-empty
+                    # retention alternative (equal-confidence, within
+                    # tied_confidence_threshold, or near-tie <= 0.25 gap), or
+                    # (b) no committed column was explicitly deleted without
+                    # its own gated competing retention and a RETAIN_FROM_WITNESS
+                    # residue column offers non-empty retention variants.
                     if variant_index == 0:
+                        def _has_gated_competing_retention(
+                            outcome: ColumnOutcome,
+                        ) -> bool:
+                            if outcome.resolution.resolved_by not in {
+                                "set",
+                                "conditioned_set",
+                            }:
+                                return False
+                            o_conf = math.exp(outcome.effective_raw_log_mass)
+                            return any(
+                                c.proto_segment is not None
+                                and c.proto_segment
+                                not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                                and (
+                                    (
+                                        outcome.resolution.decided_by_equal_confidence
+                                        and math.isclose(
+                                            c.confidence, o_conf, abs_tol=1e-12
+                                        )
+                                    )
+                                    or (
+                                        self.tied_confidence_threshold
+                                        is not None
+                                        and o_conf
+                                        <= self.tied_confidence_threshold + 1e-12
+                                    )
+                                    or (o_conf - c.confidence <= 0.25 + 1e-12)
+                                )
+                                for c in outcome.resolution.competing_choices
+                            )
+
                         has_competing_committed_retention = any(
-                            c.proto_segment is not None
-                            and c.proto_segment not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                            _has_gated_competing_retention(o)
                             for o in base_outcomes
-                            for c in o.resolution.competing_choices
+                        )
+                        has_uncontested_committed_deletion = any(
+                            o.resolution.resolved_by in {"set", "conditioned_set"}
+                            and o.resolution.proto_segment is None
+                            and not _has_gated_competing_retention(o)
+                            for o in base_outcomes
                         )
                         has_residue_retention = (
-                            plan.residue_policy is ResiduePolicy.RETAIN_FROM_WITNESS
+                            not has_uncontested_committed_deletion
+                            and plan.residue_policy
+                            is ResiduePolicy.RETAIN_FROM_WITNESS
                             and (
                                 self.beam_policy.peripheral_residue_policy
                                 == "cladistic_tie"
