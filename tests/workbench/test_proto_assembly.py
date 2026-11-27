@@ -919,7 +919,6 @@ def test_assembly_keeps_the_boundary_the_rule_path_keeps() -> None:
             _commitment(("a", "a"), "a", children=children, support=1),
             _commitment(("n", "n"), "n", children=children, support=1),
             _commitment(("u", "u"), "u", children=children, support=1),
-            _commitment(("+", "+"), "+", children=children, support=1),
             _commitment(("l", "r"), "l", children=children, support=2),
             _commitment(("e", "e"), "e", children=children, support=2),
         ),
@@ -939,21 +938,22 @@ def test_assembly_keeps_the_boundary_the_rule_path_keeps() -> None:
 
 
 def test_a_boundary_correspondence_derives_no_rule_and_is_recorded() -> None:
-    """`+` and `-` stay untouchable by the DSL now that they are columns.
-
-    `rules/parser.py` refuses a boundary as a rule target and as an insertion,
-    deliberately: a cascade that rewrote one would be the harness placing
-    morphs. A commitment can now express what the cascade cannot spell — drop a
-    boundary, or reconstruct one where a child shows a segment — so the derived
-    view records the child and emits no rule, the same way it already records
-    the insertion the DSL cannot write.
+    """`+` and `-` stay untouchable by the DSL; live boundary commitments are forbidden,
+    while persisted legacy boundary commitments still derive no rules and record boundary changes.
     """
+    from pydantic import ValidationError
+    from cognate_reconstruction.schemas.inventory import tolerant_legacy_deserialization
+
     children = ("A", "B")
-    # The dull, common case: both children show `+`, the proto has `+`, and no
-    # rule is derived because reflex and proto agree.
-    kept = derive_branch_rules(
-        (_commitment(("+", "+"), "+", children=children, support=4),), children
-    )
+    with pytest.raises(ValidationError, match="structural separators"):
+        _commitment(("+", "+"), "+", children=children, support=4)
+
+    with tolerant_legacy_deserialization():
+        kept_comm = _commitment(("+", "+"), "+", children=children, support=4)
+        restored_comm = _commitment(("a", "a"), "+", children=children, support=4)
+
+    # Persisted legacy boundary retention derives no rule and records no change.
+    kept = derive_branch_rules((kept_comm,), children)
     assert kept.rules == ()
     assert kept.boundary_change_child_ids == ()
 
@@ -964,10 +964,8 @@ def test_a_boundary_correspondence_derives_no_rule_and_is_recorded() -> None:
     assert dropped.rules == ()
     assert dropped.boundary_change_child_ids == ("A", "B")
 
-    # And the mirror: a boundary reconstructed where a child shows a segment.
-    restored = derive_branch_rules(
-        (_commitment(("a", "a"), "+", children=children, support=4),), children
-    )
+    # And the persisted legacy mirror: a boundary reconstructed where a child shows a segment.
+    restored = derive_branch_rules((restored_comm,), children)
     assert restored.rules == ()
     assert restored.boundary_change_child_ids == ("A", "B")
 

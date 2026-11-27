@@ -47,11 +47,7 @@
       {"label": "conditioned-p", "reflexes": ["p", "f"], "member_scope": "all members of the recurrence pattern",
        "proto_segment": "p", "confidence": 0.8, "revised_confidence": 0.9,
        "conditioning": {"right": {"tokens": ["i"]}},
-       "rationale": "Stage A supplied claim: p:f is p before i."},
-      {"label": "boundary", "reflexes": ["+", "+"], "member_scope": "all members of the recurrence pattern",
-       "proto_segment": null, "confidence": 0.7,
-       "rationale": "Stage A supplied claim: no boundary once the u07 piece is absent.",
-       "directionality_rationale": "Stage A supplied claim; the u07 piece is treated as later than r."}
+       "rationale": "Stage A supplied claim: p:f is p before i."}
     ],
     "choices": [
       {"label": "u07-m", "unit": "u07", "reflexes": ["m", "m"], "proto_segment": null, "confidence": 0.7,

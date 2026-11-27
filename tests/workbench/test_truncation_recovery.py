@@ -480,3 +480,191 @@ def test_an_override_never_mutates_the_stored_provider_options() -> None:
     }
     assert captured[1]["tool_choice"] == "auto"
     assert captured[1]["max_tokens"] == 512
+
+
+def test_real_litellm_provider_400_refusal_of_required_falls_back_and_does_not_swallow_auth_errors() -> None:
+    """Stage 1 (1B #7): exercise real LiteLLMProvider ProviderError on tool_choice='required'."""
+    from cognate_reconstruction.agent.providers import ProviderError
+
+    class _FakeBadRequestError(Exception):
+        status_code = 400
+
+    class _FakeAuthError(Exception):
+        status_code = 401
+
+    tool_choices: list[str] = []
+
+    def completion_rejecting_required(**kwargs: object) -> object:
+        choice = str(kwargs.get("tool_choice", "auto"))
+        tool_choices.append(choice)
+        if len(tool_choices) == 1:
+            return {
+                "id": "r-trunc",
+                "model": "openai/local-model",
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "content": "Thinking at length before tool call",
+                            "tool_calls": [],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 256, "total_tokens": 356},
+            }
+        if choice == "required":
+            raise _FakeBadRequestError("invalid_argument: tool_choice='required' is not supported")
+        return {
+            "id": "r-commit",
+            "model": "openai/local-model",
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_ok",
+                                "function": {
+                                    "name": "commit_reconstruction",
+                                    "arguments": '{"node_id":"PROTO","rules":[],"anomalies":[],"summary":"Identity."}',
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 40, "total_tokens": 160},
+        }
+
+    provider = LiteLLMProvider(
+        "openai/local-model",
+        completion_fn=completion_rejecting_required,
+    )
+    sink = _CollectingSink()
+    result = AgentOrchestrator(
+        provider,
+        instructions="Commit.",
+        event_sink=sink,
+    ).run(_context())
+
+    assert tool_choices == ["auto", "required", "auto"]
+    assert result.trajectory.completed
+    rejected = [
+        event
+        for event in sink.recoveries()
+        if event.details["action"] == "forced_tool_choice_rejected"
+    ]
+    assert len(rejected) == 1
+    assert rejected[0].details["error_type"] == "ProviderError"
+
+    # Non-400/422 ProviderError (e.g. HTTP 401 auth failure) must NEVER be swallowed as a refusal.
+    auth_choices: list[str] = []
+
+    def completion_auth_failure(**kwargs: object) -> object:
+        choice = str(kwargs.get("tool_choice", "auto"))
+        auth_choices.append(choice)
+        if len(auth_choices) == 1:
+            return {
+                "id": "r-trunc",
+                "model": "openai/local-model",
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "Cut off", "tool_calls": []},
+                    }
+                ],
+            }
+        raise _FakeAuthError("401 unauthorized: invalid api key")
+
+    auth_provider = LiteLLMProvider(
+        "openai/local-model",
+        completion_fn=completion_auth_failure,
+    )
+    with pytest.raises(ProviderError):
+        AgentOrchestrator(
+            auth_provider,
+            instructions="Commit.",
+            max_retries=0,
+        ).run(_context())
+    assert auth_choices == ["auto", "required"]
+
+
+def test_real_litellm_provider_recovers_from_truncated_tool_call_json() -> None:
+    """Stage 1 (1B #7): truncated JSON tool-call arguments with finish_reason='length' trigger recovery,
+    preserving billed usage instead of crashing with JSONDecodeError."""
+    calls: list[dict] = []
+
+    def completion_truncated_json(**kwargs: object) -> object:
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            return {
+                "id": "r-cut-json",
+                "model": "gemini/gemini-3.7-flash",
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_cut",
+                                    "function": {
+                                        "name": "commit_reconstruction",
+                                        "arguments": '{"node_id": "PROTO", "summary": "unterminated...',
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 4096,
+                    "total_tokens": 4596,
+                },
+            }
+        return {
+            "id": "r-recovered",
+            "model": "gemini/gemini-3.7-flash",
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_good",
+                                "function": {
+                                    "name": "commit_reconstruction",
+                                    "arguments": '{"node_id":"PROTO","rules":[],"anomalies":[],"summary":"Recovered after truncated JSON."}',
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 600,
+                "completion_tokens": 80,
+                "total_tokens": 680,
+            },
+        }
+
+    provider = LiteLLMProvider(
+        "gemini/gemini-3.7-flash",
+        completion_fn=completion_truncated_json,
+    )
+    sink = _CollectingSink()
+    result = AgentOrchestrator(
+        provider,
+        instructions="Commit.",
+        event_sink=sink,
+    ).run(_context())
+
+    assert result.trajectory.completed
+    assert result.trajectory.metrics.truncated_response_count == 1
+    assert result.trajectory.metrics.forced_tool_choice_count == 1
+    assert [c["tool_choice"] for c in calls] == ["auto", "required"]
+    # Billed output tokens from the truncated-JSON turn were preserved!
+    assert result.trajectory.metrics.output_tokens == 4096 + 80

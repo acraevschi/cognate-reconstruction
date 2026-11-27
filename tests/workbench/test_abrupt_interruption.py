@@ -275,12 +275,12 @@ def test_post_commit_failure_is_graceful_and_a_time_capped_resume_proceeds(tmp_p
     failed = _fail_after_commit_once(monkeypatch)
     with pytest.raises(SystemExit):
         _infer(tmp_path, monkeypatch, "--run-id", "run-test", "--max-run-seconds", "1000",
-               provider=Scripted())
+               "--fail-fast", provider=Scripted())
     assert failed == ["ROOT"]
     assert _summary(tmp_path)["usage"]["history_complete"] is True
     capsys.readouterr()
     resumed = Scripted()
-    _infer(tmp_path, monkeypatch, "--resume", "--max-run-seconds", "1000", provider=resumed)
+    _infer(tmp_path, monkeypatch, "--resume", "--max-run-seconds", "1000", "--fail-fast", provider=resumed)
     assert resumed.nodes == ["ROOT"]
     usage = _summary(tmp_path)["usage"]
     assert (usage["turns"], usage["unrecorded_requests"], usage["history_complete"]) == (3, 0, True)
@@ -293,11 +293,11 @@ def test_effort_after_a_summary_adds_to_it_rather_than_competing_with_it(tmp_pat
     _prepare(tmp_path)
     _fail_after_commit_once(monkeypatch)
     with pytest.raises(SystemExit):
-        _infer(tmp_path, monkeypatch, "--run-id", "run-test", provider=Scripted())
+        _infer(tmp_path, monkeypatch, "--run-id", "run-test", "--fail-fast", provider=Scripted())
     with pytest.raises(AbruptExit):
-        _infer(tmp_path, monkeypatch, "--resume", provider=Scripted(crash_node="ROOT"))
+        _infer(tmp_path, monkeypatch, "--resume", "--fail-fast", provider=Scripted(crash_node="ROOT"))
     resumed = Scripted()
-    _infer(tmp_path, monkeypatch, "--resume", provider=resumed)
+    _infer(tmp_path, monkeypatch, "--resume", "--fail-fast", provider=resumed)
     assert resumed.nodes == ["ROOT"]
     usage = _summary(tmp_path)["usage"]
     # X 1 + ROOT 1 (summary) + ROOT 2 (lost) + ROOT 1 (this resume).

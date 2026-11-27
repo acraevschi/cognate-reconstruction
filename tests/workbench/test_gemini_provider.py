@@ -210,6 +210,117 @@ def test_every_tool_schema_survives_gemini_s_dialect() -> None:
 
 
 @pytest.mark.parametrize("protocol", ["stored-hypothesis", "full-payload"])
+def test_no_nested_type_null_survives_gemini_translation_in_either_profile(
+    protocol: str,
+) -> None:
+    """Stage 1 (1B #7): recursively forbid any ``{"type": "null"}`` node across all tools in both profiles.
+
+    Checks both the provider-side schema translation (`LiteLLMProvider._tool_parameters`)
+    and the final Gemini wire request built via `VertexGeminiConfig._map_function` and
+    `sync_transform_request_body`, so deeply nested nullable unions (e.g. inside `anyOf`,
+    `oneOf`, `items`, `properties`, or unpacked `$defs`) can never leak `"type": "null"`
+    to the Gemini API.
+    """
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        sync_transform_request_body,
+    )
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+        VertexGeminiConfig,
+    )
+    from litellm.utils import get_optional_params
+
+    captured: dict = {}
+    provider = LiteLLMProvider(
+        "gemini/gemini-3.7-flash",
+        completion_kwargs={"api_key": "test-key", "temperature": 1.0},
+        completion_fn=_responder(captured, "call_null_check"),
+    )
+    definitions = default_tool_registry(inventory_protocol=protocol).definitions()
+    assert definitions
+
+    # 1. Inspect translated tool parameters sent by LiteLLMProvider to LiteLLM
+    provider.complete(
+        (LLMMessage(role=MessageRole.USER, content="reconstruct PROTO"),),
+        definitions,
+    )
+    sent_tools = captured["tools"]
+    assert len(sent_tools) == len(definitions)
+
+    def find_null_type_nodes(value: object, path: str = "$") -> list[str]:
+        offenders: list[str] = []
+        if isinstance(value, dict):
+            node_type = value.get("type")
+            if node_type == "null" or (
+                isinstance(node_type, str) and node_type.lower() == "null"
+            ):
+                offenders.append(f"{path}.type={node_type!r}")
+            elif isinstance(node_type, list) and any(
+                isinstance(t, str) and t.lower() == "null" for t in node_type
+            ):
+                offenders.append(f"{path}.type={node_type!r}")
+            for key, item in value.items():
+                offenders.extend(find_null_type_nodes(item, f"{path}.{key}"))
+        elif isinstance(value, list):
+            for idx, item in enumerate(value):
+                offenders.extend(find_null_type_nodes(item, f"{path}[{idx}]"))
+        return offenders
+
+    provider_offenders = find_null_type_nodes(sent_tools)
+    assert not provider_offenders, (
+        f"LiteLLMProvider leaked null type node(s) in {protocol}: {provider_offenders}"
+    )
+
+    # 2. Inspect declarations after VertexGeminiConfig._map_function
+    declarations = VertexGeminiConfig()._map_function(
+        value=json.loads(json.dumps(sent_tools)),
+        optional_params={},
+    )[0]["function_declarations"]
+    assert len(declarations) == len(definitions)
+    mapped_offenders = find_null_type_nodes(declarations)
+    assert not mapped_offenders, (
+        f"VertexGeminiConfig._map_function leaked null type node(s) in {protocol}: {mapped_offenders}"
+    )
+
+    # 3. Inspect full transformed Gemini wire body
+    optional_params = get_optional_params(
+        model="gemini-3.7-flash",
+        custom_llm_provider="gemini",
+        temperature=1.0,
+        tools=json.loads(json.dumps(sent_tools)),
+        tool_choice="auto",
+    )
+    body = sync_transform_request_body(
+        gemini_api_key="test-key",
+        messages=captured["messages"],
+        api_base=None,
+        model="gemini-3.7-flash",
+        client=None,
+        timeout=None,
+        extra_headers=None,
+        optional_params=optional_params,
+        logging_obj=Logging(
+            model="gemini-3.7-flash",
+            messages=captured["messages"],
+            stream=False,
+            call_type="completion",
+            start_time=None,
+            litellm_call_id="test",
+            function_id="test",
+        ),
+        custom_llm_provider="gemini",
+        litellm_params={},
+        vertex_project=None,
+        vertex_location=None,
+        vertex_auth_header=None,
+    )
+    wire_offenders = find_null_type_nodes(body["tools"])
+    assert not wire_offenders, (
+        f"Gemini wire body leaked null type node(s) in {protocol}: {wire_offenders}"
+    )
+
+
+@pytest.mark.parametrize("protocol", ["stored-hypothesis", "full-payload"])
 def test_every_tool_keeps_its_arguments_on_gemini_s_wire(protocol: str) -> None:
     """LiteLLM keeps only `anyOf` when a schema has one beside its properties.
 

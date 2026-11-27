@@ -1365,7 +1365,9 @@ def test_survey_caps_scoped_support_outgroup_relations_gap_boundary_and_model_mo
     assert pf_scoped["support"] == 15
     assert pf_scoped["scoped_support"] == 2
 
-    # segment="Ø" does NOT suppress ('+', None) singleton boundary!
+    # In units-v2 (Branch 2b), boundary-only ('+', None) columns are excluded from survey sets
+    # even under segment="Ø"; verify exclusion in units-v2 and verify segment="Ø" does NOT suppress
+    # ('+', None) when boundary columns are explicitly included (legacy mode).
     gap_res = _exec(
         ctx,
         "summarize_correspondences",
@@ -1374,7 +1376,17 @@ def test_survey_caps_scoped_support_outgroup_relations_gap_boundary_and_model_mo
         min_support=1,
     )
     assert gap_res.ok, gap_res.error
-    assert any(s["segments"] == ["+", None] for s in gap_res.result["sets"])
+    assert not any(s["segments"] == ["+", None] for s in gap_res.result["sets"])
+    from cognate_reconstruction.alignment.correspondence_sets import build_correspondence_sets
+    from cognate_reconstruction.alignment.units import evidence_map as _ev_map
+
+    legacy_reading, _ = _ev_map(ctx.child_lexicons, ctx.aligner)
+    legacy_inv = build_correspondence_sets(
+        legacy_reading,
+        node_ids=ctx.child_ids,
+        include_boundary_columns=True,
+    )
+    assert any(s.segments == ("+", None) for s in legacy_inv.recurrence_patterns)
 
 
 # ---------------------------------------------------------------------------

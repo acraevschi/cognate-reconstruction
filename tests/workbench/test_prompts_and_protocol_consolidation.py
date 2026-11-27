@@ -44,16 +44,16 @@ B04_POLY_TRAJECTORIES = (
 )
 
 STORED_HYPOTHESIS_INSTRUCTION_SHA256 = (
-    "162b0b4683160b32d99bc63599a1b8dd9a28efa11287a8752f6f5f0c5d0f8dd9"
+    "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
 )
 STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "a254a1d923be2927208a58b8be07f42c20b19ddf5603d5eb437999cdb0a7fade"
+    "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
 )
 FULL_PAYLOAD_INSTRUCTION_SHA256 = (
-    "822881d32e318c1b499150c2570ed1a3722588d2d3fd16ca25ab63eaf6015d47"
+    "fd1c269649e2abfacc456d81c3c41ad97d2f7b3aa4c81f087f8aa03d109d7af7"
 )
 FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
-    "e4cc1617a73a941f06786d143bbe926c29a088ca5d22a96341f6c5dab5bd6eae"
+    "ca960bf5d9195e79a407056a972261d6f9d471dba371bab986b88adba3164714"
 )
 
 
@@ -249,7 +249,10 @@ def test_historical_v2_trajectories_and_canonical_unsubclassed_schemas() -> None
     if B04_POLY_TRAJECTORIES.exists():
         first_line = B04_POLY_TRAJECTORIES.read_text(encoding="utf-8").splitlines()[0]
         assert "stored-hypothesis-v2" in first_line
-        banked_traj = AgentTrajectory.model_validate_json(first_line)
+        banked_traj = AgentTrajectory.model_validate_json(
+            first_line,
+            context={"legacy_tolerant": True},
+        )
         assert banked_traj.node_id == "tongic"
 
 

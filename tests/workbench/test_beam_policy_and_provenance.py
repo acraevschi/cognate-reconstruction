@@ -129,8 +129,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="stored-hypothesis").definitions()
         ]
     )
-    assert sh_ins == "162b0b4683160b32d99bc63599a1b8dd9a28efa11287a8752f6f5f0c5d0f8dd9"
-    assert sh_tools == "a254a1d923be2927208a58b8be07f42c20b19ddf5603d5eb437999cdb0a7fade"
+    assert sh_ins == "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
+    assert sh_tools == "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -153,8 +153,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="full-payload").definitions()
         ]
     )
-    assert full_ins == "822881d32e318c1b499150c2570ed1a3722588d2d3fd16ca25ab63eaf6015d47"
-    assert full_tools == "e4cc1617a73a941f06786d143bbe926c29a088ca5d22a96341f6c5dab5bd6eae"
+    assert full_ins == "fd1c269649e2abfacc456d81c3c41ad97d2f7b3aa4c81f087f8aa03d109d7af7"
+    assert full_tools == "ca960bf5d9195e79a407056a972261d6f9d471dba371bab986b88adba3164714"
     assert full_tools != sh_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.
@@ -1639,7 +1639,8 @@ def _replay_banked_run(
                                 update={"commitments": rebound_commitments}
                             ),
                         }
-                    ).model_dump_json()
+                    ).model_dump_json(),
+                    context={"legacy_tolerant": True},
                 )
         step = asm.reconstruct(
             nid,
@@ -1693,12 +1694,12 @@ def test_banked_b06b_and_b04_beam_policy_offline_replays() -> None:
     assert b04_def[0] == 0
     assert b04_def[1] == 0
     assert b04_def[2] == 54
-    assert math.isclose(b04_def[3], 0.763305, abs_tol=1e-5)
-    assert math.isclose(b04_def[4], 0.730737, abs_tol=1e-5)
+    assert math.isclose(b04_def[3], 0.751849, abs_tol=1e-5)
+    assert math.isclose(b04_def[4], 0.720825, abs_tol=1e-5)
 
     # Full opt-in BeamPolicy + Wave 1 P0 + Wave 2 P3 further improves B06b top-1 (33 -> 34) and
     # beam (35 -> 36 -> 37; Wave 2 P3 `+`-bounded non-witness boundary preservation lifts
-    # B06b beam exact 36 -> 37, top NED 0.1044, beam NED 0.0690 -> 0.0561) and B04 beam NED (0.6748 -> 0.6489 -> 0.6354)!
+    # B06b beam exact 36 -> 37, top NED 0.1044, beam NED 0.0690 -> 0.0561) and B04 beam NED (0.6748 -> 0.6170)!
     full_policy = BeamPolicy(
         normalize_column_outcomes=True,
         soft_unequal_alternatives=True,
@@ -1715,4 +1716,4 @@ def test_banked_b06b_and_b04_beam_policy_offline_replays() -> None:
     assert b04_full[0] == 0
     assert b04_full[3] < 0.74
     assert b04_full[4] < 0.65
-    assert math.isclose(b04_full[4], 0.635434, abs_tol=1e-4)
+    assert math.isclose(b04_full[4], 0.616975, abs_tol=1e-4)

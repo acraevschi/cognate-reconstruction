@@ -2065,15 +2065,15 @@ def test_counterfactual_replay_rebinds_merges_with_set_id_and_honors_anchors(
             forms=(_form("proto_burmish", "c01", ("p", "a", "⁵⁵"), row=9),),
         ),
         HistoricalFormBinding(
-            source_variety_id="hillburmish:ProtoBurmish",
-            node_id="proto_burmish",
+            source_variety_id="hillburmish:ProtoBurmic",
+            node_id="burmic",
             role=HistoricalFormRole.TARGET,
             gold_evidence_kind=GoldEvidenceKind.RECONSTRUCTED,
             target_validity=TargetValidity.VALIDATED,
-            target_validity_note="Target with tones intact.",
+            target_validity_note="Target on distinct node from proto_burmish anchor.",
             forms=(
-                _form("proto_burmish", "c01", ("p", "a", "¹"), row=10),
-                _form("proto_burmish", "c02", ("k", "i", "k"), row=11),
+                _form("burmic", "c01", ("p", "a", "¹"), row=10),
+                _form("burmic", "c02", ("k", "i", "k"), row=11),
             ),
         ),
     )
@@ -2403,7 +2403,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert (
         digests["the agent instructions"]
-        == "162b0b4683160b32d99bc63599a1b8dd9a28efa11287a8752f6f5f0c5d0f8dd9"
+        == "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
     )
     assert (
         digests["the node commit requirements"]
@@ -2411,7 +2411,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert (
         digests["the tool schemas"]
-        == "a254a1d923be2927208a58b8be07f42c20b19ddf5603d5eb437999cdb0a7fade"
+        == "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
     )
 
     r04_manifest_path = (
@@ -2431,7 +2431,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
         )
         assert (
             recomputed_sha
-            == "7bacfa6a00e80d066153ba4c4b2cb9943234d9b3ba0f25fc26207d7993842571"
+            == "bf8d4f03b653bf7f3f67b1912362cba7165ee65169f77ac2874d90183013fa87"
         )
 
 

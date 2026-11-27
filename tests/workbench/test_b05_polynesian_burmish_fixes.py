@@ -97,16 +97,16 @@ B04_BURM_RUN = (
 )
 
 PINNED_FULL_PAYLOAD_INSTRUCTIONS_SHA256 = (
-    "822881d32e318c1b499150c2570ed1a3722588d2d3fd16ca25ab63eaf6015d47"
+    "fd1c269649e2abfacc456d81c3c41ad97d2f7b3aa4c81f087f8aa03d109d7af7"
 )
 PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
-    "e4cc1617a73a941f06786d143bbe926c29a088ca5d22a96341f6c5dab5bd6eae"
+    "ca960bf5d9195e79a407056a972261d6f9d471dba371bab986b88adba3164714"
 )
 PINNED_STORED_HYPOTHESIS_INSTRUCTIONS_SHA256 = (
-    "162b0b4683160b32d99bc63599a1b8dd9a28efa11287a8752f6f5f0c5d0f8dd9"
+    "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
 )
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "a254a1d923be2927208a58b8be07f42c20b19ddf5603d5eb437999cdb0a7fade"
+    "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
 )
 
 
@@ -333,22 +333,23 @@ def test_b05_1_outgroup_witnesses_stripped_polarize_preserved_and_v2_bounds() ->
             assert prof["witnesses_truncated"] is True
         assert prof["reflexes"]
 
-    # 1-daughter ('+', None) is excluded by default in v2, while shared ('+', '+') AND 1-daughter ('ʔ', None) remain!
+    # Under Stage 1 Branch 2b, ALL boundary-only columns (('+', None) and ('+', '+')) are structural
+    # and excluded from units-v2 survey sets, while 1-daughter ('ʔ', None) remains visible!
     seg_tuples = {tuple(s["segments"]) for s in surv.result["sets"]}
     assert ("+", None) not in seg_tuples
-    assert ("+", "+") in seg_tuples
+    assert ("+", "+") not in seg_tuples
     assert ("ʔ", None) in seg_tuples
 
-    # Explicit segment="+" or exclude_singleton_boundaries=False surfaces ('+', None):
+    # Even with explicit segment="+" or exclude_singleton_boundaries=False, units-v2 excludes boundary-only sets:
     surv_plus = _exec_v2(ctx, "summarize_correspondences", "s-plus", segment="+")
-    assert ("+", None) in {tuple(s["segments"]) for s in surv_plus.result["sets"]}
+    assert ("+", None) not in {tuple(s["segments"]) for s in surv_plus.result["sets"]}
     surv_raw = _exec_v2(
         ctx,
         "summarize_correspondences",
         "s-raw",
         exclude_singleton_boundaries=False,
     )
-    assert ("+", None) in {tuple(s["segments"]) for s in surv_raw.result["sets"]}
+    assert ("+", None) not in {tuple(s["segments"]) for s in surv_raw.result["sets"]}
 
     # Meanwhile `polarize` still returns full LocalOutgroupWitness entries:
     pol = _exec_v2(
@@ -445,7 +446,7 @@ def test_b05_1_real_tahitic_turn13_and_tongic_glottal_replay() -> None:
             separators=(",", ":"),
         ).encode("utf-8")
     )
-    assert v2_bytes_25 < 40_000  # < 40 KB at default limit=25 (-92%+)
+    assert v2_bytes_25 < 45_000  # < 45 KB at default limit=25 (-92% vs 517 KB, incl. node_relations)
 
     # Verify Tongic ('ʔ', None) (Proto-Tongic *ʔ, lost in Niuean) stays visible under v2 defaults
     # (support=10 under Wave 1 P0 after removing 1 non-cognate split concept):
@@ -1101,7 +1102,12 @@ def test_b05_3_drop_residue_guard_erased_concepts_escape_hatch_and_v1_invariance
     )
 
     surv = _exec_v2(
-        ctx, "summarize_correspondences", "s-rec", reading="recurrence", min_support=1
+        ctx,
+        "summarize_correspondences",
+        "s-rec",
+        reading="recurrence",
+        min_support=1,
+        include_member_set_ids=True,
     )
     assert surv.ok
     by_segs = {tuple(s["segments"]): s for s in surv.result["sets"]}
@@ -1381,7 +1387,8 @@ def test_b05_3_real_futunic_and_marquesic_drop_reversions_blocked_and_one_call_r
     assert last_fut.result["commit_ready"] is False
     fut_issue = last_fut.result["missing_commit_requirements"][0]
     assert fut_issue["code"] == "excessive-unaccounted-residue-drop"
-    assert "37/196" in fut_issue["message"]
+    # 33/196 unaccounted material columns (4 boundary-only columns are now structural in Branch 2b).
+    assert "33/196" in fut_issue["message"]
     assert "completely erases" in fut_issue["message"]
     assert "walworthpolynesian:EastFutuna" in fut_issue["message"]
 
@@ -1412,7 +1419,8 @@ def test_b05_3_real_futunic_and_marquesic_drop_reversions_blocked_and_one_call_r
     assert t19_res.ok and t19_res.result["commit_ready"] is False
     marq_issue = t19_res.result["missing_commit_requirements"][0]
     assert marq_issue["code"] == "excessive-unaccounted-residue-drop"
-    assert "35/205" in marq_issue["message"]
+    # 28/205 unaccounted material columns (7 boundary-only columns are now structural in Branch 2b).
+    assert "28/205" in marq_issue["message"]
     assert "walworthpolynesian:Hawaiian" in marq_issue["message"]
 
 

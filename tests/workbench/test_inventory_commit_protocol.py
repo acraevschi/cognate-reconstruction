@@ -871,11 +871,11 @@ def test_every_set_the_survey_names_is_one_the_assembler_matches() -> None:
     )
     registry = default_tool_registry()
 
-    # The old first-reading survey silently hid this product. units-v1
-    # refuses it explicitly; this invariant then uses a deliberately frozen
-    # one-form-per-concept input, rather than treating it as the full fixture.
-    refused = _call(registry, context, "summarize_correspondences", "too-wide", min_support=1)
-    assert not refused.ok and "32768" in refused.error.message and "no analysis was discarded" in refused.error.message
+    # Under Stage 1 best-first polytomy truncation, wide multi-daughter surveys
+    # succeed deterministically (bounded to MAX_UNIT_TUPLES) instead of crashing;
+    # the invariant below then uses a frozen one-form-per-concept input.
+    wide = _call(registry, context, "summarize_correspondences", "too-wide", min_support=1)
+    assert wide.ok and wide.result["sets"]
     from cognate_reconstruction.alignment.correspondence_sets import one_reading_per_node
     context = AgentContext(node_id="proto", child_lexicons=one_reading_per_node(dataset.lexicons), aligner=LingPyAligner())
     sets: list[dict] = []
@@ -998,10 +998,20 @@ def test_a_boundary_overlay_creates_a_column_and_renames_every_set() -> None:
         min_support=1, limit=50, segmentation_overlay_id=overlay_id,
     )
     assert after.ok, after.error
-    boundary = [
+    # Under Branch 2b, boundary-only ['+', '+'] columns are structural (not surveyable sets),
+    # while the overlay genuinely adds a boundary column to the alignment and renames every set ID.
+    assert not [
         item for item in after.result["sets"] if item["segments"] == ["+", "+"]
     ]
-    assert len(boundary) == 1
+    from cognate_reconstruction.agent.tools.inventory_evidence import node_inventory
+    _, after_reading = node_inventory(
+        context, segmentation_overlay_id=overlay_id, alignment_overlay_id=None
+    )
+    assert any(
+        "+" in member.aligned_segments
+        for aln in after_reading.alignments
+        for member in aln.members
+    )
     assert not (
         {item["set_id"] for item in before.result["sets"]}
         & {item["set_id"] for item in after.result["sets"]}
@@ -1013,23 +1023,29 @@ def test_every_way_a_model_writes_a_gap_means_the_same_gap() -> None:
 
     `_normalize_gaps` originally took `Ø` and `∅`, because a model that knows
     the sound-law DSL knows those. A model writing a JSON array of segments
-    reaches for something else: on 2026-08-24 the live sweep sent `['+', '']`
-    and `['+', 'null']` against the set `['+', None]` twenty-four times, was
-    refused each time, and stalled ten nodes out of protocol-failure repeats.
-
-    Widening the accepted spellings loosens no check: the reflex tuple is still
-    compared against the harness's own inventory, and `set_id` is still derived
-    from it.
+    reaches for something else: `""`, `"null"`, `"None"`, `"Ø"`, `"∅"` all
+    normalize to `None` in `reflexes`, and `{"null", "None", "Ø", "∅"}`
+    normalize to `None` in `proto_segment` (while `""` is rejected and `"+"`/`"-"`
+    are forbidden as live proto-phonemes).
     """
     for spelling in ("", "null", "None", "Ø", "∅"):
         commitment = CorrespondenceCommitment(
             set_id="cs-whatever",
-            reflexes=["+", spelling],
-            proto_segment="+",
+            reflexes=["p", spelling],
+            proto_segment="p",
             support=3,
             confidence=0.9,
         )
-        assert commitment.reflexes == ("+", None), spelling
+        assert commitment.reflexes == ("p", None), spelling
+    for proto_spelling in ("null", "None", "Ø", "∅"):
+        commitment = CorrespondenceCommitment(
+            set_id="cs-whatever",
+            reflexes=["p", None],
+            proto_segment=proto_spelling,
+            support=3,
+            confidence=0.9,
+        )
+        assert commitment.proto_segment is None, proto_spelling
 
 
 def test_a_lowercase_slashed_o_is_a_vowel_and_not_a_gap() -> None:

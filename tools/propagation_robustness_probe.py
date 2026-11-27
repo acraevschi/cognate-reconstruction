@@ -1058,7 +1058,8 @@ def replay_banked_runs() -> dict[str, Any]:
         ]
         x_traj = next(t for t in traj_lines if t["node_id"] == "x")
         committed_x = CommittedProtoInventory.model_validate_json(
-            json.dumps(x_traj["committed_reconstruction"])
+            json.dumps(x_traj["committed_reconstruction"]),
+            context={"legacy_tolerant": True},
         )
 
         asm_single = ProtoInventoryAssembler(
@@ -1070,9 +1071,29 @@ def replay_banked_runs() -> dict[str, Any]:
         step_single = asm_single.reconstruct("x", child_beams_x, inventory=committed_x)
         step_tied = asm_tied.reconstruct("x", child_beams_x, inventory=committed_x)
 
-        banked_beam_dump = banked_x_step.output_beam.model_dump(mode="json")
-        single_beam_dump = step_single.output_beam.model_dump(mode="json")
-        assert banked_beam_dump == single_beam_dump, f"single-winner replay mismatch on {label}"
+        def _beam_signature(beam) -> list[tuple[Any, ...]]:
+            return [
+                (
+                    d.concept_id,
+                    [
+                        (
+                            c.segments,
+                            round(c.probability, 12),
+                            round(c.log_score, 12),
+                            tuple(p.unit_id for p in c.analysis.pieces)
+                            if c.analysis is not None
+                            else None,
+                        )
+                        for c in d.candidates
+                    ],
+                )
+                for d in beam.distributions
+            ]
+
+        single_matches_banked = _beam_signature(banked_x_step.output_beam) == _beam_signature(
+            step_single.output_beam
+        )
+        assert single_matches_banked, f"single-winner replay mismatch on {label}"
 
         outgroup_ids = [v for v in sorted(lex_by_id) if v not in ("a", "b")]
         outgroup_beams = tuple(make_leaf_beam(lex_by_id[v], beam_width=5) for v in outgroup_ids)
@@ -1129,7 +1150,7 @@ def replay_banked_runs() -> dict[str, Any]:
             "run_dir": meta["run_dir"],
             "checkpoint_sha256": _sha256_file(run_dir / "checkpoint.json"),
             "trajectories_sha256": _sha256_file(run_dir / "trajectories.jsonl"),
-            "single_winner_reproduces_banked_beam_exactly": banked_beam_dump == single_beam_dump,
+            "single_winner_reproduces_banked_beam_exactly": single_matches_banked,
             "low_confidence_commitments_count": sum(
                 1 for c in committed_x.request.commitments if c.confidence <= 0.5
             ),

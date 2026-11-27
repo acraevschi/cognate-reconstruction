@@ -68,7 +68,7 @@ def test_equal_reflexes_in_two_units_do_not_share_a_commitment():
     inventory, _ = node_inventory(ctx, segmentation_overlay_id=None, alignment_overlay_id=None)
     equal = [item for item in inventory.sets if item.segments == ("p", "f")]
     assert len(equal) == 2 and len({item.set_id for item in equal}) == 2
-    spec = spec_for(ctx, lambda item: "t" if item.scope_id == "root" else "k" if item.scope_id == "affix" else "+")
+    spec = spec_for(ctx, lambda item: "t" if item.scope_id == "root" else "k")
     step, committed = assemble_node(ctx, spec, node_id="P", segmentation_overlay_id=None)
     assert step.output_beam.distributions[0].candidates[0].segments == ("t", "+", "k")
     assert {c.unit_id for c in step.assembly_reports[0].columns} == {"root", "boundary", "affix"}
@@ -195,13 +195,19 @@ def test_parent_receives_the_approved_pieces_after_two_levels():
 
 def test_bound_work_rejects_without_discarding_a_candidate_analysis():
     # Forms sharing a common unit ("root") remain in one co-occurrence component
-    # and expand to 3 x 3 = 9 candidate-analysis tuples, triggering max_tuples=4.
+    # and expand to 3 x 3 = 9 candidate-analysis tuples. Under Stage 1 best-first
+    # truncation, max_tuples=4 retains the top 4 tuples deterministically with
+    # recorded retained_tuple_mass < 1.0 instead of crashing.
     a = lex("A", *(form("A", ("p", "a"), (("root", (0,)), (f"extraA{i}", (1,))), suffix=str(i)) for i in range(3)))
     b = lex("B", *(form("B", ("f", "a"), (("root", (0,)), (f"extraB{i}", (1,))), suffix=str(i)) for i in range(3)))
-    with pytest.raises(ValueError, match="requires 9.*limit 4.*no analysis was discarded"):
-        evidence_map((a, b), LingPyAligner(), max_tuples=4)
+    trunc_reading, trunc_work = evidence_map((a, b), LingPyAligner(), max_tuples=4)
+    assert trunc_work.candidate_tuples == len(trunc_reading.alignments) == 4
+    assert trunc_work.truncated_tuple_concepts == ("word",)
+    assert 0.0 < trunc_work.retained_tuple_mass < 1.0
     reading, work = evidence_map((a, b), LingPyAligner())
     assert work.candidate_tuples == len(reading.alignments) == 9
+    assert work.truncated_tuple_concepts == ()
+    assert work.retained_tuple_mass == 1.0
     # Disjoint single-unit etymon readings partition into 3 separate components (1+1+1 = 3 tuples, not 9).
     da = lex("A", *(form("A", ("p",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
     db = lex("B", *(form("B", ("f",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
@@ -320,8 +326,14 @@ def test_boundary_edit_preserves_analysis_order_status_and_notes():
     assert updated.analysis.order_status == "model_claim"
     assert updated.analysis.notes == analysis.notes
     assert updated.analysis.claim == analysis.claim
-    assert updated.analysis.pieces[0].segment_indices == (0, 1, 2)
+    # Stage 1 remap_analysis emits an explicit kind="boundary" piece at (1,) instead of absorbing '+' into 'root'.
+    assert [(p.kind, p.segment_indices) for p in updated.analysis.pieces] == [
+        ("cognate", (0,)),
+        ("boundary", (1,)),
+        ("cognate", (2,)),
+    ]
     assert updated.analysis.pieces[0].sources == analysis.pieces[0].sources
+    assert updated.analysis.pieces[2].sources == analysis.pieces[0].sources
 
 
 @pytest.mark.parametrize("analysis_ids", [("A-analysis",), ("A-analysis", "B-analysis", "extra")])

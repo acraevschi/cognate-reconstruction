@@ -75,10 +75,10 @@ BURMISH_PAYLOAD_PATH = (
 )
 # Canonical 13-tool schema SHA-256 after collapsing stored-hypothesis-v2 into stored-hypothesis.
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "a254a1d923be2927208a58b8be07f42c20b19ddf5603d5eb437999cdb0a7fade"
+    "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
 )
 PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
-    "e4cc1617a73a941f06786d143bbe926c29a088ca5d22a96341f6c5dab5bd6eae"
+    "ca960bf5d9195e79a407056a972261d6f9d471dba371bab986b88adba3164714"
 )
 
 
@@ -535,17 +535,17 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
         ctx,
         "maruic-sup2-att2",
     )
-    # Under Wave 1 P0 co-occurrence components, 11 split-cognate maruic concepts
-    # no longer emit 1-daughter cross-etymon noise sets (320 -> 263 total patterns).
-    assert rec_sup2_att1_raw.total_set_count == 263
-    assert rec_sup2_att1_raw.matched_set_count == 98
+    # Under Wave 1 P0 co-occurrence components + Stage 1 Branch 2b boundary-only
+    # column exclusion, maruic has 254 recurrence patterns (92 matched at min_support=2).
+    assert rec_sup2_att1_raw.total_set_count == 254
+    assert rec_sup2_att1_raw.matched_set_count == 92
     assert rec_sup2_att1_raw.split_cognate_concept_count == 11
-    # B05 default `exclude_singleton_boundaries=True` drops the 4 1-daughter `+` patterns (`98 -> 94`):
-    assert rec_sup2_att1_default.matched_set_count == 94
-    # `min_attested_children=2` excludes all 57 remaining 1-daughter compound/affix patterns (`98 -> 41`)!
-    assert rec_sup2_att2.matched_set_count == 41
-    assert rec_sup2_att1_raw.matched_set_count - rec_sup2_att2.matched_set_count == 57
-    assert rec_sup2_att2.suppressed_below_min_support == 117
+    # Boundary-only patterns are already structural/excluded in units-v2 (`92 -> 92`):
+    assert rec_sup2_att1_default.matched_set_count == 92
+    # `min_attested_children=2` excludes all 53 remaining 1-daughter compound/affix patterns (`92 -> 39`)!
+    assert rec_sup2_att2.matched_set_count == 39
+    assert rec_sup2_att1_raw.matched_set_count - rec_sup2_att2.matched_set_count == 53
+    assert rec_sup2_att2.suppressed_below_min_support == 114
 
     # 2) `reading="recurrence", min_support=1, min_attested_children=2` across all pages (`limit=40`):
     all_att2_sup1 = []
@@ -568,7 +568,7 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
             break
         offset = page.next_offset
 
-    assert len(all_att2_sup1) == 158  # 41 (support>=2) + 117 (support==1)
+    assert len(all_att2_sup1) == 153  # 39 (support>=2) + 114 (support==1)
     assert all(
         sum(1 for seg in item.segments if seg is not None) >= 2
         for item in all_att2_sup1
@@ -722,7 +722,15 @@ def test_watermark_read_only_compaction_keeps_newest_two_skips_tiny_allows_recal
     assert WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL == 2
     assert MIN_READ_ONLY_COMPACTION_SAVINGS_BYTES == 1024
     assert WATERMARK_COMPACTABLE_READ_ONLY_TOOLS == frozenset(
-        {"summarize_correspondences", "get_alignments", "search_forms"}
+        {
+            "summarize_correspondences",
+            "get_alignments",
+            "search_forms",
+            "polarize",
+            "get_node_reconstruction",
+            "list_concepts",
+            "list_available_nodes",
+        }
     )
 
     payload = _build_synthetic_four_daughter_payload(concept_count=18)

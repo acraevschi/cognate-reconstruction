@@ -399,7 +399,8 @@ def test_ties_v1_metrics_untied_tied_dedup_and_saturated() -> None:
     # [MED-9]: c2 (3 tied slots across 2 distinct segment tuples) & c4 are beam-slot saturated; c3 (2 slots < 3) is NOT!
     assert ties["tie_saturated_concept_count"] == 2
     assert ties["tie_saturated_concept_ids"] == ["c2", "c4"]
-    expected_total = 1.0 + 0.5 + 0.5 + (2.0 / 3.0)
+    # Mass-weighted deduplication on d2: two ("d","i") slots (2/3 mass) + one gold ("t","i") slot (1/3 mass) -> 1/3.
+    expected_total = 1.0 + (1.0 / 3.0) + 0.5 + (2.0 / 3.0)
     assert math.isclose(ties["expected_top_exact_matches_under_ties"], expected_total, rel_tol=1e-9)
     assert math.isclose(ties["expected_top_exact_rate_under_ties"], expected_total / 4.0, rel_tol=1e-9)
 

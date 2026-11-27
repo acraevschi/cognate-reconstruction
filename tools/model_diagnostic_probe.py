@@ -102,7 +102,14 @@ class StageAOperator(Scripted):
         spec, protocol = self.spec, self.protocol
         shared = []
         for claim in spec["shared_claims"]:
-            pattern = next(p for p in patterns if p["segments"] == claim["reflexes"])
+            pattern = next(
+                (p for p in patterns if p["segments"] == claim["reflexes"]),
+                None,
+            )
+            if pattern is None and all(s in (None, "+", "-") for s in claim["reflexes"]):
+                continue
+            if pattern is None:
+                raise StopIteration(f"missing pattern for {claim['reflexes']!r}")
             confidence = claim["confidence"]
             if revised and spec["revision"]["label"] == claim["label"]:
                 confidence = spec["revision"]["to"]
@@ -209,6 +216,8 @@ class StageBBaseline(Scripted):
         rows = []
         for item in all_sets:
             if None not in item["segments"] or all(s is None for s in item["segments"]):
+                continue
+            if all(s in (None, "+", "-") for s in item["segments"]):
                 continue
             value = self.decide(item, witnesses)
             rows.append(_row(item, value, .7, self.protocol,

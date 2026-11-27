@@ -67,12 +67,14 @@ class MorphologyProvider:
             commitments = []
             # Values are chosen from observed pieces, not from target forms.
             for item in all_sets:
+                if all(s in (None, "+", "-") for s in item['segments']):
+                    continue
                 concept = item['example_concept_ids'][0]
                 core, second, boundary, extra_boundary, extra = self.selected[concept]
-                keep = item['scope_id'] in {core, second, boundary}
+                keep = item['scope_id'] in {core, second}
                 if self.mode == 'missing' and item['scope_id'] == second:
                     keep = False
-                if self.mode == 'extra' and item['scope_id'] in {extra, extra_boundary}:
+                if self.mode == 'extra' and item['scope_id'] == extra:
                     keep = True
                 value = next((s for s in item['segments'] if s is not None), None) if keep else None
                 if self.mode == 'wrong' and item['scope_id'] == core:

@@ -129,13 +129,13 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
     )
     assert (
         _sha256_text(sh_instructions)
-        == "162b0b4683160b32d99bc63599a1b8dd9a28efa11287a8752f6f5f0c5d0f8dd9"
+        == "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
     )
     full_instructions = load_agent_instructions(inventory_protocol="full-payload")
     assert sh_instructions != full_instructions
     assert (
         _sha256_text(full_instructions)
-        == "822881d32e318c1b499150c2570ed1a3722588d2d3fd16ca25ab63eaf6015d47"
+        == "fd1c269649e2abfacc456d81c3c41ad97d2f7b3aa4c81f087f8aa03d109d7af7"
     )
 
     digests_sh = cli._behavioural_input_digests(
@@ -147,11 +147,11 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
     )
     assert (
         digests_sh["the agent instructions"]
-        == "162b0b4683160b32d99bc63599a1b8dd9a28efa11287a8752f6f5f0c5d0f8dd9"
+        == "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
     )
     assert (
         digests_sh["the tool schemas"]
-        == "a254a1d923be2927208a58b8be07f42c20b19ddf5603d5eb437999cdb0a7fade"
+        == "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
     )
 
     digests_full = cli._behavioural_input_digests(
@@ -163,11 +163,11 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
     )
     assert (
         digests_full["the agent instructions"]
-        == "822881d32e318c1b499150c2570ed1a3722588d2d3fd16ca25ab63eaf6015d47"
+        == "fd1c269649e2abfacc456d81c3c41ad97d2f7b3aa4c81f087f8aa03d109d7af7"
     )
     assert (
         digests_full["the tool schemas"]
-        == "e4cc1617a73a941f06786d143bbe926c29a088ca5d22a96341f6c5dab5bd6eae"
+        == "ca960bf5d9195e79a407056a972261d6f9d471dba371bab986b88adba3164714"
     )
 
     r04_manifest_path = (
@@ -183,7 +183,7 @@ def test_v1_stored_hypothesis_digests_stay_bit_for_bit_invariant(
         )
         assert (
             recomputed_sha
-            == "7bacfa6a00e80d066153ba4c4b2cb9943234d9b3ba0f25fc26207d7993842571"
+            == "bf8d4f03b653bf7f3f67b1912362cba7165ee65169f77ac2874d90183013fa87"
         )
 
 
@@ -232,7 +232,7 @@ def test_v2_instructions_cli_and_gemini_tool_schema_wire(
     assert digests_v2["the agent instructions"] != _sha256_text(full_instructions)
     assert (
         digests_v2["the tool schemas"]
-        == "a254a1d923be2927208a58b8be07f42c20b19ddf5603d5eb437999cdb0a7fade"
+        == "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
     )
 
     # Zero-arg monkeypatches of cli.load_agent_instructions remain compatible across all protocols.
@@ -591,11 +591,14 @@ def test_inventory_contrast_reductions_separates_partial_attestation_from_true_m
     )
     assert inventory_contrast_reductions(j_sets) == ()
 
-    # 2. Boundary partial attestation: (None,'+',None,None) + ('+',None,None,None) -> *+
-    plus_sets = (
-        _commitment((None, "+", None, None), "+", children=four),
-        _commitment(("+", None, None, None), "+", children=four),
-    )
+    # 2. Persisted legacy boundary partial attestation: (None,'+',None,None) + ('+',None,None,None) -> *+
+    from cognate_reconstruction.schemas.inventory import tolerant_legacy_deserialization
+
+    with tolerant_legacy_deserialization():
+        plus_sets = (
+            _commitment((None, "+", None, None), "+", children=four),
+            _commitment(("+", None, None, None), "+", children=four),
+        )
     assert inventory_contrast_reductions(plus_sets) == ()
 
     # 3. Consistent multi-reflex partial attestation: ('o','a','o','ɔ') + (None,'a','o',None) -> *a
@@ -736,7 +739,8 @@ def test_b02_maruic_turn15_to_turn21_replay_supersedes_and_eliminates_false_merg
 
     # Replay Turn 21 as an incremental patch on h15 (passing ONLY Turn 21's rebound shared_claims):
     # Two of Turn 15's smoke choices (ŋ and ⁵⁵) are automatically superseded by shared_claims,
-    # while the third ('a' in 1209) survives, yielding the exact 332-set deduplicated P0 inventory!
+    # while the third ('a' in 1209) survives, yielding the exact 259-set deduplicated P0 + Branch 2b inventory
+    # (73 boundary-only sets excluded as structural in units-v2)!
     r21 = _exec(
         ctx,
         "test_proto_assembly",
@@ -746,9 +750,9 @@ def test_b02_maruic_turn15_to_turn21_replay_supersedes_and_eliminates_false_merg
         detail=t21_args["detail"],
     )
     assert r21.ok, r21.error
-    assert len(r21.result["covered_set_ids"]) == 332
+    assert len(r21.result["covered_set_ids"]) == 259
 
-    # Inspect exact contrast-reduction and missing-directionality counts on the 332 commitments:
+    # Inspect exact contrast-reduction and missing-directionality counts on the 259 commitments:
     patched_spec = ProtoInventorySpec.model_validate_json(
         ctx.inventory_hypotheses[r21.result["hypothesis_id"]].spec_json
     )
@@ -757,7 +761,7 @@ def test_b02_maruic_turn15_to_turn21_replay_supersedes_and_eliminates_false_merg
     )
 
     expanded = expand_shared_claims(patched_spec, inv)
-    assert len(expanded.commitments) == 332
+    assert len(expanded.commitments) == 259
 
     reductions = inventory_contrast_reductions(expanded.commitments)
     by_id = {c.set_id: c for c in expanded.commitments}
