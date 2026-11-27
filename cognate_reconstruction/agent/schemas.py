@@ -2292,6 +2292,20 @@ class UncommittedPatternSummary(WorkbenchModel):
     example_concept_ids: tuple[NonEmptyStr, ...] = ()
 
 
+class SlicedPeripheralSpanSummary(WorkbenchModel):
+    """An attestation-geometric peripheral span with >=1 column claimed by a commitment."""
+
+    concept_id: NonEmptyStr
+    peripheral_span_id: NonEmptyStr
+    position: Literal["prefix", "suffix"]
+    witness_child_id: NonEmptyStr
+    span_column_indices: tuple[int, ...]
+    committed_column_indices: tuple[int, ...]
+    uncommitted_column_indices: tuple[int, ...] = ()
+    committed_set_ids: tuple[NonEmptyStr, ...] = ()
+    segments: tuple[NonEmptyStr, ...]
+
+
 class AssemblyProvenanceSummary(WorkbenchModel):
     """Bounded summary of witness coverage and uncommitted pattern counts."""
 
@@ -2299,6 +2313,20 @@ class AssemblyProvenanceSummary(WorkbenchModel):
     concept_total: int = Field(default=0, ge=0)
     uncommitted_patterns: tuple[UncommittedPatternSummary, ...] = ()
     pattern_total: int = Field(default=0, ge=0)
+    sliced_peripheral_spans: tuple[SlicedPeripheralSpanSummary, ...] = Field(
+        default=(),
+        description=(
+            "Attestation-geometric peripheral spans with >=1 column claimed by a "
+            "commitment; omitted when empty."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_sliced_spans(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("sliced_peripheral_spans"):
+            data.pop("sliced_peripheral_spans", None)
+        return data
 
 
 class MissedProtoNeighborCount(WorkbenchModel):

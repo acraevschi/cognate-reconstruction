@@ -45,6 +45,7 @@ from cognate_reconstruction.agent.schemas import (
     DisjointUnitComponent,
     MissedProtoNeighborCount,
     PeripheralSpanSummary,
+    SlicedPeripheralSpanSummary,
     SplitCognateConceptSummary,
     TestProtoAssemblyArgs,
     TestProtoAssemblyResult,
@@ -768,6 +769,20 @@ def assembly_result(
                 for item in provenance.uncommitted_patterns
             ),
             pattern_total=provenance.pattern_total,
+            sliced_peripheral_spans=tuple(
+                SlicedPeripheralSpanSummary(
+                    concept_id=span.concept_id,
+                    peripheral_span_id=span.peripheral_span_id,
+                    position=span.position,
+                    witness_child_id=span.witness_child_id,
+                    span_column_indices=span.span_column_indices,
+                    committed_column_indices=span.committed_column_indices,
+                    uncommitted_column_indices=span.uncommitted_column_indices,
+                    committed_set_ids=span.committed_set_ids,
+                    segments=span.segments,
+                )
+                for span in getattr(provenance, "sliced_peripheral_spans", ())
+            ),
         )
 
     split_cognate_concepts: tuple[SplitCognateConceptSummary, ...] | None = None

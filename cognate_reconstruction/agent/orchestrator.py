@@ -227,9 +227,16 @@ WATERMARK_COMPACTABLE_READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "summarize_correspondences",
         "get_alignments",
         "search_forms",
+        "polarize",
+        "get_node_reconstruction",
+        "list_concepts",
+        "list_available_nodes",
     }
 )
-"""High-volume read-only survey/inspection tools eligible for watermark page stubbing."""
+"""Read-only survey/inspection tools eligible for watermark page stubbing."""
+
+MAX_PROMPT_CONCEPT_IDS: int = 100
+"""Maximum total concepts listed inline in Turn-1 NodePromptPayload.concept_holdout."""
 
 WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL: int = 2
 """Newest accepted live pages per high-volume read-only tool kept verbatim above watermark."""
@@ -447,6 +454,7 @@ class _PreviewResultRecord:
     covered_set_count: int | None
     unaccounted_column_rate: float | None
     residue_policy: str | None = None
+    model_phoneme_classes: tuple[Any, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -465,6 +473,7 @@ class _CompactedPreviewRecord:
     residue_policy: str | None
     superseded_by: str
     stub: dict[str, Any]
+    model_phoneme_classes: tuple[Any, ...] | None = None
 
 
 def _message_utf8_bytes(message: LLMMessage) -> int:
@@ -503,6 +512,8 @@ def _extract_preview_record(
     call: LLMToolCall,
     argument_sha256: str,
     payload: Mapping[str, Any],
+    *,
+    model_phoneme_classes: tuple[Any, ...] | None = None,
 ) -> _PreviewResultRecord:
     validation_id = str(payload.get("validation_call_id") or call.call_id)
     raw_hyp_id = payload.get("hypothesis_id")
@@ -539,6 +550,7 @@ def _extract_preview_record(
         covered_set_count=covered_set_count,
         unaccounted_column_rate=unaccounted_column_rate,
         residue_policy=residue_policy,
+        model_phoneme_classes=model_phoneme_classes,
     )
 
 
@@ -682,6 +694,77 @@ def _extract_read_only_summary(
             val = args.get(filter_key)
             if val:
                 summary[filter_key] = val
+        return summary
+
+    if record.name == "polarize":
+        nodes = payload.get("nodes")
+        node_list = nodes if isinstance(nodes, list) else ()
+        summary = {
+            "reading": payload.get("reading"),
+            "set_id": payload.get("set_id") or args.get("set_id"),
+            "child_ids": list(payload.get("child_ids") or args.get("child_ids") or ()),
+            "correspondence": list(
+                payload.get("correspondence") or args.get("correspondence") or ()
+            ),
+            "columns_matched": payload.get("columns_matched"),
+            "matched_concept_count": payload.get("matched_concept_count"),
+            "witness_count": payload.get("witness_count"),
+            "node_count": len(node_list),
+        }
+        return summary
+
+    if record.name == "get_node_reconstruction":
+        inv = payload.get("inventory")
+        rec = payload.get("reconstruction")
+        if isinstance(inv, Mapping):
+            sets = inv.get("sets")
+            return {
+                "node_id": inv.get("node_id") or args.get("node_id"),
+                "commit_shape": "inventory",
+                "committed_set_count": len(sets) if isinstance(sets, list) else 0,
+                "identity_reconstruction": inv.get("identity_reconstruction"),
+            }
+        if isinstance(rec, Mapping):
+            rules = rec.get("rules")
+            return {
+                "node_id": rec.get("node_id") or args.get("node_id"),
+                "commit_shape": "rules",
+                "rule_count": len(rules) if isinstance(rules, list) else 0,
+                "identity_reconstruction": rec.get("identity_reconstruction"),
+            }
+        return {"node_id": args.get("node_id")}
+
+    if record.name == "list_concepts":
+        concepts = payload.get("concepts")
+        concept_list = concepts if isinstance(concepts, list) else ()
+        summary = {
+            "scope": args.get("scope", "active_children"),
+            "offset": args.get("offset", 0),
+            "limit": args.get("limit", 50),
+            "returned_concept_count": len(concept_list),
+            "next_offset": payload.get("next_offset"),
+        }
+        if args.get("query"):
+            summary["query"] = args["query"]
+        if args.get("node_ids"):
+            summary["node_ids"] = list(args["node_ids"])
+        return summary
+
+    if record.name == "list_available_nodes":
+        nodes = payload.get("nodes")
+        node_list = nodes if isinstance(nodes, list) else ()
+        summary = {
+            "node_count": len(node_list),
+            "node_ids": [
+                item["node_id"]
+                for item in node_list[:20]
+                if isinstance(item, Mapping) and isinstance(item.get("node_id"), str)
+            ],
+        }
+        if args.get("kinds"):
+            summary["kinds"] = list(args["kinds"])
+        if args.get("relations"):
+            summary["relations"] = list(args["relations"])
         return summary
 
     return {"arguments": dict(args)}
@@ -1313,6 +1396,22 @@ class AgentOrchestrator:
                 state.retry_count += 1
         raise AssertionError("unreachable provider retry loop")
 
+    @staticmethod
+    def _is_forced_tool_choice_rejection(error: ProviderError) -> bool:
+        """Whether a rejected ProviderError indicates the backend refused tool_choice='required'."""
+        meta = error.metadata
+        if meta.retryable or meta.response_state != "rejected":
+            return False
+        if meta.structured_code in {
+            "invalid_api_key",
+            "authentication_error",
+            "permission_denied",
+            "unauthenticated",
+            "model_not_found",
+        }:
+            return False
+        return meta.http_status in {400, 422} or meta.structured_code == "invalid_argument"
+
     def _request_turn(
         self,
         node_id: str,
@@ -1359,9 +1458,23 @@ class AgentOrchestrator:
                 state,
                 tool_choice="required",
             )
-        except (ProviderError, RunBudgetExceeded, RunCancelled):
-            # Neither is about `tool_choice`; retries and budgets own them.
+        except (RunBudgetExceeded, RunCancelled):
             raise
+        except ProviderError as error:
+            if not self._is_forced_tool_choice_rejection(error):
+                # Transient, auth, quota, and transport failures belong to retries/budgets.
+                raise
+            state.forced_tool_choice_refused = True
+            self._emit(
+                AgentEventKind.TRUNCATION_RECOVERY,
+                node_id,
+                "provider rejected a required tool call; retrying with auto "
+                "and not requiring one again on this node",
+                action="forced_tool_choice_rejected",
+                error_type=type(error).__name__,
+                error=str(error),
+            )
+            return self._complete_with_retry(node_id, messages, state), "auto"
         except Exception as error:
             state.forced_tool_choice_refused = True
             self._emit(
@@ -1837,6 +1950,7 @@ class AgentOrchestrator:
                     residue_policy=record.residue_policy,
                     superseded_by=superseded_by,
                     stub=stub,
+                    model_phoneme_classes=record.model_phoneme_classes,
                 )
             )
             state.compacted_tool_results += 1
@@ -2221,10 +2335,10 @@ class AgentOrchestrator:
                 next_idx = (
                     ordered_entries[1][0]
                     if len(ordered_entries) > 1
-                    else len(messages.prompt) - 1
+                    else len(messages.prompt)
                 )
                 extra_invalidated = _prompt_utf8_bytes(
-                    messages.prompt[first_idx + 1 : next_idx + 1]
+                    messages.prompt[first_idx + 1 : next_idx]
                 )
                 if extra_invalidated < MICRO_CANDIDATE_PREFIX_RATIO * first_saved:
                     break
@@ -2620,6 +2734,32 @@ class AgentOrchestrator:
             if context.phoneme_class_mode == "file"
             else None
         )
+        total_concept_count = (
+            len(context.concept_split.development_concept_ids)
+            + len(context.concept_split.held_out_concept_ids)
+        )
+        omit_concept_ids = total_concept_count > MAX_PROMPT_CONCEPT_IDS
+        concept_holdout = ConceptHoldout(
+            development_concept_ids=(
+                ()
+                if omit_concept_ids
+                else context.concept_split.development_concept_ids
+            ),
+            held_out_concept_ids=(
+                ()
+                if omit_concept_ids
+                else context.concept_split.held_out_concept_ids
+            ),
+            held_out_share=context.concept_split.held_out_share,
+        )
+        concept_ids_note = (
+            f"Omitted {total_concept_count} concept IDs from Turn-1 payload "
+            f"({len(context.concept_split.development_concept_ids)} development, "
+            f"{len(context.concept_split.held_out_concept_ids)} held-out) to keep "
+            "context compact; call list_concepts to browse concepts."
+            if omit_concept_ids
+            else None
+        )
         payload = NodePromptPayload(
             node_id=context.node_id,
             active_children=tuple(
@@ -2632,16 +2772,19 @@ class AgentOrchestrator:
                 for lexicon in context.child_lexicons
             ),
             anchor_policy=context.anchor_policy,
-            anchors=context.anchors,
+            anchors=context.active_anchors,
             # Stated before the session starts rather than discovered through a
             # rejection: a requirement that lives only in code teaches the model
             # that the harness is capricious, not that the claim needs making.
-            concept_holdout=ConceptHoldout(
-                development_concept_ids=context.concept_split.development_concept_ids,
-                held_out_concept_ids=context.concept_split.held_out_concept_ids,
-                held_out_share=context.concept_split.held_out_share,
-            ),
+            concept_holdout=concept_holdout,
+            concept_ids_omitted=omit_concept_ids,
+            concept_ids_note=concept_ids_note,
             commit_requirements=COMMIT_REQUIREMENT_NOTES,
+            phoneme_class_mode=(
+                context.phoneme_class_mode
+                if context.phoneme_class_mode != "off"
+                else None
+            ),
             phoneme_classes=file_phoneme_classes,
         )
         messages = _MessageLog()
@@ -2668,7 +2811,7 @@ class AgentOrchestrator:
             "starting reconstruction",
             active_child_ids=list(context.child_ids),
             anchor_policy=context.anchor_policy.value,
-            anchor_count=len(context.anchors),
+            anchor_count=len(context.active_anchors),
             available_evidence_nodes=len(context.evidence),
             provider_adapter=type(self.provider).__name__,
             model_id=getattr(self.provider, "model", None),
@@ -2846,8 +2989,26 @@ class AgentOrchestrator:
                             call.name == "test_proto_assembly"
                             and prior_compacted.call_id in context.assembly_validations
                         ):
-                            context.assembly_validations[call.call_id] = (
-                                context.assembly_validations[prior_compacted.call_id]
+                            prior_validation = context.assembly_validations[
+                                prior_compacted.call_id
+                            ]
+                            context.assembly_validations[call.call_id] = prior_validation
+                            if context.phoneme_class_mode == "model":
+                                if prior_compacted.model_phoneme_classes is not None:
+                                    context.latest_model_phoneme_classes = (
+                                        prior_compacted.model_phoneme_classes
+                                    )
+                                else:
+                                    context.latest_model_phoneme_classes = (
+                                        prior_validation.active_phoneme_classes or ()
+                                    )
+                        elif (
+                            call.name == "test_proto_assembly"
+                            and context.phoneme_class_mode == "model"
+                            and prior_compacted.model_phoneme_classes is not None
+                        ):
+                            context.latest_model_phoneme_classes = (
+                                prior_compacted.model_phoneme_classes
                             )
                         elif (
                             call.name == "test_rule_cascade"
@@ -2963,6 +3124,12 @@ class AgentOrchestrator:
                                     call,
                                     arg_sha,
                                     result.result,
+                                    model_phoneme_classes=(
+                                        context.latest_model_phoneme_classes
+                                        if context.phoneme_class_mode == "model"
+                                        and call.name == "test_proto_assembly"
+                                        else None
+                                    ),
                                 )
                             )
                     if context.commit is not None:

@@ -302,22 +302,35 @@ class LiteLLMProvider:
             return payload
         last_user = max((i for i, m in enumerate(messages) if m.role is MessageRole.USER), default=-1)
         remaining = self.reasoning_history.budget_tokens
+        saw_newest = False
         for index in range(len(messages) - 1, last_user, -1):
             message = messages[index]
             stored = self._reasoning.get(message.tool_calls[0].call_id) if message.tool_calls else None
             if stored is None:
                 continue
             text, tokens = stored
+            is_newest = not saw_newest
+            saw_newest = True
             if tokens <= remaining:
                 remaining -= tokens
             else:
-                # Spent: older steps keep only a head, cut at the same
-                # characters-per-token rate the full text had.
+                # Spent: keep up to the usable budget on the newest step (never
+                # shrinking it below `budget_tokens` to `older_head_tokens`);
+                # older steps keep a head cut at the same characters-per-token
+                # rate, without appending " …" when nothing was truncated.
+                keep_tokens = (
+                    max(remaining, self.reasoning_history.older_head_tokens)
+                    if is_newest
+                    else self.reasoning_history.older_head_tokens
+                )
                 remaining = 0
-                head = len(text) * self.reasoning_history.older_head_tokens // max(tokens, 1)
+                if keep_tokens <= 0:
+                    continue
+                head = len(text) * keep_tokens // max(tokens, 1)
                 if head <= 0:
                     continue
-                text = text[:head].rstrip() + " …"
+                if head < len(text):
+                    text = text[:head].rstrip() + " …"
             payload[index]["reasoning_content"] = text
         return payload
 
