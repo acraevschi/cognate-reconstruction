@@ -38,7 +38,18 @@ def _tokens(text: str, *, allow_empty: bool = False) -> tuple[str, ...]:
         raise ValueError("empty segment expression is not allowed here")
     if "#" in stripped or "_" in stripped:
         raise ValueError("word boundary and focus markers are only valid in environments")
-    return tuple(stripped.split()) if any(char.isspace() for char in stripped) else (stripped,)
+    tokens = tuple(stripped.split()) if any(char.isspace() for char in stripped) else (stripped,)
+    for token in tokens:
+        if token in {"Ø", "∅"}:
+            raise ValueError(
+                "empty deletion marker 'Ø' is only allowed as a lone replacement"
+            )
+        for char in token:
+            if char in _FORBIDDEN_LITERAL_CHARS:
+                raise ValueError(
+                    f"invalid DSL syntax character {char!r} in segment token {token!r}"
+                )
+    return tokens
 
 
 def _validate_literal_token(token: str) -> str:
@@ -71,7 +82,7 @@ def _expand_context_item(
             ch in _FORBIDDEN_CLASS_ID_CHARS for ch in class_id
         ):
             raise ValueError(f"invalid phoneme class reference '${class_id}'")
-        if phoneme_class_mode == "off" and phoneme_classes is None:
+        if phoneme_class_mode == "off":
             raise ValueError(
                 f"phoneme class reference '${class_id}' is not allowed when "
                 "phoneme classes are disabled (--phoneme-class-mode off)"
@@ -83,29 +94,89 @@ def _expand_context_item(
     return (_validate_literal_token(item),)
 
 
-def _find_focus_positions(raw_environment: str) -> list[int]:
+def _is_class_alnum(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+def _find_focus_positions(
+    raw_environment: str,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
+) -> list[int]:
     """Return indices of focus '_' markers, ignoring '_' inside '$CLASS_ID' names."""
     positions: list[int] = []
+    class_spans: list[tuple[int, int, bool]] = []
+    brace_depth = 0
     i = 0
     n = len(raw_environment)
     while i < n:
         ch = raw_environment[i]
+        if ch == "{":
+            brace_depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
         if ch == "$":
             j = i + 1
             while j < n:
                 nxt = raw_environment[j]
-                if nxt.isalnum():
+                if _is_class_alnum(nxt):
                     j += 1
-                elif nxt == "_" and j + 1 < n and raw_environment[j + 1].isalnum():
+                elif nxt == "_" and j + 1 < n and _is_class_alnum(raw_environment[j + 1]):
                     j += 1
                 else:
                     break
+            class_spans.append((i, j, brace_depth > 0))
             i = j
             continue
         if ch == "_":
             positions.append(i)
         i += 1
-    return positions
+
+    if positions:
+        return positions
+
+    # No standalone '_' was found outside '$...' runs. Handle unspaced forms
+    # like '$V_i' or '$STOP_CODA_i' where a top-level '$' token directly abuts
+    # the focus '_' followed by an alphanumeric right-context segment.
+    known_classes = (
+        frozenset(phoneme_classes.keys())
+        if phoneme_classes and phoneme_class_mode != "off"
+        else frozenset()
+    )
+    known_prefix_positions: list[int] = []
+    fallback_positions: list[int] = []
+    for start_idx, end_idx, in_braces in class_spans:
+        if in_braces:
+            continue
+        full_name = raw_environment[start_idx + 1 : end_idx]
+        internal_underscores = [
+            u
+            for u in range(start_idx + 2, end_idx)
+            if raw_environment[u] == "_"
+        ]
+        if not internal_underscores:
+            continue
+        matched_known = [
+            u
+            for u in internal_underscores
+            if raw_environment[start_idx + 1 : u] in known_classes
+        ]
+        if matched_known:
+            known_prefix_positions.extend(matched_known)
+            continue
+        if full_name in known_classes:
+            # Known class ID with no focus marker (e.g. bare '$STOP_CODA').
+            continue
+        fallback_positions.extend(internal_underscores)
+
+    if known_prefix_positions:
+        return known_prefix_positions
+    return fallback_positions
 
 
 def _parse_context_side(
@@ -174,7 +245,11 @@ def parse_environment(
         raise ValueError(_NEGATION_ERROR)
     if ">" in raw_environment or "/" in raw_environment:
         raise ValueError("conditioning environment must not contain '>' or '/'")
-    focus_positions = _find_focus_positions(raw_environment)
+    focus_positions = _find_focus_positions(
+        raw_environment,
+        phoneme_classes=phoneme_classes,
+        phoneme_class_mode=phoneme_class_mode,
+    )
     if len(focus_positions) != 1:
         raise ValueError("an explicit environment must contain exactly one '_'")
     focus_idx = focus_positions[0]

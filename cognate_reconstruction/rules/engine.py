@@ -27,25 +27,38 @@ def _occurrences(sequence: tuple[str, ...], target: tuple[str, ...]) -> tuple[in
 def _context_matches(rule: ParsedSoundRule, sequence: tuple[str, ...], start: int) -> bool:
     environment = rule.environment
     end = start + len(rule.target.tokens)
-    if environment.word_initial and start != 0:
-        return False
-    if environment.word_final and end != len(sequence):
-        return False
-    if environment.left is not None:
-        left_slots = environment.left.slots
-        if start < len(left_slots):
+    left_slots = environment.left.slots if environment.left is not None else ()
+    right_slots = environment.right.slots if environment.right is not None else ()
+    if environment.word_initial:
+        if start != len(left_slots):
             return False
-        for offset, slot in enumerate(left_slots):
-            if sequence[start - len(left_slots) + offset] not in slot:
-                return False
-    if environment.right is not None:
-        right_slots = environment.right.slots
-        if end + len(right_slots) > len(sequence):
+    elif start < len(left_slots):
+        return False
+    if environment.word_final:
+        if end + len(right_slots) != len(sequence):
             return False
-        for offset, slot in enumerate(right_slots):
-            if sequence[end + offset] not in slot:
-                return False
+    elif end + len(right_slots) > len(sequence):
+        return False
+    for offset, slot in enumerate(left_slots):
+        if sequence[start - len(left_slots) + offset] not in slot:
+            return False
+    for offset, slot in enumerate(right_slots):
+        if sequence[end + offset] not in slot:
+            return False
     return True
+
+
+def _select_non_overlapping(
+    starts: tuple[int, ...],
+    width: int,
+) -> tuple[int, ...]:
+    selected: list[int] = []
+    next_available = 0
+    for start in starts:
+        if start >= next_available:
+            selected.append(start)
+            next_available = start + width
+    return tuple(selected)
 
 
 def _replace(
@@ -54,12 +67,7 @@ def _replace(
     replacement: tuple[str, ...],
     starts: tuple[int, ...],
 ) -> tuple[str, ...]:
-    selected: list[int] = []
-    next_available = 0
-    for start in starts:
-        if start >= next_available:
-            selected.append(start)
-            next_available = start + len(target)
+    selected = _select_non_overlapping(starts, len(target))
     output: list[str] = []
     cursor = 0
     for start in selected:
@@ -108,22 +116,29 @@ class RuleEngine:
             matching = tuple(
                 start for start in occurrences if _context_matches(rule, form.segments, start)
             )
-            output = _replace(form.segments, rule.target.tokens, rule.replacement.tokens, matching)
-            # A rule may delete material; a cascade may not delete a word. The
-            # refusal is per (rule, form) and leaves the form untouched, so the
-            # rest of the cascade still runs and the report still says what
-            # happened. See `ApplicationStatus.WOULD_EMPTY_FORM`.
-            would_empty = bool(matching) and not output and bool(form.segments)
+            applied = _select_non_overlapping(matching, len(rule.target.tokens))
+            output = _replace(form.segments, rule.target.tokens, rule.replacement.tokens, applied)
+            # A rule may delete material; a cascade may not delete a word or
+            # reduce it to boundary-only tokens. The refusal is per (rule, form)
+            # and leaves the form untouched, so the rest of the cascade still
+            # runs and the report still says what happened. See
+            # `ApplicationStatus.WOULD_EMPTY_FORM`.
+            has_phonetic_output = any(
+                token not in form.morphological_boundary_tokens for token in output
+            )
+            would_empty = bool(applied) and not has_phonetic_output and bool(form.segments)
             if would_empty:
                 output = form.segments
-                matching = ()
+                applied = ()
             form_anchors = _anchors_for_form(anchors, form.form_id)
             anchor_ids = tuple(sorted(form_anchors))
-            # An unchanged form is not an anchor match caused by this rule.
+            # Match anchors against the resulting form for both mutated forms
+            # and conservative retentions so AnchorPolicy.SCORED treats
+            # unchanged retentions symmetrically with innovated rules.
             matched_anchor_ids = tuple(
                 anchor_id
                 for anchor_id, expected in sorted(form_anchors.items())
-                if matching and output == expected
+                if output == expected
             )
             if not occurrences:
                 status = ApplicationStatus.TARGET_ABSENT
@@ -134,7 +149,7 @@ class RuleEngine:
                     "rule matched, but applying it would leave the form with no "
                     "segments; the form is carried through unchanged"
                 )
-            elif not matching:
+            elif not applied:
                 status = ApplicationStatus.CONTEXT_MISMATCH
                 explanation = "target occurs, but never in the specified environment"
             elif anchor_ids and not matched_anchor_ids:
@@ -142,7 +157,7 @@ class RuleEngine:
                 explanation = "rule applied mechanically, but did not produce the anchor form"
             else:
                 status = ApplicationStatus.APPLIED
-                explanation = f"rule applied at {len(matching)} location(s)"
+                explanation = f"rule applied at {len(applied)} location(s)"
             results.append(
                 FormRuleResult(
                     form_id=form.form_id,
@@ -155,7 +170,7 @@ class RuleEngine:
                             start_token=start,
                             end_token=start + len(rule.target.tokens),
                         )
-                        for start in matching
+                        for start in applied
                     ),
                     target_occurrences=len(occurrences),
                     anchor_ids=anchor_ids,
@@ -185,16 +200,19 @@ class RuleEngine:
             )
             reports.append(report)
             current = tuple(
-                LexicalForm(
+                form
+                if not result.locations
+                else LexicalForm(
                     form_id=form.form_id,
                     variety_id=form.variety_id,
                     concept_id=form.concept_id,
                     segments=result.output_segments,
                     cognate_set_id=form.cognate_set_id,
-                    # Membership slices describe the observed source form and
-                    # cannot be projected through arbitrary insertions or
-                    # deletions without guessing. Original evidence remains
-                    # intact in the context and trajectory.
+                    # Membership slices and segment-indexed analyses describe
+                    # the pre-rule form and cannot be projected through
+                    # arbitrary insertions or deletions without guessing.
+                    # Original evidence remains intact in the context and
+                    # trajectory.
                     cognate_memberships=(),
                     morphological_boundary_tokens=form.morphological_boundary_tokens,
                     provenance=form.provenance,

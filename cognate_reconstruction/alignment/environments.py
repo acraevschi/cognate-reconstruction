@@ -143,12 +143,12 @@ def environment_matches(
     after, after_complete = _neighbours(readings, index, forward=True)
 
     if environment.word_initial:
-        if before:
+        if len(before) > len(left_slots):
             return False
         if not before_complete:
             undecided = True
     if environment.word_final:
-        if after:
+        if len(after) > len(right_slots):
             return False
         if not after_complete:
             undecided = True
@@ -157,12 +157,18 @@ def environment_matches(
     # target; `before` is nearest-first, so the two are zipped in reverse.
     for offset, slot in enumerate(reversed(left_slots)):
         if offset >= len(before):
-            return UNDECIDED if not before_complete else False
+            if before_complete:
+                return False
+            undecided = True
+            break
         if not any(token in before[offset] for token in slot):
             return False
     for offset, slot in enumerate(right_slots):
         if offset >= len(after):
-            return UNDECIDED if not after_complete else False
+            if after_complete:
+                return False
+            undecided = True
+            break
         if not any(token in after[offset] for token in slot):
             return False
     return UNDECIDED if undecided else True
