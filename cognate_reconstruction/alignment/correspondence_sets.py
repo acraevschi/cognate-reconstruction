@@ -14,10 +14,12 @@ the prototype it was derived from and produces the same sets.
 from __future__ import annotations
 
 import math
+import unicodedata
 from collections.abc import Sequence
 from typing import Literal
 
 from cognate_reconstruction.alignment.environments import (
+    WORD_EDGE_TOKEN,
     context_tokens,
     observed_readings,
 )
@@ -36,6 +38,7 @@ from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.inventory import derive_set_id
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon
 from cognate_reconstruction.schemas.evidence import digest, COUNT_SEMANTICS_VERSION
+from cognate_reconstruction.schemas.phoneme_classes import PhonemeClassDefinition
 
 
 def is_boundary_only_column(reflexes: Sequence[str | None]) -> bool:
@@ -57,7 +60,292 @@ most likely to care about survive it.
 """
 
 MAX_CONTEXT_ASSOCIATION_PAIRS = 15
-DEFAULT_CONTEXT_ASSOCIATION_ALPHA = 0.01
+DEFAULT_CONTEXT_ASSOCIATION_ALPHA = 0.05
+CONTEXT_TEST_MODES: tuple[str, ...] = (
+    "tokens_and_classes",
+    "tokens_only",
+    "classes_only",
+)
+
+# Suprasegmental, length, tone, and secondary-articulation modifiers stripped
+# when matching attested IPA glyphs against `BUILTIN_IPA_NATURAL_CLASSES`.
+# Note: standalone glottal stop 'ʔ' (U+0294) and 'h' (U+0068) are NOT in this
+# set so they remain intact as LARYNGEAL/STOP/FRICATIVE base symbols, whereas
+# modifier letters like 'ˀ' (U+02C0) and 'ʰ' (U+02B0) are stripped.
+_IPA_STRIP_MODIFIERS: frozenset[str] = frozenset(
+    "ːˑ:ʰʱʲʷˠˤʼˀⁿˡᵐᵑᵊ"
+    "˥˦˧˨˩"
+    "⁰¹²³⁴⁵⁶⁷⁸⁹"
+    "0123456789"
+)
+_IPA_DEVOICING_MARKS: frozenset[str] = frozenset({"\u0325", "\u030a"})
+_IPA_VOICING_MARKS: frozenset[str] = frozenset({"\u032c"})
+
+_BUILTIN_VOWELS: tuple[str, ...] = (
+    "i", "y", "ɨ", "ʉ", "ɯ", "u",
+    "ɪ", "ʏ", "ʊ",
+    "e", "ø", "ɘ", "ɵ", "ɤ", "o",
+    "ə",
+    "ɛ", "œ", "ɜ", "ɞ", "ʌ", "ɔ",
+    "æ", "ɐ", "a", "ɶ", "ɑ", "ɒ",
+)
+_BUILTIN_NASALS: tuple[str, ...] = ("m", "ɱ", "n", "ɳ", "ɲ", "ŋ", "ɴ")
+_BUILTIN_LIQUIDS: tuple[str, ...] = (
+    "l", "ɭ", "ʎ", "ʟ", "r", "ɾ", "ɽ", "ɹ", "ɻ", "ʀ", "ɺ", "ɫ",
+)
+_BUILTIN_GLIDES: tuple[str, ...] = ("j", "w", "ɥ", "ʋ", "ɰ")
+
+BUILTIN_IPA_NATURAL_CLASSES: tuple[PhonemeClassDefinition, ...] = (
+    PhonemeClassDefinition(
+        class_id="STOP",
+        features=("consonantal", "stop", "plosive"),
+        members=(
+            "p", "b", "t", "d", "ʈ", "ɖ", "c", "ɟ", "k", "g", "ɡ", "q", "ɢ", "ʔ",
+            "ɓ", "ɗ", "ʄ", "ɠ", "ʛ",
+            "pʰ", "tʰ", "ʈʰ", "cʰ", "kʰ", "qʰ",
+        ),
+        description="Built-in IPA oral, glottal, and implosive stops (incl. aspirated/ejective/unreleased variants).",
+    ),
+    PhonemeClassDefinition(
+        class_id="NASAL",
+        features=("consonantal", "sonorant", "nasal"),
+        members=_BUILTIN_NASALS,
+        description="Built-in IPA nasal consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="FRICATIVE",
+        features=("consonantal", "continuant", "obstruent", "fricative"),
+        members=(
+            "ɸ", "β", "f", "v", "θ", "ð", "s", "z", "ʃ", "ʒ", "ʂ", "ʐ",
+            "ɕ", "ʑ", "ç", "ʝ", "x", "ɣ", "χ", "ʁ", "ħ", "ʕ", "h", "ɦ", "ɬ", "ɮ",
+        ),
+        description="Built-in IPA fricatives.",
+    ),
+    PhonemeClassDefinition(
+        class_id="AFFRICATE",
+        features=("consonantal", "obstruent", "affricate"),
+        members=(
+            "pf", "bv", "ts", "dz", "tʃ", "dʒ", "tʂ", "dʐ", "tɕ", "dʑ",
+            "tɬ", "dɮ", "kx", "cç", "ɟʝ", "qχ",
+            "tsʰ", "tʃʰ", "tʂʰ", "tɕʰ",
+        ),
+        description="Built-in IPA affricates (plain, tie-bar, and aspirated).",
+    ),
+    PhonemeClassDefinition(
+        class_id="LIQUID",
+        features=("consonantal", "sonorant", "liquid"),
+        members=_BUILTIN_LIQUIDS,
+        description="Built-in IPA laterals and rhotics.",
+    ),
+    PhonemeClassDefinition(
+        class_id="GLIDE",
+        features=("sonorant", "approximant", "glide"),
+        members=_BUILTIN_GLIDES,
+        description="Built-in IPA semivowel glides.",
+    ),
+    PhonemeClassDefinition(
+        class_id="VOWEL",
+        features=("syllabic", "sonorant", "vowel"),
+        members=_BUILTIN_VOWELS,
+        description="Built-in IPA vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="SONORANT",
+        features=("sonorant",),
+        members=_BUILTIN_NASALS + _BUILTIN_LIQUIDS + _BUILTIN_GLIDES + _BUILTIN_VOWELS,
+        description="Built-in IPA sonorants (nasals, liquids, glides, and vowels).",
+    ),
+    PhonemeClassDefinition(
+        class_id="LABIAL",
+        features=("labial",),
+        members=(
+            "p", "b", "m", "ɱ", "ɸ", "β", "f", "v", "pf", "bv",
+            "w", "ɥ", "ʋ", "ɓ", "pʰ",
+        ),
+        description="Built-in IPA bilabial and labiodental consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="CORONAL",
+        features=("coronal",),
+        members=(
+            "t", "d", "ʈ", "ɖ", "n", "ɳ", "θ", "ð", "s", "z", "ʃ", "ʒ",
+            "ʂ", "ʐ", "ɕ", "ʑ", "ts", "dz", "tʃ", "dʒ", "tʂ", "dʐ", "tɕ", "dʑ",
+            "tɬ", "dɮ", "ɬ", "ɮ", "l", "ɭ", "r", "ɾ", "ɽ", "ɹ", "ɻ", "ɺ", "ɫ",
+            "ɗ", "tʰ", "ʈʰ", "tsʰ", "tʃʰ", "tʂʰ", "tɕʰ",
+        ),
+        description="Built-in IPA dental, alveolar, postalveolar, retroflex, and alveolo-palatal consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="DORSAL",
+        features=("dorsal",),
+        members=(
+            "c", "ɟ", "k", "g", "ɡ", "q", "ɢ", "ɲ", "ŋ", "ɴ",
+            "ç", "ʝ", "x", "ɣ", "χ", "ʁ", "cç", "ɟʝ", "kx", "qχ",
+            "j", "ɰ", "ʎ", "ʟ", "ʀ", "ʄ", "ɠ", "ʛ", "cʰ", "kʰ", "qʰ",
+        ),
+        description="Built-in IPA palatal, velar, and uvular consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="LARYNGEAL",
+        features=("laryngeal",),
+        members=("ʔ", "h", "ɦ", "ħ", "ʕ"),
+        description="Built-in IPA glottal and pharyngeal consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="FRONT_VOWEL",
+        features=("syllabic", "vowel", "front"),
+        members=("i", "y", "ɪ", "ʏ", "e", "ø", "ɛ", "œ", "æ"),
+        description="Built-in IPA front vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="BACK_VOWEL",
+        features=("syllabic", "vowel", "back"),
+        members=("ɯ", "u", "ʊ", "ɤ", "o", "ʌ", "ɔ", "ɑ", "ɒ"),
+        description="Built-in IPA back vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="HIGH_VOWEL",
+        features=("syllabic", "vowel", "high"),
+        members=("i", "y", "ɨ", "ʉ", "ɯ", "u", "ɪ", "ʏ", "ʊ"),
+        description="Built-in IPA close and near-close vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="LOW_VOWEL",
+        features=("syllabic", "vowel", "low"),
+        members=("æ", "ɐ", "a", "ɶ", "ɑ", "ɒ"),
+        description="Built-in IPA open and near-open vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="ROUND_VOWEL",
+        features=("syllabic", "vowel", "round"),
+        members=("y", "ʏ", "ø", "œ", "ɶ", "ʉ", "ɵ", "ɞ", "u", "ʊ", "o", "ɔ", "ɒ"),
+        description="Built-in IPA rounded vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="VOICED_OBSTRUENT",
+        features=("consonantal", "obstruent", "voiced"),
+        members=(
+            "b", "d", "ɖ", "ɟ", "g", "ɡ", "ɢ", "ɓ", "ɗ", "ʄ", "ɠ", "ʛ",
+            "β", "v", "ð", "z", "ʒ", "ʐ", "ʑ", "ʝ", "ɣ", "ʁ", "ʕ", "ɦ", "ɮ",
+            "bv", "dz", "dʒ", "dʐ", "dʑ", "dɮ", "ɟʝ",
+        ),
+        description="Built-in IPA voiced stops, fricatives, and affricates.",
+    ),
+    PhonemeClassDefinition(
+        class_id="VOICELESS_OBSTRUENT",
+        features=("consonantal", "obstruent", "voiceless"),
+        members=(
+            "p", "t", "ʈ", "c", "k", "q", "ʔ",
+            "pʰ", "tʰ", "ʈʰ", "cʰ", "kʰ", "qʰ",
+            "ɸ", "f", "θ", "s", "ʃ", "ʂ", "ɕ", "ç", "x", "χ", "ħ", "h", "ɬ",
+            "pf", "ts", "tʃ", "tʂ", "tɕ", "tɬ", "kx", "cç", "qχ",
+            "tsʰ", "tʃʰ", "tʂʰ", "tɕʰ",
+        ),
+        description="Built-in IPA voiceless stops, fricatives, and affricates.",
+    ),
+)
+"""Compact built-in IPA natural-class catalog for `context_association_pairs`.
+
+Each entry is a standard `PhonemeClassDefinition` whose members are matched
+either directly or after stripping length/tone/diacritic/secondary-articulation
+modifiers via `normalize_ipa_base_symbol`. Any inline `context_classes` or
+active `file`/`model` `phoneme_classes` with the same `class_id` override the
+built-in entry and match strictly by their declared exact `members`.
+"""
+
+
+def normalize_ipa_base_symbol(token: str) -> str:
+    """Strip combining diacritics, length, tone, and secondary modifiers from an IPA token.
+
+    Returns ``""`` for boundary/edge/tone-only tokens so suprasegmentals never
+    false-match segmental natural classes in `BUILTIN_IPA_NATURAL_CLASSES`.
+    """
+    if not token or token == WORD_EDGE_TOKEN or token in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        return ""
+    nfd = unicodedata.normalize("NFD", token)
+    chars = [
+        ch
+        for ch in nfd
+        if unicodedata.category(ch) != "Mn" and ch not in _IPA_STRIP_MODIFIERS
+    ]
+    return unicodedata.normalize("NFC", "".join(chars))
+
+
+def _boundary_transparent_readings(
+    rows: Sequence[Sequence[str | None]],
+) -> tuple[frozenset[str], ...]:
+    """Column readings stripping `+`/`-` boundary tokens so neighbor extraction steps over them."""
+    width = max((len(row) for row in rows), default=0)
+    return tuple(
+        frozenset(
+            seg
+            for row in rows
+            if col < len(row)
+            and (seg := row[col]) is not None
+            and seg not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        )
+        for col in range(width)
+    )
+
+
+def _merge_context_classes(
+    *,
+    context_classes: Sequence[PhonemeClassDefinition],
+    active_phoneme_classes: Sequence[PhonemeClassDefinition],
+) -> tuple[tuple[str, int, int, frozenset[str], bool], ...]:
+    """Merge classes by precedence: inline `context_classes` > `active_phoneme_classes` > built-in.
+
+    Returns entries ``(class_id, priority, catalog_size, member_set, is_builtin)``.
+    Lower ``priority`` wins on exact p-value tie (1=inline, 2=active file/model, 3=built-in).
+    Custom (inline/active) classes match exact tokens; built-in classes match
+    exact tokens or base-normalized IPA symbols.
+    """
+    seen_inline: set[str] = set()
+    for defn in context_classes:
+        if defn.class_id in seen_inline:
+            raise ValueError(
+                f"duplicate class_id in context_classes: {defn.class_id!r}"
+            )
+        seen_inline.add(defn.class_id)
+
+    merged: dict[str, tuple[int, int, frozenset[str], bool]] = {}
+    for defn in BUILTIN_IPA_NATURAL_CLASSES:
+        merged[defn.class_id] = (3, len(defn.members), frozenset(defn.members), True)
+    for defn in active_phoneme_classes:
+        merged[defn.class_id] = (2, len(defn.members), frozenset(defn.members), False)
+    for defn in context_classes:
+        merged[defn.class_id] = (1, len(defn.members), frozenset(defn.members), False)
+
+    return tuple(
+        (class_id, priority, catalog_size, members, is_builtin)
+        for class_id, (priority, catalog_size, members, is_builtin) in sorted(
+            merged.items()
+        )
+    )
+
+
+def _token_matches_context_class(
+    token: str,
+    *,
+    class_id: str,
+    members: frozenset[str],
+    is_builtin: bool,
+) -> bool:
+    if not token or token == WORD_EDGE_TOKEN or token in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        return False
+    if token in members:
+        return True
+    if not is_builtin:
+        return False
+    base = normalize_ipa_base_symbol(token)
+    if not base or base not in members:
+        return False
+    nfd = unicodedata.normalize("NFD", token)
+    if class_id == "VOICED_OBSTRUENT" and any(m in nfd for m in _IPA_DEVOICING_MARKS):
+        return False
+    if class_id == "VOICELESS_OBSTRUENT" and any(m in nfd for m in _IPA_VOICING_MARKS):
+        return False
+    return True
 
 
 def _column_rows(
@@ -683,22 +971,30 @@ def context_association_pairs(
     alignment_overlay_id: str | None = None,
     query_min_support: int | None = None,
     query_node_ids: Sequence[str] | None = None,
+    context_test_mode: Literal[
+        "tokens_and_classes", "tokens_only", "classes_only"
+    ] = "tokens_and_classes",
+    context_classes: Sequence[PhonemeClassDefinition] = (),
+    active_phoneme_classes: Sequence[PhonemeClassDefinition] = (),
 ) -> tuple[tuple[ContextAssociationPair, ...], int]:
-    """Pairs of recurrence patterns sharing a reflex whose flanking-token counts differ.
+    """Pairs of recurrence patterns sharing a reflex whose flanking contexts differ.
 
     Operates at ``csp-*`` pattern level (or legacy rows when ``evidence_revision`` is
     ``None``), counting 2x2 tables directly from ``alignment_map`` in support units
     (distinct etyma + unresolved units) rather than raw occurrences.
 
     Flanking-token extraction for each candidate pair is restricted to daughters
-    that are word-present across all occurrences of both patterns (distinguishing
-    word-absent daughters from attested segment deletions ``Ø``), preventing
-    missing-witness artifacts in ``>= 3``-daughter clades.
+    that are word-present across occurrences of both patterns (distinguishing
+    word-absent daughters from attested segment deletions ``Ø``), steps cleanly
+    over ``+``/``-`` boundary-only columns, and ranks surviving pairs by two-sided
+    Fisher exact p-value (default ``alpha = 0.05``) before truncation so sharp
+    phonological splits are never evicted by noisy high-support pairs.
 
-    Single-token two-sided Fisher exact screening + ``tested_token_count`` is an
-    intentional design choice from Round-2 empirical ablation: no feature tables,
-    natural-class labels, unverified multiple-testing adjustments, or p-value
-    rankings are introduced.
+    ``context_test_mode`` controls whether single neighbor tokens, merged natural
+    classes (precedence: inline ``context_classes`` > ``active_phoneme_classes``
+    > ``BUILTIN_IPA_NATURAL_CLASSES``), or both are screened. In the default
+    ``"tokens_and_classes"`` mode, single tokens win exact p-value ties so
+    concrete single-segment environments stay crisp.
     """
     if limit < 0:
         raise ValueError("limit must be non-negative")
@@ -706,6 +1002,44 @@ def context_association_pairs(
         raise ValueError("min_support must be at least 1")
     if not (0.0 < alpha <= 1.0):
         raise ValueError("alpha must be in (0, 1]")
+    if context_test_mode not in CONTEXT_TEST_MODES:
+        raise ValueError(
+            f"context_test_mode must be one of {CONTEXT_TEST_MODES}; "
+            f"got {context_test_mode!r}"
+        )
+
+    test_tokens = context_test_mode in ("tokens_and_classes", "tokens_only")
+    test_classes = context_test_mode in ("tokens_and_classes", "classes_only")
+    merged_classes = (
+        _merge_context_classes(
+            context_classes=context_classes,
+            active_phoneme_classes=active_phoneme_classes,
+        )
+        if test_classes
+        else ()
+    )
+    class_meta: dict[str, tuple[int, int]] = {
+        class_id: (priority, catalog_size)
+        for class_id, priority, catalog_size, _members, _is_builtin in merged_classes
+    }
+    token_classes_cache: dict[str, tuple[str, ...]] = {}
+
+    def _classes_for_token(token: str) -> tuple[str, ...]:
+        cached = token_classes_cache.get(token)
+        if cached is not None:
+            return cached
+        matched_ids = tuple(
+            class_id
+            for class_id, _priority, _catalog_size, members, is_builtin in merged_classes
+            if _token_matches_context_class(
+                token,
+                class_id=class_id,
+                members=members,
+                is_builtin=is_builtin,
+            )
+        )
+        token_classes_cache[token] = matched_ids
+        return matched_ids
 
     columns = tuple(node_ids)
     patterns = _resolve_context_patterns(
@@ -751,12 +1085,30 @@ def context_association_pairs(
     readings_cache: dict[tuple[int, tuple[int, ...]], tuple[frozenset[str], ...]] = {}
     token_counts_cache: dict[
         tuple[str, tuple[int, ...]],
-        tuple[dict[str, int], dict[str, int], dict[str, set[int]], dict[str, set[int]]],
+        tuple[
+            dict[str, int],
+            dict[str, int],
+            dict[str, set[int]],
+            dict[str, set[int]],
+            dict[str, int],
+            dict[str, int],
+            dict[str, set[int]],
+            dict[str, set[int]],
+        ],
     ] = {}
 
     def _token_counts_for(
         pattern_id: str, shared_cols: tuple[int, ...]
-    ) -> tuple[dict[str, int], dict[str, int], dict[str, set[int]], dict[str, set[int]]]:
+    ) -> tuple[
+        dict[str, int],
+        dict[str, int],
+        dict[str, set[int]],
+        dict[str, set[int]],
+        dict[str, int],
+        dict[str, int],
+        dict[str, set[int]],
+        dict[str, set[int]],
+    ]:
         cache_key = (pattern_id, shared_cols)
         cached = token_counts_cache.get(cache_key)
         if cached is not None:
@@ -765,6 +1117,10 @@ def context_association_pairs(
         right_counts: dict[str, int] = {}
         left_sources: dict[str, set[int]] = {}
         right_sources: dict[str, set[int]] = {}
+        left_class_counts: dict[str, int] = {}
+        right_class_counts: dict[str, int] = {}
+        left_class_sources: dict[str, set[int]] = {}
+        right_class_sources: dict[str, set[int]] = {}
         for occs in pattern_units.get(pattern_id, {}).values():
             left_unit: set[str] = set()
             right_unit: set[str] = set()
@@ -777,7 +1133,7 @@ def context_association_pairs(
                 node_rows, _ = aligned_rows[al_idx]
                 if readings is None:
                     sub_rows = tuple(node_rows[idx] for idx in occ_cols)
-                    readings = observed_readings(sub_rows)
+                    readings = _boundary_transparent_readings(sub_rows)
                     readings_cache[r_key] = readings
                 left_toks, right_toks = context_tokens(readings, col_idx)
                 left_unit.update(left_toks)
@@ -790,8 +1146,11 @@ def context_association_pairs(
                 else:
                     for idx in occ_cols:
                         seg = node_rows[idx][left_nb]
-                        if seg:
+                        if seg and seg not in MORPHOLOGICAL_BOUNDARY_TOKENS:
                             left_sources.setdefault(seg, set()).add(idx)
+                            if test_classes:
+                                for cid in _classes_for_token(seg):
+                                    left_class_sources.setdefault(cid, set()).add(idx)
                 right_nb = next((p for p in range(col_idx + 1, len(readings)) if readings[p]), None)
                 if right_nb is None:
                     for tok in right_toks:
@@ -800,15 +1159,44 @@ def context_association_pairs(
                 else:
                     for idx in occ_cols:
                         seg = node_rows[idx][right_nb]
-                        if seg:
+                        if seg and seg not in MORPHOLOGICAL_BOUNDARY_TOKENS:
                             right_sources.setdefault(seg, set()).add(idx)
+                            if test_classes:
+                                for cid in _classes_for_token(seg):
+                                    right_class_sources.setdefault(cid, set()).add(idx)
             for token in left_unit:
                 if token:
                     left_counts[token] = left_counts.get(token, 0) + 1
             for token in right_unit:
                 if token:
                     right_counts[token] = right_counts.get(token, 0) + 1
-        result = (left_counts, right_counts, left_sources, right_sources)
+            if test_classes:
+                left_unit_classes = {
+                    cid
+                    for token in left_unit
+                    if token
+                    for cid in _classes_for_token(token)
+                }
+                for cid in left_unit_classes:
+                    left_class_counts[cid] = left_class_counts.get(cid, 0) + 1
+                right_unit_classes = {
+                    cid
+                    for token in right_unit
+                    if token
+                    for cid in _classes_for_token(token)
+                }
+                for cid in right_unit_classes:
+                    right_class_counts[cid] = right_class_counts.get(cid, 0) + 1
+        result = (
+            left_counts,
+            right_counts,
+            left_sources,
+            right_sources,
+            left_class_counts,
+            right_class_counts,
+            left_class_sources,
+            right_class_sources,
+        )
         token_counts_cache[cache_key] = result
         return result
 
@@ -825,7 +1213,7 @@ def context_association_pairs(
             node_rows, _ = aligned_rows[al_idx]
             row = node_rows[c_idx]
             single_readings_cache[key] = (
-                observed_readings((row,))
+                _boundary_transparent_readings((row,))
                 if any(seg is not None for seg in row)
                 else None
             )
@@ -850,7 +1238,12 @@ def context_association_pairs(
         else (min_support if min_support != 2 else None)
     )
 
-    scored: list[tuple[tuple[int, int, str, str], ContextAssociationPair]] = []
+    scored: list[
+        tuple[
+            tuple[float, int, str, str, Literal["left", "right"], str],
+            ContextAssociationPair,
+        ]
+    ] = []
     for (left_idx, right_idx), shared_positions in pair_shared.items():
         left_set = patterns[left_idx]
         right_set = patterns[right_idx]
@@ -879,21 +1272,41 @@ def context_association_pairs(
         if not shared_cols:
             continue
 
-        left_a, right_a, left_src_a, right_src_a = _token_counts_for(
-            left_set.set_id, shared_cols
-        )
-        left_b, right_b, left_src_b, right_src_b = _token_counts_for(
-            right_set.set_id, shared_cols
-        )
+        (
+            left_a,
+            right_a,
+            left_src_a,
+            right_src_a,
+            left_cls_a,
+            right_cls_a,
+            left_cls_src_a,
+            right_cls_src_a,
+        ) = _token_counts_for(left_set.set_id, shared_cols)
+        (
+            left_b,
+            right_b,
+            left_src_b,
+            right_src_b,
+            left_cls_b,
+            right_cls_b,
+            left_cls_src_b,
+            right_cls_src_b,
+        ) = _token_counts_for(right_set.set_id, shared_cols)
         left_tokens = set(left_a) | set(left_b)
         right_tokens = set(right_a) | set(right_b)
-        tested_token_count = len(left_tokens) + len(right_tokens)
+        left_classes = (set(left_cls_a) | set(left_cls_b)) if test_classes else set()
+        right_classes = (set(right_cls_a) | set(right_cls_b)) if test_classes else set()
+        tested_token_count = (
+            (len(left_tokens) + len(right_tokens)) if test_tokens else 0
+        ) + ((len(left_classes) + len(right_classes)) if test_classes else 0)
         if tested_token_count == 0:
             continue
 
         unit_masks_a = pattern_unit_masks[left_set.set_id]
         unit_masks_b = pattern_unit_masks[right_set.set_id]
-        best_key: tuple[float, Literal["left", "right"], str] | None = None
+        best_key: tuple[float, int, int, Literal["left", "right"], str] | None = None
+        best_kind: Literal["token", "class"] = "token"
+        best_class_members: tuple[str, ...] | None = None
         best_counts: tuple[int, int] = (0, 0)
         sides: tuple[
             tuple[
@@ -903,39 +1316,118 @@ def context_association_pairs(
                 dict[str, set[int]],
                 dict[str, set[int]],
                 set[str],
+                dict[str, int],
+                dict[str, int],
+                dict[str, set[int]],
+                dict[str, set[int]],
+                set[str],
             ],
             ...,
         ] = (
-            ("left", left_a, left_b, left_src_a, left_src_b, left_tokens),
-            ("right", right_a, right_b, right_src_a, right_src_b, right_tokens),
+            (
+                "left",
+                left_a,
+                left_b,
+                left_src_a,
+                left_src_b,
+                left_tokens,
+                left_cls_a,
+                left_cls_b,
+                left_cls_src_a,
+                left_cls_src_b,
+                left_classes,
+            ),
+            (
+                "right",
+                right_a,
+                right_b,
+                right_src_a,
+                right_src_b,
+                right_tokens,
+                right_cls_a,
+                right_cls_b,
+                right_cls_src_a,
+                right_cls_src_b,
+                right_classes,
+            ),
         )
-        for side, counts_a, counts_b, src_a, src_b, tokens in sides:
-            for token in tokens:
-                a = counts_a.get(token, 0)
-                b = counts_b.get(token, 0)
-                tok_cols = src_a.get(token, set()) | src_b.get(token, set())
-                if tok_cols:
-                    att_a = sum(
-                        1 for mask in unit_masks_a if any(mask[c] for c in tok_cols)
+        for (
+            side,
+            counts_a,
+            counts_b,
+            src_a,
+            src_b,
+            tokens,
+            cls_counts_a,
+            cls_counts_b,
+            cls_src_a,
+            cls_src_b,
+            active_classes,
+        ) in sides:
+            if test_tokens:
+                for token in tokens:
+                    a = counts_a.get(token, 0)
+                    b = counts_b.get(token, 0)
+                    tok_cols = src_a.get(token, set()) | src_b.get(token, set())
+                    if tok_cols:
+                        att_a = sum(
+                            1 for mask in unit_masks_a if any(mask[c] for c in tok_cols)
+                        )
+                        att_b = sum(
+                            1 for mask in unit_masks_b if any(mask[c] for c in tok_cols)
+                        )
+                    else:
+                        att_a = n_a
+                        att_b = n_b
+                    p_val = _fisher_exact_two_sided(
+                        a, max(0, att_a - a), b, max(0, att_b - b)
                     )
-                    att_b = sum(
-                        1 for mask in unit_masks_b if any(mask[c] for c in tok_cols)
+                    cand_key = (p_val, 0, 1, side, token)
+                    if best_key is None or cand_key < best_key:
+                        best_key = cand_key
+                        best_kind = "token"
+                        best_class_members = None
+                        best_counts = (a, b)
+            if test_classes:
+                for cid in active_classes:
+                    a = cls_counts_a.get(cid, 0)
+                    b = cls_counts_b.get(cid, 0)
+                    cls_cols = cls_src_a.get(cid, set()) | cls_src_b.get(cid, set())
+                    if cls_cols:
+                        att_a = sum(
+                            1 for mask in unit_masks_a if any(mask[c] for c in cls_cols)
+                        )
+                        att_b = sum(
+                            1 for mask in unit_masks_b if any(mask[c] for c in cls_cols)
+                        )
+                    else:
+                        att_a = n_a
+                        att_b = n_b
+                    p_val = _fisher_exact_two_sided(
+                        a, max(0, att_a - a), b, max(0, att_b - b)
                     )
-                else:
-                    att_a = n_a
-                    att_b = n_b
-                p_val = _fisher_exact_two_sided(
-                    a, max(0, att_a - a), b, max(0, att_b - b)
-                )
-                cand_key = (p_val, side, token)
-                if best_key is None or cand_key < best_key:
-                    best_key = cand_key
-                    best_counts = (a, b)
+                    priority, catalog_size = class_meta[cid]
+                    cand_key = (p_val, priority, catalog_size, side, f"${cid}")
+                    if best_key is None or cand_key < best_key:
+                        matched_members = tuple(
+                            sorted(
+                                tok for tok in tokens if cid in _classes_for_token(tok)
+                            )
+                        )
+                        if not matched_members:
+                            continue
+                        best_key = cand_key
+                        best_kind = "class"
+                        best_class_members = matched_members
+                        best_counts = (a, b)
 
         if best_key is None or best_key[0] > alpha:
             continue
 
-        _best_p, best_side, best_token = best_key
+        best_p, _best_prio, _best_cat_size, best_side, best_token = best_key
+        best_member_set = (
+            frozenset(best_class_members) if best_class_members is not None else None
+        )
         q_node_idx, q_seg = min(
             shared_positions,
             key=lambda pos: (len(by_reflex[pos]), pos[0], pos[1]),
@@ -956,7 +1448,12 @@ def context_association_pairs(
                     )
                     unit_tuples.add(neighbor_tuple)
                     for c_idx in shared_cols:
-                        if neighbor_tuple[c_idx] == best_token:
+                        nb = neighbor_tuple[c_idx]
+                        if (
+                            nb in best_member_set
+                            if best_member_set is not None
+                            else nb == best_token
+                        ):
                             contributing_indices.add(c_idx)
                 for neighbor_tuple in unit_tuples:
                     tuple_counts[neighbor_tuple] = tuple_counts.get(neighbor_tuple, 0) + 1
@@ -984,6 +1481,8 @@ def context_association_pairs(
             supports=(n_a, n_b),
             side=best_side,
             token=best_token,
+            context_kind=best_kind,
+            context_class_members=best_class_members,
             with_token=best_counts,
             tested_token_count=tested_token_count,
             query=ContextAssociationQuery(
@@ -1002,10 +1501,12 @@ def context_association_pairs(
         scored.append(
             (
                 (
-                    -min(n_a, n_b),
+                    best_p,
                     -(n_a + n_b),
                     left_set.set_id,
                     right_set.set_id,
+                    best_side,
+                    best_token,
                 ),
                 pair,
             )
@@ -1016,6 +1517,8 @@ def context_association_pairs(
 
 
 __all__ = [
+    "BUILTIN_IPA_NATURAL_CLASSES",
+    "CONTEXT_TEST_MODES",
     "DEFAULT_CONTEXT_ASSOCIATION_ALPHA",
     "MAX_COMPLEMENTARY_CANDIDATES",
     "MAX_CONTEXT_ASSOCIATION_PAIRS",
@@ -1023,5 +1526,6 @@ __all__ = [
     "complementary_candidates",
     "context_association_pairs",
     "is_boundary_only_column",
+    "normalize_ipa_base_symbol",
     "one_reading_per_node",
 ]

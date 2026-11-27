@@ -76,19 +76,31 @@
    (c) **Re-survey & preview** under the returned `segmentation_overlay_id`
        (starting a fresh preview without `base_hypothesis_id`, since overlays
        change `evidence_revision`).
-6. **Within-pattern conditioned merger recovery:** When one correspondence
-   pattern reflects two merged proto-phonemes in complementary proto-environments,
-   commit the **same** `pattern_id` twice in `shared_claims`—once with an explicit
-   conditioning environment and once with `conditioning: null` for the elsewhere
-   branch—e.g.
+6. **Within-pattern conditioned merger recovery & Strict Elsewhere Condition:**
+   When one correspondence pattern reflects two merged proto-phonemes in
+   complementary proto-environments, commit the **same** `pattern_id` twice in
+   `shared_claims`—once with an explicit conditioning environment and once with
+   `conditioning: null` for the elsewhere branch—e.g.
    `{"pattern_id": "csp-...", "conditioning": "_ {i, e}", "proto_segment": "k", "confidence": 0.9, "rationale": "...", "directionality_rationale": "..."}`
    plus
    `{"pattern_id": "csp-...", "conditioning": null, "proto_segment": "tʃ", "confidence": 0.9, "rationale": "..."}`.
-7. **Prosodic category separation & proto-neighbor conditioning refinement:**
-   When `context_association_pairs` links a checked tone or phonation category to
-   stop codas (`*-p, *-t, *-k, *-ʔ`), keep distinct prosodic categories separate
-   (e.g. checked `*⁴` vs. smooth `*²²`) instead of collapsing them unconditionedly.
-   Inspect `contributing_node_ids`, `top_neighbor_tuples`, and `attested_inventories`
+   Conditioned claims obey the **Strict Elsewhere Condition**: `conditioning: null`
+   applies only when no conditioned claim fires on that column (any satisfied
+   conditioned claim supersedes the unconditioned elsewhere branch regardless of
+   relative confidence).
+7. **Prosodic category separation, class-aware context screening & proto-neighbor conditioning refinement:**
+   On `summarize_correspondences`, `context_association_pairs` screens both
+   individual neighbor tokens and natural classes by default
+   (`context_test_mode="tokens_and_classes"`, p-value ranked at `alpha=0.05`
+   across `+`/`-` boundaries); pass `context_test_mode="tokens_only"` or
+   `"classes_only"` to narrow screening, and pass inline `context_classes` to
+   test custom phonological classes (overriding active file/model and built-in
+   IPA classes). When `context_association_pairs` links a checked tone or
+   phonation category to stop codas (`*-p, *-t, *-k, *-ʔ`, including via
+   `context_kind="class"` such as `token="$STOP"` with `context_class_members`),
+   keep distinct prosodic categories separate (e.g. checked `*⁴` vs. smooth `*²²`)
+   instead of collapsing them unconditionedly. Inspect `context_class_members`,
+   `contributing_node_ids`, `top_neighbor_tuples`, and `attested_inventories`
    to detect single-daughter coda mergers, and read
    `conditioned_claim_diagnostics` (`matched_columns`, `missed_proto_neighbors`,
    `cyclic_columns`) in `test_proto_assembly` to widen a partial match like

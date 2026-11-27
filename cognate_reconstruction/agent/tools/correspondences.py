@@ -576,6 +576,11 @@ def summarize_correspondences(
     )
     assoc_pairs = None
     assoc_pair_count = None
+    active_phoneme_class_defs = (
+        context.active_phoneme_class_registry().definitions
+        if context.phoneme_class_mode in ("file", "model")
+        else ()
+    )
     if arguments.offset == 0 and "context_association" in context.report_extensions:
         assoc_source = (
             filtered
@@ -600,6 +605,9 @@ def summarize_correspondences(
                 if arguments.node_ids or arguments.scope is not EvidenceScope.ACTIVE_CHILDREN
                 else None
             ),
+            context_test_mode=arguments.context_test_mode,
+            context_classes=arguments.context_classes,
+            active_phoneme_classes=active_phoneme_class_defs,
         )
     profiles: tuple = ()
     note = ""
@@ -708,9 +716,8 @@ def summarize_correspondences(
     active_phoneme_classes = None
     if arguments.offset == 0 and context.phoneme_class_mode in ("file", "model"):
         phoneme_class_mode = context.phoneme_class_mode
-        active_registry = context.active_phoneme_class_registry()
-        if active_registry.definitions:
-            active_phoneme_classes = active_registry.definitions
+        if active_phoneme_class_defs:
+            active_phoneme_classes = active_phoneme_class_defs
 
     return SummarizeCorrespondencesResult(
         evidence_revision=alignment_map.evidence_revision,

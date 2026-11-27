@@ -393,13 +393,34 @@ class NeighborTupleCount(WorkbenchModel):
 
 
 class ContextAssociationPair(WorkbenchModel):
-    """Two recurrence patterns with a shared reflex whose flanking-token counts differ."""
+    """Two recurrence patterns with a shared reflex whose flanking-token or class counts differ."""
 
     set_ids: tuple[NonEmptyStr, NonEmptyStr]
     segments: tuple[tuple[str | None, ...], tuple[str | None, ...]]
     supports: tuple[int, int]
     side: Literal["left", "right"]
-    token: NonEmptyStr
+    token: NonEmptyStr = Field(
+        description=(
+            "Winning flanking context label: a literal surface neighbor token "
+            "(e.g. 'i', '#') when `context_kind == 'token'`, or a '$CLASS_ID' "
+            "natural-class reference (e.g. '$STOP') when `context_kind == 'class'`."
+        ),
+    )
+    context_kind: Literal["token", "class"] = Field(
+        default="token",
+        description=(
+            "Whether `token` names a single surface neighbor token ('token') "
+            "or a natural class ('$CLASS_ID', 'class')."
+        ),
+    )
+    context_class_members: tuple[NonEmptyStr, ...] | None = Field(
+        default=None,
+        description=(
+            "Sorted distinct neighbor tokens attested in this pair that matched "
+            "the winning natural class when `context_kind == 'class'`; omitted "
+            "when `context_kind == 'token'`."
+        ),
+    )
     with_token: tuple[int, int]
     tested_token_count: int = Field(ge=1)
     query: ContextAssociationQuery | None = None
@@ -407,7 +428,9 @@ class ContextAssociationPair(WorkbenchModel):
         default=(),
         description=(
             "Active child node_ids in `columns` order that actually carry "
-            "`token` on `side` in at least one occurrence of `set_ids`."
+            "`token` (or a member of `context_class_members` when "
+            "`context_kind == 'class'`) on `side` in at least one occurrence "
+            "of `set_ids`."
         ),
     )
     top_neighbor_tuples: tuple[NeighborTupleCount, ...] = Field(
@@ -418,6 +441,13 @@ class ContextAssociationPair(WorkbenchModel):
             "support unit count)."
         ),
     )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_class_members(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("context_class_members") is None:
+            data.pop("context_class_members", None)
+        return data
 
     @model_validator(mode="after")
     def validate_pair(self) -> ContextAssociationPair:
@@ -430,6 +460,19 @@ class ContextAssociationPair(WorkbenchModel):
                 raise ValueError(
                     "with_token counts must fall within [0, support] for each pattern"
                 )
+        if self.context_kind == "class":
+            if not self.token.startswith("$") or len(self.token) < 2:
+                raise ValueError(
+                    "context_kind='class' requires token to start with '$' (e.g. '$STOP')"
+                )
+            if not self.context_class_members:
+                raise ValueError(
+                    "context_kind='class' requires non-empty context_class_members"
+                )
+        elif self.context_class_members is not None:
+            raise ValueError(
+                "context_class_members is only valid when context_kind == 'class'"
+            )
         for item in self.top_neighbor_tuples:
             if item.set_id not in self.set_ids:
                 raise ValueError(

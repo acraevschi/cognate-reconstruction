@@ -20,13 +20,19 @@ compact conditioning DSL: `"ʔ _"` (left neighbor), `"_ {i, e}"` (right disjunct
 and `"$CLASS_ID _"` when phoneme classes are enabled for the run (when
 `--phoneme-class-mode model` is active, `phoneme_class_mode: "model"` is
 explicitly reported in the node prompt payload; in `"file"` mode, the read-only
-`phoneme_classes` list is supplied). Use
-`conditioning: null` (or omit it) for the unconditioned elsewhere branch; `!` negation
-is unsupported. When `summarize_correspondences` surfaces `context_association_pairs`,
-inspect `contributing_node_ids`, `top_neighbor_tuples`, and `attested_inventories`: if
-one daughter merged coda stops (`*p, *t, *k, *ʔ > ʔ`) so `token: "ʔ"` reflects a
-single-daughter merger over `('p','p','ʔ')`, `('t','t','ʔ')`, `('k','k','ʔ')`, condition
-on the reconstructed proto-set `"{p, t, k, ʔ} _"` (or `"$STOP_CODA _"`) and check
+`phoneme_classes` list is supplied). Use `conditioning: null` (or omit it) for
+the unconditioned elsewhere branch (Strict Elsewhere Condition: `conditioning: null`
+applies only when no conditioned claim fires on that column); `!` negation is
+unsupported. On `summarize_correspondences`, `context_test_mode`
+(`"tokens_and_classes"` default, `"tokens_only"`, or `"classes_only"`) and
+inline `context_classes` (overriding active file/model and built-in IPA natural
+classes) control `context_association_pairs` screening. When
+`summarize_correspondences` surfaces `context_association_pairs`, inspect
+`context_class_members` (when `context_kind="class"`), `contributing_node_ids`,
+`top_neighbor_tuples`, and `attested_inventories`: if one daughter merged coda
+stops (`*p, *t, *k, *ʔ > ʔ`) so `token: "ʔ"` reflects a single-daughter merger
+over `('p','p','ʔ')`, `('t','t','ʔ')`, `('k','k','ʔ')`, condition on the
+reconstructed proto-set `"{p, t, k, ʔ} _"` (or `"$STOP_CODA _"`) and check
 `conditioned_claim_diagnostics.missed_proto_neighbors` in `test_proto_assembly`. These
 conveniences imply no universal order for linguistic reasoning.
 

@@ -860,6 +860,28 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
             f"{MAX_INLINE_PATTERN_MEMBER_SET_IDS} IDs."
         ),
     )
+    context_test_mode: Literal[
+        "tokens_and_classes", "tokens_only", "classes_only"
+    ] = Field(
+        default="tokens_and_classes",
+        description=(
+            "How context_association_pairs screens flanking contexts when the "
+            "context_association extension is active: 'tokens_and_classes' "
+            "(default, tests single neighbor tokens and merged natural classes, "
+            "preferring a single token on exact p-value ties), 'tokens_only' "
+            "(single neighbor tokens only), or 'classes_only' (merged natural "
+            "classes only)."
+        ),
+    )
+    context_classes: tuple[PhonemeClassDefinition, ...] = Field(
+        default=(),
+        description=(
+            "Optional inline phoneme/grapheme class definitions to test in "
+            "context_association_pairs for this survey call; overrides active "
+            "file/model phoneme_classes and built-in IPA natural classes of "
+            "the same class_id."
+        ),
+    )
     # There is deliberately no include_anchors. An anchor is a form attached to
     # the parent, not one of the compared nodes, so it can never be a column of a
     # correspondence set; admitting one would only perturb how the columns align
@@ -874,8 +896,8 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
         Runs before field validation without altering `model_json_schema()`.
         Under `strict=True`, a `mode="before"` validator receives decoded Python
         objects in `model_validate_json`, so re-coerce JSON array/enum fields
-        (`node_ids`, `concept_ids`, `unit_orders`, `scope`) when `info.mode ==
-        "json"` (or when coercing a `reading="legacy"` dict).
+        (`node_ids`, `concept_ids`, `unit_orders`, `context_classes`, `scope`)
+        when `info.mode == "json"` (or when coercing a `reading="legacy"` dict).
         """
         if not isinstance(value, dict):
             return value
@@ -895,6 +917,13 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
                 if isinstance(item, dict)
                 else item
                 for item in updated["unit_orders"]
+            )
+        if isinstance(updated.get("context_classes"), list):
+            updated["context_classes"] = tuple(
+                PhonemeClassDefinition.model_validate_json(json.dumps(item))
+                if isinstance(item, dict)
+                else item
+                for item in updated["context_classes"]
             )
         if isinstance(updated.get("scope"), str) and not isinstance(
             updated.get("scope"), EvidenceScope
@@ -918,6 +947,11 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
             )
         if self.segment_node_id is not None and self.segment is None:
             raise ValueError("segment_node_id requires a segment to filter on")
+        class_ids = [defn.class_id for defn in self.context_classes]
+        if len(set(class_ids)) != len(class_ids):
+            raise ValueError(
+                "summarize_correspondences context_classes class_ids must be unique"
+            )
         return self
 
 
