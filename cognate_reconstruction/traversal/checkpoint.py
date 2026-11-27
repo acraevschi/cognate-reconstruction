@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from pathlib import Path
 from typing import Literal
 
@@ -60,6 +61,22 @@ class FamilyCheckpoint(WorkbenchModel):
         return {step.parent_node_id: step for step in self.completed_steps}
 
 
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort directory fsync for POSIX filesystems."""
+    if not hasattr(os, "O_RDONLY"):
+        return
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 class CheckpointStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -70,21 +87,32 @@ class CheckpointStore:
         except FileNotFoundError as error:
             raise ValueError(f"checkpoint does not exist: {self.path}") from error
         try:
-            return FamilyCheckpoint.model_validate_json(content)
+            return FamilyCheckpoint.model_validate_json(
+                content,
+                context={"legacy_tolerant": True},
+            )
         except Exception as error:
             raise ValueError(f"invalid checkpoint {self.path}: {error}") from error
 
     def save(self, checkpoint: FamilyCheckpoint) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_name(
-            f".{self.path.name}.{os.getpid()}.tmp"
+            f".{self.path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         )
-        temporary.write_text(
+        payload = (
             checkpoint.model_dump_json(
                 indent=2,
                 exclude_computed_fields=True,
             )
-            + "\n",
-            encoding="utf-8",
+            + "\n"
         )
-        temporary.replace(self.path)
+        try:
+            with temporary.open("w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        _fsync_directory(self.path.parent)

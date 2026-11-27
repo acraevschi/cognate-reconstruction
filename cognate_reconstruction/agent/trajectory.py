@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -491,14 +492,29 @@ class TrajectoryDatasetBuilder:
 
     @staticmethod
     def read_jsonl(path: str | Path) -> tuple[AgentTrajectory, ...]:
+        source = Path(path)
         trajectories = []
-        with Path(path).open(encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, start=1):
-                if not line.strip():
+        with source.open("rb") as handle:
+            for line_number, raw_line in enumerate(handle, start=1):
+                if not raw_line.strip():
                     continue
                 try:
-                    trajectories.append(AgentTrajectory.model_validate_json(line))
+                    line = raw_line.decode("utf-8")
+                    trajectories.append(
+                        AgentTrajectory.model_validate_json(
+                            line,
+                            context={"legacy_tolerant": True},
+                        )
+                    )
                 except Exception as error:
+                    if not raw_line.endswith(b"\n") and not any(
+                        remaining.strip() for remaining in handle
+                    ):
+                        print(
+                            f"warning: ignoring a torn final record in {source}",
+                            file=sys.stderr,
+                        )
+                        break
                     raise ValueError(
                         f"invalid trajectory JSONL at line {line_number}: {error}"
                     ) from error

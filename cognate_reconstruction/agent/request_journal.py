@@ -114,24 +114,28 @@ def request_journal_path(checkpoint_path: str | Path) -> Path:
 def read_request_journal(path: Path, run_id: str, configuration_sha256: str) -> list[dict] | None:
     """Journal records for this run, or None when no journal exists.
 
-    Only an unparsable *final* line is tolerated. Each record is fsynced before
-    the effort it describes starts, so a torn last write described effort that
-    never began, or a response whose loss leaves its request without a
-    recorded cost (counted as unknown).
+    Only an unparsable *final* line (including a torn multi-byte UTF-8 sequence
+    at EOF) is tolerated. Each record is fsynced before the effort it describes
+    starts, so a torn last write described effort that never began, or a
+    response whose loss leaves its request without a recorded cost (counted as
+    unknown).
     """
     if not path.exists():
         return None
-    lines = path.read_text(encoding="utf-8").splitlines()
+    raw_lines = path.read_bytes().split(b"\n")
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
     records = []
-    for index, line in enumerate(lines):
-        if not line.strip():
+    for index, raw_line in enumerate(raw_lines):
+        if not raw_line.strip():
             continue
         try:
+            line = raw_line.decode("utf-8")
             record = json.loads(line)
             if not isinstance(record, dict):
                 raise ValueError("record is not an object")
         except ValueError as error:
-            if index == len(lines) - 1:
+            if index == len(raw_lines) - 1:
                 print(f"warning: ignoring a torn final record in {path}", file=sys.stderr)
                 continue
             raise ValueError(f"corrupt request journal {path} line {index + 1}: {error}") from error
@@ -181,17 +185,22 @@ class JournalTail:
     unrecorded: UnrecordedEffort
 
 
-def journal_tail(records: Sequence[Mapping], recorded_trajectory_ids: set[str]) -> JournalTail:
+def _tail_records(records: Sequence[Mapping]) -> tuple[bool, Sequence[Mapping]]:
     markers = [index for index, record in enumerate(records) if record.get("event") == USAGE_RECORDED_EVENT]
-    tail = records[markers[-1] + 1:] if markers else records
+    return bool(markers), (records[markers[-1] + 1:] if markers else records)
+
+
+def journal_tail(records: Sequence[Mapping], recorded_trajectory_ids: set[str]) -> JournalTail:
+    summary_recorded, tail = _tail_records(records)
     trajectory_ids = {record["trajectory_id"] for record in tail if isinstance(record.get("trajectory_id"), str)}
     lost = [record for record in tail if record.get("trajectory_id") in trajectory_ids - recorded_trajectory_ids]
-    return JournalTail(bool(markers), frozenset(trajectory_ids), _unrecorded_effort(lost))
+    return JournalTail(summary_recorded, frozenset(trajectory_ids), _unrecorded_effort(lost))
 
 
 def _unrecorded_effort(records: Iterable[Mapping]) -> UnrecordedEffort:
     turns = tool_calls = 0
     ends: dict[tuple[str, object], Mapping | None] = {}
+    last_end_by_trajectory: dict[str, Mapping | None] = {}
     for record in records:
         event = record.get("event")
         if event == "turn":
@@ -199,9 +208,13 @@ def _unrecorded_effort(records: Iterable[Mapping]) -> UnrecordedEffort:
         elif event == "tool_call":
             tool_calls += 1
         elif event == "request_start":
-            ends[(record["trajectory_id"], record.get("attempt"))] = None
+            trajectory_id = record["trajectory_id"]
+            ends[(trajectory_id, record.get("attempt"))] = None
+            last_end_by_trajectory[trajectory_id] = None
         elif event == "request_end":
-            ends[(record["trajectory_id"], record.get("attempt"))] = record
+            trajectory_id = record["trajectory_id"]
+            ends[(trajectory_id, record.get("attempt"))] = record
+            last_end_by_trajectory[trajectory_id] = record
     cost = elapsed = 0.0
     without_cost = 0
     for end in ends.values():
@@ -219,9 +232,37 @@ def _unrecorded_effort(records: Iterable[Mapping]) -> UnrecordedEffort:
         elif end.get("outcome") == "abandoned" or (
                 end.get("response_state") == "unknown" and not end.get("retryable")):
             without_cost += 1
+    for last_end in last_end_by_trajectory.values():
+        if (
+            last_end is not None
+            and last_end.get("outcome") == "error"
+            and last_end.get("response_state") == "unknown"
+            and last_end.get("retryable")
+        ):
+            without_cost += 1
     return UnrecordedEffort(turns=turns, tool_calls=tool_calls, requests=len(ends),
                             reported_cost_usd=cost, responses_without_cost=without_cost,
                             elapsed_seconds=elapsed)
+
+
+def _recorded_tail_without_cost(
+    tail: Iterable[Mapping], recorded_trajectory_ids: set[str]
+) -> int:
+    """Count abandoned or unclosed requests in the tail for sessions that wrote trajectories."""
+    ends: dict[tuple[object, object], Mapping | None] = {}
+    for record in tail:
+        trajectory_id = record.get("trajectory_id")
+        if trajectory_id not in recorded_trajectory_ids:
+            continue
+        event = record.get("event")
+        if event == "request_start":
+            ends[(trajectory_id, record.get("attempt"))] = None
+        elif event == "request_end":
+            ends[(trajectory_id, record.get("attempt"))] = record
+    return sum(
+        end is None or end.get("outcome") == "abandoned"
+        for end in ends.values()
+    )
 
 
 def _is_non_negative(value: object) -> bool:
@@ -241,7 +282,7 @@ def trajectory_usage(trajectories: Iterable[AgentTrajectory]) -> dict[str, int |
             for response in trajectory.provider_responses)
         failure = trajectory.provider_failure
         usage["responses_without_cost"] += (
-            failure is not None and failure.response_state == "unknown" and not failure.retryable)
+            failure is not None and failure.response_state == "unknown")
     return usage
 
 
@@ -272,11 +313,19 @@ def reconcile_resume_usage(
         if not _is_non_negative(saved_usage.get(key, 0)):
             raise ValueError(f"invalid recorded run usage: {key}")
     if journaled and journal is not None:
-        tail = journal_tail(journal, {t.trajectory_id for t in trajectories})
+        recorded_ids = {t.trajectory_id for t in trajectories}
+        tail = journal_tail(journal, recorded_ids)
+        _, tail_records = _tail_records(journal)
         unrecorded = tail.unrecorded
         later = trajectory_usage(t for t in trajectories if t.trajectory_id in tail.trajectory_ids)
         lost = unrecorded.as_usage()
         totals = {key: saved_usage.get(key, 0) + later[key] + lost[key] for key in USAGE_TOTALS}
+        totals["responses_without_cost"] += _recorded_tail_without_cost(tail_records, recorded_ids)
+        totals["responses_without_cost"] = max(
+            totals["responses_without_cost"],
+            trajectory_usage(trajectories)["responses_without_cost"],
+            _unrecorded_effort(journal).responses_without_cost,
+        )
         if tail.summary_recorded:
             # A marker certifies a summary; without that summary the effort
             # before the marker is unknown.
