@@ -3236,7 +3236,17 @@ def counterfactual_assembly_replay(
                         for cid in child_ids
                         if cid in live_steps or cid in leaf_beams
                     )
-                    needs_rebind = reading.evidence_revision != committed.evidence_revision
+                    fresh_bindings = column_bindings(reading, child_ids)
+                    bindings_shifted = {
+                        b.column_id: tuple(b.reflexes) for b in fresh_bindings
+                    } != {
+                        b.column_id: tuple(b.reflexes)
+                        for b in committed.column_bindings
+                    }
+                    needs_rebind = (
+                        reading.evidence_revision != committed.evidence_revision
+                        or bindings_shifted
+                    )
                     has_span_disps = bool(committed.request.span_dispositions)
                     has_res_disps = bool(committed.request.residue_dispositions)
                     if (needs_rebind or has_span_disps or has_res_disps) and len(
@@ -3301,19 +3311,34 @@ def counterfactual_assembly_replay(
                             | source_unit_scopes
                             | {"whole:unknown", None}
                         )
+                        old_to_new_scope: dict[str | None, str | None] = {
+                            sc: sc for sc in all_scopes
+                        }
+                        for sc in list(all_scopes):
+                            if isinstance(sc, str) and sc.startswith("boundary:cog:"):
+                                rest = sc[len("boundary:cog:") :]
+                                if ":cog:" in rest:
+                                    left_cog, right_cog = rest.split(":cog:", 1)
+                                    left_legacy = left_cog.split("#", 1)[0]
+                                    right_legacy = right_cog.split("#", 1)[0]
+                                    for btok in ("+", "-"):
+                                        old_to_new_scope.setdefault(
+                                            f"boundary:{left_legacy}:{right_legacy}:{btok}",
+                                            sc,
+                                        )
                         old_to_new_set_id: dict[str, str] = {}
                         for comm in committed.request.commitments:
-                            for sc in all_scopes:
+                            for old_sc, new_sc in old_to_new_scope.items():
                                 candidate_old = unit_set_id(
                                     comm.reflexes,
-                                    sc,
+                                    old_sc,
                                     tuple(child_ids),
                                     committed.evidence_revision,
                                 )
                                 if candidate_old == comm.set_id:
                                     old_to_new_set_id[comm.set_id] = unit_set_id(
                                         comm.reflexes,
-                                        sc,
+                                        new_sc,
                                         tuple(child_ids),
                                         reading.evidence_revision,
                                     )
