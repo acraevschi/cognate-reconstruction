@@ -525,6 +525,117 @@ def test_oracle_ceiling_orders_rules_before_bleeding_their_environment_tokens() 
     assert produced["c3"] == ("ʔ", "a")
 
 
+def test_oracle_ceiling_scopes_env_edges_to_attested_matches_and_prevents_false_cycles() -> None:
+    oc = _load_tool_module("oracle_ceiling", "oracle_ceiling.py")
+    # Two conditioned rules reference each other's source symbols as bare tokens
+    # (u > o / _k and k > t / #_p), but k > t / #_p NEVER fires at the 'k'
+    # neighbor of 'u k' (which is not word-initial before 'p'), nor does u > o / _k
+    # fire next to '# k p'. Bare-symbol deps would create a false 2-cycle and drop both.
+    forms = {
+        "c1": ("u", "k"),
+        "c2": ("u", "a"),
+        "c3": ("k", "p"),
+        "c4": ("k", "a"),
+    }
+    gold = {
+        "c1": ("o", "k"),
+        "c2": ("u", "a"),
+        "c3": ("t", "p"),
+        "c4": ("k", "a"),
+    }
+    rules, dropped, *_ = oc._build_contextual_rules_full(
+        "child", forms, gold, cycle_breaking="drop"
+    )
+    assert dropped == ()
+    produced = oc._apply(rules, forms)
+    assert produced == gold
+
+
+def test_oracle_ceiling_prevents_attested_context_feeding_and_preserves_fallback_cycle_telemetry() -> None:
+    oc = _load_tool_module("oracle_ceiling", "oracle_ceiling.py")
+    # Context feeding prevention: k > ʔ turns 'u k' into 'u ʔ'. If k > ʔ runs
+    # before u > o / _ʔ, it falsely feeds u > o / _ʔ and turns 'u k' into 'o ʔ'
+    # instead of gold 'u ʔ'. Ordering u > o / _ʔ before k > ʔ gets all 4 exact.
+    forms = {
+        "c1": ("u", "k"),
+        "c2": ("u", "ʔ"),
+        "c3": ("u", "p"),
+        "c4": ("k", "a"),
+    }
+    gold = {
+        "c1": ("u", "ʔ"),
+        "c2": ("o", "ʔ"),
+        "c3": ("u", "p"),
+        "c4": ("ʔ", "a"),
+    }
+    rules = oc.build_contextual_rules("child", forms, gold, cycle_breaking="drop")
+    assert oc._apply(rules, forms) == gold
+
+    # SCC-only drop: p > b / _i and b > p / _i form a true 2-cycle (aligned
+    # without gaps because p/b share SCA stop class), while acyclic k > t is
+    # preserved in drop mode!
+    fb_forms2 = {
+        "w1": ("p", "i"),
+        "w2": ("p", "a"),
+        "w3": ("b", "i"),
+        "w4": ("b", "a"),
+        "w5": ("k", "a"),
+        "w6": ("k", "u"),
+    }
+    fb_gold2 = {
+        "w1": ("b", "i"),
+        "w2": ("p", "a"),
+        "w3": ("p", "i"),
+        "w4": ("b", "a"),
+        "w5": ("t", "a"),
+        "w6": ("t", "u"),
+    }
+    ctx_rules2, ctx_dropped2, *_ = oc._build_contextual_rules_full(
+        "child", fb_forms2, fb_gold2, cycle_breaking="drop"
+    )
+    assert set(ctx_dropped2) == {"b", "p"}
+    assert any(r.rule.target.tokens == ("k",) for r in ctx_rules2)
+
+    # Fallback cycle telemetry preservation: force contextual to drop cyclic
+    # rules ({b, p}) while scoring strictly below context_free, and verify
+    # fell_back is True AND ctx_dropped sources are preserved (not overwritten
+    # with cf_dropped=()).
+    fb_forms3 = {
+        "w1": ("p", "i"),
+        "w2": ("p", "a"),
+        "w3": ("b", "i"),
+        "w4": ("b", "a"),
+        "w5": ("k", "m"),
+        "w6": ("k", "a"),
+        "w7": ("k", "u"),
+    }
+    fb_gold3 = {
+        "w1": ("b", "i"),
+        "w2": ("p", "a"),
+        "w3": ("p", "i"),
+        "w4": ("b", "a"),
+        "w5": ("g", "m"),
+        "w6": ("k", "a"),
+        "w7": ("k", "u"),
+    }
+    # gold_alternatives grades w5 against ('k', 'm') only (single entry so ctx_gold
+    # still sees fb_gold3['w5'] = ('g', 'm')), making cf exact=5 > ctx exact=4.
+    fb_alts3 = {
+        "w1": (("b", "i"),),
+        "w2": (("p", "a"),),
+        "w3": (("p", "i"),),
+        "w4": (("b", "a"),),
+        "w5": (("k", "m"),),
+        "w6": (("k", "a"),),
+        "w7": (("k", "u"),),
+    }
+    _, fell_back3, dropped3, *_ = oc._branch_rules_full(
+        "child", fb_forms3, fb_gold3, fb_alts3, "contextual", cycle_breaking="drop"
+    )
+    assert fell_back3 is True
+    assert set(dropped3) == {"b", "p"}
+
+
 def test_oracle_ceiling_is_invariant_to_gold_form_order() -> None:
     oc = _load_tool_module("oracle_ceiling", "oracle_ceiling.py")
     payload = WorkbenchPayload(

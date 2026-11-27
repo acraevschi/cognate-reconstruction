@@ -52,10 +52,11 @@ def test_order_rules_and_order_sources_greedy_vs_drop_with_upstream_feeder(capsy
     mapping = {"a": "b", "b": "a", "c": "a"}
     support = {"a": 10, "b": 2, "c": 5}
 
-    # Legacy "drop" discards the cycle AND upstream feeder "c" because "c" feeds into "a".
-    assert oc.order_rules(mapping) == []
+    # "drop" discards the cyclic SCC {"a", "b"} while preserving acyclic feeder "c".
+    assert oc.order_rules(mapping) == [("c", "a")]
     captured = capsys.readouterr()
     assert "[cycle]" in captured.err
+    assert "'a'" in captured.err and "'b'" in captured.err
 
     # "greedy" drops only min-support "b" (2 < 10), preserving "a > b" and feeder "c > a".
     greedy_rules = oc.order_rules(
@@ -112,15 +113,14 @@ def test_contextual_greedy_reduces_fallbacks_to_zero_on_benchmarks(
     ctx_drop = oc.measure(fixture_payload, 5, oracle="contextual", cycle_breaking="drop")
     assert cf_drop.oracle_ceiling_version == "ceiling-v1"
     assert ctx_drop.oracle_ceiling_version == "ceiling-v1"
-    assert ctx_drop.fallback_branches == 7
+    assert ctx_drop.fallback_branches == 1
 
     cf_greedy = oc.measure(fixture_payload, 5, oracle="context_free", cycle_breaking="greedy")
     ctx_greedy = oc.measure(fixture_payload, 5, oracle="contextual", cycle_breaking="greedy")
     assert cf_greedy.oracle_ceiling_version == "ceiling-v2-greedy"
     assert ctx_greedy.oracle_ceiling_version == "ceiling-v2-greedy"
     assert ctx_greedy.cycle_breaking == "greedy"
-    assert ctx_greedy.fallback_branches < ctx_drop.fallback_branches
-    assert ctx_greedy.fallback_branches <= 1
+    assert ctx_greedy.fallback_branches == 0
     assert ctx_greedy.top_exact >= cf_greedy.top_exact
     assert ctx_greedy.beam_exact >= cf_greedy.beam_exact
 
@@ -128,7 +128,7 @@ def test_contextual_greedy_reduces_fallbacks_to_zero_on_benchmarks(
         poly = WorkbenchPayload.model_validate_json(POLYNESIAN_REAL.read_text(encoding="utf-8"))
         poly_cf = oc.measure(poly, 5, oracle="context_free", cycle_breaking="greedy")
         poly_ctx = oc.measure(poly, 5, oracle="contextual", cycle_breaking="greedy")
-        assert poly_ctx.fallback_branches <= 1
+        assert poly_ctx.fallback_branches == 0
         assert poly_ctx.top_exact >= poly_cf.top_exact
         assert poly_ctx.beam_exact >= poly_cf.beam_exact
 
@@ -141,6 +141,10 @@ def test_contextual_greedy_reduces_fallbacks_to_zero_on_benchmarks(
         assert burm_ctx_greedy.fallback_branches == 0
         assert burm_ctx_greedy.top_exact >= burm_cf.top_exact
         assert burm_ctx_greedy.beam_exact >= burm_cf.beam_exact
+        assert (
+            burm_ctx_greedy.as_dict()["dropped_cycle_sources"]["total"]
+            < burm_ctx_drop.as_dict()["dropped_cycle_sources"]["total"]
+        )
         assert burm_ctx_greedy.rules_written > burm_ctx_drop.rules_written
 
 
@@ -315,7 +319,7 @@ def test_cli_cycle_breaking_and_cv_flags() -> None:
     greedy_json = json.loads(greedy_proc.stdout)
     assert greedy_json["cycle_breaking"] == "greedy"
     assert greedy_json["oracle_ceiling_version"] == "ceiling-v2-greedy"
-    assert greedy_json["fallback_branches"] <= 1
+    assert greedy_json["fallback_branches"] == 0
 
     cv_proc = subprocess.run(
         [
@@ -430,18 +434,19 @@ def test_med11_non_identity_cycle_support_etymon_target_and_separated_counts(
     oc = _oracle_module()
 
     # Non-identity cycle support: t has 48 unchanged (t->t) + 2 shifted (t->k / _i),
-    # while k has 10 genuine unconditioned shifts (k->t). Greedy must drop t, keeping k > t.
+    # while k has 10 genuine unconditioned shifts (k->t in _i, creating a true
+    # attested feeding cycle with t->k / _i). Greedy must drop t, keeping k > t.
     forms = {
         **{f"u{i}": ("t", "a") for i in range(48)},
         "s0": ("t", "i"),
         "s1": ("t", "i"),
-        **{f"y{i}": ("k", "a") for i in range(10)},
+        **{f"y{i}": ("k", "i") for i in range(10)},
     }
     gold = {
         **{f"u{i}": ("t", "a") for i in range(48)},
         "s0": ("k", "i"),
         "s1": ("k", "i"),
-        **{f"y{i}": ("t", "a") for i in range(10)},
+        **{f"y{i}": ("t", "i") for i in range(10)},
     }
     rules = oc.build_contextual_rules("child", forms, gold, cycle_breaking="greedy")
     rendered = [

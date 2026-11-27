@@ -229,9 +229,32 @@ def _order_sources_with_dropped(
         )
 
     if cycle_breaking == CYCLE_BREAKING_DROP:
-        remaining = dict(produced)
+        active = set(produced)
+        adj = {
+            source: {
+                target
+                for target in produced[source]
+                if target is not None and target != source and target in active
+            }
+            for source in active
+        }
+        cyclic = {
+            vertex
+            for scc in _tarjan_scc(adj)
+            if len(scc) >= 2
+            for vertex in scc
+        }
+        dropped: tuple[str, ...] = tuple(sorted(cyclic))
+        if dropped:
+            # Drop only rules inside genuine cyclic SCCs so unrelated acyclic
+            # rules (e.g. unconditioned defaults or acyclic feeders) survive.
+            print(
+                f"  [cycle] unorderable rules dropped: {list(dropped)}",
+                file=sys.stderr,
+            )
+            active -= cyclic
+        remaining = {source: set(produced[source]) for source in active}
         ordered: list[str] = []
-        dropped: tuple[str, ...] = ()
         while remaining:
             free = [
                 source
@@ -239,15 +262,9 @@ def _order_sources_with_dropped(
                 if not ((targets - {source}) & remaining.keys())
             ]
             if not free:
-                # Cycle: drop all remaining sources rather than emitting an arbitrary
-                # order, and let the caller see the damage rather than silently
-                # pretending the oracle was clean.
-                dropped = tuple(sorted(remaining))
-                print(
-                    f"  [cycle] unorderable rules dropped: {list(dropped)}",
-                    file=sys.stderr,
+                raise RuntimeError(
+                    f"unexpected cycle remaining after dropping cyclic SCCs: {sorted(remaining)}"
                 )
-                break
             for source in sorted(free):
                 ordered.append(source)
                 remaining.pop(source)
@@ -837,27 +854,167 @@ def _build_contextual_rules_full(
                     )
                 )
 
+    # Index attested positions on this branch's aligned corpus so dependency
+    # edges reflect real corpus interactions rather than bare-symbol collisions.
+    occ_at: dict[tuple[str, int], Occurrence] = {}
+    positions_by_token: dict[str, list[tuple[str, int]]] = collections.defaultdict(list)
+    seqs: dict[str, tuple[str, ...]] = {}
+    for concept_id in sorted(forms):
+        if concept_id not in gold:
+            continue
+        seq = forms[concept_id]
+        seqs[concept_id] = seq
+        length = len(seq)
+        for pos_idx, token in enumerate(seq):
+            occ_at[(concept_id, pos_idx)] = Occurrence(
+                target=None,
+                left=seq[pos_idx - 1] if pos_idx > 0 else None,
+                right=seq[pos_idx + 1] if pos_idx + 1 < length else None,
+                word_initial=pos_idx == 0,
+                word_final=pos_idx + 1 == length,
+            )
+            positions_by_token[token].append((concept_id, pos_idx))
+
+    cond_envs_by_source: dict[str, list[Environment]] = collections.defaultdict(list)
+    for _, sa, _, ea, _, _ in candidate_items:
+        if ea is not None:
+            cond_envs_by_source[sa].append(ea)
+
+    matches: dict[str, list[tuple[str, int]]] = {}
+    match_sets: dict[str, set[tuple[str, int]]] = {}
+    for ka, sa, _, ea, _, _ in candidate_items:
+        if ea is not None:
+            matched_pos = [
+                pos
+                for pos in positions_by_token.get(sa, ())
+                if occ_at[pos].matches(ea)
+            ]
+        else:
+            cond_envs = cond_envs_by_source.get(sa, ())
+            matched_pos = (
+                [
+                    pos
+                    for pos in positions_by_token.get(sa, ())
+                    if not any(occ_at[pos].matches(env) for env in cond_envs)
+                ]
+                if cond_envs
+                else list(positions_by_token.get(sa, ()))
+            )
+        matches[ka] = matched_pos
+        match_sets[ka] = set(matched_pos)
+
     by_key = {item[0]: item for item in candidate_items}
     deps: dict[str, set[str | None]] = {item[0]: set() for item in candidate_items}
     for ka, sa, ta, ea, _, _ in candidate_items:
-        ctx_tokens = (
-            {
-                tok
-                for tok in (ea.left, ea.right)
-                if tok is not None and tok != sa
-            }
-            if ea is not None
-            else set()
-        )
-        for kb, sb, _, eb, _, _ in candidate_items:
+        ms_a = matches[ka]
+        mset_a = match_sets[ka]
+        for kb, sb, tb, eb, _, _ in candidate_items:
             if ka == kb:
                 continue
+            # 1. Specificity: conditioned rule of a source precedes its default.
             if sa == sb and ea is not None and eb is None:
                 deps[kb].add(ka)
+            # 2. Direct counterfeeding: ka writes ta == sb, and kb would actually
+            #    fire at an attested ka match if kb ran after ka.
             if ta is not None and ta == sb and sa != sb:
-                deps[ka].add(kb)
-            if ctx_tokens and sb in ctx_tokens:
+                if eb is None:
+                    if ms_a:
+                        deps[ka].add(kb)
+                elif any(occ_at[pos].matches(eb) for pos in ms_a):
+                    deps[ka].add(kb)
+            if ea is None:
+                continue
+            # 3. Bleeding prevention: sb appears in a neighbor position required
+            #    by ea at an attested ka match AND kb actually matches at that
+            #    neighbor position, so running kb first would bleed ka.
+            mset_b = match_sets[kb]
+            if (
+                ea.left == sb
+                and any(
+                    pos_idx > 0 and (cid, pos_idx - 1) in mset_b
+                    for cid, pos_idx in ms_a
+                )
+            ) or (
+                ea.right == sb
+                and any(
+                    pos_idx + 1 < len(seqs[cid]) and (cid, pos_idx + 1) in mset_b
+                    for cid, pos_idx in ms_a
+                )
+            ):
                 deps[kb].add(ka)
+                continue
+            # 4. Context-feeding prevention: kb rewriting sb -> tb at an attested
+            #    kb match would make an adjacent sa token (not matched by ka)
+            #    satisfy ea, falsely feeding ka if kb ran first.
+            can_feed_left = (
+                ea.left == tb
+                if tb is not None
+                else (ea.left is not None or ea.word_initial)
+            )
+            can_feed_right = (
+                ea.right == tb
+                if tb is not None
+                else (ea.right is not None or ea.word_final)
+            )
+            if not (can_feed_left or can_feed_right):
+                continue
+            for cid, j in matches[kb]:
+                seq = seqs[cid]
+                length = len(seq)
+                if (
+                    can_feed_left
+                    and j + 1 < length
+                    and seq[j + 1] == sa
+                    and (cid, j + 1) not in mset_a
+                ):
+                    occ_i = occ_at[(cid, j + 1)]
+                    new_occ = (
+                        Occurrence(
+                            target=None,
+                            left=tb,
+                            right=occ_i.right,
+                            word_initial=occ_i.word_initial,
+                            word_final=occ_i.word_final,
+                        )
+                        if tb is not None
+                        else Occurrence(
+                            target=None,
+                            left=seq[j - 1] if j > 0 else None,
+                            right=occ_i.right,
+                            word_initial=j == 0,
+                            word_final=occ_i.word_final,
+                        )
+                    )
+                    if new_occ.matches(ea):
+                        deps[kb].add(ka)
+                        break
+                if (
+                    can_feed_right
+                    and j > 0
+                    and seq[j - 1] == sa
+                    and (cid, j - 1) not in mset_a
+                ):
+                    occ_i = occ_at[(cid, j - 1)]
+                    new_occ = (
+                        Occurrence(
+                            target=None,
+                            left=occ_i.left,
+                            right=tb,
+                            word_initial=occ_i.word_initial,
+                            word_final=occ_i.word_final,
+                        )
+                        if tb is not None
+                        else Occurrence(
+                            target=None,
+                            left=occ_i.left,
+                            right=seq[j + 1] if j + 1 < length else None,
+                            word_initial=occ_i.word_initial,
+                            word_final=j + 1 == length,
+                        )
+                    )
+                    if new_occ.matches(ea):
+                        deps[kb].add(ka)
+                        break
 
     rule_support = {item[0]: item[5] for item in candidate_items}
     ordered_keys, dropped_keys = _order_sources_with_dropped(
@@ -1086,6 +1243,21 @@ def _branch_rules_full(
             set(cf_dropped),
             {},
         )
+    # For concepts with multiple gold alternatives, align each branch form
+    # against its nearest canonical gold alternative (matching assembly's
+    # column_evidence) so the contextual oracle does not rewrite an already-
+    # exact alternative into an unrelated etymon.
+    ctx_gold = {
+        concept_id: (
+            compare_to_nearest(
+                forms[concept_id], gold_alternatives[concept_id]
+            ).nearest_target
+            if concept_id in forms
+            and len(gold_alternatives.get(concept_id, ())) > 1
+            else segments
+        )
+        for concept_id, segments in gold.items()
+    }
     (
         contextual,
         ctx_dropped,
@@ -1099,7 +1271,7 @@ def _branch_rules_full(
     ) = _build_contextual_rules_full(
         child_id,
         forms,
-        gold,
+        ctx_gold,
         cycle_breaking=cycle_breaking,
         cv_rule_filter=cv_rule_filter,
         etymon_ids=etymon_ids,
@@ -1107,10 +1279,13 @@ def _branch_rules_full(
     if _exact(_apply(contextual, forms), gold_alternatives) < _exact(
         _apply(context_free, forms), gold_alternatives
     ):
+        # Preserve contextual cycle-drop telemetry when falling back so
+        # callers still observe why the contextual cascade degraded.
+        preserved_dropped = tuple(sorted(set(cf_dropped) | set(ctx_dropped)))
         return (
             context_free,
             True,
-            cf_dropped,
+            preserved_dropped,
             seen_sources,
             cf_filtered,
             {},

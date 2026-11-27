@@ -107,15 +107,15 @@ PINNED_BY_WIDTH = {
     10: (27, 40),
 }
 
-# The second measure, updated under Stage 1 rule-level environment-token
-# topological ordering and deterministic tie-breaks (`350d883`).
-PINNED_CONTEXTUAL_TOP_EXACT = 31
-PINNED_CONTEXTUAL_BEAM_EXACT = 40
+# The second measure, updated under attested rule-level topological ordering,
+# SCC-scoped cycle dropping, and nearest-alternative alignment.
+PINNED_CONTEXTUAL_TOP_EXACT = 32
+PINNED_CONTEXTUAL_BEAM_EXACT = 41
 PINNED_CONTEXTUAL_BY_WIDTH = {
-    1: (25, 25),
-    3: (29, 37),
-    5: (31, 40),
-    10: (31, 40),
+    1: (23, 23),
+    3: (32, 40),
+    5: (32, 41),
+    10: (32, 41),
 }
 
 # The third measure, updated under Stage 1 Branch 2b structural boundary
@@ -316,8 +316,8 @@ def test_the_contextual_oracle_is_pinned_beside_the_context_free_one(
     assert result.top_exact == PINNED_CONTEXTUAL_TOP_EXACT
     assert result.beam_exact == PINNED_CONTEXTUAL_BEAM_EXACT
     assert result.branches == 16
-    assert result.rules_written == 76
-    assert result.fallback_branches == 7
+    assert result.rules_written == 162
+    assert result.fallback_branches == 1
 
 
 def test_the_contextual_oracle_holds_at_every_documented_beam_width(
@@ -356,12 +356,12 @@ def test_contextual_graded_distances_are_recorded_too(payload) -> None:
         payload, PINNED_BEAM_WIDTH, oracle="contextual"
     )
     assert result.mean_top_normalized_edit_distance == pytest.approx(
-        0.112, abs=0.005
+        0.105, abs=0.005
     )
     assert result.mean_beam_best_normalized_edit_distance == pytest.approx(
-        0.028, abs=0.005
+        0.018, abs=0.005
     )
-    assert result.mean_top_bcubed_f1 == pytest.approx(0.967, abs=0.005)
+    assert result.mean_top_bcubed_f1 == pytest.approx(0.959, abs=0.005)
 
 
 def test_every_gold_alternative_is_scored_not_only_the_last(payload) -> None:
@@ -765,7 +765,7 @@ def test_the_ceiling_instrument_and_the_harness_align_the_same_columns(
 PINNED_SELECTION_BAR = 38
 PINNED_OUTSIDE_THE_BAR = {
     "context_free": ("2098",),
-    "contextual": ("2098",),
+    "contextual": ("2098", "646"),
     "assembly": ("1028", "1239", "1439", "2098", "646"),
 }
 
