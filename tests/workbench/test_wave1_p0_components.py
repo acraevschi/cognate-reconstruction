@@ -154,7 +154,7 @@ def test_whole_unknown_and_polymorphemic_component_matrix() -> None:
     assert comps[0].unit_ids == frozenset({"whole:unknown"})
     assert comps[0].attesting_child_ids == ("A", "B")
 
-    # (b) `all_whole` with {"whole:unknown", "cog:1"} (|V| == 2) -> 1 component.
+    # (b) Strict epistemic separation: `whole:unknown` NEVER silently merges with `cog:1`.
     f_a1 = _whole_form("A", "c1", ("p", "a"), "1")
     f_b_unk = _whole_form("B", "c1", ("b", "a"), None)
     comps2 = concept_unit_components(
@@ -162,9 +162,12 @@ def test_whole_unknown_and_polymorphemic_component_matrix() -> None:
         ("A", "B"),
         get_analysis=lambda f: source_analyses(f)[0],
     )
-    assert len(comps2) == 1
-    assert comps2[0].unit_ids == frozenset({"cog:1", "whole:unknown"})
-    assert comps2[0].attesting_child_ids == ("A", "B")
+    assert len(comps2) == 2
+    assert [c.unit_ids for c in comps2] == [
+        frozenset({"cog:1"}),
+        frozenset({"whole:unknown"}),
+    ]
+    assert [c.attesting_child_ids for c in comps2] == [("A",), ("B",)]
 
     # (c) `all_whole` with {"whole:unknown", "cog:1", "cog:2"} (|V| == 3) -> 3 components:
     #     `whole:unknown` NEVER transitively glues disjoint explicit cognate sets!

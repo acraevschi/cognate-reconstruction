@@ -97,16 +97,16 @@ B04_BURM_RUN = (
 )
 
 PINNED_FULL_PAYLOAD_INSTRUCTIONS_SHA256 = (
-    "fd1c269649e2abfacc456d81c3c41ad97d2f7b3aa4c81f087f8aa03d109d7af7"
+    "a97c77f3358fd0b2e3bb96589b5209a1f1f31807328c78380b94e3d4f79f4791"
 )
 PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
-    "ca960bf5d9195e79a407056a972261d6f9d471dba371bab986b88adba3164714"
+    "e173a9abca74813cb22cd95f20f9e9a02ec333177bfe5bf3272f5412af59ab90"
 )
 PINNED_STORED_HYPOTHESIS_INSTRUCTIONS_SHA256 = (
-    "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
+    "8cb7fd072b66af8cb5be3966b296358c772c7ce64af9a0f077a49b8408086326"
 )
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
+    "5803626df825a4e5c00882796ab31b0696b756d29f2b1b768a225ca7eaa5b0bf"
 )
 
 
@@ -427,7 +427,8 @@ def test_b05_1_real_tahitic_turn13_and_tongic_glottal_replay() -> None:
         if p["set_id"] in b04_by_id
     }
     assert v2_og_segs
-    assert v2_og_segs <= b04_og_segs
+    # Stage 2 boundary-free LingPy aligns compound stems cleanly, adding `(None, 'a', 'a')`.
+    assert (v2_og_segs - b04_og_segs) <= {(None, "a", "a")}
     assert all(len(p.reflexes) > 0 for p in v2_res_50.outgroup_reflexes)
 
     v2_res_25 = summarize_correspondences(
@@ -1387,8 +1388,9 @@ def test_b05_3_real_futunic_and_marquesic_drop_reversions_blocked_and_one_call_r
     assert last_fut.result["commit_ready"] is False
     fut_issue = last_fut.result["missing_commit_requirements"][0]
     assert fut_issue["code"] == "excessive-unaccounted-residue-drop"
-    # 33/196 unaccounted material columns (4 boundary-only columns are now structural in Branch 2b).
-    assert "33/196" in fut_issue["message"]
+    # 31/196 unaccounted material columns under Stage 2 boundary-free LingPy alignment
+    # (down from 33/196 pre-Stage-2 as compound stems align cleanly without `+` block splitting).
+    assert "31/196" in fut_issue["message"]
     assert "completely erases" in fut_issue["message"]
     assert "walworthpolynesian:EastFutuna" in fut_issue["message"]
 
@@ -1420,7 +1422,8 @@ def test_b05_3_real_futunic_and_marquesic_drop_reversions_blocked_and_one_call_r
     marq_issue = t19_res.result["missing_commit_requirements"][0]
     assert marq_issue["code"] == "excessive-unaccounted-residue-drop"
     # 28/205 unaccounted material columns (7 boundary-only columns are now structural in Branch 2b).
-    assert "28/205" in marq_issue["message"]
+    # 31/205 unaccounted columns under Stage 2 boundary-free LingPy alignment.
+    assert "31/205" in marq_issue["message"]
     assert "walworthpolynesian:Hawaiian" in marq_issue["message"]
 
 

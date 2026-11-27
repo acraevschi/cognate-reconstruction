@@ -747,7 +747,7 @@ def test_proto_assembly_reads_context_anchor_match_factor() -> None:
                 "reflexes": ("p", "f"),
                 "proto_segment": "p",
                 "support": pf.support,
-                "confidence": 0.8,
+                "confidence": 0.5,
                 "rationale": "p",
             },
             {
@@ -761,13 +761,30 @@ def test_proto_assembly_reads_context_anchor_match_factor() -> None:
         ),
         residue_policy=ResiduePolicy.DROP,
     )
+    # Use tied_confidence_threshold=0.5 so ("p", "a") (anchor match) competes with ("f", "a")
+    # under Stage 2 normalized log_scores (where a 1-candidate beam always has log_score == 0.0).
+    from cognate_reconstruction.traversal.assembler import BeamPolicy
+
+    ctx = AgentContext(
+        node_id="P",
+        child_lexicons=(lex_a, lex_b),
+        aligner=LingPyAligner(),
+        anchors=(anchor,),
+        anchor_policy=AnchorPolicy.SCORED,
+        beam_policy=BeamPolicy(tied_confidence_threshold=0.5),
+    )
     step_default, _ = assemble_node(ctx, spec, node_id="P", segmentation_overlay_id=None)
     ctx.anchor_match_factor = 7.5  # type: ignore[attr-defined]
     step_custom, _ = assemble_node(ctx, spec, node_id="P", segmentation_overlay_id=None)
-    score_default = step_default.output_beam.distributions[0].candidates[0].log_score
-    score_custom = step_custom.output_beam.distributions[0].candidates[0].log_score
-    assert score_default != pytest.approx(score_custom)
-    assert score_default > score_custom
+    cand_default = next(
+        c for c in step_default.output_beam.distributions[0].candidates if c.segments == ("p", "a")
+    )
+    cand_custom = next(
+        c for c in step_custom.output_beam.distributions[0].candidates if c.segments == ("p", "a")
+    )
+    assert cand_default.log_score <= 0.0 and cand_custom.log_score <= 0.0
+    assert cand_default.probability != pytest.approx(cand_custom.probability)
+    assert cand_default.probability > cand_custom.probability
 
 
 # ---------------------------------------------------------------------------

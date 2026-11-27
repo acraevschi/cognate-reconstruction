@@ -419,10 +419,18 @@ def test_bug2_binary_root_cladistic_tie_is_exact_50_50_regardless_of_span_length
 
     assert len(dist.candidates) == 2
     assert {c.segments for c in dist.candidates} == {full_segs, stem_segs}
-    assert abs(dist.candidates[0].log_score - dist.candidates[1].log_score) < TIE_BREAK_EPSILON
-    assert math.isclose(dist.candidates[0].probability, 0.5, abs_tol=1e-9)
-    assert math.isclose(dist.candidates[1].probability, 0.5, abs_tol=1e-9)
-    assert decided_by_tie_break(dist) is True
+    # Stage 2 stem-first tie-break at d=2: DROP (stem) ranks top-1 by STEM_FIRST_TIE_BREAK_EPSILON = 1e-4,
+    # keeping both candidates at ~0.5000 / ~0.5000 independent of span length or witness.
+    assert dist.candidates[0].segments == stem_segs
+    assert dist.candidates[1].segments == full_segs
+    assert math.isclose(
+        dist.candidates[0].log_score - dist.candidates[1].log_score,
+        1e-4,
+        abs_tol=1e-9,
+    )
+    assert math.isclose(dist.candidates[0].probability, 0.5, abs_tol=1e-4)
+    assert math.isclose(dist.candidates[1].probability, 0.5, abs_tol=1e-4)
+    assert decided_by_tie_break(dist) is False
 
 
 @pytest.mark.parametrize("witness_child", ["A", "B", "C"])

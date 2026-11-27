@@ -1483,7 +1483,11 @@ def test_banked_b09_polynesian_critic_audit_eliminates_length_bias_false_positiv
     # Must succeed cleanly without caller manually entering tolerant_legacy_deserialization()!
     audit = audit_run_directory(b09_dir / "runs/polynesian-gemini", payload=payload)
     assert audit["defect_counts_by_category"]["identity_confidence_length_bias"] == 0
-    assert audit["nodes"]["proto_polynesian"]["defect_count"] == 0
+    # Stage 2 tiered R07 accurately catches B09 proto_polynesian's committed `+` sets & orphaned spans.
+    assert audit["nodes"]["proto_polynesian"]["defect_count"] == 2
+    assert {
+        d["category"] for d in audit["nodes"]["proto_polynesian"]["defects"]
+    } == {"invalid_proto_symbol_commitment"}
 
 
 def test_banked_b08_polynesian_tahitic_replay_replays_realign_overlay() -> None:

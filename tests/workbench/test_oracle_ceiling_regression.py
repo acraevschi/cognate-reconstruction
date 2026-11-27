@@ -123,8 +123,8 @@ PINNED_CONTEXTUAL_BY_WIDTH = {
 PINNED_ASSEMBLY_TOP_EXACT = 41
 PINNED_ASSEMBLY_BEAM_EXACT = 41
 PINNED_ASSEMBLY_BY_WIDTH = {
-    1: (38, 38),
-    3: (39, 39),
+    1: (41, 41),
+    3: (41, 41),
     5: (41, 41),
     10: (41, 41),
 }
@@ -495,12 +495,12 @@ def test_assembly_graded_distances_and_mechanism_reports_are_recorded(
         payload, PINNED_BEAM_WIDTH, oracle="assembly"
     )
     assert result.mean_top_normalized_edit_distance == pytest.approx(
-        0.021, abs=0.005
+        0.0275, abs=0.005
     )
     assert result.mean_beam_best_normalized_edit_distance == pytest.approx(
-        0.021, abs=0.005
+        0.0275, abs=0.005
     )
-    assert result.mean_top_bcubed_f1 == pytest.approx(0.994, abs=0.005)
+    assert result.mean_top_bcubed_f1 == pytest.approx(0.987, abs=0.005)
     assert result.nodes_with_cross_branch_assembly == 7
     assert result.mean_cross_branch_assembly_rate > 0.5
     # Every column of every reported assembly was explained by a committed set.
@@ -766,7 +766,7 @@ PINNED_SELECTION_BAR = 38
 PINNED_OUTSIDE_THE_BAR = {
     "context_free": ("2098",),
     "contextual": ("2098", "646"),
-    "assembly": ("1028", "1239", "1439", "2098", "646"),
+    "assembly": ("1028", "1239", "1439"),
 }
 
 

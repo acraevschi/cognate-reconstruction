@@ -30,10 +30,20 @@ def test_final_rule_diff_and_candidate_provenance() -> None:
     assert report.exceptions == (report.results[1],)
 
 
-def test_morphological_boundary_is_not_transparent() -> None:
+def test_morphological_boundary_is_transparent_unless_explicitly_named() -> None:
+    # Stage 2: `+`/`-` are skipped in phonological contexts unless explicitly named.
     rule = parse_rule("k > tʃ / _i")
     report = RuleEngine().apply_rule(rule, (form("f", ("k", "+", "i")),))
-    assert report.results[0].status is ApplicationStatus.CONTEXT_MISMATCH
+    assert report.results[0].status is ApplicationStatus.APPLIED
+    assert report.results[0].output_segments == ("tʃ", "+", "i")
+
+    # Naming `+` explicitly requires the boundary token to be present.
+    explicit_boundary = parse_rule("k > tʃ / _ + i")
+    mismatch = RuleEngine().apply_rule(explicit_boundary, (form("no_b", ("k", "i")),))
+    assert mismatch.results[0].status is ApplicationStatus.CONTEXT_MISMATCH
+    matched = RuleEngine().apply_rule(explicit_boundary, (form("with_b", ("k", "+", "i")),))
+    assert matched.results[0].status is ApplicationStatus.APPLIED
+    assert matched.results[0].output_segments == ("tʃ", "+", "i")
 
 
 def test_morphological_boundary_can_be_explicit_context() -> None:

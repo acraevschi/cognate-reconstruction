@@ -1647,7 +1647,7 @@ def test_offline_b02_two_stage_rehearsal_ledger_and_tone_preserving_evaluation(
                             "proto_segment": "b",
                             "confidence": 0.50,
                             "rationale": "1-1 labial tie hedged at 0.50.",
-                            "directionality_rationale": "Unpolarized labial correspondence.",
+                            "directionality_rationale": "Hedged parallel innovation hypothesis for tied-beam propagation.",
                         }
                     )
                 else:
@@ -2403,7 +2403,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert (
         digests["the agent instructions"]
-        == "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
+        == "8cb7fd072b66af8cb5be3966b296358c772c7ce64af9a0f077a49b8408086326"
     )
     assert (
         digests["the node commit requirements"]
@@ -2411,7 +2411,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert (
         digests["the tool schemas"]
-        == "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
+        == "5803626df825a4e5c00882796ab31b0696b756d29f2b1b768a225ca7eaa5b0bf"
     )
 
     r04_manifest_path = (
@@ -2431,7 +2431,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
         )
         assert (
             recomputed_sha
-            == "bf8d4f03b653bf7f3f67b1912362cba7165ee65169f77ac2874d90183013fa87"
+            == "2f5ca89ab9826370db10d408c216440327da892dfba0a38e2cb32f7d31fb7920"
         )
 
 

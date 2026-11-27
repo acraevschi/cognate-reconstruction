@@ -153,15 +153,27 @@ def test_equal_surfaces_retain_incompatible_analyses_and_all_derivations():
     assert all(c.derivations[0].branch_analyses for c in identity.output_beam.distributions[0].candidates)
 
 
-def test_changed_rules_keep_derivation_but_mark_unit_analysis_unresolved():
+def test_changed_rules_preserve_intact_unit_analysis_and_mark_boundary_spanning_unresolved():
+    # Stage 2: sound rules that keep pieces intact remap FormAnalysis cleanly.
     a = make_leaf_beam(lex("A", form("A", ("p", "a"), (("root", (0, 1)),))), beam_width=5)
     b = make_leaf_beam(lex("B", form("B", ("f", "a"), (("root", (0, 1)),))), beam_width=5)
     rule = ReconstructionRule(rule=parse_rule("p > t"), source_child_ids=("A",), confidence=.9)
     step = RuleBasedReconstructor(beam_width=5).reconstruct("P", (a, b), rules=(rule,))
     changed = next(c for c in step.output_beam.distributions[0].candidates if c.segments == ("t", "a"))
-    assert changed.analysis.claim == "unresolved_rules"
-    assert changed.analysis.pieces[0].cognate_set_id is None
+    assert changed.analysis.claim == "source"
+    assert changed.analysis.pieces[0].cognate_set_id == "root"
+    assert changed.analysis.pieces[0].segment_indices == (0, 1)
     assert changed.analysis.pieces[0].sources
+
+    # Multi-piece boundary-spanning rewrites fall back cleanly to `unresolved_rules`.
+    a_poly = make_leaf_beam(lex("A", form("A", ("p", "a"), (("root", (0,)), ("suffix", (1,))))), beam_width=5)
+    b_poly = make_leaf_beam(lex("B", form("B", ("f", "a"), (("root", (0,)), ("suffix", (1,))))), beam_width=5)
+    spanning_rule = ReconstructionRule(rule=parse_rule("p a > t"), source_child_ids=("A",), confidence=.9)
+    step_span = RuleBasedReconstructor(beam_width=5).reconstruct("P", (a_poly, b_poly), rules=(spanning_rule,))
+    merged = next(c for c in step_span.output_beam.distributions[0].candidates if c.segments == ("t",))
+    assert merged.analysis.claim == "unresolved_rules"
+    assert merged.analysis.pieces[0].cognate_set_id is None
+    assert merged.analysis.pieces[0].sources
 
 
 def test_evaluation_reads_independent_complete_units_and_preserves_unknown_scope():

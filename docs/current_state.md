@@ -1418,3 +1418,114 @@ benchmarking**:
       `residue_dispositions` committed via `base_hypothesis_id` merging on `6/7`
       nodes, fixing `671` `*ʔone` and `1203` `*loa`; `0` conditioned claims /
       `0` `phoneme_classes` authored live).
+16. **Part 1 Audit Stabilization — Stage 1 hardening & Stage 2 methodological reforms (`fix/part1-audit-stabilization`, strictly offline, `$0` live spend — completed 2026-11-27):**
+    Resolved all Part 1 codebase audit findings across two waves without modifying
+    `runs/` or `data/`:
+    - **Stage 1 hardening (zero-defect stabilization):** Repaired provider wire
+      schema & retry/unknown-cost handling, UTF-8-safe torn-tail journaling &
+      post-overlay `--resume` integrity, `LingPyAligner` / `units.py` /
+      `RuleEngine` / parser edge cases (`variant_0` empty guard, `remap_analysis`
+      boundary preservation, best-first `MAX_UNIT_TUPLES` truncation, override
+      anchors/polarize), `tolerant_legacy_deserialization()` + structural
+      boundary-token guards (blocking literal `+`/`-`/`null` proto-segments on new
+      commits), overlay-aware `get_alignments`/`search_forms`/`local_witnesses`,
+      `R07` critic length-bias false-positive elimination, and oracle topo-edge
+      scoping + cycle telemetry.
+    - **Stage 2 reforms (`0a3cc8a`, `e02239e`, `5208772`, `7eb6d67`, `596e0cf`, `9c54ac2`):**
+      - *Beam math (`0a3cc8a`):* Normalized `beam.normalize_and_prune`
+        `log_score = min(0.0, score - normalizer)` (`ln(p) <= 0.0`, eliminating
+        `log_score > 0`); tracked pre-normalization `raw_log_mass` for
+        `evidence_quality_m`; renormalized `survey_child_beam_top_k` capped
+        distributions; added `SINGLETON_COMPONENT_CLADISTIC_MARGIN = ln(2)` cap;
+        replaced `1e-6` witness penalty with conservative ~60/40
+        `RESIDUE_WITNESS_SECONDARY_PENALTY = ln(0.60 / 0.40)`; added stem-first
+        `STEM_FIRST_TIE_BREAK_EPSILON = 1e-4` at `d=2` and `Δg`-exempt
+        `cladistic_tie` peripheral spans; verified Strict Elsewhere Condition.
+      - *Alignment, boundaries, & rules (`e02239e`, `596e0cf`):* Stripped
+        `+`/`-` before LingPy SCA and deterministically re-inserted them at their
+        phonetic seam (synced into `tools/assembly_ceiling.py`, with opt-in
+        `legacy_boundary_blocks=True` reserved strictly for persisted
+        `contract_version == "legacy"` replay so all `364/364` historical scores
+        and `11/11` legacy Burmish reports & beam segments/probabilities remain
+        unchanged); made rule/correspondence environments boundary-transparent
+        unless `+`/`-` is named; preserved `FormAnalysis` through
+        `RuleBasedReconstructor` when pieces remain intact; added
+        occurrence-indexed reduplication (`cog:<id>`, `cog:<id>#2`) and canonical
+        `boundary:{left}:{right}` IDs; enforced strict epistemic separation of
+        `whole:unknown` vs `cog:*`.
+      - *Context association & natural classes (`5208772`):* Relaxed
+        `DEFAULT_CONTEXT_ASSOCIATION_ALPHA` to `0.05`, ranked truncation by
+        exact Fisher `p`-value, stepped across `+`/`-` boundary columns, and
+        added model-controlled natural-class testing (`context_test_mode`,
+        inline `context_classes` > active `phoneme_classes` > `19` built-in IPA
+        natural classes) with zero `{"type": "null"}` Gemini wire nodes.
+      - *Evaluation, tiered `R07` critic, & oracle (`7eb6d67`):* Added additive
+        2-pass relabelling-invariant `R06` (`relabel_invariant_corpus_bcubed_f1`)
+        and beam-best `R06` in `evaluation/forward.py`, additive
+        `suprasegmental_stripped` (`suprasegmental-stripped-v1`) diagnostic in
+        `evaluation/diagnostics.py` (leaving `task01-v1` untouched), tiered
+        `R07` `audit_run_directory` checks (`invalid_proto_symbol_commitment` +
+        `unanimous_outgroup_contradiction` hard defects and non-blocking
+        `advisory_warnings`: `unaddressed_strong_context_split`,
+        `commitment_sliced_peripheral_span`), and additive `--units-v2` /
+        `--strict-internal` modes on `tools/oracle_ceiling.py`.
+    - **Canonical post-Stage-2 SHA-256 digests:**
+      - `stored-hypothesis` (and alias `stored-hypothesis-v2`):
+        `instruction_sha256` =
+        `8cb7fd072b66af8cb5be3966b296358c772c7ce64af9a0f077a49b8408086326`,
+        `tool_schema_sha256` =
+        `5803626df825a4e5c00882796ab31b0696b756d29f2b1b768a225ca7eaa5b0bf`
+      - `full-payload`: `instruction_sha256` =
+        `a97c77f3358fd0b2e3bb96589b5209a1f1f31807328c78380b94e3d4f79f4791`,
+        `tool_schema_sha256` =
+        `e173a9abca74813cb22cd95f20f9e9a02ec333177bfe5bf3272f5412af59ab90`
+      - Unchanged contracts: `the evidence/assembly contract` (`b1f459e7…`) &
+        `the node commit requirements` (`1ddfc0fc…`)
+      - Baseline `configuration_sha256`: `r04` =
+        `2f5ca89ab9826370db10d408c216440327da892dfba0a38e2cb32f7d31fb7920`,
+        `b02` =
+        `6fe3424da73641de80d95b1dc3e3e0b53dfdc316cc6062b3c27731b90bea3edd`,
+        `b08` =
+        `ebe28f8e602726a0653a654a5cc701766c84e6dd8250821c5618e511693e8de2`.
+    - **`$0` offline banked counterfactual verification (`B07`–`B09`, read-only):**
+      - **Zero positive log-scores:** `0` candidates with `log_score > 0.0`
+        across all `5,361` replayed beam candidates (`max_log_score = 0.000000`).
+      - **`B09` Burmish (`b09_cladistic_tie` replay):** `proto_burmish` (`N=54`)
+        `0/54` top / `2/54` (`3.70%`) beam exact, `top_ned = 0.7025`,
+        `beam_ned = 0.6131`, `R06` legacy F1 `0.4931` vs 2-pass
+        `relabel_invariant_corpus_bcubed_f1 = 0.5246` (`+0.0315`),
+        `suprasegmental_stripped` `7/54` (`12.96%`, `NED 0.5972`) top /
+        `14/54` (`25.93%`, `NED 0.4591`) beam; `burmic` proxy (`N=37`) `1/37`
+        top / `2/37` beam, `R06` legacy `0.4984` / relabel-invariant `0.5115`,
+        `suprasegmental_stripped` `2/37` top / `3/37` beam. (`B07` Burmish:
+        `0/54` top/beam, `top_ned 0.7164`, `R06` relabel-inv `0.5134`, supra
+        `4/54` top / `13/54` beam; `B08` Burmish: `0/54` top / `1/54` beam,
+        `top_ned 0.7243`, `R06` relabel-inv `0.4772`, supra `7/54` top / `14/54`
+        beam.)
+      - **`B09` Polynesian (`b09_cladistic_tie` replay):** `proto_polynesian`
+        (`N=46`) `30/46` (`65.22%`) top / `34/46` (`73.91%`) beam exact,
+        `top_ned = 0.1627`, `beam_ned = 0.1052`, `R06` legacy `0.7159` /
+        relabel-invariant `0.7174` / beam relabel-invariant `0.8200`,
+        `suprasegmental_stripped` `30/46` top (`0.1491`) / `34/46` beam
+        (`0.0958`); concept `1394` (`*hui`) recovers to **Top-1 exact**
+        (`p = 0.3528`, beating `*null u i` at `0.2247`), `1443` (`*saʔele`)
+        stays beam-exact (rank #2 `0.3485` behind banked glottal-drop `*saele`),
+        and `2105` (`*fa+fine`) remains `*fi+fine` under banked vowel claims.
+        (`B07` Polynesian: `31/46` top / `35/46` beam, `R06` beam relabel-inv
+        `0.8633`; `B08` Polynesian: `33/46` top / `37/46` beam, `beam_ned
+        0.0512`, `R06` beam relabel-inv `0.8905`.)
+      - **Tiered `R07` critic on banked `B09`:** `B09` Burmish surfaces `8` hard
+        defects (`4` `invalid_proto_symbol_commitment` catching committed `*+` &
+        `3` orphaned spans, `4` `unanimous_outgroup_contradiction`) + `4`
+        non-blocking `advisory_warnings` (`3` `unaddressed_strong_context_split`,
+        `1` `commitment_sliced_peripheral_span`); `B09` Polynesian surfaces `23`
+        hard defects (`1` `uninspected_outgroup_citation`, `11`
+        `invalid_proto_symbol_commitment` catching literal `*null`, committed
+        `*+`, and orphaned spans, `11` `unanimous_outgroup_contradiction`, `0`
+        `identity_confidence_length_bias`) + `8` non-blocking
+        `advisory_warnings` (`6` `unaddressed_strong_context_split`, `2`
+        `commitment_sliced_peripheral_span`).
+    - **Full test verification:** `1,400 passed, 0 failed` across the full local +
+      portable pytest suite (`--ignore=tests/workbench/test_failure_audit.py`),
+      with `364/364` historical Burmish scores and `11/11` legacy beams/reports
+      verified unchanged.

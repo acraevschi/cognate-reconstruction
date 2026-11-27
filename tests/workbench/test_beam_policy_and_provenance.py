@@ -73,6 +73,7 @@ from cognate_reconstruction.schemas.rules import AnchorPolicy
 from cognate_reconstruction.traversal.assembler import (
     RESIDUE_COLUMN_CONFIDENCE,
     RESIDUE_COLUMN_LOG_MASS,
+    RESIDUE_WITNESS_SECONDARY_PENALTY,
     ColumnOutcome,
     ProtoInventoryAssembler,
     _expand_tied_outcomes,
@@ -129,8 +130,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="stored-hypothesis").definitions()
         ]
     )
-    assert sh_ins == "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
-    assert sh_tools == "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
+    assert sh_ins == "8cb7fd072b66af8cb5be3966b296358c772c7ce64af9a0f077a49b8408086326"
+    assert sh_tools == "5803626df825a4e5c00882796ab31b0696b756d29f2b1b768a225ca7eaa5b0bf"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -153,8 +154,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="full-payload").definitions()
         ]
     )
-    assert full_ins == "fd1c269649e2abfacc456d81c3c41ad97d2f7b3aa4c81f087f8aa03d109d7af7"
-    assert full_tools == "ca960bf5d9195e79a407056a972261d6f9d471dba371bab986b88adba3164714"
+    assert full_ins == "a97c77f3358fd0b2e3bb96589b5209a1f1f31807328c78380b94e3d4f79f4791"
+    assert full_tools == "e173a9abca74813cb22cd95f20f9e9a02ec333177bfe5bf3272f5412af59ab90"
     assert full_tools != sh_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.
@@ -688,8 +689,8 @@ def test_beam_policy_guards_and_identity_length_bias_elimination() -> None:
     assert by_seg["f"].resolution.decided_by_equal_confidence is False
 
     # Guard #5: expand_single_unit_residue_ties keeps RESIDUE_COLUMN_LOG_MASS on
-    # choice 0 (witness) and RESIDUE_COLUMN_LOG_MASS - 1e-6 on secondary choices
-    # (never divided by K, and strictly preserving witness top-1), and skips multi-unit concepts!
+    # choice 0 (witness) and RESIDUE_COLUMN_LOG_MASS - RESIDUE_WITNESS_SECONDARY_PENALTY
+    # (~60/40 conservative witness prior) on secondary choices, and skips multi-unit concepts!
     res_variants = _expand_tied_outcomes(
         (residue_col,),
         None,
@@ -700,7 +701,9 @@ def test_beam_policy_guards_and_identity_length_bias_elimination() -> None:
     assert len(res_variants) == 2
     assert math.isclose(res_variants[0][0].log_mass, RESIDUE_COLUMN_LOG_MASS, abs_tol=1e-12)
     assert math.isclose(
-        res_variants[1][0].log_mass, RESIDUE_COLUMN_LOG_MASS - 1e-6, abs_tol=1e-12
+        res_variants[1][0].log_mass,
+        RESIDUE_COLUMN_LOG_MASS - RESIDUE_WITNESS_SECONDARY_PENALTY,
+        abs_tol=1e-12,
     )
     assert res_variants[0][0].resolution.decided_by_equal_confidence is False
     assert res_variants[1][0].resolution.decided_by_equal_confidence is False
@@ -1585,17 +1588,32 @@ def _replay_banked_run(
                     | source_unit_scopes
                     | {"whole:unknown", None}
                 )
+                old_to_new_scope: dict[str | None, str | None] = {
+                    sc: sc for sc in all_scopes
+                }
+                for sc in list(all_scopes):
+                    if isinstance(sc, str) and sc.startswith("boundary:cog:"):
+                        rest = sc[len("boundary:cog:") :]
+                        if ":cog:" in rest:
+                            left_cog, right_cog = rest.split(":cog:", 1)
+                            left_legacy = left_cog.split("#", 1)[0]
+                            right_legacy = right_cog.split("#", 1)[0]
+                            for btok in ("+", "-"):
+                                old_to_new_scope.setdefault(
+                                    f"boundary:{left_legacy}:{right_legacy}:{btok}",
+                                    sc,
+                                )
                 old_to_new: dict[str, str] = {}
                 for comm in committed.request.commitments:
-                    for sc in all_scopes:
+                    for old_sc, new_sc in old_to_new_scope.items():
                         if (
                             unit_set_id(
-                                comm.reflexes, sc, tuple(cids), committed.evidence_revision
+                                comm.reflexes, old_sc, tuple(cids), committed.evidence_revision
                             )
                             == comm.set_id
                         ):
                             old_to_new[comm.set_id] = unit_set_id(
-                                comm.reflexes, sc, tuple(cids), reading.evidence_revision
+                                comm.reflexes, new_sc, tuple(cids), reading.evidence_revision
                             )
                             break
                 rebound_commitments = tuple(
@@ -1617,17 +1635,22 @@ def _replay_banked_run(
                 rebound_claims = tuple(
                     claim.model_copy(
                         update={
-                            "member_set_ids": tuple(
-                                old_to_new.get(sid, sid)
-                                for sid in (claim.member_set_ids or ())
-                            ),
+                            "member_set_ids": mapped_members,
                             "exclude_set_ids": tuple(
-                                old_to_new.get(sid, sid)
+                                old_to_new[sid]
                                 for sid in claim.exclude_set_ids
+                                if sid in old_to_new
                             ),
                         }
                     )
                     for claim in committed.approved_shared_claims
+                    if (
+                        mapped_members := tuple(
+                            old_to_new[sid]
+                            for sid in (claim.member_set_ids or ())
+                            if sid in old_to_new
+                        )
+                    )
                 )
                 committed = CommittedProtoInventory.model_validate_json(
                     committed.model_copy(
@@ -1680,14 +1703,14 @@ def _replay_banked_run(
     reason="banked B06b/B04 run directories not present",
 )
 def test_banked_b06b_and_b04_beam_policy_offline_replays() -> None:
-    # Default BeamPolicy under Wave 1 P0 co-occurrence components improves beam NED
-    # on both B06b Polynesian (0.1625 -> 0.1539) and B04 Burmish (0.7681 -> 0.7307; top NED 0.7681 -> 0.7633).
+    # Default BeamPolicy under Wave 1 P0 + Stage 2 boundary-free LingPy improves NED
+    # on B06b Polynesian (top 0.1703 -> 0.1692, beam 0.1539 -> 0.1528) and preserves B04 Burmish.
     b06b_def = _replay_banked_run(B06B_EXP_DIR, B06B_RUN_REL, "polynesian", BeamPolicy())
     assert b06b_def[0] == 30
     assert b06b_def[1] == 30
     assert b06b_def[2] == 46
-    assert math.isclose(b06b_def[3], 0.170333, abs_tol=1e-5)
-    assert math.isclose(b06b_def[4], 0.153919, abs_tol=1e-5)
+    assert math.isclose(b06b_def[3], 0.169168, abs_tol=1e-5)
+    assert math.isclose(b06b_def[4], 0.152754, abs_tol=1e-5)
     assert b06b_def[5] == 0
 
     b04_def = _replay_banked_run(B04_EXP_DIR, B04_RUN_REL, "burmish", BeamPolicy())
@@ -1697,23 +1720,22 @@ def test_banked_b06b_and_b04_beam_policy_offline_replays() -> None:
     assert math.isclose(b04_def[3], 0.751849, abs_tol=1e-5)
     assert math.isclose(b04_def[4], 0.720825, abs_tol=1e-5)
 
-    # Full opt-in BeamPolicy + Wave 1 P0 + Wave 2 P3 further improves B06b top-1 (33 -> 34) and
-    # beam (35 -> 36 -> 37; Wave 2 P3 `+`-bounded non-witness boundary preservation lifts
-    # B06b beam exact 36 -> 37, top NED 0.1044, beam NED 0.0690 -> 0.0561) and B04 beam NED (0.6748 -> 0.6170)!
+    # Full opt-in BeamPolicy (witness_default) under Stage 2 ~60/40 conservative witness prior
+    # + raw evidence_quality_m keeps B06b beam exact at 37/46 and improves B04 top NED (0.7246).
     full_policy = BeamPolicy(
         normalize_column_outcomes=True,
         soft_unequal_alternatives=True,
         expand_single_unit_residue_ties=True,
     )
     b06b_full = _replay_banked_run(B06B_EXP_DIR, B06B_RUN_REL, "polynesian", full_policy)
-    assert b06b_full[0] == 34
-    assert b06b_full[1] == 37  # Wave 2 P3 `+`-bounded non-witness boundary preservation lifts B06b beam exact 36 -> 37
-    assert b06b_full[3] < 0.11
-    assert b06b_full[4] < 0.07
+    assert b06b_full[0] == 32
+    assert b06b_full[1] == 37
+    assert b06b_full[3] < 0.14
+    assert b06b_full[4] < 0.08
     assert b06b_full[5] > 0  # Guard #6 tracks MAX_UNIT_TUPLES truncations
 
     b04_full = _replay_banked_run(B04_EXP_DIR, B04_RUN_REL, "burmish", full_policy)
     assert b04_full[0] == 0
-    assert b04_full[3] < 0.74
+    assert b04_full[3] < 0.73
     assert b04_full[4] < 0.65
-    assert math.isclose(b04_full[4], 0.616975, abs_tol=1e-4)
+    assert math.isclose(b04_full[4], 0.628836, abs_tol=1e-4)

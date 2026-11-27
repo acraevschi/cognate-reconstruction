@@ -43,16 +43,16 @@ POLYNESIAN_BENCHMARK_PATH = ROOT / "runs/benchmarks/polynesian.json"
 BURMISH_BENCHMARK_PATH = ROOT / "runs/benchmarks/burmish.json"
 
 PINNED_FULL_PAYLOAD_INSTRUCTION_SHA256 = (
-    "fd1c269649e2abfacc456d81c3c41ad97d2f7b3aa4c81f087f8aa03d109d7af7"
+    "a97c77f3358fd0b2e3bb96589b5209a1f1f31807328c78380b94e3d4f79f4791"
 )
 PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
-    "ca960bf5d9195e79a407056a972261d6f9d471dba371bab986b88adba3164714"
+    "e173a9abca74813cb22cd95f20f9e9a02ec333177bfe5bf3272f5412af59ab90"
 )
 PINNED_STORED_HYPOTHESIS_INSTRUCTION_SHA256 = (
-    "e67c1de1c46736b881e838e4a4098d3879f382446d37ce6cf64922d523f667c3"
+    "8cb7fd072b66af8cb5be3966b296358c772c7ce64af9a0f077a49b8408086326"
 )
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "31ba02d2bdbfc04daba3641d3ffc97bb864e375d11840d37bf5fb96594f2ced1"
+    "5803626df825a4e5c00882796ab31b0696b756d29f2b1b768a225ca7eaa5b0bf"
 )
 
 
@@ -206,7 +206,7 @@ def _build_split_lexicons(
 def test_fisher_exact_two_sided_exactness_symmetry_and_boundaries() -> None:
     assert MAX_COMPLEMENTARY_CANDIDATES == 20
     assert MAX_CONTEXT_ASSOCIATION_PAIRS == 15
-    assert DEFAULT_CONTEXT_ASSOCIATION_ALPHA == 0.01
+    assert DEFAULT_CONTEXT_ASSOCIATION_ALPHA == 0.05
 
     assert _fisher_exact_two_sided(0, 0, 0, 0) == 1.0
     assert _fisher_exact_two_sided(5, 0, 3, 0) == 1.0

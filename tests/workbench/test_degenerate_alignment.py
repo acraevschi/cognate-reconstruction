@@ -34,21 +34,21 @@ from cognate_reconstruction.schemas.traversal import (
 from cognate_reconstruction.traversal.beam import make_leaf_beam
 from cognate_reconstruction.traversal.reconstructor import RuleBasedReconstructor
 
-BOUNDARY_ONLY: dict[str, tuple[str, ...]] = {
-    "A": ("+",),
-    "B": ("+", "+"),
+UNALIGNABLE: dict[str, tuple[str, ...]] = {
+    "A": ("˩",),
+    "B": ("˩", "˩"),
 }
-"""The measured trigger: two boundary-only rows of unequal length.
+"""An actually unalignable SCA-unknown input under Stage 2 boundary-free alignment.
 
-Equal-length boundary-only rows align without complaint, and an empty sequence
-raises `ValueError` rather than `ZeroDivisionError`, so neither is the case
-this guards. The exact input of the live crash was never reproduced; this is a
-reproduction of the same arithmetic, which is what the guard is written
-against.
+Boundary-only rows (`("+",)` vs `("+", "+")`) now align cleanly when
+`include_boundaries=True` (and still raise `AlignmentFailure` when
+`include_boundaries=False`), whereas sequences composed solely of SCA-unknown
+tokens (such as Chao tone bar `˩`) are refused by LingPy and converted into
+`AlignmentFailure`.
 """
 
 
-def _lexicon(variety_id: str) -> LanguageLexicon:
+def _lexicon(variety_id: str, segments_map: dict[str, tuple[str, ...]] = UNALIGNABLE) -> LanguageLexicon:
     return LanguageLexicon(
         variety_id=variety_id,
         name=variety_id,
@@ -57,7 +57,7 @@ def _lexicon(variety_id: str) -> LanguageLexicon:
                 form_id=f"{variety_id}:water",
                 variety_id=variety_id,
                 concept_id="water",
-                segments=BOUNDARY_ONLY[variety_id],
+                segments=segments_map[variety_id],
                 cognate_set_id="cog-water",
             ),
         ),
@@ -93,7 +93,23 @@ def test_the_aligner_reports_a_refused_group_instead_of_dividing_by_zero() -> No
     message = str(caught.value)
     assert "water" in message
     assert "cog-water" in message
-    assert "ZeroDivisionError" in message
+    assert "ValueError" in message
+
+    # Boundary-only inputs align cleanly with `include_boundaries=True` and
+    # still raise `AlignmentFailure` with `include_boundaries=False`.
+    boundary_only = {"A": ("+",), "B": ("+", "+")}
+    aligned = LingPyAligner().align_multiple(
+        (_lexicon("A", boundary_only), _lexicon("B", boundary_only)),
+        correspondence_detail=CorrespondenceDetail.SUMMARY,
+        include_boundaries=True,
+    )
+    assert len(aligned.alignments) == 1
+    with pytest.raises(AlignmentFailure):
+        LingPyAligner().align_multiple(
+            (_lexicon("A", boundary_only), _lexicon("B", boundary_only)),
+            correspondence_detail=CorrespondenceDetail.SUMMARY,
+            include_boundaries=False,
+        )
 
 
 def test_a_refused_alignment_is_a_value_error_for_every_tool_boundary() -> None:
