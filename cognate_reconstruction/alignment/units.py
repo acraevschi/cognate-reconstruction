@@ -6,6 +6,7 @@ either in a supplied membership or explicitly unknown/structural.
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
@@ -14,6 +15,8 @@ from functools import lru_cache
 from importlib.metadata import version
 from itertools import product
 from typing import Any
+
+from pydantic import PrivateAttr
 
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.evidence import (
@@ -28,6 +31,218 @@ from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
 MAX_UNIT_TUPLES = 4096
 MAX_NODE_TUPLES = 65536
 MAX_PROJECTED_COLUMNS = 250000
+
+
+class _EvidenceAssemblyWork(AssemblyWork):
+    """`AssemblyWork` carrying tuple-truncation diagnostics without widening wire schema."""
+
+    _retained_tuple_mass: float = PrivateAttr(default=1.0)
+    _truncated_tuple_concepts: tuple[str, ...] = PrivateAttr(default=())
+    _retained_tuple_mass_by_concept: dict[str, float] = PrivateAttr(default_factory=dict)
+
+    @property
+    def retained_tuple_mass(self) -> float:
+        return self._retained_tuple_mass
+
+    @property
+    def truncated_tuple_concepts(self) -> tuple[str, ...]:
+        return self._truncated_tuple_concepts
+
+    @property
+    def retained_tuple_mass_by_concept(self) -> dict[str, float]:
+        return dict(self._retained_tuple_mass_by_concept)
+
+
+@dataclass(frozen=True)
+class TupleEnumerationResult:
+    """Deterministic best-first tuple enumeration result with retained probability mass."""
+
+    tuples: tuple[tuple[LexicalForm, ...], ...]
+    total_tuples: int
+    retained_tuple_mass: float
+    truncated: bool
+
+
+def _normalized_choice_log_probs(forms: Sequence[LexicalForm]) -> tuple[float, ...]:
+    """Return normalized log-probabilities summing to 1.0 in probability space over `forms`."""
+    count = len(forms)
+    if count == 0:
+        return ()
+    if count == 1:
+        return (0.0,)
+    if all(
+        form.prior_probability is not None
+        and math.isfinite(form.prior_probability)
+        and form.prior_probability > 0.0
+        for form in forms
+    ):
+        raw_probs = [float(form.prior_probability) for form in forms]  # type: ignore[arg-type]
+        total = math.fsum(raw_probs)
+        if total > 0.0 and math.isfinite(total):
+            return tuple(math.log(prob / total) for prob in raw_probs)
+    if all(
+        form.beam_log_score is not None and math.isfinite(form.beam_log_score)
+        for form in forms
+    ):
+        scores = [float(form.beam_log_score) for form in forms]  # type: ignore[arg-type]
+        max_score = max(scores)
+        shifted = [math.exp(score - max_score) for score in scores]
+        log_z = max_score + math.log(math.fsum(shifted))
+        return tuple(score - log_z for score in scores)
+    uniform = -math.log(count)
+    return (uniform,) * count
+
+
+def _form_tie_key(form: LexicalForm) -> tuple[bool, int, str, tuple[str, ...]]:
+    return (
+        form.beam_rank is None,
+        form.beam_rank if form.beam_rank is not None else 0,
+        form.form_id,
+        form.segments,
+    )
+
+
+def best_first_product_tuples(
+    choices: Sequence[Sequence[LexicalForm]],
+    *,
+    max_tuples: int,
+) -> TupleEnumerationResult:
+    """Enumerate up to `max_tuples` highest-probability tuples from the Cartesian product.
+
+    When `∏ |choices[i]| <= max_tuples`, enumerates 100% of tuples identically to
+    `itertools.product(*choices)` with `retained_tuple_mass=1.0` and `truncated=False`.
+    When exceeded, uses a deterministic best-first min-heap ordered by descending
+    `sum(log p_i)` with deterministic tie-breaking by `(beam_rank, form_id, segments)`.
+    """
+    if max_tuples < 1:
+        raise ValueError("max_tuples must be a positive integer")
+    groups = tuple(tuple(group) for group in choices)
+    if not groups or any(len(group) == 0 for group in groups):
+        return TupleEnumerationResult(
+            tuples=(), total_tuples=0, retained_tuple_mass=1.0, truncated=False
+        )
+    total = math.prod(len(group) for group in groups)
+    if total <= max_tuples:
+        return TupleEnumerationResult(
+            tuples=tuple(product(*groups)),
+            total_tuples=total,
+            retained_tuple_mass=1.0,
+            truncated=False,
+        )
+
+    # Sort each child's forms by descending log-probability, then deterministic tie-break.
+    ordered_groups: list[tuple[LexicalForm, ...]] = []
+    ordered_log_ps: list[tuple[float, ...]] = []
+    ordered_ties: list[tuple[tuple[bool, int, str, tuple[str, ...]], ...]] = []
+    for group in groups:
+        raw_log_ps = _normalized_choice_log_probs(group)
+        ranked = sorted(
+            zip(group, raw_log_ps, strict=True),
+            key=lambda item: (-item[1], _form_tie_key(item[0])),
+        )
+        ordered_groups.append(tuple(form for form, _ in ranked))
+        ordered_log_ps.append(tuple(lp for _, lp in ranked))
+        ordered_ties.append(tuple(_form_tie_key(form) for form, _ in ranked))
+
+    active_dims = tuple(dim for dim, grp in enumerate(ordered_groups) if len(grp) > 1)
+    dim_limits = tuple(len(ordered_groups[dim]) for dim in active_dims)
+    base_forms = [grp[0] for grp in ordered_groups]
+
+    def _active_log_p(active_idx: tuple[int, ...]) -> float:
+        return math.fsum(
+            ordered_log_ps[dim][pos]
+            for dim, pos in zip(active_dims, active_idx, strict=True)
+        )
+
+    def _active_tie(active_idx: tuple[int, ...]) -> tuple[tuple[bool, int, str, tuple[str, ...]], ...]:
+        return tuple(
+            ordered_ties[dim][pos]
+            for dim, pos in zip(active_dims, active_idx, strict=True)
+        )
+
+    start = (0,) * len(active_dims)
+    start_lp = _active_log_p(start)
+    heap: list[tuple[float, tuple[tuple[bool, int, str, tuple[str, ...]], ...], tuple[int, ...]]] = [
+        (-start_lp, _active_tie(start), start)
+    ]
+    visited: set[tuple[int, ...]] = {start}
+    selected: list[tuple[LexicalForm, ...]] = []
+    selected_log_ps: list[float] = []
+
+    while heap and len(selected) < max_tuples:
+        neg_lp, _tie, active_idx = heapq.heappop(heap)
+        selected_log_ps.append(-neg_lp)
+        forms_list = list(base_forms)
+        for dim, pos in zip(active_dims, active_idx, strict=True):
+            forms_list[dim] = ordered_groups[dim][pos]
+        selected.append(tuple(forms_list))
+        if len(selected) >= max_tuples:
+            break
+        for slot, (pos, limit) in enumerate(zip(active_idx, dim_limits, strict=True)):
+            next_pos = pos + 1
+            if next_pos >= limit:
+                continue
+            nxt = active_idx[:slot] + (next_pos,) + active_idx[slot + 1 :]
+            if nxt in visited:
+                continue
+            visited.add(nxt)
+            nxt_lp = _active_log_p(nxt)
+            heapq.heappush(heap, (-nxt_lp, _active_tie(nxt), nxt))
+
+    # Exact retained mass fraction in (0, 1] via numerically stable logsumexp.
+    max_lp = max(selected_log_ps)
+    log_retained = max_lp + math.log(
+        math.fsum(math.exp(lp - max_lp) for lp in selected_log_ps)
+    )
+    retained_mass = min(1.0, max(math.exp(log_retained), 0.0))
+    return TupleEnumerationResult(
+        tuples=tuple(selected),
+        total_tuples=total,
+        retained_tuple_mass=retained_mass,
+        truncated=True,
+    )
+
+
+def _allocate_budgets(
+    raw_counts: Sequence[int],
+    cols_per_tuple: Sequence[int],
+    *,
+    max_total: int,
+    max_projected: int,
+) -> list[int]:
+    """Allocate per-group tuple budgets within `max_total` and `max_projected`."""
+    budgets = list(raw_counts)
+    total = sum(budgets)
+    projected = sum(b * c for b, c in zip(budgets, cols_per_tuple, strict=True))
+    if total <= max_total and projected <= max_projected:
+        return budgets
+
+    scale_total = (max_total / total) if total > max_total else 1.0
+    scale_proj = (max_projected / projected) if projected > max_projected else 1.0
+    scale = min(scale_total, scale_proj)
+    budgets = [max(1, min(raw, int(math.floor(raw * scale)))) for raw in raw_counts]
+
+    # Top up remaining headroom deterministically if flooring left unused budget.
+    def _totals(curr: list[int]) -> tuple[int, int]:
+        return sum(curr), sum(b * c for b, c in zip(curr, cols_per_tuple, strict=True))
+
+    cur_total, cur_proj = _totals(budgets)
+    # If floor=1 pushed us slightly over a limit, trim largest budgets > 1.
+    while (cur_total > max_total or cur_proj > max_projected) and any(b > 1 for b in budgets):
+        over_total = max(0, cur_total - max_total)
+        over_proj = max(0, cur_proj - max_projected)
+        # Pick index with largest (budget * cols_per_tuple, budget) among budget > 1.
+        idx = max(
+            (i for i, b in enumerate(budgets) if b > 1),
+            key=lambda i: (budgets[i] * cols_per_tuple[i], budgets[i], -i),
+        )
+        col_w = max(1, cols_per_tuple[idx])
+        trim_for_proj = math.ceil(over_proj / col_w) if over_proj > 0 else 0
+        trim = max(1, min(budgets[idx] - 1, max(over_total, trim_for_proj)))
+        budgets[idx] -= trim
+        cur_total, cur_proj = _totals(budgets)
+
+    return budgets
 
 
 @lru_cache(maxsize=1)
@@ -468,16 +683,40 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
             raise ValueError(f"unit {unit!r} carries conflicting cognate claims in concept {forms[0].concept_id}; "
                              "supply a consistent explicit analysis_claim or keep separate unknown units")
         scope = unit  # Occurrence/cognacy scope never stands for phonological recurrence.
-        selected_override = next((item for item in overrides if item.concept_id == forms[0].concept_id
-                                  and (item.unit_id == unit or (item.unit_id is None and len(order) == 1))
-                                  and (not item.analysis_ids or all(
-                                      item.analysis_ids[child_ids.index(child)] == digest(form.analysis.model_dump(mode="json"))
-                                      for child, (form, _) in present.items()))
-                                  and all(tuple(t for t in item.rows[child_ids.index(child)] if t is not None)
-                                          == tuple(form.segments[i] for i in piece.segment_indices)
-                                          for child, (form, piece) in present.items())), None)
-        tokens = {child: tuple(form.segments[i] for i in piece.segment_indices)
-                  for child, (form, piece) in present.items()}
+        tokens = {
+            child: tuple(form.segments[i] for i in piece.segment_indices)
+            for child, (form, piece) in present.items()
+        }
+        selected_override = next(
+            (
+                item
+                for item in overrides
+                if item.concept_id == forms[0].concept_id
+                and len(item.rows) == len(child_ids)
+                and (item.unit_id == unit or (item.unit_id is None and len(order) == 1))
+                and (
+                    not item.analysis_ids
+                    or (
+                        len(item.analysis_ids) == len(child_ids)
+                        and all(
+                            (
+                                item.analysis_ids[idx]
+                                == digest(present[child][0].analysis.model_dump(mode="json"))
+                            )
+                            if child in present
+                            else item.analysis_ids[idx] is None
+                            for idx, child in enumerate(child_ids)
+                        )
+                    )
+                )
+                and all(
+                    tuple(t for t in item.rows[idx] if t is not None)
+                    == tokens.get(child, ())
+                    for idx, child in enumerate(child_ids)
+                )
+            ),
+            None,
+        )
         if selected_override:
             rows = dict(zip(child_ids, selected_override.rows, strict=True))
             if any(tuple(t for t in rows[child] if t is not None) != tokens.get(child, ()) for child in child_ids):
@@ -503,8 +742,20 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
                 if token is not None:
                     form, piece = present[child]
                     position = next(indices[child])
+                    matched_source = next(
+                        (
+                            source
+                            for source in piece.sources
+                            if source.form_id == form.form_id
+                            and (not source.segment_indices or position in source.segment_indices)
+                        ),
+                        None,
+                    ) or next(
+                        (source for source in piece.sources if source.form_id == form.form_id),
+                        None,
+                    )
                     sources.append(PieceSource(form_id=form.form_id, cognate_set_id=piece.cognate_set_id,
-                                               membership_id=next((source.membership_id for source in piece.sources if source.form_id == form.form_id), None),
+                                               membership_id=matched_source.membership_id if matched_source is not None else None,
                                                segment_indices=(position,)))
             columns.append(EvidenceColumn(column_id="col-" + digest([key, unit, column]),
                                           unit_id=unit, scope_id=scope,
@@ -525,48 +776,50 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
 
 
 def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids=(None, None),
-                 max_tuples=MAX_UNIT_TUPLES, cache=None, survey_child_beam_top_k: int | None = None):
+                 max_tuples=MAX_UNIT_TUPLES, cache=None, survey_child_beam_top_k: int | None = None,
+                 diagnostics: dict[str, Any] | None = None):
     # Source histories with the same unit claims merge in beams. Apply that
-    # same canonicalization before surveying, retaining their merged sources
-    # and any reconstructed child-beam rank/prior metadata.
+    # same canonicalization before surveying, retaining their merged sources,
+    # original leaf/beam form_id provenance, and child-beam rank/prior ordering.
     from cognate_reconstruction.traversal.beam import make_leaf_beam, beam_to_lexicon
     filtered_lexicons = tuple(
         filter_lexicon_by_beam_top_k(lexicon, survey_child_beam_top_k)
         for lexicon in lexicons
     )
-    beam_meta_by_lexicon: list[dict[tuple[str, tuple[str, ...], str], tuple[int | None, float | None, float | None]]] = []
+    form_meta_by_lexicon: list[
+        dict[
+            tuple[str, tuple[str, ...], str],
+            tuple[str, int | None, float | None, float | None, int],
+        ]
+    ] = []
     for lexicon in filtered_lexicons:
-        meta: dict[tuple[str, tuple[str, ...], str], tuple[int | None, float | None, float | None]] = {}
-        for form in lexicon.forms:
-            if (
-                form.beam_rank is None
-                and form.beam_log_score is None
-                and form.prior_probability is None
-            ):
-                continue
+        meta: dict[
+            tuple[str, tuple[str, ...], str],
+            tuple[str, int | None, float | None, float | None, int],
+        ] = {}
+        for input_idx, form in enumerate(lexicon.forms):
             for analysis in source_analyses(form):
                 meta_key = (form.concept_id, form.segments, analysis.compatibility_key())
                 prev = meta.get(meta_key)
                 if prev is None or (
                     form.beam_rank is not None
-                    and (prev[0] is None or form.beam_rank < prev[0])
+                    and (prev[1] is None or form.beam_rank < prev[1])
                 ):
                     meta[meta_key] = (
+                        form.form_id,
                         form.beam_rank,
                         form.beam_log_score,
                         form.prior_probability,
+                        prev[4] if prev is not None else input_idx,
                     )
-        beam_meta_by_lexicon.append(meta)
+        form_meta_by_lexicon.append(meta)
     lexicons = tuple(beam_to_lexicon(make_leaf_beam(lexicon,
         beam_width=max(1, sum(len(source_analyses(form)) for form in lexicon.forms)))) for lexicon in filtered_lexicons)
     lexicons = expanded_lexicons(lexicons)
     reattached: list[LanguageLexicon] = []
-    for lexicon, meta in zip(lexicons, beam_meta_by_lexicon, strict=True):
-        if not meta:
-            reattached.append(lexicon)
-            continue
-        forms_with_meta = []
-        for form in lexicon.forms:
+    for lexicon, meta in zip(lexicons, form_meta_by_lexicon, strict=True):
+        forms_with_order: list[tuple[tuple[Any, ...], LexicalForm]] = []
+        for fallback_idx, form in enumerate(lexicon.forms):
             meta_key = (
                 form.concept_id,
                 form.segments,
@@ -574,61 +827,47 @@ def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids
             )
             entry = meta.get(meta_key)
             if entry is not None:
-                forms_with_meta.append(
-                    form.model_copy(
-                        update={
-                            "beam_rank": entry[0],
-                            "beam_log_score": entry[1],
-                            "prior_probability": entry[2],
-                        }
-                    )
+                orig_form_id, beam_rank, beam_log_score, prior_prob, input_idx = entry
+                restored = form.model_copy(
+                    update={
+                        "form_id": orig_form_id,
+                        "beam_rank": beam_rank,
+                        "beam_log_score": beam_log_score,
+                        "prior_probability": prior_prob,
+                    }
+                )
+                sort_key = (
+                    restored.concept_id,
+                    beam_rank is None,
+                    beam_rank if beam_rank is not None else 0,
+                    input_idx,
+                    restored.segments,
+                    restored.form_id,
                 )
             else:
-                forms_with_meta.append(form)
-        reattached.append(lexicon.model_copy(update={"forms": tuple(forms_with_meta)}))
+                restored = form
+                sort_key = (
+                    restored.concept_id,
+                    True,
+                    0,
+                    len(meta) + fallback_idx,
+                    restored.segments,
+                    restored.form_id,
+                )
+            forms_with_order.append((sort_key, restored))
+        forms_with_order.sort(key=lambda item: item[0])
+        reattached.append(
+            lexicon.model_copy(
+                update={"forms": tuple(form for _, form in forms_with_order)}
+            )
+        )
     lexicons = tuple(reattached)
     child_ids = tuple(lexicon.variety_id for lexicon in lexicons)
     by_concept = defaultdict(lambda: defaultdict(list))
     for lexicon in lexicons:
         for form in lexicon.forms:
             by_concept[form.concept_id][lexicon.variety_id].append(form)
-    components_by_concept: dict[str, tuple[UnitComponent, ...]] = {}
-    total = 0
-    projected = 0
-    for concept, children in sorted(by_concept.items()):
-        if len(children) < 2:
-            continue
-        components = concept_unit_components(
-            children, child_ids, get_analysis=lambda f: f.analysis
-        )
-        components_by_concept[concept] = components
-        if len(components) == 1:
-            count = math.prod(len(forms) for forms in children.values())
-            if count > max_tuples:
-                raise ValueError(f"concept {concept} requires {count} candidate-analysis tuples; limit {max_tuples}. Reduce the input beam explicitly or select forms with get_alignments; no analysis was discarded")
-            total += count
-            projected += count * sum(max(len(form.segments) for form in forms) for forms in children.values())
-        else:
-            aligned_components = [
-                comp for comp in components if len(comp.attesting_child_ids) >= 2
-            ]
-            count = sum(
-                math.prod(len(comp.forms_by_child[ch]) for ch in comp.attesting_child_ids)
-                for comp in aligned_components
-            )
-            if count > max_tuples:
-                raise ValueError(f"concept {concept} requires {count} candidate-analysis tuples; limit {max_tuples}. Reduce the input beam explicitly or select forms with get_alignments; no analysis was discarded")
-            total += count
-            projected += sum(
-                math.prod(len(comp.forms_by_child[ch]) for ch in comp.attesting_child_ids)
-                * sum(
-                    max(len(form.segments) for form in comp.forms_by_child[ch])
-                    for ch in comp.attesting_child_ids
-                )
-                for comp in aligned_components
-            )
-    if total > MAX_NODE_TUPLES or projected > MAX_PROJECTED_COLUMNS:
-        raise ValueError(f"node requires {total} tuples and at most {projected} columns; limits {MAX_NODE_TUPLES}/{MAX_PROJECTED_COLUMNS}; no analysis was discarded")
+
     if len({claim.concept_id for claim in unit_orders}) != len(unit_orders):
         raise ValueError("unit_orders may name each concept only once")
     orders = {claim.concept_id: claim for claim in unit_orders}
@@ -638,26 +877,35 @@ def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids
     if unknown := sorted({claim.concept_id for claim in unit_orders} - set(by_concept)):
         raise ValueError(f"unit_orders names {unknown}, which have no form here; concept_ids are "
                          f"{sorted(by_concept)}. Omit unit_orders unless a concept's units conflict in order")
-    counters = {"projected_columns": projected, "candidate_tuples": 0, "alignment_calls": 0, "cache_hits": 0}
-    alignments = []
-    cache = {} if cache is None else cache
+
+    components_by_concept: dict[str, tuple[UnitComponent, ...]] = {}
+    # Collect per-group enumeration tasks so concept-level `max_tuples` and
+    # node-level `MAX_NODE_TUPLES` / `MAX_PROJECTED_COLUMNS` are handled via
+    # deterministic best-first allocation instead of crashing polytomies.
+    enum_groups: list[dict[str, Any]] = []
     for concept, children in sorted(by_concept.items()):
         if len(children) < 2:
             continue
-        components = components_by_concept[concept]
+        components = concept_unit_components(
+            children, child_ids, get_analysis=lambda f: f.analysis
+        )
+        components_by_concept[concept] = components
         explicit = orders.get(concept)
-        concept_overrides = tuple(item for item in overrides if item.concept_id == concept)
         if len(components) == 1:
-            choices = [children[child] for child in child_ids if child in children]
-            count = math.prod(map(len, choices))
-            if count > max_tuples:
-                raise ValueError(f"concept {concept} requires {count} candidate-analysis tuples; limit {max_tuples}. "
-                                 "Reduce the input beam explicitly or raise the offline limit; no analysis was discarded")
-            for forms in product(*choices):
-                counters["candidate_tuples"] += 1
-                alignments.append(align_tuple(forms, child_ids, aligner, unit_order=explicit,
-                    overrides=concept_overrides,
-                    overlay_ids=overlay_ids, cache=cache, counters=counters))
+            choices = [tuple(children[child]) for child in child_ids if child in children]
+            raw_count = math.prod(len(c) for c in choices)
+            cols_per_tuple = sum(max(len(f.segments) for f in c) for c in choices)
+            concept_budget = min(raw_count, max_tuples)
+            enum_groups.append(
+                {
+                    "concept": concept,
+                    "choices": choices,
+                    "raw_count": raw_count,
+                    "concept_budget": concept_budget,
+                    "cols_per_tuple": cols_per_tuple,
+                    "unit_order": explicit,
+                }
+            )
         else:
             aligned_components = [
                 comp for comp in components if len(comp.attesting_child_ids) >= 2
@@ -670,18 +918,107 @@ def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids
                         f"aligned component; available aligned component units are "
                         f"{[sorted(comp.unit_ids) for comp in aligned_components]}"
                     )
-            for comp in aligned_components:
+            if not aligned_components:
+                continue
+            comp_raws = [
+                math.prod(len(comp.forms_by_child[ch]) for ch in comp.attesting_child_ids)
+                for comp in aligned_components
+            ]
+            comp_cols = [
+                sum(
+                    max(len(form.segments) for form in comp.forms_by_child[ch])
+                    for ch in comp.attesting_child_ids
+                )
+                for comp in aligned_components
+            ]
+            comp_budgets = _allocate_budgets(
+                comp_raws,
+                comp_cols,
+                max_total=max_tuples,
+                max_projected=max_tuples * max(1, max(comp_cols)),
+            )
+            for comp, raw_count, cols_per_tuple, comp_budget in zip(
+                aligned_components, comp_raws, comp_cols, comp_budgets, strict=True
+            ):
                 comp_order = (
                     explicit
                     if (explicit is not None and (comp.unit_ids & set(explicit.unit_ids)))
                     else None
                 )
-                choices = [comp.forms_by_child[child] for child in comp.attesting_child_ids]
-                for forms in product(*choices):
-                    counters["candidate_tuples"] += 1
-                    alignments.append(align_tuple(forms, child_ids, aligner, unit_order=comp_order,
-                        overrides=concept_overrides,
-                        overlay_ids=overlay_ids, cache=cache, counters=counters))
+                choices = [
+                    tuple(comp.forms_by_child[child])
+                    for child in comp.attesting_child_ids
+                ]
+                enum_groups.append(
+                    {
+                        "concept": concept,
+                        "choices": choices,
+                        "raw_count": raw_count,
+                        "concept_budget": comp_budget,
+                        "cols_per_tuple": cols_per_tuple,
+                        "unit_order": comp_order,
+                    }
+                )
+
+    final_budgets = _allocate_budgets(
+        [g["concept_budget"] for g in enum_groups],
+        [g["cols_per_tuple"] for g in enum_groups],
+        max_total=MAX_NODE_TUPLES,
+        max_projected=MAX_PROJECTED_COLUMNS,
+    )
+    projected = sum(
+        budget * g["cols_per_tuple"]
+        for budget, g in zip(final_budgets, enum_groups, strict=True)
+    )
+
+    counters = {"projected_columns": projected, "candidate_tuples": 0, "alignment_calls": 0, "cache_hits": 0}
+    alignments = []
+    cache = {} if cache is None else cache
+    truncated_concepts: set[str] = set()
+    concept_mass_lists: dict[str, list[float]] = defaultdict(list)
+    concept_retained_counts: dict[str, int] = defaultdict(int)
+    all_group_masses: list[float] = []
+
+    for group, budget in zip(enum_groups, final_budgets, strict=True):
+        concept = group["concept"]
+        concept_overrides = tuple(item for item in overrides if item.concept_id == concept)
+        enum_result = best_first_product_tuples(group["choices"], max_tuples=budget)
+        if enum_result.truncated:
+            truncated_concepts.add(concept)
+        concept_mass_lists[concept].append(enum_result.retained_tuple_mass)
+        all_group_masses.append(enum_result.retained_tuple_mass)
+        concept_retained_counts[concept] += len(enum_result.tuples)
+        for forms in enum_result.tuples:
+            counters["candidate_tuples"] += 1
+            alignments.append(
+                align_tuple(
+                    forms,
+                    child_ids,
+                    aligner,
+                    unit_order=group["unit_order"],
+                    overrides=concept_overrides,
+                    overlay_ids=overlay_ids,
+                    cache=cache,
+                    counters=counters,
+                )
+            )
+
+    retained_tuple_mass = (
+        min(1.0, math.fsum(all_group_masses) / len(all_group_masses))
+        if all_group_masses
+        else 1.0
+    )
+    retained_mass_by_concept = {
+        concept: min(1.0, math.fsum(masses) / len(masses))
+        for concept, masses in sorted(concept_mass_lists.items())
+    }
+    truncated_tuple_concepts = tuple(sorted(truncated_concepts))
+
+    if diagnostics is not None:
+        diagnostics["retained_tuple_mass"] = retained_tuple_mass
+        diagnostics["truncated_tuple_concepts"] = truncated_tuple_concepts
+        diagnostics["retained_tuple_mass_by_concept"] = retained_mass_by_concept
+
     revision_payload: list[Any] = [
         alignment_identity(aligner),
         child_ids,
@@ -697,7 +1034,25 @@ def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids
     ]
     if multi_component_partitions:
         revision_payload.append(["p0_components_v1", multi_component_partitions])
+    if truncated_tuple_concepts:
+        revision_payload.append(
+            [
+                "best_first_truncation_v1",
+                [(c, concept_retained_counts[c]) for c in truncated_tuple_concepts],
+            ]
+        )
     revision = digest(revision_payload)
-    return MultipleAlignmentMap(variety_ids=child_ids, alignments=tuple(alignments),
-                                pairwise_correspondences=(), detail=CorrespondenceDetail.SUMMARY,
-                                evidence_revision=revision), AssemblyWork(**counters)
+    work = _EvidenceAssemblyWork(**counters)
+    work._retained_tuple_mass = retained_tuple_mass
+    work._truncated_tuple_concepts = truncated_tuple_concepts
+    work._retained_tuple_mass_by_concept = retained_mass_by_concept
+    return (
+        MultipleAlignmentMap(
+            variety_ids=child_ids,
+            alignments=tuple(alignments),
+            pairwise_correspondences=(),
+            detail=CorrespondenceDetail.SUMMARY,
+            evidence_revision=revision,
+        ),
+        work,
+    )

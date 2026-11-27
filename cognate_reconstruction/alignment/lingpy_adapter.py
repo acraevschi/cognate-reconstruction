@@ -7,7 +7,9 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import combinations, product
-from typing import Literal
+from typing import Any, Literal
+
+from pydantic import PrivateAttr
 
 from cognate_reconstruction.alignment.protocol import AlignmentFailure
 from cognate_reconstruction.schemas.alignment import (
@@ -284,6 +286,84 @@ def _pairwise_map(
     )
 
 
+_SUPPORTED_MODES = frozenset({"global", "overlap", "dialign"})
+
+
+class _LazyMultipleAlignmentMap(MultipleAlignmentMap):
+    """`MultipleAlignmentMap` that defers `O(k^2)` `_pairwise_map` work on SUMMARY calls.
+
+    Callers such as `align_tuple`, `local_witnesses`, `summarize_correspondences`,
+    and `ProtoInventoryAssembler` only read `alignments` and never inspect
+    `pairwise_correspondences`. Computing pairwise summaries lazily avoids the
+    quadratic overhead while preserving full compatibility for callers that do
+    read `pairwise_correspondences`.
+    """
+
+    _pairwise_pending: bool = PrivateAttr(default=False)
+
+    def _materialize_pairwise(self) -> None:
+        priv = object.__getattribute__(self, "__pydantic_private__")
+        if priv is not None and priv.get("_pairwise_pending"):
+            priv["_pairwise_pending"] = False
+            variety_ids = object.__getattribute__(self, "__dict__")["variety_ids"]
+            alignments = object.__getattribute__(self, "__dict__")["alignments"]
+            detail = object.__getattribute__(self, "__dict__")["detail"]
+            computed = tuple(
+                _pairwise_map(left_id, right_id, alignments, detail)
+                for left_id, right_id in combinations(variety_ids, 2)
+            )
+            object.__getattribute__(self, "__dict__")["pairwise_correspondences"] = computed
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "pairwise_correspondences":
+            priv = object.__getattribute__(self, "__pydantic_private__")
+            if priv is not None and priv.get("_pairwise_pending"):
+                object.__getattribute__(self, "_materialize_pairwise")()
+        return super().__getattribute__(name)
+
+    def model_copy(
+        self,
+        *,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> MultipleAlignmentMap:
+        if update is not None and "pairwise_correspondences" in update:
+            d = object.__getattribute__(self, "__dict__")
+            return MultipleAlignmentMap.model_validate(
+                {
+                    "evidence_revision": update.get("evidence_revision", d["evidence_revision"]),
+                    "variety_ids": update.get("variety_ids", d["variety_ids"]),
+                    "alignments": update.get("alignments", d["alignments"]),
+                    "pairwise_correspondences": update["pairwise_correspondences"],
+                    "detail": update.get("detail", d["detail"]),
+                }
+            )
+        self._materialize_pairwise()
+        return super().model_copy(update=update, deep=deep)
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self._materialize_pairwise()
+        return super().model_dump(*args, **kwargs)
+
+    def model_dump_json(self, *args: Any, **kwargs: Any) -> str:
+        self._materialize_pairwise()
+        return super().model_dump_json(*args, **kwargs)
+
+    def __eq__(self, other: object) -> bool:
+        self._materialize_pairwise()
+        if isinstance(other, _LazyMultipleAlignmentMap):
+            other._materialize_pairwise()
+        if isinstance(other, MultipleAlignmentMap):
+            return (
+                self.evidence_revision == other.evidence_revision
+                and self.variety_ids == other.variety_ids
+                and self.alignments == other.alignments
+                and self.pairwise_correspondences == other.pairwise_correspondences
+                and self.detail == other.detail
+            )
+        return NotImplemented
+
+
 class LingPyAligner:
     """Align cognate-aware concept groups across two or more lexicons."""
 
@@ -291,11 +371,16 @@ class LingPyAligner:
         self,
         *,
         method: Literal["sca"] = "sca",
-        mode: Literal["global", "local", "overlap", "dialign"] = "global",
+        mode: Literal["global", "overlap", "dialign"] = "global",
     ) -> None:
         if method != "sca":
             raise ValueError("LingPyAligner currently supports only the SCA model")
-        if mode not in {"global", "local", "overlap", "dialign"}:
+        if mode == "local":
+            raise ValueError(
+                "unsupported LingPy alignment mode 'local': LingPy Multiple.prog_align "
+                "does not support local multiple alignment (use 'global', 'overlap', or 'dialign')"
+            )
+        if mode not in _SUPPORTED_MODES:
             raise ValueError(f"unsupported LingPy alignment mode {mode!r}")
         self.method = method
         self.mode = mode
@@ -384,14 +469,18 @@ class LingPyAligner:
             ]
             material = form_inputs + compatible_anchors
             encoded = tuple(_encode_row(item.segments) for item in material)
+            if self.mode not in _SUPPORTED_MODES:
+                raise ValueError(f"unsupported LingPy alignment mode {self.mode!r}")
             try:
                 multiple = Multiple([list(row) for row in encoded])
                 multiple.prog_align(model="sca", mode=self.mode)
-            except ArithmeticError as error:
-                # LingPy divides by the summed self-similarity of a row pair and
-                # does not guard the zero. `AlignmentFailure` names the group it
-                # refused, so a caller can report it; the bare
-                # `ZeroDivisionError` named nothing and ended the process.
+            except (ArithmeticError, ValueError) as error:
+                # LingPy raises `ZeroDivisionError` on zero self-similarity rows
+                # and bare `ValueError` on rows containing only SCA-unknown or
+                # empty tokens (e.g. tone `˩`, `?`, `Ø`, `0`, `*`, or
+                # boundary-only forms when `include_boundaries=False`).
+                # Converting both to `AlignmentFailure` names the refused group
+                # cleanly instead of crashing `_correspondence_maps`.
                 group = cognate_set_id or "unassigned"
                 raise AlignmentFailure(
                     f"the aligner refused concept {concept_id!r} in cognate "
@@ -427,13 +516,22 @@ class LingPyAligner:
                 )
             )
 
-        pairwise = tuple(
-            _pairwise_map(left_id, right_id, alignments, correspondence_detail)
-            for left_id, right_id in combinations(variety_ids, 2)
-        )
-        return MultipleAlignmentMap(
+        if correspondence_detail is CorrespondenceDetail.FULL:
+            pairwise = tuple(
+                _pairwise_map(left_id, right_id, alignments, correspondence_detail)
+                for left_id, right_id in combinations(variety_ids, 2)
+            )
+            return MultipleAlignmentMap(
+                variety_ids=variety_ids,
+                alignments=tuple(alignments),
+                pairwise_correspondences=pairwise,
+                detail=correspondence_detail,
+            )
+        lazy_result = _LazyMultipleAlignmentMap(
             variety_ids=variety_ids,
             alignments=tuple(alignments),
-            pairwise_correspondences=pairwise,
+            pairwise_correspondences=(),
             detail=correspondence_detail,
         )
+        lazy_result._pairwise_pending = True
+        return lazy_result

@@ -21,6 +21,7 @@ from cognate_reconstruction.alignment.environments import (
     context_tokens,
     observed_readings,
 )
+from cognate_reconstruction.alignment.units import effective_cognate_set_ids
 from cognate_reconstruction.schemas.alignment import (
     MAX_CORRESPONDENCE_EXAMPLES,
     ComplementaryCandidate,
@@ -31,9 +32,18 @@ from cognate_reconstruction.schemas.alignment import (
     MultipleAlignmentMap,
     NeighborTupleCount,
 )
+from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.inventory import derive_set_id
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon
 from cognate_reconstruction.schemas.evidence import digest, COUNT_SEMANTICS_VERSION
+
+
+def is_boundary_only_column(reflexes: Sequence[str | None]) -> bool:
+    """Return True when every non-gap token in `reflexes` is a morpheme boundary (`+` or `-`)."""
+    non_gap = [token for token in reflexes if token is not None]
+    return bool(non_gap) and all(
+        token in MORPHOLOGICAL_BOUNDARY_TOKENS for token in non_gap
+    )
 
 MAX_COMPLEMENTARY_CANDIDATES = 20
 """Complementary pairs one report carries before it is truncated.
@@ -104,10 +114,10 @@ def one_reading_per_node(
     """
     reduced = []
     for lexicon in lexicons:
-        seen: set[tuple[str, str | None]] = set()
+        seen: set[tuple[str, tuple[str, ...]]] = set()
         forms = []
         for form in lexicon.forms:
-            key = (form.concept_id, form.cognate_set_id)
+            key = (form.concept_id, effective_cognate_set_ids(form))
             if key in seen:
                 continue
             seen.add(key)
@@ -138,6 +148,8 @@ def build_correspondence_sets(
     max_example_concepts: int = MAX_CORRESPONDENCE_EXAMPLES,
     segmentation_overlay_id: str | None = None,
     alignment_overlay_id: str | None = None,
+    include_boundary_columns: bool | None = None,
+    contract_version: str | None = None,
 ) -> CorrespondenceInventory:
     """Build the complete correspondence-set inventory over one alignment map.
 
@@ -151,14 +163,35 @@ def build_correspondence_sets(
     an alignment overlay changes which columns exist, so either changes what a
     set *is*. Callers that are not building an ID a commit will cite may leave
     them alone.
+
+    Boundary-only columns (where every non-`None` reflex is in
+    `MORPHOLOGICAL_BOUNDARY_TOKENS`) are excluded by default under `units-v2`
+    (`alignment_map.evidence_revision is not None`) so live models never receive
+    `+`/`-` structural boundaries as committable `csu-*`/`csp-*` sets. Legacy
+    replays (`contract_version == "legacy"` or `evidence_revision is None`) and
+    explicit `include_boundary_columns=True` callers retain them.
     """
     if max_example_concepts < 0:
         raise ValueError("max_example_concepts must be non-negative")
     columns = tuple(node_ids) if node_ids is not None else alignment_map.variety_ids
     if len(columns) < 2 or len(set(columns)) != len(columns):
         raise ValueError("a correspondence inventory needs at least two distinct nodes")
+    if include_boundary_columns is None:
+        if contract_version == "legacy":
+            keep_boundaries = True
+        elif contract_version is not None:
+            keep_boundaries = False
+        else:
+            keep_boundaries = alignment_map.evidence_revision is None
+    else:
+        keep_boundaries = include_boundary_columns
     if alignment_map.evidence_revision is not None:
-        return _unit_sets(alignment_map, columns, max_example_concepts)
+        return _unit_sets(
+            alignment_map,
+            columns,
+            max_example_concepts,
+            include_boundary_columns=keep_boundaries,
+        )
 
     supports: dict[tuple[str | None, ...], int] = {}
     concepts: dict[tuple[str | None, ...], list[str]] = {}
@@ -169,6 +202,8 @@ def build_correspondence_sets(
         for column in range(len(node_rows[0])):
             key = tuple(row[column] for row in node_rows)
             if all(segment is None for segment in key):
+                continue
+            if not keep_boundaries and is_boundary_only_column(key):
                 continue
             supports[key] = supports.get(key, 0) + 1
             seen = concepts.setdefault(key, [])
@@ -204,7 +239,13 @@ def unit_set_id(reflexes, scope_id, child_ids, revision):
     return "csu-" + digest([reflexes, scope_id, child_ids, revision])
 
 
-def _unit_sets(alignment_map, columns, limit):
+def _unit_sets(
+    alignment_map,
+    columns,
+    limit,
+    *,
+    include_boundary_columns: bool = False,
+):
     # Keep local execution scopes and descriptive recurrence separate. A column
     # ID includes a complete candidate tuple; that is an execution possibility,
     # not an independent etymon. Source signatures deduplicate its repetitions.
@@ -223,6 +264,8 @@ def _unit_sets(alignment_map, columns, limit):
         for index, evidence in enumerate(alignment.evidence_columns):
             reflexes = tuple(row[index] for row in rows)
             if all(t is None for t in reflexes):
+                continue
+            if not include_boundary_columns and is_boundary_only_column(reflexes):
                 continue
             left, right = context_tokens(readings, index)
             key = (reflexes, evidence.scope_id)
@@ -341,16 +384,32 @@ def complementary_candidates(
     if limit < 0:
         raise ValueError("limit must be non-negative")
     columns = tuple(node_ids)
-    contexts = _set_contexts(alignment_map, columns)
+    raw_contexts = _set_contexts(alignment_map, columns)
+    resolved_contexts: list[tuple[set[str], set[str]] | None] = []
     for item in sets:
         if item.member_set_ids:
-            contexts[(item.segments, item.scope_id)] = (set(item.left_context_tokens), set(item.right_context_tokens))
+            # Key per item rather than by `(segments, scope_id)` so boundary vs
+            # material recurrence patterns with identical reflexes never overwrite
+            # each other's contexts.
+            resolved_contexts.append(
+                (set(item.left_context_tokens), set(item.right_context_tokens))
+            )
+        else:
+            lookup_key = (
+                (item.segments, item.scope_id)
+                if alignment_map.evidence_revision
+                else item.segments
+            )
+            resolved_contexts.append(raw_contexts.get(lookup_key))
     scored: list[tuple[tuple[int, str, str], ComplementaryCandidate]] = []
     for index, left_set in enumerate(sets):
-        for right_set in sets[index + 1 :]:
-            left_context = contexts.get((left_set.segments, left_set.scope_id) if alignment_map.evidence_revision else left_set.segments)
-            right_context = contexts.get((right_set.segments, right_set.scope_id) if alignment_map.evidence_revision else right_set.segments)
-            if left_context is None or right_context is None:
+        left_context = resolved_contexts[index]
+        if left_context is None:
+            continue
+        for right_index in range(index + 1, len(sets)):
+            right_set = sets[right_index]
+            right_context = resolved_contexts[right_index]
+            if right_context is None:
                 continue
             shares_left = bool(left_context[0] & right_context[0])
             shares_right = bool(left_context[1] & right_context[1])
@@ -485,14 +544,14 @@ def _collect_pattern_occurrences(
     columns: tuple[str, ...],
 ) -> tuple[
     list[tuple[tuple[tuple[str | None, ...], ...], tuple[bool, ...]]],
-    dict[str, dict[tuple[str, ...], list[tuple[int, int]]]],
+    dict[str, dict[tuple[str, ...], list[tuple[int, int, tuple[bool, ...]]]]],
     dict[str, tuple[bool, ...]],
 ]:
-    """Index per-unit occurrences and word-presence masks per pattern over ``alignment_map``."""
+    """Index per-unit occurrences and per-occurrence presence masks per pattern over ``alignment_map``."""
     col_set = set(columns)
     aligned_rows: list[tuple[tuple[tuple[str | None, ...], ...], tuple[bool, ...]]] = []
-    pattern_units: dict[str, dict[tuple[str, ...], list[tuple[int, int]]]] = {}
-    pattern_all_present: dict[str, list[bool]] = {}
+    pattern_units: dict[str, dict[tuple[str, ...], list[tuple[int, int, tuple[bool, ...]]]]] = {}
+    pattern_any_present: dict[str, list[bool]] = {}
 
     if alignment_map.evidence_revision is not None:
         csu_to_csp_id: dict[str, str] = {}
@@ -553,17 +612,17 @@ def _collect_pattern_occurrences(
                     if evidence.etymon_id is not None
                     else ("unresolved", alignment.concept_id, evidence.unit_id)
                 )
-                pattern_units.setdefault(pattern_id, {}).setdefault(unit_key, []).append(
-                    (al_idx, col_idx)
-                )
                 present_mask = unit_present_masks[evidence.unit_id]
-                pres = pattern_all_present.get(pattern_id)
+                pattern_units.setdefault(pattern_id, {}).setdefault(unit_key, []).append(
+                    (al_idx, col_idx, present_mask)
+                )
+                pres = pattern_any_present.get(pattern_id)
                 if pres is None:
-                    pattern_all_present[pattern_id] = list(present_mask)
+                    pattern_any_present[pattern_id] = list(present_mask)
                 else:
                     for pos, is_present in enumerate(present_mask):
-                        if not is_present:
-                            pres[pos] = False
+                        if is_present:
+                            pres[pos] = True
     else:
         by_segments = {pattern.segments: pattern.set_id for pattern in patterns}
         for alignment in alignment_map.alignments:
@@ -580,10 +639,10 @@ def _collect_pattern_occurrences(
                 for node in columns
             )
             present_mask = tuple(
-            node in rows_by_node
-            and any(seg is not None for seg in rows_by_node[node])
-            for node in columns
-        )
+                node in rows_by_node
+                and any(seg is not None for seg in rows_by_node[node])
+                for node in columns
+            )
             al_idx = len(aligned_rows)
             aligned_rows.append((node_rows, present_mask))
 
@@ -594,20 +653,20 @@ def _collect_pattern_occurrences(
                     continue
                 unit_key = ("column", alignment.alignment_id, str(col_idx))
                 pattern_units.setdefault(pattern_id, {}).setdefault(unit_key, []).append(
-                    (al_idx, col_idx)
+                    (al_idx, col_idx, present_mask)
                 )
-                pres = pattern_all_present.get(pattern_id)
+                pres = pattern_any_present.get(pattern_id)
                 if pres is None:
-                    pattern_all_present[pattern_id] = list(present_mask)
+                    pattern_any_present[pattern_id] = list(present_mask)
                 else:
                     for pos, is_present in enumerate(present_mask):
-                        if not is_present:
-                            pres[pos] = False
+                        if is_present:
+                            pres[pos] = True
 
     return (
         aligned_rows,
         pattern_units,
-        {pid: tuple(flags) for pid, flags in pattern_all_present.items()},
+        {pid: tuple(flags) for pid, flags in pattern_any_present.items()},
     )
 
 
@@ -659,9 +718,19 @@ def context_association_pairs(
     if len(patterns) < 2:
         return (), 0
 
-    aligned_rows, pattern_units, pattern_all_present = _collect_pattern_occurrences(
+    aligned_rows, pattern_units, pattern_any_present = _collect_pattern_occurrences(
         alignment_map, patterns, columns
     )
+    pattern_unit_masks: dict[str, tuple[tuple[bool, ...], ...]] = {
+        pid: tuple(
+            tuple(
+                any(occ_mask[pos] for _, _, occ_mask in occs)
+                for pos in range(len(columns))
+            )
+            for occs in units.values()
+        )
+        for pid, units in pattern_units.items()
+    }
 
     by_reflex: dict[tuple[int, str], list[int]] = {}
     for index, pattern in enumerate(patterns):
@@ -681,39 +750,65 @@ def context_association_pairs(
 
     readings_cache: dict[tuple[int, tuple[int, ...]], tuple[frozenset[str], ...]] = {}
     token_counts_cache: dict[
-        tuple[str, tuple[int, ...]], tuple[dict[str, int], dict[str, int]]
+        tuple[str, tuple[int, ...]],
+        tuple[dict[str, int], dict[str, int], dict[str, set[int]], dict[str, set[int]]],
     ] = {}
 
     def _token_counts_for(
         pattern_id: str, shared_cols: tuple[int, ...]
-    ) -> tuple[dict[str, int], dict[str, int]]:
+    ) -> tuple[dict[str, int], dict[str, int], dict[str, set[int]], dict[str, set[int]]]:
         cache_key = (pattern_id, shared_cols)
         cached = token_counts_cache.get(cache_key)
         if cached is not None:
             return cached
         left_counts: dict[str, int] = {}
         right_counts: dict[str, int] = {}
+        left_sources: dict[str, set[int]] = {}
+        right_sources: dict[str, set[int]] = {}
         for occs in pattern_units.get(pattern_id, {}).values():
             left_unit: set[str] = set()
             right_unit: set[str] = set()
-            for al_idx, col_idx in occs:
-                r_key = (al_idx, shared_cols)
+            for al_idx, col_idx, occ_present in occs:
+                occ_cols = tuple(idx for idx in shared_cols if occ_present[idx])
+                if not occ_cols:
+                    continue
+                r_key = (al_idx, occ_cols)
                 readings = readings_cache.get(r_key)
+                node_rows, _ = aligned_rows[al_idx]
                 if readings is None:
-                    node_rows, _ = aligned_rows[al_idx]
-                    sub_rows = tuple(node_rows[idx] for idx in shared_cols)
+                    sub_rows = tuple(node_rows[idx] for idx in occ_cols)
                     readings = observed_readings(sub_rows)
                     readings_cache[r_key] = readings
                 left_toks, right_toks = context_tokens(readings, col_idx)
                 left_unit.update(left_toks)
                 right_unit.update(right_toks)
+                left_nb = next((p for p in range(col_idx - 1, -1, -1) if readings[p]), None)
+                if left_nb is None:
+                    for tok in left_toks:
+                        if tok:
+                            left_sources.setdefault(tok, set()).update(occ_cols)
+                else:
+                    for idx in occ_cols:
+                        seg = node_rows[idx][left_nb]
+                        if seg:
+                            left_sources.setdefault(seg, set()).add(idx)
+                right_nb = next((p for p in range(col_idx + 1, len(readings)) if readings[p]), None)
+                if right_nb is None:
+                    for tok in right_toks:
+                        if tok:
+                            right_sources.setdefault(tok, set()).update(occ_cols)
+                else:
+                    for idx in occ_cols:
+                        seg = node_rows[idx][right_nb]
+                        if seg:
+                            right_sources.setdefault(seg, set()).add(idx)
             for token in left_unit:
                 if token:
                     left_counts[token] = left_counts.get(token, 0) + 1
             for token in right_unit:
                 if token:
                     right_counts[token] = right_counts.get(token, 0) + 1
-        result = (left_counts, right_counts)
+        result = (left_counts, right_counts, left_sources, right_sources)
         token_counts_cache[cache_key] = result
         return result
 
@@ -774,8 +869,8 @@ def context_association_pairs(
             if min_possible_p > alpha:
                 continue
 
-        left_pres = pattern_all_present[left_set.set_id]
-        right_pres = pattern_all_present[right_set.set_id]
+        left_pres = pattern_any_present[left_set.set_id]
+        right_pres = pattern_any_present[right_set.set_id]
         shared_cols = tuple(
             pos
             for pos in range(len(columns))
@@ -784,28 +879,54 @@ def context_association_pairs(
         if not shared_cols:
             continue
 
-        left_a, right_a = _token_counts_for(left_set.set_id, shared_cols)
-        left_b, right_b = _token_counts_for(right_set.set_id, shared_cols)
+        left_a, right_a, left_src_a, right_src_a = _token_counts_for(
+            left_set.set_id, shared_cols
+        )
+        left_b, right_b, left_src_b, right_src_b = _token_counts_for(
+            right_set.set_id, shared_cols
+        )
         left_tokens = set(left_a) | set(left_b)
         right_tokens = set(right_a) | set(right_b)
         tested_token_count = len(left_tokens) + len(right_tokens)
         if tested_token_count == 0:
             continue
 
+        unit_masks_a = pattern_unit_masks[left_set.set_id]
+        unit_masks_b = pattern_unit_masks[right_set.set_id]
         best_key: tuple[float, Literal["left", "right"], str] | None = None
         best_counts: tuple[int, int] = (0, 0)
         sides: tuple[
-            tuple[Literal["left", "right"], dict[str, int], dict[str, int], set[str]],
+            tuple[
+                Literal["left", "right"],
+                dict[str, int],
+                dict[str, int],
+                dict[str, set[int]],
+                dict[str, set[int]],
+                set[str],
+            ],
             ...,
         ] = (
-            ("left", left_a, left_b, left_tokens),
-            ("right", right_a, right_b, right_tokens),
+            ("left", left_a, left_b, left_src_a, left_src_b, left_tokens),
+            ("right", right_a, right_b, right_src_a, right_src_b, right_tokens),
         )
-        for side, counts_a, counts_b, tokens in sides:
+        for side, counts_a, counts_b, src_a, src_b, tokens in sides:
             for token in tokens:
                 a = counts_a.get(token, 0)
                 b = counts_b.get(token, 0)
-                p_val = _fisher_exact_two_sided(a, n_a - a, b, n_b - b)
+                tok_cols = src_a.get(token, set()) | src_b.get(token, set())
+                if tok_cols:
+                    att_a = sum(
+                        1 for mask in unit_masks_a if any(mask[c] for c in tok_cols)
+                    )
+                    att_b = sum(
+                        1 for mask in unit_masks_b if any(mask[c] for c in tok_cols)
+                    )
+                else:
+                    att_a = n_a
+                    att_b = n_b
+                p_val = _fisher_exact_two_sided(
+                    a, max(0, att_a - a), b, max(0, att_b - b)
+                )
                 cand_key = (p_val, side, token)
                 if best_key is None or cand_key < best_key:
                     best_key = cand_key
@@ -826,9 +947,11 @@ def context_association_pairs(
             tuple_counts: dict[tuple[str | None, ...], int] = {}
             for occs in pattern_units.get(pid, {}).values():
                 unit_tuples: set[tuple[str | None, ...]] = set()
-                for al_idx, col_idx in occs:
+                for al_idx, col_idx, occ_present in occs:
                     neighbor_tuple = tuple(
                         _single_child_neighbor(al_idx, c_idx, col_idx, best_side)
+                        if occ_present[c_idx]
+                        else None
                         for c_idx in range(len(columns))
                     )
                     unit_tuples.add(neighbor_tuple)
@@ -899,5 +1022,6 @@ __all__ = [
     "build_correspondence_sets",
     "complementary_candidates",
     "context_association_pairs",
+    "is_boundary_only_column",
     "one_reading_per_node",
 ]
