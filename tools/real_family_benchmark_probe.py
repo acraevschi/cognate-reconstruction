@@ -2767,7 +2767,7 @@ def _replay_node_overlays(
 
     scored_children = child_beams
     seg_replayed = False
-    if seg_overlay_id is not None and seg_overlay_id in ctx.segmentation_overlays:
+    if seg_overlay_id is not None and seg_overlay_id in ctx.overlays:
         scored_children = tuple(
             _apply_overlay(beam, ctx, seg_overlay_id) for beam in child_beams
         )
