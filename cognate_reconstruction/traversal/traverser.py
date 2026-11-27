@@ -18,6 +18,7 @@ from cognate_reconstruction.schemas.traversal import (
     NodeReconstructionContext,
     ReconstructionStep,
     TraversalSnapshot,
+    build_topology_tree,
 )
 from cognate_reconstruction.tree import (
     TreeNode,
@@ -90,6 +91,7 @@ class TreeTraverser:
     ) -> TraversalSnapshot:
         root = parse_newick(dataset.tree.newick)
         node_ids = assign_node_ids(root)
+        topology_tree = build_topology_tree(root, node_ids)
         lexicons = {lexicon.variety_id: lexicon for lexicon in dataset.lexicons}
         beams = {}
         observed_evidence: dict[str, tuple[LanguageLexicon, tuple[str, ...]]] = {}
@@ -167,6 +169,7 @@ class TreeTraverser:
                 available_nodes=tuple(available_nodes),
                 concepts=dataset.concepts,
                 fallback_tainted_descendants=tuple(descendant_fallback_sources),
+                tree=topology_tree,
             )
             child_beams = tuple(beams[id(child)] for child in children)
             if parent_id in resumed:

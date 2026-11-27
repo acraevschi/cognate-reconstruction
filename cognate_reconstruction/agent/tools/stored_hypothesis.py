@@ -833,9 +833,10 @@ def _patch_span_dispositions(
     return tuple(patched)
 
 
-def _restoration_key(item: SegmentRestoration) -> tuple[str, str | int]:
+def _restoration_key(item: SegmentRestoration) -> tuple[str, str | None, str | int]:
     return (
         item.concept_id,
+        item.unit_id,
         item.before_evidence_column_id
         if item.before_evidence_column_id is not None
         else item.before_column_index,
@@ -899,13 +900,29 @@ def _patch_restorations(
         key = _restoration_key(item)
         replaced = False
         for idx, existing in enumerate(patched):
-            same_position = existing.concept_id == item.concept_id and (
-                _restoration_key(existing) == key
+            same_unit = (
+                existing.unit_id == item.unit_id
                 or (
-                    existing.before_column_index == item.before_column_index
-                    and (
-                        existing.before_evidence_column_id is None
-                        or item.before_evidence_column_id is None
+                    existing.before_evidence_column_id is not None
+                    and item.before_evidence_column_id is not None
+                    and existing.before_evidence_column_id == item.before_evidence_column_id
+                )
+            )
+            same_position = (
+                existing.concept_id == item.concept_id
+                and same_unit
+                and (
+                    _restoration_key(existing) == key
+                    or (
+                        existing.before_column_index == item.before_column_index
+                        and (
+                            existing.before_evidence_column_id is None
+                            or item.before_evidence_column_id is None
+                        )
+                    )
+                    or (
+                        existing.before_evidence_column_id is not None
+                        and existing.before_evidence_column_id == item.before_evidence_column_id
                     )
                 )
             )

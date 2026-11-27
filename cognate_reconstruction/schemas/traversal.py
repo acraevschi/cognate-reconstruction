@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
@@ -45,12 +47,35 @@ class NodeEvidence(WorkbenchModel):
         return self
 
 
+@dataclass(frozen=True)
+class TopologyTreeNode:
+    """Lightweight immutable tree node carrying assigned node IDs for hop-distance ranking."""
+
+    node_id: str
+    children: tuple[TopologyTreeNode, ...] = ()
+
+
+def build_topology_tree(
+    root: Any,
+    node_ids: Mapping[int, str],
+) -> TopologyTreeNode:
+    """Build an immutable TopologyTreeNode hierarchy using assigned node IDs."""
+    return TopologyTreeNode(
+        node_id=node_ids[id(root)],
+        children=tuple(
+            build_topology_tree(child, node_ids)
+            for child in getattr(root, "children", ())
+        ),
+    )
+
+
 class NodeReconstructionContext(WorkbenchModel):
     parent_node_id: NonEmptyStr
     active_child_ids: tuple[NonEmptyStr, ...]
     available_nodes: tuple[NodeEvidence, ...]
     concepts: tuple[ConceptMetadata, ...] = ()
     fallback_tainted_descendants: tuple[NonEmptyStr, ...] = ()
+    tree: Any = Field(default=None, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def validate_context(self) -> NodeReconstructionContext:

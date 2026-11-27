@@ -237,9 +237,36 @@ def normalize_conditioning_string(
             raise ValueError(
                 "conditioning environment must not contain '>' or '/'"
             )
-        from cognate_reconstruction.rules.parser import _find_focus_positions
+        from cognate_reconstruction.rules.parser import (
+            _find_focus_positions,
+            _is_class_alnum,
+        )
 
-        if len(_find_focus_positions(stripped)) != 1:
+        # Count standalone '_' markers outside '$CLASS_ID' runs: more than one
+        # standalone '_' is unambiguously invalid, whereas unspaced forms like
+        # '$STOP_CODA_i' have 0 standalone '_' and >=1 internal underscores
+        # that PhonemeClassRegistry disambiguates during desugaring.
+        standalone_focus = 0
+        i = 0
+        n = len(stripped)
+        while i < n:
+            ch = stripped[i]
+            if ch == "$":
+                j = i + 1
+                while j < n:
+                    nxt = stripped[j]
+                    if _is_class_alnum(nxt):
+                        j += 1
+                    elif nxt == "_" and j + 1 < n and _is_class_alnum(stripped[j + 1]):
+                        j += 1
+                    else:
+                        break
+                i = j
+                continue
+            if ch == "_":
+                standalone_focus += 1
+            i += 1
+        if standalone_focus > 1 or not _find_focus_positions(stripped):
             raise ValueError(
                 "conditioning environment must contain exactly one '_'"
             )

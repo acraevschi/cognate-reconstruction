@@ -3043,20 +3043,27 @@ class ProtoInventoryAssembler:
                             }
                         )
                 if not assembled:
-                    # Only stop on empty variant 0 when the empty base variant
-                    # came from explicit deletion commitments/policy with no
-                    # tied equal-confidence or cladistic_tie peripheral
-                    # retention alternatives.
+                    # Preserve deliberate whole-concept deletion ([R2-MED-2]):
+                    # stop on empty variant 0 only when no column has a
+                    # competing committed non-empty alternative (equal- or
+                    # unequal-confidence under soft_unequal_alternatives /
+                    # tied_confidence_threshold) or a RETAIN_FROM_WITNESS
+                    # residue retention alternative (cladistic_tie or
+                    # expand_single_unit_residue_ties).
                     if variant_index == 0:
-                        has_equal_tie = any(
-                            o.resolution.decided_by_equal_confidence
+                        has_competing_committed_retention = any(
+                            c.proto_segment is not None
+                            and c.proto_segment not in MORPHOLOGICAL_BOUNDARY_TOKENS
                             for o in base_outcomes
+                            for c in o.resolution.competing_choices
                         )
-                        has_cladistic_span_drop = (
-                            self.beam_policy.peripheral_residue_policy
-                            == "cladistic_tie"
-                            and plan.residue_policy
-                            is ResiduePolicy.RETAIN_FROM_WITNESS
+                        has_residue_retention = (
+                            plan.residue_policy is ResiduePolicy.RETAIN_FROM_WITNESS
+                            and (
+                                self.beam_policy.peripheral_residue_policy
+                                == "cladistic_tie"
+                                or self.beam_policy.expand_single_unit_residue_ties
+                            )
                             and any(
                                 o.resolution.resolved_by == "residue_policy"
                                 and any(
@@ -3067,7 +3074,10 @@ class ProtoInventoryAssembler:
                                 for o in base_outcomes
                             )
                         )
-                        if not (has_equal_tie or has_cladistic_span_drop):
+                        if not (
+                            has_competing_committed_retention
+                            or has_residue_retention
+                        ):
                             break
                     continue
                 matched_anchors = tuple(
@@ -3883,8 +3893,9 @@ def _assembled_analysis(
     pieces: list[EvidencePiece] = []
     seen_closed_units: set[str] = set()
     occurrence_counts: dict[str, int] = defaultdict(int)
+    last_raw_unit: str | None = None
     for index, (unit, cognate, kind, sources, column_ids) in enumerate(emitted):
-        if pieces and pieces[-1].unit_id == unit:
+        if pieces and last_raw_unit == unit:
             previous = pieces.pop()
             pieces.append(
                 previous.model_copy(
@@ -3896,12 +3907,16 @@ def _assembled_analysis(
                 )
             )
         else:
-            if pieces:
+            if pieces and last_raw_unit is not None:
+                seen_closed_units.add(last_raw_unit)
                 seen_closed_units.add(pieces[-1].unit_id)
             piece_unit_id = unit
             if piece_unit_id in seen_closed_units:
                 occurrence_counts[unit] += 1
                 piece_unit_id = f"{unit}#{occurrence_counts[unit] + 1}"
+                while piece_unit_id in seen_closed_units:
+                    occurrence_counts[unit] += 1
+                    piece_unit_id = f"{unit}#{occurrence_counts[unit] + 1}"
             pieces.append(
                 EvidencePiece(
                     unit_id=piece_unit_id,
@@ -3912,6 +3927,7 @@ def _assembled_analysis(
                     column_ids=column_ids,
                 )
             )
+            last_raw_unit = unit
     return FormAnalysis(pieces=tuple(pieces), claim="approved_assembly")
 
 def _assembly_alignment_id(

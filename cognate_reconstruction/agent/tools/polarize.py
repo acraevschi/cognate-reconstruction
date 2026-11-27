@@ -283,8 +283,13 @@ def polarize(
         from cognate_reconstruction.agent.tools.inventory_evidence import (
             apply_alignment_overrides,
         )
+        from cognate_reconstruction.agent.tools.local_witnesses import (
+            align_sequence_to_profile,
+        )
 
         # Apply child overrides while retaining outgroup members in each alignment.
+        # For any alignment whose child rows changed (including width-changing
+        # overrides), align outgroup sequences against the overridden child profile.
         child_only_map = apply_alignment_overrides(
             alignment_map, overrides, context.child_ids
         )
@@ -297,23 +302,46 @@ def polarize(
         updated_alns = []
         for aln in alignment_map.alignments:
             overridden = child_rows_by_aln.get(aln.alignment_id, {})
-            if overridden and all(
-                len(seg) == len(aln.members[0].aligned_segments)
-                for seg in overridden.values()
-            ):
-                updated_alns.append(
-                    aln.model_copy(
-                        update={
-                            "members": tuple(
-                                m.model_copy(
-                                    update={"aligned_segments": overridden[m.variety_id]}
-                                )
-                                if m.variety_id in overridden
-                                else m
-                                for m in aln.members
+            child_changed = bool(overridden) and any(
+                m.variety_id in overridden
+                and m.aligned_segments != overridden[m.variety_id]
+                for m in aln.members
+            )
+            if child_changed:
+                child_rows = tuple(
+                    overridden[m.variety_id]
+                    for m in aln.members
+                    if m.variety_id in overridden
+                )
+                override_width = len(child_rows[0])
+                profile = tuple(
+                    tuple(row[col_idx] for row in child_rows)
+                    for col_idx in range(override_width)
+                )
+                new_members = []
+                for m in aln.members:
+                    if m.variety_id in overridden:
+                        new_members.append(
+                            m.model_copy(
+                                update={"aligned_segments": overridden[m.variety_id]}
                             )
-                        }
-                    )
+                        )
+                    else:
+                        out_tokens = tuple(
+                            s for s in m.aligned_segments if s is not None
+                        )
+                        mapping = align_sequence_to_profile(profile, out_tokens)
+                        aligned_out = tuple(
+                            out_tokens[tok_idx] if tok_idx is not None else None
+                            for tok_idx in mapping
+                        )
+                        new_members.append(
+                            m.model_copy(
+                                update={"aligned_segments": aligned_out}
+                            )
+                        )
+                updated_alns.append(
+                    aln.model_copy(update={"members": tuple(new_members)})
                 )
             else:
                 updated_alns.append(aln)

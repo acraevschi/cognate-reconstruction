@@ -48,7 +48,10 @@ def step_from_artifact(raw) -> ReconstructionStep:
         {k: v for k, v in report.items() if k not in {"words_applied", "anchors_matched", "exceptions"}}
         for report in raw.get("rule_reports", ())
     ]
-    return ReconstructionStep.model_validate_json(json.dumps(cleaned))
+    return ReconstructionStep.model_validate_json(
+        json.dumps(cleaned),
+        context={"legacy_tolerant": True},
+    )
 
 
 def trajectory_from_artifact(raw):

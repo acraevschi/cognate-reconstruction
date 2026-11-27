@@ -1267,6 +1267,8 @@ class AgentOrchestrator:
             self._check_run_budget()
             if self.clock_fn() >= deadline:
                 error.stop_reason = "retry_elapsed_limit"
+                if error.metadata.response_state == "unknown" and error.metadata.retryable:
+                    self._responses_without_cost += 1
                 raise error
             interval = min(remaining, 0.25)
             self.sleep_fn(interval)
@@ -1290,6 +1292,8 @@ class AgentOrchestrator:
             self._check_run_budget()
             if last_error is not None and self.clock_fn() - request_started >= self.max_retry_seconds:
                 last_error.stop_reason = "retry_elapsed_limit"
+                if last_error.metadata.response_state == "unknown" and last_error.metadata.retryable:
+                    self._responses_without_cost += 1
                 raise last_error
             state.provider_attempts += 1
             self._journal("request_start", node_id, state, attempt=state.provider_attempts)
@@ -1383,6 +1387,8 @@ class AgentOrchestrator:
                           ("retry_after_exceeds_budget" if metadata.retry_after_seconds is not None else "backoff_exceeds_budget") if delay >= remaining else None)
                 if reason is not None:
                     error.stop_reason = reason
+                    if metadata.response_state == "unknown" and metadata.retryable:
+                        self._responses_without_cost += 1
                     raise
                 self._emit(
                     AgentEventKind.PROVIDER_RETRY, node_id,

@@ -182,22 +182,25 @@ def apply_alignment_overrides(
             override = by_concept_unit.get((alignment.concept_id, None))
             if override is None and len(concept_overrides) == 1:
                 candidate = concept_overrides[0]
-                non_anchor = [m for m in alignment.members if not m.is_anchor]
-                if all(
-                    m.variety_id in order
-                    and order[m.variety_id] < len(candidate.rows)
+                child_members = [
+                    m
+                    for m in alignment.members
+                    if not m.is_anchor and m.variety_id in order
+                ]
+                if len(child_members) >= 2 and all(
+                    order[m.variety_id] < len(candidate.rows)
                     and tuple(s for s in candidate.rows[order[m.variety_id]] if s is not None)
                     == tuple(s for s in m.aligned_segments if s is not None)
-                    for m in non_anchor
+                    for m in child_members
                 ):
                     override = candidate
         if override is None:
             rebuilt.append(alignment)
             continue
-        members = []
+        overridden_by_member_idx: dict[int, tuple[str | None, ...]] = {}
         matched_non_anchor = 0
         valid_match = True
-        for member in alignment.members:
+        for member_idx, member in enumerate(alignment.members):
             if member.is_anchor:
                 continue
             index = order.get(member.variety_id)
@@ -210,14 +213,43 @@ def apply_alignment_overrides(
                 valid_match = False
                 break
             matched_non_anchor += 1
-            members.append(
-                member.model_copy(
-                    update={"aligned_segments": new_row}
-                )
-            )
+            overridden_by_member_idx[member_idx] = new_row
         if not valid_match or matched_non_anchor < 2:
             rebuilt.append(alignment)
             continue
+        child_rows = tuple(overridden_by_member_idx.values())
+        override_width = len(child_rows[0])
+        profile = tuple(
+            tuple(row[col_idx] for row in child_rows)
+            for col_idx in range(override_width)
+        )
+        has_anchors = any(member.is_anchor for member in alignment.members)
+        if has_anchors:
+            from cognate_reconstruction.agent.tools.local_witnesses import (
+                align_sequence_to_profile,
+            )
+        members = []
+        for member_idx, member in enumerate(alignment.members):
+            if member_idx in overridden_by_member_idx:
+                members.append(
+                    member.model_copy(
+                        update={"aligned_segments": overridden_by_member_idx[member_idx]}
+                    )
+                )
+            elif member.is_anchor:
+                anchor_tokens = tuple(
+                    s for s in member.aligned_segments if s is not None
+                )
+                mapping = align_sequence_to_profile(profile, anchor_tokens)
+                aligned_anchor = tuple(
+                    anchor_tokens[tok_idx] if tok_idx is not None else None
+                    for tok_idx in mapping
+                )
+                members.append(
+                    member.model_copy(
+                        update={"aligned_segments": aligned_anchor}
+                    )
+                )
         rebuilt.append(alignment.model_copy(update={"members": tuple(members)}))
     return alignment_map.model_copy(
         update={

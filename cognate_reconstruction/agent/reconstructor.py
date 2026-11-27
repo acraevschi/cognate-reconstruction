@@ -679,6 +679,7 @@ class AgenticNodeReconstructor:
             anchor_match_factor=self.anchor_match_factor,
             evidence=evidence_context.available_nodes if evidence_context else (),
             concepts=evidence_context.concepts if evidence_context else (),
+            tree=evidence_context.tree if evidence_context else None,
             prior_reconstructions=tuple(
                 item
                 for item in self._visible_prior_reconstructions(evidence_context)
@@ -1032,7 +1033,19 @@ def _collect_symbolic_conditionings(
         key_id: object,
         raw_cond: object,
     ) -> None:
-        if not isinstance(key_id, str) or not isinstance(raw_cond, str) or "$" not in raw_cond:
+        if not isinstance(key_id, str) or not isinstance(raw_cond, str):
+            return
+        if "$" not in raw_cond:
+            try:
+                env = conditioning_to_env(
+                    raw_cond,
+                    phoneme_classes=proposed_parser_map,
+                    phoneme_class_mode="model",
+                )
+            except ValueError:
+                return
+            desugared_dsl = env.to_dsl() if env is not None else None
+            target.pop((key_id, desugared_dsl), None)
             return
         try:
             env = conditioning_to_env(
@@ -1060,7 +1073,37 @@ def _collect_symbolic_conditionings(
                         commit_symbolic, entry.get("set_id"), entry.get("conditioning")
                     )
 
+    # Check if the final successful commit_reconstruction was a full-payload commit
+    # (carrying an explicit `inventory` dict). In full-payload mode, that final
+    # inventory is authoritative — earlier abandoned `test_proto_assembly` calls or
+    # snapshots must not re-introduce symbolic `$CLASS_ID` entries that the final
+    # commit replaced with literal tokens.
+    ok_call_ids: set[str] = set()
+    final_commit_inventory: dict | None = None
+    if trajectory is not None:
+        for message in trajectory.messages:
+            if message.role is MessageRole.TOOL and message.tool_call_id and message.content:
+                try:
+                    body = json.loads(message.content)
+                except ValueError:
+                    continue
+                if isinstance(body, dict) and body.get("ok") is True:
+                    ok_call_ids.add(message.tool_call_id)
+        for message in trajectory.messages:
+            for call in message.tool_calls:
+                if call.call_id not in ok_call_ids:
+                    continue
+                if call.name == "commit_reconstruction":
+                    inv_arg = call.arguments.get("inventory")
+                    if isinstance(inv_arg, dict):
+                        final_commit_inventory = inv_arg
+
+    if final_commit_inventory is not None:
+        _ingest_spec_dict(final_commit_inventory)
+        return shared_symbolic, commit_symbolic
+
     # 1. Inspect stored hypothesis snapshots (including any raw symbolic spec field).
+    found_authoritative_raw_snapshot = False
     if context is not None and context.inventory_hypotheses:
         validation_call_id = committed.request.assembly_validation_call_id
         matching_snapshots = [
@@ -1073,7 +1116,15 @@ def _collect_symbolic_conditionings(
             )
         ]
         for snap in matching_snapshots:
-            for attr in ("raw_spec_json", "symbolic_spec_json", "spec_json"):
+            raw_spec_json = getattr(snap, "raw_spec_json", None)
+            if isinstance(raw_spec_json, str):
+                try:
+                    _ingest_spec_dict(json.loads(raw_spec_json))
+                    found_authoritative_raw_snapshot = True
+                    continue
+                except ValueError:
+                    pass
+            for attr in ("symbolic_spec_json", "spec_json"):
                 raw_json = getattr(snap, attr, None)
                 if isinstance(raw_json, str) and "$" in raw_json:
                     try:
@@ -1081,18 +1132,12 @@ def _collect_symbolic_conditionings(
                     except ValueError:
                         pass
 
-    # 2. Inspect session tool calls in chronological order (covers stored-hypothesis
-    #    patch chains and full-payload commits even when snapshots store desugared JSON).
+    if found_authoritative_raw_snapshot:
+        return shared_symbolic, commit_symbolic
+
+    # 2. Fallback: inspect session tool calls in chronological order (covers
+    #    stored-hypothesis patch chains when snapshots lack raw_spec_json).
     if trajectory is not None:
-        ok_call_ids: set[str] = set()
-        for message in trajectory.messages:
-            if message.role is MessageRole.TOOL and message.tool_call_id and message.content:
-                try:
-                    body = json.loads(message.content)
-                except ValueError:
-                    continue
-                if isinstance(body, dict) and body.get("ok") is True:
-                    ok_call_ids.add(message.tool_call_id)
         for message in trajectory.messages:
             for call in message.tool_calls:
                 if call.call_id not in ok_call_ids:

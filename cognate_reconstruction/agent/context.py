@@ -24,7 +24,8 @@ from cognate_reconstruction.schemas.phoneme_classes import (
 from cognate_reconstruction.schemas.rules import AnchorPolicy
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
 from cognate_reconstruction.schemas.lexicon import ConceptMetadata
-from cognate_reconstruction.schemas.traversal import NodeEvidence
+from cognate_reconstruction.schemas.traversal import NodeEvidence, build_topology_tree
+from cognate_reconstruction.tree import TreeNode, assign_node_ids
 
 from cognate_reconstruction.schemas.inventory import AlignmentOverride
 from cognate_reconstruction.schemas.beam import NodeBeamState
@@ -54,6 +55,7 @@ class AgentContext:
     anchor_match_factor: float = 100.0
     evidence: tuple[NodeEvidence, ...] = ()
     concepts: tuple[ConceptMetadata, ...] = ()
+    tree: object | None = None
     # Read-only hypotheses committed at nodes already completed in this run.
     # They are prior claims, never evidence, and never influence scoring.
     prior_reconstructions: tuple[PriorNodeReconstruction, ...] = ()
@@ -89,6 +91,8 @@ class AgentContext:
     concept_split: ConceptSplit = field(init=False)
 
     def __post_init__(self) -> None:
+        if isinstance(self.tree, TreeNode):
+            self.tree = build_topology_tree(self.tree, assign_node_ids(self.tree))
         ids = [lexicon.variety_id for lexicon in self.child_lexicons]
         if len(ids) < 2 or len(ids) != len(set(ids)):
             raise ValueError("an agent context needs at least two distinct children")
