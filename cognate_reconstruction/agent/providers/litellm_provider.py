@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -48,6 +49,167 @@ def _split_thought_signature(call_id: str) -> tuple[str, str | None]:
     if not separator or not prefix or not signature:
         return call_id, None
     return prefix, signature
+
+
+_MAX_RAW_ARGUMENTS_PREVIEW = 4096
+
+
+def _unpack_schema_defs(
+    schema: dict[str, Any],
+    defs: Mapping[str, Any] | None = None,
+    _chain: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], bool]:
+    """Expand ``$ref`` entries using ``$defs``/``definitions``, returning ``(schema, has_unresolved_ref)``."""
+    local_defs = dict(defs or {})
+    for defs_key in ("$defs", "definitions"):
+        mapping = schema.get(defs_key)
+        if isinstance(mapping, Mapping):
+            local_defs.update(mapping)
+
+    if "$ref" in schema and isinstance(schema["$ref"], str):
+        ref_name = schema["$ref"].rsplit("/", 1)[-1]
+        if ref_name not in _chain and ref_name in local_defs and isinstance(local_defs[ref_name], Mapping):
+            target = copy.deepcopy(dict(local_defs[ref_name]))
+            siblings = {k: copy.deepcopy(v) for k, v in schema.items() if k != "$ref"}
+            merged = {**target, **siblings}
+            return _unpack_schema_defs(merged, local_defs, _chain | {ref_name})
+        return copy.deepcopy(schema), True
+
+    has_unresolved = False
+    unpacked: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in ("$defs", "definitions"):
+            continue
+        if isinstance(value, dict):
+            child, child_unresolved = _unpack_schema_defs(value, local_defs, _chain)
+            unpacked[key] = child
+            has_unresolved = has_unresolved or child_unresolved
+        elif isinstance(value, list):
+            items: list[Any] = []
+            for item in value:
+                if isinstance(item, dict):
+                    child, child_unresolved = _unpack_schema_defs(item, local_defs, _chain)
+                    items.append(child)
+                    has_unresolved = has_unresolved or child_unresolved
+                else:
+                    items.append(copy.deepcopy(item))
+            unpacked[key] = items
+        else:
+            unpacked[key] = copy.deepcopy(value)
+
+    if has_unresolved:
+        for defs_key in ("$defs", "definitions"):
+            if defs_key in schema:
+                unpacked[defs_key] = copy.deepcopy(schema[defs_key])
+    return unpacked, has_unresolved
+
+
+def convert_anyof_null_to_nullable(schema: Any) -> Any:
+    """Recursively replace JSON Schema ``null`` union branches with ``nullable: True``."""
+    if isinstance(schema, list):
+        for item in schema:
+            convert_anyof_null_to_nullable(item)
+        return schema
+    if not isinstance(schema, dict):
+        return schema
+
+    type_value = schema.get("type")
+    if isinstance(type_value, list) and "null" in type_value:
+        non_null_types = [item for item in type_value if item != "null"]
+        if not non_null_types:
+            raise ValueError(
+                "Invalid input: type list with only null type is not supported. "
+                "Please provide a non-null type."
+            )
+        if len(non_null_types) == 1:
+            schema["type"] = non_null_types[0]
+            schema["nullable"] = True
+        else:
+            schema.pop("type", None)
+            schema["anyOf"] = [{"type": item, "nullable": True} for item in non_null_types]
+
+    for union_key in ("anyOf", "oneOf"):
+        branches = schema.get(union_key)
+        if isinstance(branches, list):
+            remaining: list[Any] = []
+            contains_null = False
+            for branch in branches:
+                if isinstance(branch, dict) and branch.get("type") == "null":
+                    contains_null = True
+                    continue
+                if isinstance(branch, dict) and not branch:
+                    branch["type"] = "object"
+                remaining.append(branch)
+            if branches and not remaining:
+                raise ValueError(
+                    f"Invalid input: {union_key} schema with only null type is not supported. "
+                    "Please provide a non-null type."
+                )
+            if contains_null:
+                for branch in remaining:
+                    if isinstance(branch, dict):
+                        if (
+                            branch.get("type") == "array"
+                            and "items" in branch
+                            and not branch["items"]
+                        ):
+                            branch.pop("items", None)
+                        branch["nullable"] = True
+            schema[union_key] = remaining
+            for branch in remaining:
+                convert_anyof_null_to_nullable(branch)
+
+    all_of = schema.get("allOf")
+    if isinstance(all_of, list):
+        for branch in all_of:
+            convert_anyof_null_to_nullable(branch)
+
+    for map_key in ("$defs", "definitions", "properties"):
+        mapping = schema.get(map_key)
+        if isinstance(mapping, dict):
+            for subschema in mapping.values():
+                convert_anyof_null_to_nullable(subschema)
+
+    if "items" in schema:
+        convert_anyof_null_to_nullable(schema["items"])
+
+    additional_properties = schema.get("additionalProperties")
+    if isinstance(additional_properties, dict):
+        convert_anyof_null_to_nullable(additional_properties)
+
+    return schema
+
+
+def _prepare_gemini_tool_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
+    """Expand ``$defs`` and normalize nullable unions recursively for Gemini wire schemas."""
+    unpacked, _ = _unpack_schema_defs(dict(parameters))
+    convert_anyof_null_to_nullable(unpacked)
+    return unpacked
+
+
+def _parse_tool_arguments(raw_arguments: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse tool-call arguments into a JSON object, returning ``(parsed, error_message)``."""
+    if isinstance(raw_arguments, str):
+        try:
+            parsed = json.loads(raw_arguments)
+        except json.JSONDecodeError as error:
+            return None, f"invalid JSON in tool-call arguments: {error}"
+        if not isinstance(parsed, dict):
+            return None, "tool-call arguments must decode to a JSON object"
+        return parsed, None
+    if isinstance(raw_arguments, Mapping):
+        return dict(raw_arguments), None
+    return None, "tool-call arguments must decode to a JSON object"
+
+
+def _malformed_arguments_payload(raw_arguments: Any, parse_error: str) -> dict[str, str]:
+    raw_text = raw_arguments if isinstance(raw_arguments, str) else repr(raw_arguments)
+    if len(raw_text) > _MAX_RAW_ARGUMENTS_PREVIEW:
+        raw_text = raw_text[:_MAX_RAW_ARGUMENTS_PREVIEW] + "... [truncated]"
+    return {
+        "_raw_arguments": raw_text,
+        "_parse_error": parse_error,
+    }
 
 
 @dataclass(frozen=True)
@@ -159,11 +321,19 @@ class LiteLLMProvider:
             payload[index]["reasoning_content"] = text
         return payload
 
+    def _is_gemini(self) -> bool:
+        return self.model.partition("/")[0] in GEMINI_ROUTES
+
+    def _tool_parameters(self, parameters: Mapping[str, Any]) -> dict[str, Any]:
+        if self._is_gemini():
+            return _prepare_gemini_tool_parameters(parameters)
+        return dict(parameters)
+
     def _message_payload(self, message: LLMMessage) -> dict[str, Any]:
         payload: dict[str, Any] = {"role": message.role.value}
         content = message.content
         if (content == "" and message.role is MessageRole.ASSISTANT and not message.tool_calls
-                and self.model.partition("/")[0] in GEMINI_ROUTES):
+                and self._is_gemini()):
             # A turn cut off with neither text nor a call goes back as Gemini
             # sent it: without content, which LiteLLM drops. An empty text
             # part has never been sent to Gemini; a user message straight
@@ -221,7 +391,7 @@ class LiteLLMProvider:
                         "function": {
                             "name": tool.name,
                             "description": tool.description,
-                            "parameters": tool.parameters,
+                            "parameters": self._tool_parameters(tool.parameters),
                         },
                     }
                     for tool in tools
@@ -234,6 +404,7 @@ class LiteLLMProvider:
         choices = _value(response, "choices")
         if not choices:
             raise ValueError("LLM provider returned no choices")
+        finish_reason = _value(choices[0], "finish_reason")
         raw_message = _value(choices[0], "message")
         calls: list[LLMToolCall] = []
         for raw_call in _value(raw_message, "tool_calls", ()) or ():
@@ -241,6 +412,8 @@ class LiteLLMProvider:
             call_id = _value(raw_call, "id")
             name = _value(function, "name")
             if not isinstance(call_id, str) or not call_id.strip():
+                if finish_reason == "length":
+                    continue
                 raise ValueError("tool call is missing a non-empty ID")
             call_id, thought_signature = _split_thought_signature(call_id)
             if thought_signature is None:
@@ -248,18 +421,22 @@ class LiteLLMProvider:
                     _value(raw_call, "provider_specific_fields") or {},
                     "thought_signature",
                 )
-            if isinstance(thought_signature, str) and thought_signature:
-                self._thought_signatures[call_id] = thought_signature
             if not isinstance(name, str) or not name.strip():
+                if finish_reason == "length":
+                    continue
                 raise ValueError("tool call is missing a non-empty function name")
             raw_arguments = _value(function, "arguments", "{}")
-            arguments = (
-                json.loads(raw_arguments)
-                if isinstance(raw_arguments, str)
-                else dict(raw_arguments)
-            )
-            if not isinstance(arguments, dict):
-                raise ValueError("tool-call arguments must decode to a JSON object")
+            arguments, parse_error = _parse_tool_arguments(raw_arguments)
+            if parse_error is not None:
+                if finish_reason == "length":
+                    # Partial JSON cut off at max_tokens cannot execute; omitting
+                    # the truncated call lets orchestrator truncation recovery
+                    # fire while keeping billed usage/cost and finish_reason.
+                    continue
+                arguments = _malformed_arguments_payload(raw_arguments, parse_error)
+            assert arguments is not None
+            if isinstance(thought_signature, str) and thought_signature:
+                self._thought_signatures[call_id] = thought_signature
             calls.append(
                 LLMToolCall(
                     call_id=call_id,
@@ -363,7 +540,7 @@ class LiteLLMProvider:
                 ),
                 model_id=_value(response, "model") or self.model,
                 response_id=_value(response, "id"),
-                finish_reason=_value(choices[0], "finish_reason"),
+                finish_reason=finish_reason,
                 usage=usage,
             ),
         )
