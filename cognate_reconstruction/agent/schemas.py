@@ -363,6 +363,13 @@ class GetAlignmentsArgs(WorkbenchModel):
             "under which forms are read."
         ),
     )
+    alignment_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional alignment_overlay_id returned by realign under which "
+            "aligned columns are read."
+        ),
+    )
     respect_cognate_sets: bool = Field(
         default=True,
         description=(
@@ -410,6 +417,7 @@ class GetAlignmentsArgs(WorkbenchModel):
 class GetAlignmentsResult(WorkbenchModel):
     alignment_map: MultipleAlignmentMap
     segmentation_overlay_id: NonEmptyStr | None = None
+    alignment_overlay_id: NonEmptyStr | None = None
     filtered_candidate_count: int = Field(
         default=0,
         ge=0,
@@ -423,8 +431,11 @@ class GetAlignmentsResult(WorkbenchModel):
     @model_serializer(mode="wrap")
     def _omit_zero_filtered_count(self, handler: Any) -> Any:
         data = handler(self)
-        if isinstance(data, dict) and data.get("filtered_candidate_count", 0) == 0:
-            data.pop("filtered_candidate_count", None)
+        if isinstance(data, dict):
+            if data.get("filtered_candidate_count", 0) == 0:
+                data.pop("filtered_candidate_count", None)
+            if data.get("alignment_overlay_id") is None:
+                data.pop("alignment_overlay_id", None)
         return data
 
 
@@ -573,6 +584,13 @@ class SearchFormsArgs(WorkbenchModel):
             "Explicit false with '+' or '-' in segment_pattern is rejected."
         ),
     )
+    segmentation_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional segmentation_overlay_id returned by segment_morphemes "
+            "under which active-child forms are searched."
+        ),
+    )
     offset: int = Field(
         default=0,
         ge=0,
@@ -672,6 +690,14 @@ class SearchFormsResult(WorkbenchModel):
             "matched_concept_ids was truncated."
         ),
     )
+    segmentation_overlay_id: NonEmptyStr | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_overlay(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("segmentation_overlay_id") is None:
+            data.pop("segmentation_overlay_id", None)
+        return data
 
 
 DEFAULT_MIN_CORRESPONDENCE_SUPPORT = 2
@@ -683,6 +709,7 @@ Suppressed rows remain counted and can be inspected with min_support=1.
 
 DEFAULT_CORRESPONDENCE_LIMIT = 25
 MAX_CORRESPONDENCE_LIMIT = 50
+MAX_INLINE_PATTERN_MEMBER_SET_IDS = 10
 DEFAULT_V2_CORRESPONDENCE_LIMIT = DEFAULT_CORRESPONDENCE_LIMIT
 MAX_V2_CORRESPONDENCE_LIMIT = MAX_CORRESPONDENCE_LIMIT
 
@@ -814,7 +841,23 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
         description=(
             "Exclude 1-daughter morphological boundary rows (+ or - attested in "
             "only one compared child against gaps) unless segment explicitly "
-            "filters for a boundary token or set false."
+            "filters for a boundary or gap token or set false."
+        ),
+    )
+    pattern_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional exact csp-* recurrence pattern ID (or csu-* local set ID) "
+            "to retrieve directly; expands full member_set_ids unless "
+            "include_member_set_ids=false is explicitly passed."
+        ),
+    )
+    include_member_set_ids: bool = Field(
+        default=False,
+        description=(
+            "When true, return full uncapped member_set_ids on every returned "
+            "recurrence pattern instead of capping inline member_set_ids to "
+            f"{MAX_INLINE_PATTERN_MEMBER_SET_IDS} IDs."
         ),
     )
     # There is deliberately no include_anchors. An anchor is a form attached to
@@ -908,6 +951,20 @@ class OutgroupReflex(WorkbenchModel):
             "over those nodes."
         ),
     )
+    node_relations: dict[str, EvidenceRelation] = Field(
+        default_factory=dict,
+        description=(
+            "Tree relation ('outgroup' or 'descendant') for each node in "
+            "node_ids; only 'outgroup' nodes can polarize."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_relations(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("node_relations"):
+            data.pop("node_relations", None)
+        return data
 
 
 class LocalOutgroupWitness(WorkbenchModel):
@@ -1003,6 +1060,49 @@ class ChildSegmentInventory(WorkbenchModel):
     )
 
 
+class SurveyCorrespondenceSet(CorrespondenceSet):
+    """CorrespondenceSet with bounded inline pattern member lists and optional scoped support."""
+
+    scoped_support: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Independent support within the requested concept_ids subset when "
+            "concept_ids was passed; 'support' always reports the full-node count."
+        ),
+    )
+    member_set_count: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Total number of local csu-* member sets belonging to this "
+            "recurrence pattern before inline truncation."
+        ),
+    )
+    member_set_ids_truncated: bool = Field(
+        default=False,
+        description=(
+            "True when inline member_set_ids was capped; re-call "
+            "summarize_correspondences with pattern_id=<csp-*> (or "
+            "include_member_set_ids=true) to inspect the full member list."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_survey_defaults(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            if data.get("top1_support") is None:
+                data.pop("top1_support", None)
+            if data.get("scoped_support") is None:
+                data.pop("scoped_support", None)
+            if data.get("member_set_count") is None:
+                data.pop("member_set_count", None)
+            if not data.get("member_set_ids_truncated"):
+                data.pop("member_set_ids_truncated", None)
+        return data
+
+
 class SummarizeCorrespondencesResult(WorkbenchModel):
     reading: Literal["local", "recurrence", "legacy"] = "legacy"
     count_semantics: str | None = None
@@ -1036,7 +1136,7 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
         ),
     )
     min_support: int = Field(ge=1)
-    sets: tuple[CorrespondenceSet, ...]
+    sets: tuple[SurveyCorrespondenceSet, ...]
     next_offset: int | None = Field(default=None, ge=0)
     segmentation_overlay_id: NonEmptyStr | None = None
     alignment_overlay_id: NonEmptyStr | None = Field(
@@ -1146,12 +1246,19 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
             "tokens across active children."
         ),
     )
+    phoneme_class_mode: Literal["off", "model", "file"] | None = Field(
+        default=None,
+        description=(
+            "Active phoneme-class mode ('model' or 'file') when enabled on "
+            "offset=0; omitted when 'off' or unset."
+        ),
+    )
     active_phoneme_classes: tuple[PhonemeClassDefinition, ...] | None = Field(
         default=None,
         description=(
-            "Read-only node-active phoneme/grapheme class definitions loaded "
-            "from --phoneme-classes-file (populated on offset=0 in file mode; "
-            "omitted otherwise)."
+            "Node-active phoneme/grapheme class definitions loaded from "
+            "--phoneme-classes-file (file mode) or defined so far by the model "
+            "(model mode), populated on offset=0; omitted otherwise."
         ),
     )
 
@@ -1209,6 +1316,8 @@ class SummarizeCorrespondencesResult(WorkbenchModel):
                 data.pop("attested_inventories", None)
             if data.get("union_attested_segments") is None:
                 data.pop("union_attested_segments", None)
+            if data.get("phoneme_class_mode") in (None, "off"):
+                data.pop("phoneme_class_mode", None)
             if not data.get("active_phoneme_classes"):
                 data.pop("active_phoneme_classes", None)
         return data
@@ -2000,6 +2109,14 @@ class TestRuleCascadeResult(WorkbenchModel):
     Each one will need a `directionality_rationale` when it is committed.
     """
     held_out: HeldOutEvaluation | None = None
+    scoped_concept_ids: tuple[NonEmptyStr, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_scoped_concepts(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("scoped_concept_ids"):
+            data.pop("scoped_concept_ids", None)
+        return data
 
 
 class TestProtoAssemblyArgs(WorkbenchModel):
@@ -2096,6 +2213,15 @@ class TestProtoAssemblyArgs(WorkbenchModel):
         default=AssemblyDetail.SUMMARY,
         description=(
             'Summary reports forms, counts and bounded unmatched-column pointers; full adds exact per-column resolutions and provenance.'
+        ),
+    )
+    allow_high_drop_residue: bool = Field(
+        default=False,
+        description=(
+            "Set true only when deliberately deleting >5% unaccounted columns "
+            "or whole concepts as non-inherited innovations under "
+            "residue_policy='drop'; otherwise prefer "
+            "residue_policy='retain_from_witness' or cover the remaining sets."
         ),
     )
 
@@ -2687,6 +2813,22 @@ class RealignArgs(WorkbenchModel):
         ),
     )
 
+    @field_validator("overrides", mode="before")
+    @classmethod
+    def _normalize_null_analysis_ids(cls, value: Any) -> Any:
+        if not isinstance(value, (list, tuple)):
+            return value
+        cleaned = []
+        for item in value:
+            if (
+                isinstance(item, dict)
+                and "analysis_ids" in item
+                and item.get("analysis_ids") is None
+            ):
+                item = {**item, "analysis_ids": ()}
+            cleaned.append(item)
+        return tuple(cleaned)
+
 
 class RealignResult(WorkbenchModel):
     count_semantics: str | None = None
@@ -3056,11 +3198,31 @@ class NodePromptPayload(WorkbenchModel):
     # Both defaulted so payloads stored in trajectories written before they
     # existed stay loadable.
     concept_holdout: ConceptHoldout | None = None
+    concept_ids_omitted: bool = Field(
+        default=False,
+        description=(
+            "True when large concept ID lists were omitted from concept_holdout "
+            "to keep Turn-1 prompts compact; use list_concepts to inspect them."
+        ),
+    )
+    concept_ids_note: str | None = Field(
+        default=None,
+        description=(
+            "Optional guidance note emitted when concept_ids_omitted is true."
+        ),
+    )
     commit_requirements: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
             "Requirements the harness enforces at commit time, stated before "
             "the session starts rather than discovered through a rejection."
+        ),
+    )
+    phoneme_class_mode: Literal["off", "model", "file"] | None = Field(
+        default=None,
+        description=(
+            "Active phoneme-class mode for this run ('model' or 'file' when "
+            "enabled; omitted when 'off' or unset)."
         ),
     )
     phoneme_classes: tuple[PhonemeClassDefinition, ...] | None = Field(
@@ -3074,8 +3236,15 @@ class NodePromptPayload(WorkbenchModel):
     @model_serializer(mode="wrap")
     def _omit_absent_phoneme_classes(self, handler: Any) -> Any:
         data = handler(self)
-        if isinstance(data, dict) and not data.get("phoneme_classes"):
-            data.pop("phoneme_classes", None)
+        if isinstance(data, dict):
+            if not data.get("phoneme_classes"):
+                data.pop("phoneme_classes", None)
+            if data.get("phoneme_class_mode") in (None, "off"):
+                data.pop("phoneme_class_mode", None)
+            if not data.get("concept_ids_omitted"):
+                data.pop("concept_ids_omitted", None)
+            if data.get("concept_ids_note") is None:
+                data.pop("concept_ids_note", None)
         return data
 
 

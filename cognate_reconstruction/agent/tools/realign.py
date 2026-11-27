@@ -55,15 +55,51 @@ from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.agent.tools.inventory_evidence import node_inventory
 from cognate_reconstruction.schemas.common import WorkbenchModel
 from cognate_reconstruction.schemas.inventory import AlignmentOverride
-from cognate_reconstruction.alignment.units import source_analyses
+from cognate_reconstruction.alignment.units import (
+    expanded_lexicons,
+    filter_lexicon_by_beam_top_k,
+    source_analyses,
+)
 from cognate_reconstruction.schemas.evidence import digest
+from cognate_reconstruction.traversal.beam import beam_to_lexicon, make_leaf_beam
+
+
+def _canonical_child_forms(
+    context: AgentContext,
+    child_id: str,
+    concept_id: str,
+    segmentation_overlay_id: str | None,
+) -> tuple[list, list]:
+    """Return `(raw_forms, canonical_forms)` matching `evidence_map`'s post-merge analyses."""
+    raw_lexicon = filter_lexicon_by_beam_top_k(
+        context.lexicon(child_id, segmentation_overlay_id),
+        context.survey_child_beam_top_k,
+    )
+    raw_forms = [form for form in raw_lexicon.forms if form.concept_id == concept_id]
+    if not raw_forms:
+        return [], []
+    concept_lexicon = raw_lexicon.model_copy(update={"forms": tuple(raw_forms)})
+    canonical_lexicon = expanded_lexicons(
+        (
+            beam_to_lexicon(
+                make_leaf_beam(
+                    concept_lexicon,
+                    beam_width=max(
+                        1,
+                        sum(len(source_analyses(f)) for f in concept_lexicon.forms),
+                    ),
+                )
+            ),
+        )
+    )[0]
+    return raw_forms, list(canonical_lexicon.forms)
 
 
 def _check_rows_are_the_childrens_forms(
     context: AgentContext,
     override: AlignmentOverride,
     segmentation_overlay_id: str | None,
-) -> None:
+) -> AlignmentOverride:
     """Constraint 1: gapless rows must reproduce each child's form exactly."""
     if len(override.rows) != len(context.child_ids):
         raise ToolInputError(
@@ -78,13 +114,13 @@ def _check_rows_are_the_childrens_forms(
             ),
         )
     analysis_ids = []
-    for child_id, row in zip(context.child_ids, override.rows, strict=True):
+    for child_index, (child_id, row) in enumerate(
+        zip(context.child_ids, override.rows, strict=True)
+    ):
         gapless = tuple(segment for segment in row if segment is not None)
-        forms = [
-            form
-            for form in context.lexicon(child_id, segmentation_overlay_id).forms
-            if form.concept_id == override.concept_id
-        ]
+        raw_forms, canonical_forms = _canonical_child_forms(
+            context, child_id, override.concept_id, segmentation_overlay_id
+        )
         # `form.segments`, boundaries included, because that is what the
         # aligner now sees and what the assembler compares an override
         # against. Against `phonetic_segments` an override on a
@@ -92,14 +128,28 @@ def _check_rows_are_the_childrens_forms(
         # candidate tuple in `ProtoInventoryAssembler._matching_override`,
         # which compares the gapless rows to the children's own beam segments.
         if override.unit_id is not None:
-            attested = {tuple(form.segments[i] for i in piece.segment_indices)
-                for form in forms for analysis in source_analyses(form)
-                for piece in analysis.pieces if piece.unit_id == override.unit_id}
+            attested = {
+                tuple(form.segments[i] for i in piece.segment_indices)
+                for form in canonical_forms
+                if form.analysis is not None
+                for piece in form.analysis.pieces
+                if piece.unit_id == override.unit_id
+            }
         else:
-            if any(len(analysis.pieces) > 1 for form in forms for analysis in source_analyses(form)):
-                raise ToolInputError("partial evidence requires an exact unit_id for realign",
-                    code="overlay-invalid-edit", remediation="Use the unit_id printed in get_alignments or a full assembly preview, and provide only that unit's tokens in the rows.")
-            attested = {form.segments for form in forms}
+            if any(
+                form.analysis is not None and len(form.analysis.pieces) > 1
+                for form in canonical_forms
+            ):
+                raise ToolInputError(
+                    "partial evidence requires an exact unit_id for realign",
+                    code="overlay-invalid-edit",
+                    remediation=(
+                        "Use the unit_id printed in get_alignments or a full "
+                        "assembly preview, and provide only that unit's tokens "
+                        "in the rows."
+                    ),
+                )
+            attested = {form.segments for form in canonical_forms}
         if not gapless:
             if attested:
                 raise ToolInputError(
@@ -129,17 +179,52 @@ def _check_rows_are_the_childrens_forms(
                     "in a row, in the position the child's form puts them."
                 ),
             )
-        matching = {digest(analysis.model_dump(mode="json")) for form in forms
-                    for analysis in source_analyses(form)
-                    if any((override.unit_id is None or piece.unit_id == override.unit_id)
-                           and tuple(form.segments[i] for i in piece.segment_indices) == gapless
-                           for piece in analysis.pieces)}
-        supplied = override.analysis_ids[context.child_ids.index(child_id)] if override.analysis_ids else None
+        canonical_by_compat: dict[str, set[str]] = {}
+        matching: set[str] = set()
+        for form in canonical_forms:
+            if form.analysis is None:
+                continue
+            if any(
+                (override.unit_id is None or piece.unit_id == override.unit_id)
+                and tuple(form.segments[i] for i in piece.segment_indices) == gapless
+                for piece in form.analysis.pieces
+            ):
+                canon_digest = digest(form.analysis.model_dump(mode="json"))
+                matching.add(canon_digest)
+                canonical_by_compat.setdefault(
+                    form.analysis.compatibility_key(), set()
+                ).add(canon_digest)
+        supplied = (
+            override.analysis_ids[child_index]
+            if override.analysis_ids
+            else None
+        )
         if supplied is not None:
-            matching &= {supplied}
+            if supplied in matching:
+                matching = {supplied}
+            else:
+                # Also map raw pre-merge analysis digest to its post-merge
+                # canonical digest when unambiguous.
+                raw_mapped: set[str] = set()
+                for form in raw_forms:
+                    for analysis in source_analyses(form):
+                        if digest(analysis.model_dump(mode="json")) == supplied:
+                            raw_mapped.update(
+                                canonical_by_compat.get(
+                                    analysis.compatibility_key(), ()
+                                )
+                            )
+                matching = raw_mapped
         if len(matching) != 1:
-            raise ToolInputError("realignment has ambiguous or stale candidate analysis",
-                code="overlay-invalid-edit", remediation="Supply analysis_ids in child order from get_alignments, for the exact candidate analysis; equal tokens do not select an analysis.")
+            raise ToolInputError(
+                "realignment has ambiguous or stale candidate analysis",
+                code="overlay-invalid-edit",
+                remediation=(
+                    "Supply analysis_ids in child order from get_alignments, "
+                    "for the exact candidate analysis; equal tokens do not "
+                    "select an analysis."
+                ),
+            )
         analysis_ids.append(next(iter(matching)))
     return override.model_copy(update={"analysis_ids": tuple(analysis_ids)})
 
@@ -177,17 +262,25 @@ def realign(
         alignment_overlay_id=arguments.base_alignment_overlay_id,
         unit_orders=arguments.unit_orders,
     )
+    prior_overlay_ids = set(context.alignment_overlays)
     overlay_id = context.store_alignment_overlay(
         verified,
         base_overlay_id=arguments.base_alignment_overlay_id,
     )
-    after, _map = node_inventory(
-        context,
-        segmentation_overlay_id=arguments.segmentation_overlay_id,
-        alignment_overlay_id=overlay_id,
-        unit_orders=arguments.unit_orders,
-    )
-    delta, source_delta = _verify_joins(arguments.overrides, before, after, context, overlay_id)
+    try:
+        after, _map = node_inventory(
+            context,
+            segmentation_overlay_id=arguments.segmentation_overlay_id,
+            alignment_overlay_id=overlay_id,
+            unit_orders=arguments.unit_orders,
+        )
+        delta, source_delta = _verify_joins(
+            arguments.overrides, before, after, context, overlay_id
+        )
+    except Exception:
+        if overlay_id not in prior_overlay_ids:
+            context.alignment_overlays.pop(overlay_id, None)
+        raise
 
     invalidated = tuple(
         item.set_id

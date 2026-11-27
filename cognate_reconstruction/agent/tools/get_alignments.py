@@ -6,6 +6,10 @@ from itertools import combinations
 from cognate_reconstruction.agent.context import AgentContext
 from cognate_reconstruction.agent.schemas import GetAlignmentsArgs, GetAlignmentsResult
 from cognate_reconstruction.agent.tools.errors import ToolInputError
+from cognate_reconstruction.agent.tools.inventory_evidence import (
+    apply_alignment_overrides,
+    reindex_alignment_overrides,
+)
 from cognate_reconstruction.schemas.common import WorkbenchModel
 from cognate_reconstruction.alignment.units import (
     evidence_map,
@@ -73,11 +77,16 @@ def get_alignments(
     # the code is attached here at the boundary, as with rule parsing. Without
     # it a refused selection would be the one remaining `unclassified` path a
     # model can reach.
+    overrides = context.alignment_overrides(arguments.alignment_overlay_id)
     try:
         if arguments.respect_cognate_sets and not anchors:
+            reindexed_overrides = reindex_alignment_overrides(
+                overrides, context.child_ids, arguments.node_ids
+            )
             alignment_map, _ = evidence_map(lexicons, context.aligner,
                 unit_orders=arguments.unit_orders,
-                overlay_ids=(arguments.segmentation_overlay_id, None),
+                overrides=reindexed_overrides,
+                overlay_ids=(arguments.segmentation_overlay_id, arguments.alignment_overlay_id),
                 cache=context.unit_alignment_cache,
                 survey_child_beam_top_k=None)
             alignment_map = alignment_map.model_copy(update={"detail": arguments.detail,
@@ -88,6 +97,10 @@ def get_alignments(
             alignment_map = context.aligner.align_multiple(
                 lexicons, anchors, respect_cognate_sets=arguments.respect_cognate_sets,
                 correspondence_detail=arguments.detail)
+            if overrides:
+                alignment_map = apply_alignment_overrides(
+                    alignment_map, overrides, context.child_ids
+                )
     except ToolInputError:
         raise
     except ValueError as error:
@@ -104,5 +117,6 @@ def get_alignments(
     return GetAlignmentsResult(
         alignment_map=alignment_map,
         segmentation_overlay_id=arguments.segmentation_overlay_id,
+        alignment_overlay_id=arguments.alignment_overlay_id,
         filtered_candidate_count=filtered_candidate_count,
     )

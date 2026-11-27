@@ -204,6 +204,7 @@ def _assemble_node_with_inventory(
     assembler = ProtoInventoryAssembler(
         beam_width=max((beam.beam_width for beam in beams), default=1),
         anchor_policy=context.anchor_policy,
+        anchor_match_factor=getattr(context, "anchor_match_factor", 100.0),
         aligner=context.aligner,
         engine=context.rule_engine,
         semantic_cache=context.unit_alignment_cache,
@@ -216,9 +217,19 @@ def _assemble_node_with_inventory(
         anchors=context.active_anchors,
         overrides=context.alignment_overrides(spec.alignment_overlay_id),
     )
+    _verify_active_span_dispositions(spec, step, selected_concepts=selected)
     firing_records = tuple(getattr(assembler, "last_conditioned_firing_records", ()))
     cyclic_columns = tuple(getattr(assembler, "last_cyclic_columns", ()))
     if selected:
+        if firing_records:
+            firing_records = _scoped_firing_records(
+                context,
+                committed,
+                alignment_map,
+                step,
+                assembler,
+                selected,
+            )
         cyclic_columns = tuple(
             (cid, col_idx)
             for cid, col_idx in cyclic_columns
@@ -238,6 +249,89 @@ def _assemble_node_with_inventory(
                 "cross_branch_assembly_rate": sum(r.cross_branch_assembled for r in reports) / len(reports) if reports else 0.0}),
         })
     return step, committed, recurrence_sets, firing_records, cyclic_columns
+
+
+def _scoped_firing_records(
+    context: AgentContext,
+    committed: CommittedProtoInventory,
+    alignment_map,
+    step: ReconstructionStep,
+    assembler: ProtoInventoryAssembler,
+    selected: set[str],
+) -> tuple:
+    """Recompute conditioned firing records restricted strictly to `selected` concepts."""
+    from cognate_reconstruction.traversal.assembler import (
+        _aggregate_firing_records,
+        build_plan,
+        resolve_columns,
+    )
+
+    plan = build_plan(
+        context.child_ids,
+        committed.request.commitments,
+        residue_policy=committed.request.residue_policy,
+        residue_witness_child_id=committed.request.residue_witness_child_id,
+        residue_dispositions=committed.request.residue_dispositions,
+        span_dispositions=getattr(committed.request, "span_dispositions", ()),
+        restorations=committed.request.restorations,
+        overrides=context.alignment_overrides(committed.request.alignment_overlay_id),
+        inventory=committed,
+    )
+    aln_by_id = {aln.alignment_id: aln for aln in alignment_map.alignments}
+    ev_col_by_id = {
+        col.column_id: col
+        for aln in alignment_map.alignments
+        for col in aln.evidence_columns
+    }
+    fallback_map = getattr(assembler, "_fallback_concept_firing", {}) or {}
+    scoped_records: list = []
+    seen_concepts: set[str] = set()
+    for report in step.assembly_reports:
+        if report.concept_id not in selected:
+            continue
+        seen_concepts.add(report.concept_id)
+        aln = aln_by_id.get(report.alignment_id)
+        if aln is not None:
+            by_var = {
+                m.variety_id: m.aligned_segments for m in aln.members if not m.is_anchor
+            }
+            width = max((len(seg) for seg in by_var.values()), default=0)
+            if width == 0:
+                continue
+            rows = tuple(
+                by_var.get(child_id, (None,) * width) for child_id in context.child_ids
+            )
+            ev_cols = aln.evidence_columns
+        elif report.columns:
+            rows = tuple(
+                tuple(
+                    col.reflexes[idx] if idx < len(col.reflexes) else None
+                    for col in report.columns
+                )
+                for idx in range(len(context.child_ids))
+            )
+            ev_cols = tuple(
+                ev_col_by_id[col.evidence_column_id]
+                for col in report.columns
+                if col.evidence_column_id is not None
+                and col.evidence_column_id in ev_col_by_id
+            )
+            if len(ev_cols) != len(report.columns):
+                ev_cols = ()
+        else:
+            continue
+        _, stats = resolve_columns(
+            rows,
+            report.concept_id,
+            plan,
+            evidence_columns=ev_cols,
+        )
+        scoped_records.extend(stats.firing_records)
+    for cid in sorted(selected - seen_concepts):
+        fb = fallback_map.get(cid)
+        if fb is not None:
+            scoped_records.extend(fb[0])
+    return _aggregate_firing_records(scoped_records)
 
 
 def assemble_node(
@@ -343,6 +437,9 @@ def _build_conditioned_claim_diagnostics(
     step: ReconstructionStep,
     firing_records: Sequence[object],
     cyclic_columns: Sequence[tuple[str, int]],
+    *,
+    context: AgentContext | None = None,
+    segmentation_overlay_id: str | None = None,
 ) -> tuple[ConditionedClaimDiagnostic, ...] | None:
     conditioned_shared = [
         claim
@@ -477,10 +574,54 @@ def _build_conditioned_claim_diagnostics(
                 matched_cyclic.add(coord)
     unmatched_cyclic = [c for c in unique_cyclic_pairs if c not in matched_cyclic]
     if unmatched_cyclic:
-        for idx in range(len(entries)):
-            per_entry_cyclic[idx] = sorted(
-                set(per_entry_cyclic[idx]) | set(unmatched_cyclic)
-            )
+        # Scope deleted-concept cyclic coordinates strictly to conditioned claims
+        # whose member reflexes actually participate in that cyclic concept,
+        # instead of broadcasting onto unrelated conditioned claims.
+        concept_reflexes: dict[str, set[tuple[str | None, ...]]] = {}
+        if context is not None:
+            try:
+                _inv, aln_map = node_inventory(
+                    context,
+                    segmentation_overlay_id=segmentation_overlay_id,
+                    alignment_overlay_id=spec.alignment_overlay_id,
+                    unit_orders=spec.unit_orders,
+                )
+                unmatched_concepts = {cid for cid, _ in unmatched_cyclic}
+                for aln in aln_map.alignments:
+                    if aln.concept_id not in unmatched_concepts:
+                        continue
+                    by_var = {
+                        m.variety_id: m.aligned_segments
+                        for m in aln.members
+                        if not m.is_anchor
+                    }
+                    width = max((len(seg) for seg in by_var.values()), default=0)
+                    c_refs = concept_reflexes.setdefault(aln.concept_id, set())
+                    for col_idx in range(width):
+                        c_refs.add(
+                            tuple(
+                                by_var[cid][col_idx]
+                                if cid in by_var and col_idx < len(by_var[cid])
+                                else None
+                                for cid in spec.child_node_ids
+                            )
+                        )
+            except Exception:
+                concept_reflexes = {}
+        for idx, entry in enumerate(entries):
+            member_reflexes = entry[6]
+            relevant = [
+                coord
+                for coord in unmatched_cyclic
+                if (
+                    coord[0] not in concept_reflexes
+                    or bool(concept_reflexes[coord[0]] & member_reflexes)
+                )
+            ]
+            if relevant:
+                per_entry_cyclic[idx] = sorted(
+                    set(per_entry_cyclic[idx]) | set(relevant)
+                )
 
     diagnostics: list[ConditionedClaimDiagnostic] = []
     for idx, (
@@ -717,6 +858,8 @@ def assembly_result(
             step,
             conditioned_firing_records,
             cyclic_columns,
+            context=context,
+            segmentation_overlay_id=segmentation_overlay_id,
         ),
         active_phoneme_classes=(
             active_phoneme_classes if active_phoneme_classes else None
@@ -791,6 +934,29 @@ def test_proto_assembly(
         active_phoneme_classes=registry.definitions or None,
         phoneme_class_warnings=pc_warnings or None,
     )
+    from cognate_reconstruction.agent.tools.stored_hypothesis import (
+        _drop_residue_commit_issue,
+        _prior_witness_hypothesis,
+    )
+
+    drop_issue = _drop_residue_commit_issue(
+        context,
+        spec,
+        segmentation_overlay_id=arguments.segmentation_overlay_id,
+        scoped_result=(result if not arguments.concept_ids else None),
+        allow_high_drop_residue=arguments.allow_high_drop_residue,
+        prior_witness=_prior_witness_hypothesis(context),
+    )
+    if drop_issue is not None:
+        result = result.model_copy(
+            update={
+                "commit_ready": False,
+                "missing_commit_requirements": (
+                    *result.missing_commit_requirements,
+                    drop_issue,
+                ),
+            }
+        )
     context.assembly_validations[call_id] = result
     return result
 
@@ -896,7 +1062,7 @@ def verify_positions(spec, alignment_map):
                     if not m.is_anchor
                 }
                 width = len(aln.members[0].aligned_segments) if aln.members else 0
-                reflexes_by_col = tuple(
+                raw_reflexes = tuple(
                     tuple(
                         by_var[cid][col_idx]
                         if cid in by_var and col_idx < len(by_var[cid])
@@ -905,13 +1071,27 @@ def verify_positions(spec, alignment_map):
                     )
                     for col_idx in range(width)
                 )
+                non_gap_indices = tuple(
+                    col_idx
+                    for col_idx, refs in enumerate(raw_reflexes)
+                    if any(seg is not None for seg in refs)
+                )
+                reflexes_by_col = tuple(raw_reflexes[i] for i in non_gap_indices)
                 ev_col_ids = (
-                    tuple(col.column_id for col in aln.evidence_columns)
+                    tuple(
+                        aln.evidence_columns[i].column_id
+                        for i in non_gap_indices
+                        if i < len(aln.evidence_columns)
+                    )
                     if aln.evidence_columns
                     else None
                 )
                 unit_ids = (
-                    tuple(col.unit_id for col in aln.evidence_columns)
+                    tuple(
+                        aln.evidence_columns[i].unit_id
+                        for i in non_gap_indices
+                        if i < len(aln.evidence_columns)
+                    )
                     if aln.evidence_columns
                     else None
                 )
@@ -926,7 +1106,7 @@ def verify_positions(spec, alignment_map):
                 for span in spans:
                     candidate_ids.add(span.peripheral_span_id)
                     if span.peripheral_span_id == disposition.peripheral_span_id:
-                        matched_spans.append(span)
+                        matched_spans.append((span, non_gap_indices))
 
             if not matched_spans:
                 valid_list = sorted(candidate_ids)
@@ -941,8 +1121,12 @@ def verify_positions(spec, alignment_map):
                     ),
                 )
 
-            for span in matched_spans:
-                span_indices = set(span.column_indices)
+            for span, non_gap_indices in matched_spans:
+                span_indices = set(span.column_indices) | {
+                    non_gap_indices[idx]
+                    for idx in span.column_indices
+                    if idx < len(non_gap_indices)
+                }
                 span_ev_ids = {
                     cid for cid in span.evidence_column_ids if cid is not None
                 }
@@ -965,6 +1149,76 @@ def verify_positions(spec, alignment_map):
                                 "so each peripheral span column has at most one disposition."
                             ),
                         )
+
+
+def _verify_active_span_dispositions(
+    spec: ProtoInventorySpec,
+    step: ReconstructionStep,
+    *,
+    selected_concepts: set[str] | frozenset[str] = frozenset(),
+) -> None:
+    """Reject any SpanDisposition that matched 0 columns on the winning assembly tuple."""
+    span_dispositions = getattr(spec, "span_dispositions", ())
+    if not span_dispositions:
+        return
+    from cognate_reconstruction.traversal.assembly_provenance import (
+        identify_peripheral_spans,
+    )
+
+    reports_by_concept = {report.concept_id: report for report in step.assembly_reports}
+    for disposition in span_dispositions:
+        if selected_concepts and disposition.concept_id not in selected_concepts:
+            continue
+        report = reports_by_concept.get(disposition.concept_id)
+        if report is None:
+            raise ToolInputError(
+                f"span_disposition {disposition.peripheral_span_id!r} for concept "
+                f"{disposition.concept_id!r} matched 0 columns because the concept "
+                "was not assembled on the winning tuple",
+                code="unknown-peripheral-span",
+                remediation=(
+                    f"Drop span_disposition {disposition.peripheral_span_id!r} for "
+                    f"{disposition.concept_id!r} or adjust commitments/residue policy."
+                ),
+            )
+        cols = report.columns
+        spans = identify_peripheral_spans(
+            disposition.concept_id,
+            spec.child_node_ids,
+            tuple(col.reflexes for col in cols),
+            evidence_column_ids=tuple(col.evidence_column_id for col in cols),
+            unit_ids=tuple(col.unit_id for col in cols),
+            resolved_by_column=None,
+        )
+        matched_active = False
+        active_ids: list[str] = []
+        for span in spans:
+            has_residue_col = any(
+                idx < len(cols)
+                and cols[idx].resolved_by in ("residue_policy", "residue_disposition")
+                for idx in span.column_indices
+            )
+            if has_residue_col:
+                active_ids.append(span.peripheral_span_id)
+            if span.peripheral_span_id == disposition.peripheral_span_id and any(
+                idx < len(cols) and cols[idx].resolved_by == "residue_disposition"
+                for idx in span.column_indices
+            ):
+                matched_active = True
+        if not matched_active:
+            valid_list = sorted(set(active_ids))
+            raise ToolInputError(
+                f"span_disposition {disposition.peripheral_span_id!r} for concept "
+                f"{disposition.concept_id!r} is orphaned (matched 0 columns on the "
+                "winning assembly tuple)",
+                code="unknown-peripheral-span",
+                remediation=(
+                    f"Valid active peripheral_span_id(s) for {disposition.concept_id!r}: {valid_list}"
+                    if valid_list
+                    else f"Concept {disposition.concept_id!r} has no active uncommitted "
+                    "peripheral spans on the winning tuple; drop this span_disposition."
+                ),
+            )
 
 
 __all__ = [

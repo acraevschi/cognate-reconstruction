@@ -167,6 +167,7 @@ def test_rule_cascade(
             parsed,
             segmentation_overlay_id=arguments.segmentation_overlay_id,
         ),
+        scoped_concept_ids=tuple(sorted(selected_concepts)),
     )
     context.cascade_validations[call_id] = result
     return result

@@ -100,12 +100,56 @@ def node_alignments(
     return alignment_map
 
 
+def reindex_alignment_overrides(
+    overrides: Sequence[AlignmentOverride],
+    source_child_ids: Sequence[str],
+    target_node_ids: Sequence[str],
+) -> tuple[AlignmentOverride, ...]:
+    """Reindex override rows and analysis_ids from `source_child_ids` to `target_node_ids`.
+
+    Returns `overrides` unchanged when orders already match, or an empty tuple
+    when `target_node_ids` includes any node absent from `source_child_ids`.
+    """
+    if not overrides or tuple(source_child_ids) == tuple(target_node_ids):
+        return tuple(overrides)
+    source_index = {cid: idx for idx, cid in enumerate(source_child_ids)}
+    if any(nid not in source_index for nid in target_node_ids):
+        return ()
+    indices = tuple(source_index[nid] for nid in target_node_ids)
+    if len(indices) < 2:
+        return ()
+    reindexed: list[AlignmentOverride] = []
+    for override in overrides:
+        if any(idx >= len(override.rows) for idx in indices):
+            continue
+        new_rows = tuple(override.rows[idx] for idx in indices)
+        new_analysis_ids = (
+            tuple(override.analysis_ids[idx] for idx in indices)
+            if override.analysis_ids and len(override.analysis_ids) == len(override.rows)
+            else ()
+        )
+        reindexed.append(
+            override.model_copy(
+                update={
+                    "rows": new_rows,
+                    "analysis_ids": new_analysis_ids,
+                }
+            )
+        )
+    return tuple(reindexed)
+
+
 def apply_alignment_overrides(
     alignment_map: MultipleAlignmentMap,
     overrides: Sequence[AlignmentOverride],
     child_ids: Sequence[str],
 ) -> MultipleAlignmentMap:
-    """Substitute the model's columns for the aligner's, concept by concept.
+    """Substitute the model's columns for the aligner's, concept/unit by concept/unit.
+
+    Maps rows by `variety_id` against `child_ids` (the override's canonical
+    child order) and keys multi-unit overrides by `(concept_id, unit_id)` so
+    reordered `node_ids` or multi-unit overrides never corrupt or overwrite
+    each other.
 
     The pairwise correspondence views are dropped rather than recomputed: they
     are the quadratic term, nothing in this path reads them, and leaving stale
@@ -113,25 +157,65 @@ def apply_alignment_overrides(
     """
     if not overrides:
         return alignment_map
-    by_concept = {override.concept_id: override for override in overrides}
+    by_concept_unit: dict[tuple[str, str | None], AlignmentOverride] = {
+        (override.concept_id, override.unit_id): override for override in overrides
+    }
+    by_concept_all: dict[str, list[AlignmentOverride]] = {}
+    for override in overrides:
+        by_concept_all.setdefault(override.concept_id, []).append(override)
     order = {child_id: index for index, child_id in enumerate(child_ids)}
     rebuilt = []
     for alignment in alignment_map.alignments:
-        override = by_concept.get(alignment.concept_id)
+        concept_overrides = by_concept_all.get(alignment.concept_id)
+        if not concept_overrides:
+            rebuilt.append(alignment)
+            continue
+        override: AlignmentOverride | None = None
+        if alignment.evidence_columns:
+            aln_units = {col.unit_id for col in alignment.evidence_columns}
+            if len(aln_units) == 1:
+                unit = next(iter(aln_units))
+                override = by_concept_unit.get((alignment.concept_id, unit))
+            if override is None:
+                override = by_concept_unit.get((alignment.concept_id, None))
+        else:
+            override = by_concept_unit.get((alignment.concept_id, None))
+            if override is None and len(concept_overrides) == 1:
+                candidate = concept_overrides[0]
+                non_anchor = [m for m in alignment.members if not m.is_anchor]
+                if all(
+                    m.variety_id in order
+                    and order[m.variety_id] < len(candidate.rows)
+                    and tuple(s for s in candidate.rows[order[m.variety_id]] if s is not None)
+                    == tuple(s for s in m.aligned_segments if s is not None)
+                    for m in non_anchor
+                ):
+                    override = candidate
         if override is None:
             rebuilt.append(alignment)
             continue
         members = []
+        matched_non_anchor = 0
+        valid_match = True
         for member in alignment.members:
-            index = order.get(member.variety_id)
-            if member.is_anchor or index is None or index >= len(override.rows):
+            if member.is_anchor:
                 continue
+            index = order.get(member.variety_id)
+            if index is None or index >= len(override.rows):
+                continue
+            new_row = override.rows[index]
+            old_gapless = tuple(s for s in member.aligned_segments if s is not None)
+            new_gapless = tuple(s for s in new_row if s is not None)
+            if old_gapless != new_gapless:
+                valid_match = False
+                break
+            matched_non_anchor += 1
             members.append(
                 member.model_copy(
-                    update={"aligned_segments": override.rows[index]}
+                    update={"aligned_segments": new_row}
                 )
             )
-        if len(members) < 2:
+        if not valid_match or matched_non_anchor < 2:
             rebuilt.append(alignment)
             continue
         rebuilt.append(alignment.model_copy(update={"members": tuple(members)}))
@@ -431,28 +515,38 @@ def check_complementary_splits(
                 ),
             )
         conditioned_partners = [p for p in partners if p.conditioning is not None]
-        if conditioned_partners:
-            partner = (
-                next(
-                    (
-                        p
-                        for p in conditioned_partners
-                        if p.merges_with_set_id == claim.set_id
-                    ),
-                    None,
-                )
-                or next(
-                    (
-                        p
-                        for p in conditioned_partners
-                        if p.proto_segment == claim.proto_segment
-                    ),
-                    None,
-                )
-                or conditioned_partners[0]
-            )
-        else:
+        if not conditioned_partners:
             partner = partners[0]
+            raise ToolInputError(
+                f"the partner set {partner.set_id!r} of a claimed conditioned "
+                "split carries no 'conditioning'",
+                code="non-complementary-split",
+                remediation=(
+                    "A split says each set occurs where the other does not, so "
+                    "each half needs the environment it is confined to and must "
+                    "symmetrically name its partner in merges_with_set_id."
+                ),
+            )
+        partner = next(
+            (
+                p
+                for p in conditioned_partners
+                if p.merges_with_set_id == claim.set_id
+            ),
+            None,
+        )
+        if partner is None:
+            raise ToolInputError(
+                f"commitment {claim.set_id!r} claims a conditioned split with "
+                f"{claim.merges_with_set_id!r}, but {claim.merges_with_set_id!r} "
+                f"does not symmetrically set merges_with_set_id={claim.set_id!r}",
+                code="non-complementary-split",
+                remediation=(
+                    "Conditioned split claims must be symmetric: both halves "
+                    "must carry conditioning and point to each other via "
+                    "merges_with_set_id, or drop merges_with_set_id from both."
+                ),
+            )
         if (
             claim.proto_segment is None
             or partner.proto_segment is None
@@ -468,16 +562,6 @@ def check_complementary_splits(
                     "both commitments must name the same non-null "
                     "proto_segment. If they reconstruct different phonemes they "
                     "are not a split; drop merges_with_set_id."
-                ),
-            )
-        if partner.conditioning is None:
-            raise ToolInputError(
-                f"the partner set {partner.set_id!r} of a claimed conditioned "
-                "split carries no 'conditioning'",
-                code="non-complementary-split",
-                remediation=(
-                    "A split says each set occurs where the other does not, so "
-                    "each half needs the environment it is confined to."
                 ),
             )
         _check_one_split(
@@ -500,6 +584,7 @@ def _check_one_split(
     unconditioned_set_ids: frozenset[str] = frozenset(),
 ) -> None:
     order = {child_id: index for index, child_id in enumerate(context.child_ids)}
+    matched_counts: dict[str, int] = {left.set_id: 0, right.set_id: 0}
     for alignment in alignment_map.alignments:
         rows = _rows_for(alignment, order, len(context.child_ids))
         if rows is None:
@@ -536,34 +621,11 @@ def _check_one_split(
                     else None
                 )
                 is_cyclic = (alignment.concept_id, column) in cyclic_cols
-                if (
-                    not is_cyclic
-                    and resolved_by == "set"
-                    and item.set_id in unconditioned_set_ids
-                ):
-                    # Explicit unconditioned elsewhere commitment on the same set
-                    # covers non-conditioned outlier occurrences without falling
-                    # through to residue_policy.
-                    continue
                 own = environment_matches(item.conditioning, readings, column)
-                if is_cyclic or resolved_by != "conditioned_set" or own is not True:
-                    raise ToolInputError(
-                        f"set {item.set_id!r} occurs in concept "
-                        f"{alignment.concept_id!r} at column {column}, where its "
-                        "own conditioning does not hold, so it is not confined "
-                        "to the environment the split claims",
-                        code="non-complementary-split",
-                        remediation=(
-                            "A conditioned split says every occurrence of this "
-                            "set is in that environment. Widen or drop the "
-                            "conditioning, or drop merges_with_set_id and "
-                            "commit the two sets as two phonemes."
-                        ),
-                    )
-                if other.conditioning is None:
-                    continue
-                theirs = environment_matches(
-                    other.conditioning, readings, column
+                theirs = (
+                    environment_matches(other.conditioning, readings, column)
+                    if other.conditioning is not None
+                    else None
                 )
                 if theirs is True:
                     raise ToolInputError(
@@ -578,6 +640,54 @@ def _check_one_split(
                             "or drop merges_with_set_id."
                         ),
                     )
+                if (
+                    not is_cyclic
+                    and resolved_by == "set"
+                    and item.set_id in unconditioned_set_ids
+                ):
+                    if own is True:
+                        raise ToolInputError(
+                            f"set {item.set_id!r} in concept {alignment.concept_id!r} "
+                            f"column {column} satisfies its split conditioning but "
+                            "resolved via an unconditioned elsewhere claim instead",
+                            code="non-complementary-split",
+                            remediation=(
+                                "Ensure the conditioned split claim fires in its "
+                                "claimed environment rather than being shadowed by "
+                                "an unconditioned elsewhere claim."
+                            ),
+                        )
+                    # Explicit unconditioned elsewhere commitment on the same set
+                    # covers non-conditioned outlier occurrences outside both split
+                    # environments without falling through to residue_policy.
+                    continue
+                if is_cyclic or resolved_by != "conditioned_set" or own is not True:
+                    raise ToolInputError(
+                        f"set {item.set_id!r} occurs in concept "
+                        f"{alignment.concept_id!r} at column {column}, where its "
+                        "own conditioning does not hold, so it is not confined "
+                        "to the environment the split claims",
+                        code="non-complementary-split",
+                        remediation=(
+                            "A conditioned split says every occurrence of this "
+                            "set is in that environment. Widen or drop the "
+                            "conditioning, or drop merges_with_set_id and "
+                            "commit the two sets as two phonemes."
+                        ),
+                    )
+                matched_counts[item.set_id] += 1
+    for item in (left, right):
+        if matched_counts[item.set_id] == 0:
+            raise ToolInputError(
+                f"conditioned split set {item.set_id!r} matched 0 occurrences "
+                "in its claimed conditioning environment",
+                code="non-complementary-split",
+                remediation=(
+                    "Each half of a conditioned split must fire on at least one "
+                    "column in its claimed environment. Widen the conditioning "
+                    "or drop merges_with_set_id."
+                ),
+            )
 
 
 def _rows_for(
@@ -786,6 +896,7 @@ __all__ = [
     "materialize_shared_claims",
     "node_alignments",
     "node_inventory",
+    "reindex_alignment_overrides",
     "resolve_and_desugar_spec",
     "resolve_shared_claim_members",
     "verify_commitments",

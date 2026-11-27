@@ -20,36 +20,92 @@ def remap_analysis(original, segments):
     old_phonetic = [i for i, t in enumerate(original.segments) if t not in MORPHOLOGICAL_BOUNDARY_TOKENS]
     new_phonetic = [i for i, t in enumerate(segments) if t not in MORPHOLOGICAL_BOUNDARY_TOKENS]
     mapping = dict(zip(old_phonetic, new_phonetic, strict=True))
-    # Existing boundaries survive only at the same phonetic offset and spelling.
+    piece_by_old_index = {
+        index: piece
+        for piece in original.analysis.pieces
+        for index in piece.segment_indices
+    }
+    # Existing boundaries survive only at the same phonetic offset and spelling,
+    # and only as explicit boundary pieces (never absorbed into phonetic pieces).
     for index, token in enumerate(original.segments):
         if token not in MORPHOLOGICAL_BOUNDARY_TOKENS:
             continue
+        orig_piece = piece_by_old_index.get(index)
+        if orig_piece is None or orig_piece.kind != "boundary":
+            continue
         offset = sum(i < index for i in old_phonetic)
-        match = next((i for i, t in enumerate(segments) if t == token
-                      and sum(j < i for j in new_phonetic) == offset), None)
+        match = next(
+            (
+                i
+                for i, t in enumerate(segments)
+                if t == token and sum(j < i for j in new_phonetic) == offset
+            ),
+            None,
+        )
         if match is not None:
             mapping[index] = match
-    labels = {mapping[index]: piece for piece in original.analysis.pieces
-              for index in piece.segment_indices if index in mapping}
-    for index in range(len(segments)):
-        if index in labels:
-            continue
-        left, right = labels.get(index - 1), labels.get(index + 1)
-        if left is not None and right is not None and left.unit_id == right.unit_id:
-            # A boundary-only edit does not silently split one claimed unit.
-            labels[index] = left
-    pieces = []
-    for index in range(len(segments)):
+    labels = {
+        mapping[index]: piece
+        for piece in original.analysis.pieces
+        for index in piece.segment_indices
+        if index in mapping
+    }
+    pieces: list[EvidencePiece] = []
+    for index, token in enumerate(segments):
         piece = labels.get(index)
-        if piece is None:
-            piece = EvidencePiece(unit_id=f"boundary:{original.form_id}:{index}", kind="boundary", segment_indices=(index,))
-        if pieces and pieces[-1].unit_id == piece.unit_id:
+        if piece is None or (
+            token in MORPHOLOGICAL_BOUNDARY_TOKENS and piece.kind != "boundary"
+        ):
+            piece = EvidencePiece(
+                unit_id=f"boundary:{original.form_id}:{index}",
+                kind="boundary",
+                segment_indices=(index,),
+            )
+        if (
+            pieces
+            and pieces[-1].unit_id == piece.unit_id
+            and pieces[-1].kind == piece.kind
+        ):
             previous = pieces.pop()
-            pieces.append(previous.model_copy(update={"segment_indices": (*previous.segment_indices, index)}))
+            pieces.append(
+                previous.model_copy(
+                    update={"segment_indices": (*previous.segment_indices, index)}
+                )
+            )
         else:
             pieces.append(piece.model_copy(update={"segment_indices": (index,)}))
+    # Disambiguate any piece unit_id split across a newly inserted boundary so
+    # FormAnalysis.unique_occurrences stays valid and boundaries stay isolated.
+    counts: dict[str, int] = {}
+    for piece in pieces:
+        counts[piece.unit_id] = counts.get(piece.unit_id, 0) + 1
+    seen: dict[str, int] = {}
+    final_pieces: list[EvidencePiece] = []
+    for piece in pieces:
+        if counts[piece.unit_id] > 1:
+            occ = seen.get(piece.unit_id, 0) + 1
+            seen[piece.unit_id] = occ
+            new_kind = (
+                "cognate"
+                if piece.kind == "whole" and piece.cognate_set_id is not None
+                else "unknown"
+                if piece.kind == "whole"
+                else piece.kind
+            )
+            new_unit_id = piece.unit_id if occ == 1 else f"{piece.unit_id}#{occ}"
+            final_pieces.append(
+                piece.model_copy(
+                    update={
+                        "unit_id": new_unit_id,
+                        "kind": new_kind,
+                    }
+                )
+            )
+        else:
+            final_pieces.append(piece)
     return FormAnalysis.model_validate({
-        **original.analysis.model_dump(mode="python"), "pieces": tuple(pieces),
+        **original.analysis.model_dump(mode="python"),
+        "pieces": tuple(final_pieces),
     })
 
 

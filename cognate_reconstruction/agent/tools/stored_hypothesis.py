@@ -1,7 +1,9 @@
 """Session-local immutable inventory references; all execution uses the full contract."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
+from typing import Any
 
 from pydantic import Field, ValidationError, ValidationInfo, field_validator, model_validator
 
@@ -28,10 +30,12 @@ from cognate_reconstruction.schemas.inventory import (
     ProtoInventorySpec,
     ResidueDisposition,
     ResiduePolicy,
+    SegmentRestoration,
     SharedCorrespondenceClaim,
     SpanDisposition,
     conditioning_to_env,
     normalize_conditioning_string,
+    validate_live_proto_segment,
 )
 from cognate_reconstruction.schemas.phoneme_classes import (
     PhonemeClassDefinition,
@@ -72,6 +76,11 @@ class LocalCorrespondenceChoice(WorkbenchModel):
         default=None,
         description="Optional other committed set_id in complementary distribution with this set (requires conditioning; cannot equal set_id).",
     )
+
+    @field_validator("proto_segment", mode="before")
+    @classmethod
+    def _validate_proto_segment(cls, value: object, info: ValidationInfo) -> object:
+        return validate_live_proto_segment(value, info)
 
     @field_validator("conditioning", mode="before")
     @classmethod
@@ -157,6 +166,10 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
         default=(),
         description="Residue disposition keys ('<concept_id>:<evidence_column_id>' or '<concept_id>:<column_index>') to remove from base_hypothesis_id's residue_dispositions.",
     )
+    drop_restoration_keys: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Restoration keys ('<concept_id>:<before_evidence_column_id>' or '<concept_id>:<before_column_index>') to remove from base_hypothesis_id's restorations.",
+    )
     drop_phoneme_class_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description="Class IDs to remove from base_hypothesis_id's phoneme_classes in model mode.",
@@ -169,15 +182,6 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
             "overridden. retain_from_witness also needs an active witness."
         ),
     )
-    allow_high_drop_residue: bool = Field(
-        default=False,
-        description=(
-            "Set true only when deliberately deleting >5% unaccounted columns "
-            "or whole concepts as non-inherited innovations under "
-            "residue_policy='drop'; otherwise prefer "
-            "residue_policy='retain_from_witness' or cover the remaining sets."
-        ),
-    )
 
     @model_validator(mode="after")
     def explicit_claim_collection(self):
@@ -187,6 +191,7 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
                 or self.drop_pattern_ids
                 or self.drop_span_disposition_ids
                 or self.drop_residue_disposition_keys
+                or self.drop_restoration_keys
                 or self.drop_phoneme_class_ids
             ):
                 return self
@@ -233,6 +238,7 @@ class StoredInventoryHypothesis(WorkbenchModel):
     """Serialized snapshot avoids mutable nested mappings or unvalidated model_copy edits."""
     node_id: NonEmptyStr
     spec_json: NonEmptyStr
+    raw_spec_json: NonEmptyStr | None = None
     segmentation_overlay_id: NonEmptyStr | None
     evidence_revision: NonEmptyStr
     hypothesis_digest: NonEmptyStr
@@ -272,10 +278,32 @@ describe_inventory_input_v2 = describe_inventory_input
 MAX_UNACKNOWLEDGED_DROP_RESIDUE_RATE: float = 0.05
 
 
-def _conditioning_key(environment: RuleEnvironment | str | None) -> str | None:
+def _raw_conditioning_of(item: object) -> RuleEnvironment | str | None:
+    deferred = getattr(item, "_deferred_conditioning", None)
+    if deferred is not None:
+        return deferred
+    return getattr(item, "conditioning", None)
+
+
+def _conditioning_key(
+    environment: RuleEnvironment | str | None,
+    *,
+    registry: PhonemeClassRegistry | None = None,
+    mode: str = "off",
+) -> str | None:
     if environment is None:
         return None
     if isinstance(environment, str) and "$" in environment:
+        if registry is not None and mode != "off":
+            try:
+                env = conditioning_to_env(
+                    environment,
+                    phoneme_classes=registry.as_parser_map(),
+                    phoneme_class_mode=mode,
+                )
+                return env.model_dump_json() if env is not None else None
+            except ValueError:
+                return environment
         return environment
     env = conditioning_to_env(environment)
     return env.model_dump_json() if env is not None else None
@@ -287,20 +315,50 @@ def _choice_to_commitment(
     *,
     registry: PhonemeClassRegistry | None = None,
     mode: str = "off",
+    preserve_symbolic: bool = False,
 ) -> CorrespondenceCommitment:
     choice_data = dict(choice)
     active_registry = registry if registry is not None else PhonemeClassRegistry(())
-    choice_data["conditioning"] = desugar_conditioning_or_reject(
+    env = desugar_conditioning_or_reject(
         choice.conditioning,
         registry=active_registry,
         mode=mode,
         fallback_code="dsl-parse-error",
     )
-    return CorrespondenceCommitment(
-        reflexes=item.segments,
-        support=item.support,
-        **choice_data,
-    )
+    if (
+        preserve_symbolic
+        and isinstance(choice.conditioning, str)
+        and "$" in choice.conditioning
+    ):
+        choice_data["conditioning"] = choice.conditioning
+    else:
+        choice_data["conditioning"] = env
+    try:
+        return CorrespondenceCommitment(
+            reflexes=item.segments,
+            support=item.support,
+            **choice_data,
+        )
+    except ValidationError as error:
+        msg = str(error)
+        is_split_error = (
+            "conditioned split" in msg or "merge with itself" in msg
+        )
+        raise ToolInputError(
+            msg,
+            code=(
+                "non-complementary-split"
+                if is_split_error
+                else "invalid-correspondence-choice"
+            ),
+            remediation=(
+                "A choice with merges_with_set_id must specify a non-empty "
+                "conditioning environment (not '_' or null) and name a "
+                "distinct partner set_id."
+                if is_split_error
+                else "Check set_id, proto_segment, confidence, and conditioning on the choice."
+            ),
+        ) from error
 
 
 def _resolved_shared_members(
@@ -567,43 +625,53 @@ def _finalize_stored_assembly_result(
 ):
     from cognate_reconstruction.agent.tools.proto_assembly import test_proto_assembly
 
-    result = test_proto_assembly(full, context, call_id)
+    full_with_flag = (
+        full
+        if full.allow_high_drop_residue == allow_high_drop_residue
+        else full.model_copy(update={"allow_high_drop_residue": allow_high_drop_residue})
+    )
+    result = test_proto_assembly(full_with_flag, context, call_id)
     raw_spec = ProtoInventorySpec(
         child_node_ids=context.child_ids,
         **{
             k: v
-            for k, v in dict(full).items()
-            if k not in {"concept_ids", "detail", "segmentation_overlay_id"}
+            for k, v in dict(full_with_flag).items()
+            if k not in {"concept_ids", "detail", "segmentation_overlay_id", "allow_high_drop_residue"}
         },
     )
     spec, _registry, _warnings = resolve_and_desugar_spec(
         context,
         raw_spec,
-        segmentation_overlay_id=full.segmentation_overlay_id,
+        segmentation_overlay_id=full_with_flag.segmentation_overlay_id,
         allow_locked_file_match=True,
     )
-    drop_issue = _drop_residue_commit_issue(
-        context,
-        spec,
-        segmentation_overlay_id=full.segmentation_overlay_id,
-        scoped_result=(result if not full.concept_ids else None),
-        allow_high_drop_residue=allow_high_drop_residue,
-        prior_witness=prior_witness,
-    )
-    if drop_issue is not None:
-        result = result.model_copy(
-            update={
-                "commit_ready": False,
-                "missing_commit_requirements": (
-                    *result.missing_commit_requirements,
-                    drop_issue,
-                ),
-            }
+    if not any(
+        req.code == "excessive-unaccounted-residue-drop"
+        for req in result.missing_commit_requirements
+    ):
+        drop_issue = _drop_residue_commit_issue(
+            context,
+            spec,
+            segmentation_overlay_id=full_with_flag.segmentation_overlay_id,
+            scoped_result=(result if not full_with_flag.concept_ids else None),
+            allow_high_drop_residue=allow_high_drop_residue,
+            prior_witness=prior_witness,
         )
+        if drop_issue is not None:
+            result = result.model_copy(
+                update={
+                    "commit_ready": False,
+                    "missing_commit_requirements": (
+                        *result.missing_commit_requirements,
+                        drop_issue,
+                    ),
+                }
+            )
     snapshot = StoredInventoryHypothesis(
         node_id=context.node_id,
         spec_json=spec.model_dump_json(),
-        segmentation_overlay_id=full.segmentation_overlay_id,
+        raw_spec_json=raw_spec.model_dump_json(),
+        segmentation_overlay_id=full_with_flag.segmentation_overlay_id,
         evidence_revision=result.evidence_revision,
         hypothesis_digest=result.hypothesis_digest,
         validation_call_id=call_id,
@@ -765,6 +833,91 @@ def _patch_span_dispositions(
     return tuple(patched)
 
 
+def _restoration_key(item: SegmentRestoration) -> tuple[str, str | int]:
+    return (
+        item.concept_id,
+        item.before_evidence_column_id
+        if item.before_evidence_column_id is not None
+        else item.before_column_index,
+    )
+
+
+def _patch_restorations(
+    base: tuple[SegmentRestoration, ...],
+    incoming: tuple[SegmentRestoration, ...],
+    drop_keys: tuple[str, ...],
+) -> tuple[SegmentRestoration, ...]:
+    patched = list(base)
+    if drop_keys:
+        drop_set = set(drop_keys)
+        matched_drops: set[str] = set()
+        kept: list[SegmentRestoration] = []
+        for item in patched:
+            pos_id = (
+                item.before_evidence_column_id
+                if item.before_evidence_column_id is not None
+                else item.before_column_index
+            )
+            candidates = {
+                f"{item.concept_id}:{item.before_column_index}",
+                f"{item.concept_id}:{pos_id}:{item.proto_segment}",
+            }
+            if item.before_evidence_column_id is not None:
+                candidates.add(f"{item.concept_id}:{item.before_evidence_column_id}")
+            if item.unit_id is not None:
+                candidates.add(f"{item.concept_id}:{item.unit_id}:{pos_id}")
+            hits = candidates & drop_set
+            if hits:
+                matched_drops.update(hits)
+                continue
+            kept.append(item)
+        missing_drops = [key for key in drop_keys if key not in matched_drops]
+        if missing_drops:
+            valid_keys = [
+                (
+                    f"{item.concept_id}:{item.before_evidence_column_id}"
+                    if item.before_evidence_column_id is not None
+                    else f"{item.concept_id}:{item.before_column_index}"
+                )
+                for item in base
+            ]
+            raise ToolInputError(
+                f"unknown restoration drop key(s): {missing_drops}",
+                code="unknown-restoration",
+                remediation=(
+                    "Use exact '<concept_id>:<before_evidence_column_id>' or "
+                    "'<concept_id>:<before_column_index>' keys from base_hypothesis_id. "
+                    + (
+                        f"Valid keys: {valid_keys}"
+                        if valid_keys
+                        else "base_hypothesis_id has no restorations."
+                    )
+                ),
+            )
+        patched = kept
+    for item in incoming:
+        key = _restoration_key(item)
+        replaced = False
+        for idx, existing in enumerate(patched):
+            same_position = existing.concept_id == item.concept_id and (
+                _restoration_key(existing) == key
+                or (
+                    existing.before_column_index == item.before_column_index
+                    and (
+                        existing.before_evidence_column_id is None
+                        or item.before_evidence_column_id is None
+                    )
+                )
+            )
+            if same_position:
+                patched[idx] = item
+                replaced = True
+                break
+        if not replaced:
+            patched.append(item)
+    return tuple(patched)
+
+
 def _patch_phoneme_classes(
     base: tuple[PhonemeClassDefinition, ...],
     incoming: tuple[PhonemeClassDefinition, ...],
@@ -854,18 +1007,19 @@ def test_stored_assembly(raw_arguments, context, call_id):
             or args.drop_pattern_ids
             or args.drop_span_disposition_ids
             or args.drop_residue_disposition_keys
+            or args.drop_restoration_keys
             or args.drop_phoneme_class_ids
         ):
             raise ToolInputError(
                 "drop_set_ids, drop_pattern_ids, drop_span_disposition_ids, "
-                "drop_residue_disposition_keys, and drop_phoneme_class_ids "
-                "require base_hypothesis_id",
+                "drop_residue_disposition_keys, drop_restoration_keys, and "
+                "drop_phoneme_class_ids require base_hypothesis_id",
                 code="invalid-hypothesis-patch",
                 remediation=(
                     "Pass base_hypothesis_id from an earlier same-session "
                     "test_proto_assembly call to drop sets, patterns, "
-                    "dispositions, or phoneme classes incrementally, or omit "
-                    "drop_* fields when starting a fresh hypothesis."
+                    "dispositions, restorations, or phoneme classes incrementally, "
+                    "or omit drop_* fields when starting a fresh hypothesis."
                 ),
             )
         assert args.residue_policy is not None
@@ -935,6 +1089,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
                     item,
                     registry=active_registry,
                     mode=mode,
+                    preserve_symbolic=True,
                 )
             )
         full = TestProtoAssemblyArgs(
@@ -951,6 +1106,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
             segmentation_overlay_id=args.segmentation_overlay_id,
             alignment_overlay_id=args.alignment_overlay_id,
             detail=args.detail,
+            allow_high_drop_residue=args.allow_high_drop_residue,
         )
         return _finalize_stored_assembly_result(
             full,
@@ -972,6 +1128,11 @@ def test_stored_assembly(raw_arguments, context, call_id):
             ),
         )
     base_spec = ProtoInventorySpec.model_validate_json(base_snapshot.spec_json)
+    base_raw_spec = (
+        ProtoInventorySpec.model_validate_json(base_snapshot.raw_spec_json)
+        if base_snapshot.raw_spec_json is not None
+        else base_spec
+    )
     if (
         base_snapshot.node_id != context.node_id
         or tuple(base_spec.child_node_ids) != tuple(context.child_ids)
@@ -1012,17 +1173,19 @@ def test_stored_assembly(raw_arguments, context, call_id):
     else:
         residue_witness_child_id = base_spec.residue_witness_child_id
     residue_dispositions = _patch_residue_dispositions(
-        base_spec.residue_dispositions,
+        base_raw_spec.residue_dispositions,
         args.residue_dispositions if "residue_dispositions" in explicit else (),
         args.drop_residue_disposition_keys,
     )
     span_dispositions = _patch_span_dispositions(
-        base_spec.span_dispositions,
+        base_raw_spec.span_dispositions,
         args.span_dispositions if "span_dispositions" in explicit else (),
         args.drop_span_disposition_ids,
     )
-    restorations = (
-        args.restorations if "restorations" in explicit else base_spec.restorations
+    restorations = _patch_restorations(
+        base_raw_spec.restorations,
+        args.restorations if "restorations" in explicit else (),
+        args.drop_restoration_keys,
     )
     if "allow_high_drop_residue" in explicit:
         allow_high_drop_residue = args.allow_high_drop_residue
@@ -1070,7 +1233,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
 
     if mode == "model":
         patched_phoneme_classes = _patch_phoneme_classes(
-            base_spec.phoneme_classes,
+            base_raw_spec.phoneme_classes,
             args.phoneme_classes if "phoneme_classes" in explicit else (),
             args.drop_phoneme_class_ids,
         )
@@ -1108,6 +1271,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
 
     by_id = {s.set_id: s for s in sets.sets}
     incoming_local: list[CorrespondenceCommitment] = []
+    desugared_incoming_local: list[CorrespondenceCommitment] = []
     for item in args.commitments:
         raw_deferred = getattr(item, "_deferred_conditioning", None)
         if raw_deferred is not None:
@@ -1119,9 +1283,11 @@ def test_stored_assembly(raw_arguments, context, call_id):
             )
             updated = item.model_copy(update={"conditioning": env})
             object.__setattr__(updated, "_deferred_conditioning", None)
-            incoming_local.append(updated)
+            incoming_local.append(item)
+            desugared_incoming_local.append(updated)
         else:
             incoming_local.append(item)
+            desugared_incoming_local.append(item)
     for choice in args.choices:
         item = by_id.get(choice.set_id)
         if item is None:
@@ -1139,10 +1305,21 @@ def test_stored_assembly(raw_arguments, context, call_id):
                 item,
                 registry=active_registry,
                 mode=mode,
+                preserve_symbolic=True,
+            )
+        )
+        desugared_incoming_local.append(
+            _choice_to_commitment(
+                choice,
+                item,
+                registry=active_registry,
+                mode=mode,
+                preserve_symbolic=False,
             )
         )
 
     incoming_shared: list[SharedCorrespondenceClaim] = []
+    desugared_incoming_shared: list[SharedCorrespondenceClaim] = []
     for claim in args.shared_claims:
         if isinstance(claim.conditioning, str) and "$" in claim.conditioning:
             env = desugar_conditioning_or_reject(
@@ -1152,28 +1329,53 @@ def test_stored_assembly(raw_arguments, context, call_id):
                 fallback_code="invalid-shared-claim",
             )
             canon_dsl = env.to_dsl() if env is not None else None
-            incoming_shared.append(
+            incoming_shared.append(claim)
+            desugared_incoming_shared.append(
                 claim.model_copy(update={"conditioning": canon_dsl})
             )
         else:
             incoming_shared.append(claim)
+            desugared_incoming_shared.append(claim)
 
     # Validate that incoming claims do not overlap with themselves in the same call.
     incoming_check_spec = ProtoInventorySpec(
         child_node_ids=context.child_ids,
-        commitments=tuple(incoming_local),
-        shared_claims=tuple(incoming_shared),
+        commitments=tuple(desugared_incoming_local),
+        shared_claims=tuple(desugared_incoming_shared),
         residue_dispositions=args.residue_dispositions,
         span_dispositions=args.span_dispositions,
         residue_policy=ResiduePolicy.DROP,
     )
     expand_shared_claims(incoming_check_spec, sets)
 
-    patched_local: list[CorrespondenceCommitment] = list(base_spec.commitments)
-    patched_shared: list[SharedCorrespondenceClaim] = list(base_spec.shared_claims)
+    patched_local: list[CorrespondenceCommitment] = list(base_raw_spec.commitments)
+    patched_shared: list[SharedCorrespondenceClaim] = list(base_raw_spec.shared_claims)
     patterns_by_id = {p.set_id: p for p in sets.recurrence_patterns}
 
     if args.drop_pattern_ids:
+        existing_pattern_ids = {claim.pattern_id for claim in patched_shared}
+        missing_patterns = [
+            pid for pid in args.drop_pattern_ids if pid not in existing_pattern_ids
+        ]
+        if missing_patterns:
+            wrong_prefix = [pid for pid in missing_patterns if pid.startswith("csu-")]
+            hint = (
+                " Local csu-* IDs belong in drop_set_ids, not drop_pattern_ids."
+                if wrong_prefix
+                else ""
+            )
+            raise ToolInputError(
+                f"unknown or unreferenced pattern ID(s) in drop_pattern_ids: {missing_patterns}",
+                code="invalid-hypothesis-patch",
+                remediation=(
+                    f"Use exact csp-* pattern_ids currently present on base_hypothesis_id.{hint} "
+                    + (
+                        f"Valid pattern_ids: {sorted(existing_pattern_ids)}"
+                        if existing_pattern_ids
+                        else "base_hypothesis_id has no shared_claims."
+                    )
+                ),
+            )
         dropped_patterns = set(args.drop_pattern_ids)
         patched_shared = [
             claim
@@ -1182,6 +1384,33 @@ def test_stored_assembly(raw_arguments, context, call_id):
         ]
 
     if args.drop_set_ids:
+        existing_set_ids = {item.set_id for item in base_raw_spec.commitments} | {
+            mid
+            for claim in base_raw_spec.shared_claims
+            for mid in _resolved_shared_members(claim, patterns_by_id)
+        }
+        missing_sets = [
+            sid for sid in args.drop_set_ids if sid not in existing_set_ids
+        ]
+        if missing_sets:
+            wrong_prefix = [sid for sid in missing_sets if sid.startswith("csp-")]
+            hint = (
+                " Recurrence csp-* pattern IDs belong in drop_pattern_ids, not drop_set_ids."
+                if wrong_prefix
+                else ""
+            )
+            raise ToolInputError(
+                f"unknown or unreferenced set ID(s) in drop_set_ids: {missing_sets}",
+                code="invalid-hypothesis-patch",
+                remediation=(
+                    f"Use exact local csu-* set_ids currently present on base_hypothesis_id.{hint} "
+                    + (
+                        f"Valid set_ids count: {len(existing_set_ids)} (sample: {sorted(existing_set_ids)[:8]})."
+                        if existing_set_ids
+                        else "base_hypothesis_id has no committed local sets."
+                    )
+                ),
+            )
         dropped_sets = set(args.drop_set_ids)
         patched_local = [
             item for item in patched_local if item.set_id not in dropped_sets
@@ -1194,22 +1423,30 @@ def test_stored_assembly(raw_arguments, context, call_id):
         patched_shared = next_shared
 
     for incoming_claim in incoming_shared:
-        ckey = _conditioning_key(incoming_claim.conditioning)
+        ckey = _conditioning_key(
+            incoming_claim.conditioning, registry=active_registry, mode=mode
+        )
         claimed_members = _resolved_shared_members(incoming_claim, patterns_by_id)
         patched_local = [
             item
             for item in patched_local
             if not (
                 item.set_id in claimed_members
-                and _conditioning_key(item.conditioning) == ckey
+                and _conditioning_key(
+                    _raw_conditioning_of(item), registry=active_registry, mode=mode
+                )
+                == ckey
             )
         ]
         next_shared = []
         for existing in patched_shared:
-            existing_ckey = _conditioning_key(existing.conditioning)
+            existing_ckey = _conditioning_key(
+                existing.conditioning, registry=active_registry, mode=mode
+            )
             if (
                 existing.pattern_id == incoming_claim.pattern_id
                 and existing_ckey == ckey
+                and incoming_claim.member_set_ids is None
             ):
                 continue
             if existing_ckey == ckey:
@@ -1224,10 +1461,17 @@ def test_stored_assembly(raw_arguments, context, call_id):
         patched_shared = next_shared
 
     for incoming_item in incoming_local:
-        ckey = _conditioning_key(incoming_item.conditioning)
+        ckey = _conditioning_key(
+            _raw_conditioning_of(incoming_item), registry=active_registry, mode=mode
+        )
         next_shared = []
         for existing in patched_shared:
-            if _conditioning_key(existing.conditioning) == ckey:
+            if (
+                _conditioning_key(
+                    existing.conditioning, registry=active_registry, mode=mode
+                )
+                == ckey
+            ):
                 carved = _carve_shared_claim(
                     existing, {incoming_item.set_id}, patterns_by_id
                 )
@@ -1241,7 +1485,12 @@ def test_stored_assembly(raw_arguments, context, call_id):
         for idx, existing_local in enumerate(patched_local):
             if (
                 existing_local.set_id == incoming_item.set_id
-                and _conditioning_key(existing_local.conditioning) == ckey
+                and _conditioning_key(
+                    _raw_conditioning_of(existing_local),
+                    registry=active_registry,
+                    mode=mode,
+                )
+                == ckey
             ):
                 patched_local[idx] = incoming_item
                 replaced = True
@@ -1263,6 +1512,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
         segmentation_overlay_id=segmentation_overlay_id,
         alignment_overlay_id=alignment_overlay_id,
         detail=args.detail,
+        allow_high_drop_residue=allow_high_drop_residue,
     )
     return _finalize_stored_assembly_result(
         full,

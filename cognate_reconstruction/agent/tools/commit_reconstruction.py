@@ -793,6 +793,20 @@ def _commit_inventory(
     expanded = expand_shared_claims(spec, sets)
     _require_rationales_on_multi_set_commits(expanded.commitments)
     validation_call_id = _resolve_assembly_validation(context, spec, arguments.segmentation_overlay_id)
+    if validation_call_id:
+        matched_preview = context.assembly_validations.get(validation_call_id)
+        if matched_preview is not None:
+            drop_reqs = [
+                req
+                for req in matched_preview.missing_commit_requirements
+                if req.code == "excessive-unaccounted-residue-drop"
+            ]
+            if drop_reqs:
+                raise ToolInputError(
+                    drop_reqs[0].message,
+                    code=drop_reqs[0].code,
+                    remediation=drop_reqs[0].remediation,
+                )
     reductions = inventory_contrast_reductions(expanded.commitments)
     _require_directionality_on_reducing_sets(expanded.commitments, reductions)
 
@@ -802,12 +816,18 @@ def _commit_inventory(
     # Re-derives every cited set, checks the complementarity claims and the
     # restorations, and assembles the whole node. A refusal here is the same
     # refusal test_proto_assembly would have given.
-    step, committed = assemble_node(
-        context,
-        resolved,
-        node_id=arguments.node_id,
-        segmentation_overlay_id=arguments.segmentation_overlay_id,
-        summary=arguments.summary,
+    from cognate_reconstruction.agent.tools.proto_assembly import (
+        _assemble_node_with_inventory,
+    )
+
+    step, committed, recurrence_sets, firing_records, cyclic_columns = (
+        _assemble_node_with_inventory(
+            context,
+            resolved,
+            node_id=arguments.node_id,
+            segmentation_overlay_id=arguments.segmentation_overlay_id,
+            summary=arguments.summary,
+        )
     )
     committed = committed.model_copy(
         update={
@@ -827,6 +847,9 @@ def _commit_inventory(
             segmentation_overlay_id=arguments.segmentation_overlay_id,
             detail=AssemblyDetail.SUMMARY,
             context=context,
+            recurrence_sets=recurrence_sets,
+            conditioned_firing_records=firing_records,
+            cyclic_columns=cyclic_columns,
             active_phoneme_classes=registry.definitions or None,
             phoneme_class_warnings=pc_warnings or None,
         ),
@@ -966,17 +989,38 @@ def commit_reconstruction(
                 "ordered cascade was not tested on the committed segmentation overlay",
                 code="overlay-mismatch",
             )
+        if cascade.scoped_concept_ids:
+            all_node_concepts = {
+                form.concept_id
+                for child_id in context.child_ids
+                for form in context.lexicon(
+                    child_id, arguments.segmentation_overlay_id
+                ).forms
+            }
+            if not all_node_concepts.issubset(set(cascade.scoped_concept_ids)):
+                raise ToolInputError(
+                    "cascade_validation_call_id points to a concept-scoped "
+                    f"preview covering only {len(cascade.scoped_concept_ids)} "
+                    f"of {len(all_node_concepts)} node concept(s); whole-node "
+                    "commits require a full-node cascade preview",
+                    code="cascade-scope-incomplete",
+                    remediation=(
+                        "Re-run test_rule_cascade with concept_ids omitted so "
+                        "the ordered cascade is validated over every concept at "
+                        "this node before committing."
+                    ),
+                )
         committed_signature = tuple(
             (
                 _rule_identity(rule.rule),
-                rule.source_child_ids,
+                tuple(sorted(rule.source_child_ids)),
             )
             for rule in parsed_rules
         )
         validated_signature = tuple(
             (
                 _rule_identity(rule.rule),
-                rule.source_child_ids,
+                tuple(sorted(rule.source_child_ids)),
             )
             for rule in cascade.rules
         )

@@ -60,6 +60,8 @@ def selected_evidence(
     context: AgentContext,
     scope: EvidenceScope,
     node_ids: tuple[str, ...],
+    *,
+    segmentation_overlay_id: str | None = None,
 ) -> tuple[NodeEvidence, ...]:
     """Resolve one scope-and-node selection, rejecting nodes it cannot see.
 
@@ -67,11 +69,20 @@ def selected_evidence(
     children" and "available tree" mean exactly one thing across the tool
     surface and an out-of-scope node is refused the same way everywhere.
     """
+    if segmentation_overlay_id is not None:
+        # Validate unknown-overlay upfront even if only non-child nodes are queried.
+        context.forms_for_overlay(segmentation_overlay_id)
     selected_ids = set(node_ids)
     evidence_by_id = {item.node_id: item for item in context.evidence}
     if scope is EvidenceScope.AVAILABLE_TREE:
         items = tuple(
-            item.model_copy(update={"lexicon": context.lexicon(item.node_id)})
+            item.model_copy(
+                update={
+                    "lexicon": context.lexicon(
+                        item.node_id, segmentation_overlay_id
+                    )
+                }
+            )
             if item.node_id in context.child_ids
             else item
             for item in context.evidence
@@ -86,7 +97,9 @@ def selected_evidence(
                     else EvidenceKind.RECONSTRUCTED
                 ),
                 relation=EvidenceRelation.ACTIVE_CHILD,
-                lexicon=lexicon,
+                lexicon=context.lexicon(
+                    lexicon.variety_id, segmentation_overlay_id
+                ),
                 descendant_leaf_ids=(
                     evidence_by_id[lexicon.variety_id].descendant_leaf_ids
                     if lexicon.variety_id in evidence_by_id
@@ -319,7 +332,12 @@ def search_forms(
     effective_scope = _resolve_search_scope(
         context, arguments.scope, arguments.node_ids
     )
-    evidence = selected_evidence(context, effective_scope, arguments.node_ids)
+    evidence = selected_evidence(
+        context,
+        effective_scope,
+        arguments.node_ids,
+        segmentation_overlay_id=arguments.segmentation_overlay_id,
+    )
     catalog = _concept_catalog(context)
     selected_concepts = set(arguments.concept_ids)
     selected_cognates = set(arguments.cognate_set_ids)
@@ -375,6 +393,7 @@ def search_forms(
         match_counts_by_node=match_counts_by_node,
         matched_concept_ids=tuple(all_matched_concepts[:MAX_ALIGNMENT_CONCEPTS]),
         matched_concept_ids_truncated=len(all_matched_concepts) > MAX_ALIGNMENT_CONCEPTS,
+        segmentation_overlay_id=arguments.segmentation_overlay_id,
     )
 
 
