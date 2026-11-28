@@ -9,7 +9,12 @@ Task02-v1's [evaluation contract](research/evaluation_contract.md) applies the
 same boundary to binding validity, selection overlap, token/morpheme diagnostics,
 conditional quality and end-to-end coverage. None reaches a gate or candidate
 ranking. Proxy/unknown/underdetermined references retain their raw comparisons
-while being excluded from explicitly validated-target summaries.
+while being excluded from explicitly validated-target summaries. The same
+report-only boundary governs `R06` forward-prediction metrics
+(`cognate_reconstruction/evaluation/forward.py`), `R07` tiered hypothesis critic
+hard defects vs non-blocking advisory warnings
+(`cognate_reconstruction/evaluation/critic.py`), and the
+`suprasegmental-stripped-v1` diagnostic.
 
 Where a new signal belongs. This is the reasoning behind the invariant
 "distinguish mechanical correctness, workflow quality, and linguistic truth",
@@ -67,8 +72,8 @@ enters the corpus.
 
 Same asymmetry that governs `schema_version`: bumping later is trivial,
 un-bumping after files exist in the wild is impossible — which is why it stayed
-at `2.0` through every additive change and widened to `["2.0", "3.0"]` only when
-a reader genuinely had to branch. When the cost of being
+at `2.0` through every additive change and widened across `2.0` through `5.0`
+only when a reader genuinely had to branch. When the cost of being
 wrong is lopsided, the cheap direction is the default and the expensive one
 needs evidence.
 
@@ -162,9 +167,10 @@ not.
 
 There is one place convergence does change what a machine does, and it is worth
 naming rather than eliding: branch support now weights the beam, so how many
-children back a form affects which form wins the node. That is scoring, it is
-the subject of a separate entry in "Decisions that require research-owner
-input", and it is bounded — it orders candidates the harness already computed.
+children back a form affects which form wins the node. That is scoring — a
+research-owner policy decision tracked in [experiment policy](experiment_policy.md)
+and [current state](current_state.md) — and it is bounded: it orders candidates
+the harness already computed.
 It does not decide whether a run is valid, and no trajectory is filtered by it.
 
 ### What happened to this example, and why it is the best possible outcome
@@ -180,8 +186,9 @@ More broadly, the metric's *subject* is gone on such a node. One candidate tuple
 assembles into exactly one parent form, so "did the children end up agreeing
 about the parent?" has no content: they cannot disagree. `child_convergence_rate`
 and `divergent_concept_count` are therefore inapplicable to inventory nodes
-rather than reimplemented — they stay `None`-defaulted, 2.0 records keep the real values they carry, and a
-3.0 step reads as "not recorded", which is honest rather than lossy.
+rather than reimplemented — they stay `None`-defaulted, 2.0 records keep the
+real values they carry, and 3.0+ inventory steps (`3.0`–`5.0`) read as "not
+recorded", which is honest rather than lossy.
 
 Two things replace them, and it takes two because the one measure was doing two
 jobs: `cross_branch_assembly_rate` (did the reconstruction actually need
@@ -328,7 +335,7 @@ For anything new, in order:
    the beam?** Stop. That is the definition of "what counts as a valid
    reconstruction" and belongs to the research owner, alongside the branch
    penalty, the anchor boost, and whether parsimony should affect scoring. See
-   README, "Decisions that require research-owner input".
+   [experiment policy](experiment_policy.md) and [current state](current_state.md).
 
 If you are unsure which layer you are editing, ask whether the number you are
 adding can change something a machine does. If it can, it is a gate.
