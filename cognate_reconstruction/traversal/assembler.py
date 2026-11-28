@@ -3198,7 +3198,15 @@ class ProtoInventoryAssembler:
                             for o in base_outcomes
                         )
                         has_residue_retention = (
-                            not has_uncontested_committed_deletion
+                            (
+                                any(
+                                    o.resolution.proto_segment is not None
+                                    and o.resolution.proto_segment
+                                    not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                                    for o in base_outcomes
+                                )
+                                or not has_uncontested_committed_deletion
+                            )
                             and plan.residue_policy
                             is ResiduePolicy.RETAIN_FROM_WITNESS
                             and (

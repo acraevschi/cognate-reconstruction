@@ -1525,7 +1525,14 @@ benchmarking**:
         `identity_confidence_length_bias`) + `8` non-blocking
         `advisory_warnings` (`6` `unaddressed_strong_context_split`, `2`
         `commitment_sliced_peripheral_span`).
-    - **Full test verification:** `1,400 passed, 0 failed` across the full local +
-      portable pytest suite (`--ignore=tests/workbench/test_failure_audit.py`),
-      with `364/364` historical Burmish scores and `11/11` legacy beams/reports
+    - **Full post-review test verification:** `1,417 passed, 0 failed, 0 skipped`
+      across the full local + portable pytest suite
+      (`--ignore=tests/workbench/test_failure_audit.py`), incorporating all
+      post-Stage-2 review fixes (width-changing override outgroup/anchor
+      preservation, empty `variant_0` rescue & `cladistic_tie` non-empty
+      `base_outcomes` preservation, retry-backoff budget-check accounting,
+      tiered `R07` critic conditioned-claim / `polarize` gap / `legacy_span_id`
+      fixes, cooperative oracle edge resolution, `()`-vs-`()` forward-eval
+      fix, and Burmish `oracle_assembly` ceiling sync `49/54` & `27/37`), with
+      `364/364` historical Burmish scores and `11/11` legacy beams/reports
       verified unchanged.
