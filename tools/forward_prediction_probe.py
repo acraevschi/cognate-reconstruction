@@ -62,7 +62,7 @@ from cognate_reconstruction.traversal.beam import beam_to_lexicon, make_leaf_bea
 
 SUITE_PATH = Path("benchmarks/diagnostic/forward-prediction-v1.json")
 R05_SUITE_PATH = Path("benchmarks/diagnostic/two-level-propagation-v1.json")
-DEFAULT_OUTPUT_PATH = Path("docs/research/forward_prediction_feasibility_results.json")
+DEFAULT_OUTPUT_PATH = Path("runs/diagnostics/forward_prediction_feasibility_results.json")
 
 
 def _sha256_file(path: Path) -> str:

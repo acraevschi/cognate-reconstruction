@@ -1291,7 +1291,7 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("docs/research/propagation_robustness_study_results.json"),
+        default=Path("runs/diagnostics/propagation_robustness_study_results.json"),
         help="Path to write JSON study results.",
     )
     args = parser.parse_args()

@@ -104,7 +104,7 @@ STAGE_C_PATH = ROOT / "benchmarks/diagnostic/stage-c-multi-outgroup-v1.json"
 TWO_LEVEL_PATH = ROOT / "benchmarks/diagnostic/two-level-propagation-v1.json"
 FORWARD_PATH = ROOT / "benchmarks/diagnostic/forward-prediction-v1.json"
 DEFAULT_RESULTS_OUT = (
-    ROOT / "docs/research/hypothesis_criticism_feasibility_results.json"
+    ROOT / "runs/diagnostics/hypothesis_criticism_feasibility_results.json"
 )
 
 ARM_NAME = "gemini-r07-critic"
