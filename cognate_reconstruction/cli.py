@@ -1820,6 +1820,13 @@ def _command_infer(args: argparse.Namespace) -> None:
             request_journal_path(checkpoint_store.path), run_id=run_id,
             configuration_sha256=configuration_sha256,
         )
+    unknown_cost_reserve_usd = getattr(args, "unknown_cost_reserve_usd", None)
+    if unknown_cost_reserve_usd is not None and (
+        isinstance(unknown_cost_reserve_usd, bool)
+        or not math.isfinite(unknown_cost_reserve_usd)
+        or unknown_cost_reserve_usd <= 0
+    ):
+        raise ValueError("--unknown-cost-reserve-usd must be finite and positive")
     orchestrator = AgentOrchestrator(
         provider,
         instructions=_selected_instructions(args),
@@ -1838,6 +1845,7 @@ def _command_infer(args: argparse.Namespace) -> None:
         max_total_tool_calls=args.max_total_tool_calls,
         max_run_seconds=args.max_run_seconds,
         max_total_cost_usd=args.max_total_cost_usd,
+        unknown_cost_reserve_usd=unknown_cost_reserve_usd,
         max_repeated_tool_failures=args.max_repeated_tool_failures,
         stall_window_calls=args.stall_window_calls,
         max_truncated_responses=args.max_truncated_responses,
@@ -1931,6 +1939,19 @@ def _command_infer(args: argparse.Namespace) -> None:
                 component="the cumulative run caps",
                 original_run_caps=orig_run_caps,
                 current_run_caps=curr_run_caps,
+            )
+        if unknown_cost_reserve_usd is not None:
+            print(
+                f"note: resuming with --unknown-cost-reserve-usd={unknown_cost_reserve_usd:.4f} "
+                "charged per unknown-cost provider request against --max-total-cost-usd.",
+                file=sys.stderr,
+            )
+            orchestrator._emit(
+                AgentEventKind.RESUME_SETTINGS_CHANGED,
+                "run",
+                "unknown-cost reserve enabled on resume",
+                component="unknown-cost reserve",
+                unknown_cost_reserve_usd=unknown_cost_reserve_usd,
             )
         if summary_path.exists():
             saved_summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -2781,6 +2802,18 @@ def _parser() -> argparse.ArgumentParser:
     infer.add_argument("--max-total-tool-calls", type=int)
     infer.add_argument("--max-run-seconds", type=float)
     infer.add_argument("--max-total-cost-usd", type=float)
+    infer.add_argument(
+        "--unknown-cost-reserve-usd",
+        type=float,
+        default=None,
+        help=(
+            "Optional positive worst-case USD reserve charged per unknown-cost "
+            "provider request against --max-total-cost-usd (for example when "
+            "resuming after an HTTP timeout with unknown response state). When "
+            "omitted, any unknown-cost request stops a cost-capped run. Does "
+            "not affect configuration_sha256."
+        ),
+    )
     infer.add_argument(
         "--tied-confidence-threshold",
         type=float,

@@ -920,6 +920,7 @@ class AgentOrchestrator:
         max_total_tool_calls: int | None = None,
         max_run_seconds: float | None = None,
         max_total_cost_usd: float | None = None,
+        unknown_cost_reserve_usd: float | None = None,
         max_repeated_tool_failures: int = 3,
         stall_window_calls: int | None = None,
         max_window_protocol_failures: int | None = None,
@@ -954,6 +955,12 @@ class AgentOrchestrator:
             raise ValueError("max_run_seconds must be positive")
         if max_total_cost_usd is not None and (not math.isfinite(max_total_cost_usd) or max_total_cost_usd <= 0):
             raise ValueError("max_total_cost_usd must be positive")
+        if unknown_cost_reserve_usd is not None and (
+            isinstance(unknown_cost_reserve_usd, bool)
+            or not math.isfinite(unknown_cost_reserve_usd)
+            or unknown_cost_reserve_usd <= 0
+        ):
+            raise ValueError("unknown_cost_reserve_usd must be finite and positive")
         if max_repeated_tool_failures < 1 or max_truncated_responses < 1:
             raise ValueError("unproductive-turn thresholds must be positive")
         window = (
@@ -1021,6 +1028,7 @@ class AgentOrchestrator:
         self.max_total_tool_calls = max_total_tool_calls
         self.max_run_seconds = max_run_seconds
         self.max_total_cost_usd = max_total_cost_usd
+        self.unknown_cost_reserve_usd = unknown_cost_reserve_usd
         self.max_repeated_tool_failures = max_repeated_tool_failures
         self.stall_window_calls = window
         self.max_window_protocol_failures = saturation
@@ -1158,7 +1166,7 @@ class AgentOrchestrator:
             self._node_compaction[node_id] = dict(entry)
 
     def usage_snapshot(self) -> dict[str, int | float]:
-        return {
+        snapshot: dict[str, int | float] = {
             "turns": self._total_turns, "tool_calls": self._total_tool_calls,
             "reported_cost_usd": self._total_cost_usd,
             "responses_without_cost": self._responses_without_cost,
@@ -1168,6 +1176,9 @@ class AgentOrchestrator:
             "unrecorded_requests": self._unrecorded_requests,
             "usage_accounting_version": USAGE_ACCOUNTING_VERSION,
         }
+        if self.unknown_cost_reserve_usd is not None:
+            snapshot["unknown_cost_reserve_usd"] = self.unknown_cost_reserve_usd
+        return snapshot
 
     def restore_usage(self, usage: dict) -> None:
         """Restore the same seed's cumulative caps without replaying requests."""
@@ -1239,16 +1250,30 @@ class AgentOrchestrator:
             raise RunCancelled("run cancelled")
         self._check_usage_history()
         if self.max_total_cost_usd is not None and self._responses_without_cost:
-            if self._unrecorded_requests:
+            if self.unknown_cost_reserve_usd is None:
+                if self._unrecorded_requests:
+                    raise RunBudgetExceeded(
+                        "provider cost unavailable; cannot enforce the run cost cap: "
+                        f"{self._responses_without_cost} request(s) have no recorded cost, and "
+                        f"{self._unrecorded_requests} request(s) were lost to an abrupt exit, so "
+                        "their spend is unknown. Caps are part of the resume configuration, "
+                        "so start a fresh run (new checkpoint and run ID) with a cap "
+                        "reduced by the provider-reported spend of the lost requests, or pass "
+                        "--unknown-cost-reserve-usd with a worst-case per-request reserve"
+                    )
                 raise RunBudgetExceeded(
-                    "provider cost unavailable; cannot enforce the run cost cap: "
-                    f"{self._responses_without_cost} request(s) have no recorded cost, and "
-                    f"{self._unrecorded_requests} request(s) were lost to an abrupt exit, so "
-                    "their spend is unknown. Caps are part of the resume configuration, "
-                    "so start a fresh run (new checkpoint and run ID) with a cap "
-                    "reduced by the provider-reported spend of the lost requests"
+                    "provider cost unavailable; cannot enforce the run cost cap "
+                    "(pass --unknown-cost-reserve-usd on --resume to charge an explicit "
+                    "worst-case reserve per unknown-cost request)"
                 )
-            raise RunBudgetExceeded("provider cost unavailable; cannot enforce the run cost cap")
+            reserved_cost = self._responses_without_cost * self.unknown_cost_reserve_usd
+            if self._total_cost_usd + reserved_cost >= self.max_total_cost_usd:
+                raise RunBudgetExceeded(
+                    "run exceeded its provider cost limit including unknown-cost reserve "
+                    f"(${self._total_cost_usd:.4f} reported + "
+                    f"{self._responses_without_cost} * ${self.unknown_cost_reserve_usd:.4f} reserve "
+                    f">= ${self.max_total_cost_usd:.4f})"
+                )
         if (
             self.max_run_seconds is not None
             and self.clock_fn() - self._run_started >= self.max_run_seconds

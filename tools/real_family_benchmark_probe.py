@@ -2467,6 +2467,7 @@ def run_stage2_resume(
     beam_policy: BeamPolicy | None = None,
     phoneme_class_mode: str | None = None,
     phoneme_classes_file: str | None = None,
+    unknown_cost_reserve_usd: float | None = None,
 ) -> dict[str, Any]:
     """Resume the Stage 1 checkpoint directory through the remaining family nodes."""
     experiment_dir = experiment_dir.resolve()
@@ -2514,26 +2515,47 @@ def run_stage2_resume(
                 )
             return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
 
+    if unknown_cost_reserve_usd is not None and (
+        isinstance(unknown_cost_reserve_usd, bool)
+        or not math.isfinite(unknown_cost_reserve_usd)
+        or unknown_cost_reserve_usd <= 0
+    ):
+        raise ValueError("--unknown-cost-reserve-usd must be finite and positive")
+
     prior_resources = read_run_resources(target_run)
-    if not prior_resources.cost_known:
-        reason = (
-            f"stage1_cost_unknown: {prior_resources.unknown_cost_requests} request(s) of unknown cost"
-        )
-        return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
     stage2_cap_usd = float(profile.stage2_caps["max_total_cost_usd"])
-    if prior_resources.known_cost_usd >= stage2_cap_usd:
+    effective_prior_cost = prior_resources.known_cost_usd
+    if not prior_resources.cost_known:
+        if unknown_cost_reserve_usd is None:
+            reason = (
+                f"stage1_cost_unknown: {prior_resources.unknown_cost_requests} request(s) of unknown cost"
+            )
+            return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
+        effective_prior_cost += prior_resources.unknown_cost_requests * unknown_cost_reserve_usd
+    if effective_prior_cost >= stage2_cap_usd:
         reason = (
-            f"stage2_cap_exhausted: prior spend ${prior_resources.known_cost_usd:.4f} "
+            f"stage2_cap_exhausted: prior spend ${effective_prior_cost:.4f} "
+            f"(reported ${prior_resources.known_cost_usd:.4f}, "
+            f"unknown_cost_requests={prior_resources.unknown_cost_requests}) "
             f">= ${stage2_cap_usd:.2f}"
         )
         return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
+
+    forwarded_extra_args = list(extra_infer_args)
+    if (
+        unknown_cost_reserve_usd is not None
+        and "--unknown-cost-reserve-usd" not in forwarded_extra_args
+    ):
+        forwarded_extra_args.extend(
+            ["--unknown-cost-reserve-usd", str(unknown_cost_reserve_usd)]
+        )
 
     argv = stage2_resume_argv(
         experiment_dir,
         run_dir=target_run,
         payload_path=payload_path,
         python_executable=sys.executable,
-        extra_args=extra_infer_args,
+        extra_args=forwarded_extra_args,
         stage=profile.stage,
         family=profile.family,
         protocol=profile.protocol,
@@ -3935,6 +3957,15 @@ def _build_parser() -> argparse.ArgumentParser:
     s2.add_argument("--run-dir", type=Path)
     s2.add_argument("--payload", type=Path)
     s2.add_argument("--dry-run", action="store_true")
+    s2.add_argument(
+        "--unknown-cost-reserve-usd",
+        type=float,
+        default=None,
+        help=(
+            "Optional positive worst-case USD reserve per unknown-cost request "
+            "forwarded to cli.py infer --resume."
+        ),
+    )
     _add_profile_args(s2, include_protocol_and_tokens=True)
 
     ev = sub.add_parser(
@@ -4098,6 +4129,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             beam_policy=_resolve_cli_beam_policy_override(args),
             phoneme_class_mode=args.phoneme_class_mode,
             phoneme_classes_file=args.phoneme_classes_file,
+            unknown_cost_reserve_usd=args.unknown_cost_reserve_usd,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):

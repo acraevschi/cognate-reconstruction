@@ -569,3 +569,56 @@ def test_resume_emits_each_node_commit_and_completion_once(tmp_path, monkeypatch
     changes = [e for e in events if e["kind"] == "resume_settings_changed"]
     assert changes[0]["details"]["original_retry_settings"]["max_retries"] == 0
     assert changes[0]["details"]["current_retry_settings"]["max_retries"] == 2
+
+
+def test_unknown_cost_reserve_enables_bounded_resume_after_timeout(tmp_path, monkeypatch, capsys):
+    from tests.workbench.test_node_failure_fallback import _infer as with_events
+    # First run completes X (cost 0.10) then hits an unknown-state Timeout on ROOT.
+    timeout_err = normalized_provider_error(TimeoutError("read timed out"))
+    provider1 = Fake(errors=(timeout_err,), fail_node="ROOT", cost=0.10)
+    with pytest.raises(SystemExit):
+        with_events(tmp_path, monkeypatch, "--max-total-cost-usd", "1.0", provider=provider1)
+    assert provider1.nodes == ["X", "ROOT"]
+
+    # Without --unknown-cost-reserve-usd, resuming under --max-total-cost-usd still stops before spending.
+    provider_blocked = Fake(cost=0.10)
+    with pytest.raises(SystemExit):
+        with_events(tmp_path, monkeypatch, "--resume", "--max-total-cost-usd", "1.0", provider=provider_blocked)
+    assert provider_blocked.nodes == []
+    assert "provider cost unavailable" in json.loads((tmp_path / "run_summary.json").read_text())["interruption_reason"]
+
+    # With a reserve that exceeds the cap (0.10 + 1 * 0.95 >= 1.0), resume stops before spending.
+    provider_over = Fake(cost=0.10)
+    with pytest.raises(SystemExit):
+        with_events(
+            tmp_path, monkeypatch, "--resume", "--max-total-cost-usd", "1.0",
+            "--unknown-cost-reserve-usd", "0.95", provider=provider_over,
+        )
+    assert provider_over.nodes == []
+    assert "unknown-cost reserve" in json.loads((tmp_path / "run_summary.json").read_text())["interruption_reason"]
+
+    # With a bounded reserve within the cap (0.10 + 1 * 0.50 < 1.0), X stays restored and ROOT completes.
+    provider_ok = Fake(cost=0.10)
+    with_events(
+        tmp_path, monkeypatch, "--resume", "--max-total-cost-usd", "1.0",
+        "--unknown-cost-reserve-usd", "0.50", provider=provider_ok,
+    )
+    assert provider_ok.nodes == ["ROOT"]
+    assert (tmp_path / "result.json").exists()
+    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    reserve_events = [
+        e for e in events
+        if e["kind"] == "resume_settings_changed" and e["details"].get("component") == "unknown-cost reserve"
+    ]
+    assert len(reserve_events) == 2
+    assert reserve_events[-1]["details"]["unknown_cost_reserve_usd"] == 0.50
+
+    # Non-positive reserve values are rejected.
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        with_events(
+            tmp_path, monkeypatch, "--resume", "--max-total-cost-usd", "1.0",
+            "--unknown-cost-reserve-usd", "0", provider=Fake(cost=0.10),
+        )
+    assert exc.value.code == 2
+    assert "--unknown-cost-reserve-usd must be finite and positive" in capsys.readouterr().err
