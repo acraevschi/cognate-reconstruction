@@ -622,3 +622,67 @@ def test_unknown_cost_reserve_enables_bounded_resume_after_timeout(tmp_path, mon
         )
     assert exc.value.code == 2
     assert "--unknown-cost-reserve-usd must be finite and positive" in capsys.readouterr().err
+
+
+def test_resume_max_turns_zero_removes_per_node_cap_while_enforcing_cost_cap(tmp_path, monkeypatch):
+    from tests.workbench.test_node_failure_fallback import _infer as with_events
+    from cognate_reconstruction.agent.schemas import LLMMessage, LLMToolCall, MessageRole
+
+    class InspectManyThenCommit:
+        model = "test-model"
+
+        def __init__(self, inspect_turns_on_root: int = 3, cost: float = 0.05):
+            self.inspect_turns_on_root = inspect_turns_on_root
+            self.cost = cost
+            self.root_turns = 0
+            self.nodes: list[str] = []
+
+        def complete(self, messages, tools, **kwargs):
+            node = _node_id(messages)
+            self.nodes.append(node)
+            if node == "ROOT" and self.root_turns < self.inspect_turns_on_root:
+                self.root_turns += 1
+                msg = LLMMessage(
+                    role=MessageRole.ASSISTANT,
+                    tool_calls=(
+                        LLMToolCall(
+                            call_id=f"c-list-{self.root_turns}",
+                            name="list_available_nodes",
+                            arguments={},
+                        ),
+                    ),
+                )
+            else:
+                msg = _commit_message(node)
+            return ProviderResponse(
+                message=msg,
+                metadata=ProviderResponseMetadata(usage=ProviderUsage(cost_usd=self.cost)),
+            )
+
+    # Initial run with --max-turns 2 completes X (1 turn) and fails ROOT (needs 4 turns).
+    p1 = InspectManyThenCommit(inspect_turns_on_root=3, cost=0.05)
+    with pytest.raises(SystemExit):
+        with_events(
+            tmp_path, monkeypatch, "--max-turns", "2", "--max-tool-calls", "2",
+            "--max-failed-nodes", "0", "--max-total-cost-usd", "1.0", provider=p1,
+        )
+    assert "X" in p1.nodes and "ROOT" in p1.nodes
+
+    # Resume with --resume-max-turns 0 --resume-max-tool-calls 0 lifts per-node limits
+    # while preserving checkpoint hash and cost cap, allowing ROOT to finish in 4 turns.
+    p2 = InspectManyThenCommit(inspect_turns_on_root=3, cost=0.05)
+    with_events(
+        tmp_path, monkeypatch, "--resume", "--max-turns", "2", "--max-tool-calls", "2",
+        "--max-failed-nodes", "0", "--max-total-cost-usd", "1.0",
+        "--resume-max-turns", "0", "--resume-max-tool-calls", "0", provider=p2,
+    )
+    assert p2.nodes == ["ROOT", "ROOT", "ROOT", "ROOT"]
+    assert (tmp_path / "result.json").exists()
+    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    loop_events = [
+        e for e in events
+        if e["kind"] == "resume_settings_changed" and e["details"].get("component") == "per-node loop limits"
+    ]
+    assert len(loop_events) == 1
+    assert loop_events[0]["details"]["current_max_turns"] is None
+    assert loop_events[0]["details"]["current_max_tool_calls"] is None

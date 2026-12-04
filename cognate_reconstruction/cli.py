@@ -1827,6 +1827,26 @@ def _command_infer(args: argparse.Namespace) -> None:
         or unknown_cost_reserve_usd <= 0
     ):
         raise ValueError("--unknown-cost-reserve-usd must be finite and positive")
+    resume_max_turns = getattr(args, "resume_max_turns", None)
+    resume_max_tool_calls = getattr(args, "resume_max_tool_calls", None)
+    if (resume_max_turns is not None or resume_max_tool_calls is not None) and not args.resume:
+        raise ValueError("--resume-max-turns and --resume-max-tool-calls require --resume")
+    if resume_max_turns is not None and resume_max_turns < 0:
+        raise ValueError("--resume-max-turns must be >= 0 (0 removes the per-node turn limit)")
+    if resume_max_tool_calls is not None and resume_max_tool_calls < 0:
+        raise ValueError(
+            "--resume-max-tool-calls must be >= 0 (0 removes the per-node tool-call limit)"
+        )
+    effective_max_turns: int | None = (
+        args.max_turns
+        if resume_max_turns is None
+        else (None if resume_max_turns == 0 else resume_max_turns)
+    )
+    effective_max_tool_calls: int | None = (
+        args.max_tool_calls
+        if resume_max_tool_calls is None
+        else (None if resume_max_tool_calls == 0 else resume_max_tool_calls)
+    )
     orchestrator = AgentOrchestrator(
         provider,
         instructions=_selected_instructions(args),
@@ -1835,8 +1855,8 @@ def _command_infer(args: argparse.Namespace) -> None:
                 getattr(args, "inventory_protocol", "stored-hypothesis")
             )
         ),
-        max_turns=args.max_turns,
-        max_tool_calls=args.max_tool_calls,
+        max_turns=effective_max_turns,
+        max_tool_calls=effective_max_tool_calls,
         max_retries=args.max_retries,
         retry_backoff_seconds=args.retry_backoff_seconds,
         max_retry_seconds=args.max_retry_seconds,
@@ -1952,6 +1972,23 @@ def _command_infer(args: argparse.Namespace) -> None:
                 "unknown-cost reserve enabled on resume",
                 component="unknown-cost reserve",
                 unknown_cost_reserve_usd=unknown_cost_reserve_usd,
+            )
+        if resume_max_turns is not None or resume_max_tool_calls is not None:
+            print(
+                "note: resuming with overridden per-node loop limits "
+                f"(max_turns={effective_max_turns}, max_tool_calls={effective_max_tool_calls}) "
+                "while keeping the original checkpoint configuration digest.",
+                file=sys.stderr,
+            )
+            orchestrator._emit(
+                AgentEventKind.RESUME_SETTINGS_CHANGED,
+                "run",
+                "per-node loop limits overridden on resume",
+                component="per-node loop limits",
+                original_max_turns=args.max_turns,
+                current_max_turns=effective_max_turns,
+                original_max_tool_calls=args.max_tool_calls,
+                current_max_tool_calls=effective_max_tool_calls,
             )
         if summary_path.exists():
             saved_summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -2812,6 +2849,26 @@ def _parser() -> argparse.ArgumentParser:
             "resuming after an HTTP timeout with unknown response state). When "
             "omitted, any unknown-cost request stops a cost-capped run. Does "
             "not affect configuration_sha256."
+        ),
+    )
+    infer.add_argument(
+        "--resume-max-turns",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only override for per-node model turn cap (0 removes the "
+            "per-node turn limit, relying on cost/time/stall caps instead). "
+            "Requires --resume and keeps the checkpoint's configuration_sha256."
+        ),
+    )
+    infer.add_argument(
+        "--resume-max-tool-calls",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only override for per-node tool-call cap (0 removes the "
+            "per-node tool-call limit). Requires --resume and keeps the "
+            "checkpoint's configuration_sha256."
         ),
     )
     infer.add_argument(

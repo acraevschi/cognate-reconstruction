@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import time
@@ -910,8 +911,8 @@ class AgentOrchestrator:
         provider: LLMProvider,
         *,
         registry: ToolRegistry | None = None,
-        max_turns: int = 24,
-        max_tool_calls: int = 64,
+        max_turns: int | None = 24,
+        max_tool_calls: int | None = 64,
         max_retries: int = 6,
         retry_backoff_seconds: float = 10.0,
         max_retry_seconds: float = 300.0,
@@ -941,7 +942,9 @@ class AgentOrchestrator:
         cancelled_fn: Callable[[], bool] = lambda: False,
         request_journal: RequestJournal | None = None,
     ) -> None:
-        if max_turns < 1 or max_tool_calls < 1:
+        if (max_turns is not None and max_turns < 1) or (
+            max_tool_calls is not None and max_tool_calls < 1
+        ):
             raise ValueError("agent loop limits must be positive")
         if max_retries < 0 or not math.isfinite(retry_backoff_seconds) or retry_backoff_seconds < 0:
             raise ValueError("retry controls must be finite and non-negative")
@@ -2862,7 +2865,12 @@ class AgentOrchestrator:
             model_id=getattr(self.provider, "model", None),
         )
         try:
-            for turn_index in range(1, self.max_turns + 1):
+            turn_iter = (
+                range(1, self.max_turns + 1)
+                if self.max_turns is not None
+                else itertools.count(1)
+            )
+            for turn_index in turn_iter:
                 # Unknown history outranks a count that only looks exhausted.
                 self._check_usage_history()
                 if (
@@ -2983,7 +2991,10 @@ class AgentOrchestrator:
                 pending_correction: str | None = None
                 pending_stall: str | None = None
                 for call in reply.tool_calls:
-                    if state.tool_call_count >= self.max_tool_calls:
+                    if (
+                        self.max_tool_calls is not None
+                        and state.tool_call_count >= self.max_tool_calls
+                    ):
                         raise AgentLoopLimitError(
                             "agent exceeded its per-node tool-call limit"
                         )
