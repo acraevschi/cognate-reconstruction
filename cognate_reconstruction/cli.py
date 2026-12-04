@@ -35,12 +35,18 @@ from cognate_reconstruction.agent import (
     TrajectoryDatasetBuilder,
     default_tool_registry,
 )
+from cognate_reconstruction.agent.context import ALLOWED_REPORT_EXTENSIONS
 from cognate_reconstruction.agent.events import AgentEventKind
+from cognate_reconstruction.agent.orchestrator import validate_unknown_cost_reserve_usd
 from cognate_reconstruction.agent.providers.chat_template import (
     analyze_template, locate_lm_studio_template, probe_reasoning_consumption,
 )
 from cognate_reconstruction.agent.providers.litellm_provider import ReasoningHistory
-from cognate_reconstruction.agent.instructions import load_agent_instructions
+from cognate_reconstruction.agent.instructions import (
+    INVENTORY_PROTOCOLS,
+    load_agent_instructions,
+    normalize_inventory_protocol,
+)
 from cognate_reconstruction.agent.request_journal import (
     REQUEST_JOURNAL_VERSION,
     USAGE_RECORDED_EVENT,
@@ -75,6 +81,10 @@ from cognate_reconstruction.schemas.synthetic import (
     SyntheticAnswerKey,
     SyntheticFamilyDefinition,
 )
+from cognate_reconstruction.traversal.beam import (
+    DEFAULT_SURVEY_CHILD_BEAM_TOP_K,
+    BeamPolicy,
+)
 from cognate_reconstruction.synthesis import generate_family, score_run
 from cognate_reconstruction.agent.provider_config import (
     api_key_from_environment,
@@ -104,6 +114,11 @@ from cognate_reconstruction.schemas.historical import (
 )
 from cognate_reconstruction.schemas.metrics import MetricDistribution
 from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PHONEME_CLASS_MODES,
+    PhonemeClassFileSpec,
+    load_phoneme_classes_file,
+)
 from cognate_reconstruction.schemas.rules import AnchorPolicy
 from cognate_reconstruction.traversal import (
     CheckpointStore,
@@ -250,7 +265,19 @@ def _command_gemini_models(args: argparse.Namespace) -> None:
 def _write_json(path: str | Path, content: str) -> None:
     destination = Path(path).expanduser()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(content + "\n", encoding="utf-8")
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(content + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _command_models(args: argparse.Namespace) -> None:
@@ -465,6 +492,7 @@ def _command_run_benchmark(args: argparse.Namespace) -> None:
             "has no seed; run the sweep without it and read the spread as the "
             "provider nondeterminism it is"
         )
+    _parse_phoneme_class_config(args)
     payload_path = resolve_payload(args.benchmark)
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -520,6 +548,31 @@ def _command_run_benchmark(args: argparse.Namespace) -> None:
             command += ["--provider-config", provider_config]
         if args.quiet:
             command.append("--quiet")
+        if getattr(args, "normalize_column_outcomes", False):
+            command.append("--normalize-column-outcomes")
+        if getattr(args, "soft_unequal_alternatives", False):
+            command.append("--soft-unequal-alternatives")
+        if getattr(args, "expand_single_unit_residue_ties", False):
+            command.append("--expand-single-unit-residue-ties")
+        if getattr(args, "survey_child_beam_top_k", None) is not None:
+            command += ["--survey-child-beam-top-k", str(args.survey_child_beam_top_k)]
+        if getattr(args, "max_group_deviations", None) is not None:
+            command += ["--max-group-deviations", str(args.max_group_deviations)]
+        if getattr(args, "peripheral_residue_policy", None) not in (
+            None,
+            "witness_default",
+        ):
+            command += [
+                "--peripheral-residue-policy",
+                str(args.peripheral_residue_policy),
+            ]
+        phoneme_class_mode = getattr(args, "phoneme_class_mode", "off") or "off"
+        if phoneme_class_mode != "off":
+            command += ["--phoneme-class-mode", str(phoneme_class_mode)]
+        if getattr(args, "phoneme_classes_file", None):
+            command += ["--phoneme-classes-file", str(args.phoneme_classes_file)]
+        for extension in getattr(args, "report_extensions", None) or ():
+            command += ["--report-extension", extension]
         command += list(args.infer_arg or ())
         print(
             f"seed {index}: {' '.join(command[3:])}",
@@ -593,7 +646,113 @@ one.
 """
 
 
-def _behavioural_input_digests(args: argparse.Namespace) -> dict[str, str]:
+def _parse_survey_child_beam_top_k(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            "--survey-child-beam-top-k must be a positive integer or none/all/0"
+        )
+    if isinstance(raw, int):
+        if raw == 0:
+            return None
+        if raw < 0:
+            raise ValueError(
+                "--survey-child-beam-top-k must be a positive integer or none/all/0"
+            )
+        return raw
+    text = str(raw).strip().lower()
+    if text in {"none", "all", "0", "unlimited"}:
+        return None
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise ValueError(
+            "--survey-child-beam-top-k must be a positive integer or none/all/0"
+        ) from error
+    if value <= 0:
+        raise ValueError(
+            "--survey-child-beam-top-k must be a positive integer or none/all/0"
+        )
+    return value
+
+
+def _parse_max_group_deviations(
+    raw: Any,
+    *,
+    soft_unequal_alternatives: bool,
+    expand_single_unit_residue_ties: bool,
+) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            "--max-group-deviations must be a non-negative integer, auto, or none/unlimited"
+        )
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError(
+                "--max-group-deviations must be a non-negative integer, auto, or none/unlimited"
+            )
+        return raw
+    text = str(raw).strip().lower()
+    if text == "auto":
+        return (
+            1
+            if (soft_unequal_alternatives or expand_single_unit_residue_ties)
+            else None
+        )
+    if text in {"none", "unlimited"}:
+        return None
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise ValueError(
+            "--max-group-deviations must be a non-negative integer, auto, or none/unlimited"
+        ) from error
+    if value < 0:
+        raise ValueError(
+            "--max-group-deviations must be a non-negative integer, auto, or none/unlimited"
+        )
+    return value
+
+
+def _parse_phoneme_class_config(
+    args: argparse.Namespace,
+    *,
+    compatibility_policy: str = "operational-retry-v1",
+) -> tuple[str, Path | None, PhonemeClassFileSpec | None, str | None]:
+    """Validate `--phoneme-class-mode` / `--phoneme-classes-file` and load file spec if set."""
+    if compatibility_policy == "strict-v1":
+        return "off", None, None, None
+    mode = getattr(args, "phoneme_class_mode", "off") or "off"
+    if mode not in PHONEME_CLASS_MODES:
+        raise ValueError(
+            f"--phoneme-class-mode must be one of {PHONEME_CLASS_MODES}, got {mode!r}"
+        )
+    raw_file = getattr(args, "phoneme_classes_file", None)
+    if mode == "file" and not raw_file:
+        raise ValueError(
+            "--phoneme-classes-file PATH is required when --phoneme-class-mode=file"
+        )
+    if mode != "file" and raw_file:
+        raise ValueError(
+            "--phoneme-classes-file is only valid with --phoneme-class-mode=file"
+        )
+    if mode == "file":
+        path = Path(raw_file).expanduser()
+        raw_text = path.read_text(encoding="utf-8")
+        file_sha256 = _hash_text(raw_text)
+        spec = load_phoneme_classes_file(path)
+        return mode, path, spec, file_sha256
+    return mode, None, None, None
+
+
+def _behavioural_input_digests(
+    args: argparse.Namespace,
+    *,
+    compatibility_policy: str = "operational-retry-v1",
+) -> dict[str, str]:
     """Digest the model-visible inputs that are not plain CLI scalars.
 
     These are the inputs a checkpoint hash kept missing: the instruction text
@@ -604,8 +763,11 @@ def _behavioural_input_digests(args: argparse.Namespace) -> dict[str, str]:
 
     Keys are the human-readable phrases used in the refused-resume message.
     """
-    definitions = default_tool_registry(inventory_protocol=getattr(args, "inventory_protocol", "stored-hypothesis")).definitions()
-    return {
+    protocol = normalize_inventory_protocol(
+        getattr(args, "inventory_protocol", "stored-hypothesis")
+    )
+    definitions = default_tool_registry(inventory_protocol=protocol).definitions()
+    digests = {
         "the evidence/assembly contract": _hash_json(alignment_identity(LingPyAligner())),
         "the agent instructions": _hash_text(_selected_instructions(args)),
         "the node commit requirements": _hash_json(COMMIT_REQUIREMENT_NOTES),
@@ -620,15 +782,49 @@ def _behavioural_input_digests(args: argparse.Namespace) -> dict[str, str]:
             else ABSENT_COMPONENT_DIGEST
         ),
     }
+    if compatibility_policy != "strict-v1":
+        top_k = _parse_survey_child_beam_top_k(
+            getattr(args, "survey_child_beam_top_k", DEFAULT_SURVEY_CHILD_BEAM_TOP_K)
+        )
+        digests["the child beam survey cap"] = (
+            _hash_json({"survey_child_beam_top_k": top_k})
+            if top_k is not None
+            else ABSENT_COMPONENT_DIGEST
+        )
+        peripheral_policy = (
+            getattr(args, "peripheral_residue_policy", "witness_default")
+            or "witness_default"
+        )
+        digests["the peripheral residue policy"] = (
+            _hash_json({"peripheral_residue_policy": peripheral_policy})
+            if peripheral_policy != "witness_default"
+            else ABSENT_COMPONENT_DIGEST
+        )
+        phoneme_class_mode, _, _, phoneme_classes_file_sha256 = (
+            _parse_phoneme_class_config(
+                args, compatibility_policy=compatibility_policy
+            )
+        )
+        digests["the phoneme class configuration"] = (
+            ABSENT_COMPONENT_DIGEST
+            if phoneme_class_mode == "off"
+            else _hash_json(
+                {
+                    "phoneme_class_mode": phoneme_class_mode,
+                    "phoneme_classes_file_sha256": phoneme_classes_file_sha256,
+                }
+            )
+        )
+    return digests
 
 
 def _selected_instructions(args: argparse.Namespace) -> str:
     path = getattr(args, "agent_instructions", None)
     if path:
         return Path(path).expanduser().read_text(encoding="utf-8")
-    protocol = getattr(args, "inventory_protocol", "stored-hypothesis")
-    if protocol in {"full-payload", "stored-hypothesis"}:
-        return load_agent_instructions()
+    protocol = normalize_inventory_protocol(
+        getattr(args, "inventory_protocol", "stored-hypothesis")
+    )
     try:
         return load_agent_instructions(inventory_protocol=protocol)
     except TypeError:
@@ -693,10 +889,11 @@ def _resolved_temperature(requested: float | None, preset: str | None) -> float:
     )
 
 
-def _provider_and_configuration(
+def _beam_policy_and_extensions_from_args(
     args: argparse.Namespace,
-    *, compatibility_policy: str = "operational-retry-v1",
-) -> tuple[LiteLLMProvider, str, dict[str, Any], dict[str, str]]:
+    *,
+    compatibility_policy: str = "operational-retry-v1",
+) -> tuple[BeamPolicy, tuple[str, ...]]:
     tied_confidence_threshold = getattr(args, "tied_confidence_threshold", None)
     if tied_confidence_threshold is not None:
         if (
@@ -708,6 +905,67 @@ def _provider_and_configuration(
             raise ValueError(
                 "--tied-confidence-threshold must be finite and in [0.0, 1.0)"
             )
+        tied_confidence_threshold = float(tied_confidence_threshold)
+    normalize_column_outcomes = bool(getattr(args, "normalize_column_outcomes", False))
+    soft_unequal_alternatives = bool(getattr(args, "soft_unequal_alternatives", False))
+    expand_single_unit_residue_ties = bool(
+        getattr(args, "expand_single_unit_residue_ties", False)
+    )
+    if compatibility_policy == "strict-v1":
+        survey_child_beam_top_k = None
+        max_group_deviations = None
+        peripheral_residue_policy = "witness_default"
+    else:
+        survey_child_beam_top_k = _parse_survey_child_beam_top_k(
+            getattr(args, "survey_child_beam_top_k", DEFAULT_SURVEY_CHILD_BEAM_TOP_K)
+        )
+        max_group_deviations = _parse_max_group_deviations(
+            getattr(args, "max_group_deviations", "auto"),
+            soft_unequal_alternatives=soft_unequal_alternatives,
+            expand_single_unit_residue_ties=expand_single_unit_residue_ties,
+        )
+        peripheral_residue_policy = (
+            getattr(args, "peripheral_residue_policy", "witness_default")
+            or "witness_default"
+        )
+        if peripheral_residue_policy not in ("witness_default", "cladistic_tie"):
+            raise ValueError(
+                "--peripheral-residue-policy must be 'witness_default' or 'cladistic_tie'"
+            )
+    raw_extensions = getattr(args, "report_extensions", None) or ()
+    unknown = sorted(set(raw_extensions) - ALLOWED_REPORT_EXTENSIONS)
+    if unknown:
+        raise ValueError(
+            f"unknown --report-extension values: {unknown}; "
+            f"allowed: {sorted(ALLOWED_REPORT_EXTENSIONS)}"
+        )
+    report_extensions = tuple(sorted(set(raw_extensions)))
+    policy = BeamPolicy(
+        normalize_column_outcomes=normalize_column_outcomes,
+        soft_unequal_alternatives=soft_unequal_alternatives,
+        expand_single_unit_residue_ties=expand_single_unit_residue_ties,
+        tied_confidence_threshold=tied_confidence_threshold,
+        survey_child_beam_top_k=survey_child_beam_top_k,
+        max_group_deviations=max_group_deviations,
+        peripheral_residue_policy=peripheral_residue_policy,
+    )
+    return policy, report_extensions
+
+
+def _provider_and_configuration(
+    args: argparse.Namespace,
+    *, compatibility_policy: str = "operational-retry-v1",
+) -> tuple[LiteLLMProvider, str, dict[str, Any], dict[str, str]]:
+    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(
+        args, compatibility_policy=compatibility_policy
+    )
+    phoneme_class_mode, _, _, phoneme_classes_file_sha256 = (
+        _parse_phoneme_class_config(
+            args, compatibility_policy=compatibility_policy
+        )
+    )
+    tied_confidence_threshold = getattr(args, "tied_confidence_threshold", None)
+    if tied_confidence_threshold is not None:
         tied_confidence_threshold = float(tied_confidence_threshold)
     compaction_watermark_tokens = getattr(args, "compaction_watermark_tokens", None)
     if compaction_watermark_tokens is not None:
@@ -825,7 +1083,9 @@ def _provider_and_configuration(
     else:
         provider = LiteLLMProvider(model, completion_kwargs=options, reasoning_history=reasoning_history)
     settings = {
-        "inventory_protocol": getattr(args, "inventory_protocol", "stored-hypothesis"),
+        "inventory_protocol": normalize_inventory_protocol(
+            getattr(args, "inventory_protocol", "stored-hypothesis")
+        ),
         "model": model,
         "preset": preset,
         "api_base": api_base,
@@ -860,8 +1120,17 @@ def _provider_and_configuration(
         settings["reasoning_history"] = reasoning_history.setting()
     if tied_confidence_threshold is not None:
         settings["tied_confidence_threshold"] = tied_confidence_threshold
+    for key, value in beam_policy.settings_dict().items():
+        if key != "tied_confidence_threshold":
+            settings[key] = value
+    if report_extensions:
+        settings["report_extensions"] = list(report_extensions)
     if compaction_watermark_tokens is not None:
         settings["compaction_watermark_tokens"] = compaction_watermark_tokens
+    if phoneme_class_mode != "off":
+        settings["phoneme_class_mode"] = phoneme_class_mode
+        if phoneme_classes_file_sha256 is not None:
+            settings["phoneme_classes_file_sha256"] = phoneme_classes_file_sha256
     provider.reasoning_decision = {**history_record, **(
         reasoning_history.setting() if reasoning_history is not None else {"mode": "drop"})}
     retry_settings = {
@@ -878,7 +1147,9 @@ def _provider_and_configuration(
         # Token overrides are model-visible budgets, not recovery patience.
         for key in ("allow_truncation_backoff", "truncation_max_tokens_ceiling"):
             settings[key] = give_up_settings.pop(key)
-    digests = _behavioural_input_digests(args)
+    digests = _behavioural_input_digests(
+        args, compatibility_policy=compatibility_policy
+    )
     public = {
         **settings,
         "instruction_sha256": digests["the agent instructions"],
@@ -1065,15 +1336,111 @@ def _with_reasoning_history(summary: dict, decision: dict | None) -> dict:
     return {**summary, "reasoning_history": decision}
 
 
+class _TrackExplicitStoreAction(argparse.Action):
+    """Store an option value while recording that it was explicitly supplied on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_cli_flags", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_cli_flags", explicit)
+        explicit.add(self.dest)
+
+
+class _TrackExplicitAppendAction(argparse.Action):
+    """Append an option value while recording that it was explicitly supplied on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        current = getattr(namespace, self.dest, None)
+        updated = list(current) if current is not None else []
+        updated.append(values)
+        setattr(namespace, self.dest, updated)
+        explicit = getattr(namespace, "_explicit_cli_flags", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_cli_flags", explicit)
+        explicit.add(self.dest)
+
+
+def _validate_strict_v1_resume_flags(args: argparse.Namespace) -> None:
+    """Refuse Wave 1/2 flags when resuming a legacy `strict-v1` checkpoint."""
+    explicit: set[str] = set(getattr(args, "_explicit_cli_flags", ()))
+    unsupported: list[str] = []
+
+    raw_top_k = getattr(args, "survey_child_beam_top_k", str(DEFAULT_SURVEY_CHILD_BEAM_TOP_K))
+    top_k_requested = (
+        "survey_child_beam_top_k" in explicit
+        or (
+            not explicit
+            and raw_top_k not in (None, str(DEFAULT_SURVEY_CHILD_BEAM_TOP_K), DEFAULT_SURVEY_CHILD_BEAM_TOP_K)
+        )
+    )
+    if top_k_requested:
+        parsed_top_k = _parse_survey_child_beam_top_k(raw_top_k)
+        if parsed_top_k is not None:
+            unsupported.append(f"--survey-child-beam-top-k={raw_top_k}")
+
+    raw_max_dev = getattr(args, "max_group_deviations", "auto")
+    max_dev_requested = (
+        "max_group_deviations" in explicit
+        or (not explicit and raw_max_dev not in (None, "auto"))
+    )
+    if max_dev_requested:
+        parsed_max_dev = _parse_max_group_deviations(
+            raw_max_dev,
+            soft_unequal_alternatives=bool(getattr(args, "soft_unequal_alternatives", False)),
+            expand_single_unit_residue_ties=bool(
+                getattr(args, "expand_single_unit_residue_ties", False)
+            ),
+        )
+        if parsed_max_dev is not None or str(raw_max_dev).strip().lower() not in {"none", "unlimited"}:
+            unsupported.append(f"--max-group-deviations={raw_max_dev}")
+
+    peripheral_policy = (
+        getattr(args, "peripheral_residue_policy", "witness_default")
+        or "witness_default"
+    )
+    if peripheral_policy != "witness_default":
+        unsupported.append(f"--peripheral-residue-policy={peripheral_policy}")
+
+    phoneme_class_mode = getattr(args, "phoneme_class_mode", "off") or "off"
+    if phoneme_class_mode != "off":
+        unsupported.append(f"--phoneme-class-mode={phoneme_class_mode}")
+
+    if getattr(args, "phoneme_classes_file", None):
+        unsupported.append("--phoneme-classes-file")
+
+    if getattr(args, "proposed_phoneme_classes_dir", None):
+        unsupported.append("--proposed-phoneme-classes-dir")
+
+    report_extensions = getattr(args, "report_extensions", None) or ()
+    if report_extensions:
+        unsupported.append(
+            "--report-extension=" + ",".join(sorted(set(report_extensions)))
+        )
+
+    if unsupported:
+        raise ValueError(
+            "cannot resume strict-v1 checkpoint with Wave 1/2 flags that strict-v1 "
+            f"does not execute: {', '.join(unsupported)}; omit these flags to resume "
+            "under strict-v1 semantics or start a fresh run"
+        )
+
+
 def _with_runtime_metadata(
     summary: dict,
     *,
     args: argparse.Namespace,
     decision: dict | None,
     orchestrator: AgentOrchestrator,
+    compatibility_policy: str = "operational-retry-v1",
 ) -> dict:
     enriched = _with_reasoning_history(summary, decision)
-    return {
+    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(
+        args, compatibility_policy=compatibility_policy
+    )
+    metadata = {
         **enriched,
         "tied_confidence_threshold": getattr(args, "tied_confidence_threshold", None),
         "compaction_watermark_tokens": getattr(args, "compaction_watermark_tokens", None),
@@ -1083,23 +1450,70 @@ def _with_runtime_metadata(
             "max_total_cost_usd": args.max_total_cost_usd,
         },
     }
+    for key, value in beam_policy.settings_dict().items():
+        if key != "tied_confidence_threshold":
+            metadata[key] = value
+    if report_extensions:
+        metadata["report_extensions"] = list(report_extensions)
+    phoneme_class_mode, _, _, phoneme_classes_file_sha256 = (
+        _parse_phoneme_class_config(args, compatibility_policy=compatibility_policy)
+    )
+    if phoneme_class_mode != "off":
+        metadata["phoneme_class_mode"] = phoneme_class_mode
+        if phoneme_classes_file_sha256 is not None:
+            metadata["phoneme_classes_file_sha256"] = phoneme_classes_file_sha256
+    return metadata
 
 
 def _write_run_summary(path: Path, summary: dict, request_journal: JsonlRequestJournal | None = None) -> None:
     """Replace the run summary atomically, then mark it in the journal.
 
-    The marker tells a later resume that this summary covers every journaled
-    session so far, so it is written only once the summary is durable.
+    The summary records a `usage_journal_watermark` naming the exact number of
+    matching journal records it already covers plus a unique `marker_id`, and
+    the same `marker_id` is then appended as `USAGE_RECORDED_EVENT`. If a crash
+    occurs right between replacing `run_summary.json` and appending the journal
+    marker, `_resume_usage` recognizes the watermark and reconciles from index
+    `covered_records` instead of double-counting earlier effort.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        handle.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    temporary.replace(path)
+    summary_to_write = summary
+    marker_id: str | None = None
+    covered_records: int | None = None
     if request_journal is not None:
-        request_journal.record(USAGE_RECORDED_EVENT, usage=summary.get("usage"))
+        existing = read_request_journal(
+            request_journal.path,
+            request_journal.run_id,
+            request_journal.configuration_sha256,
+        )
+        covered_records = len(existing) if existing is not None else 0
+        marker_id = uuid.uuid4().hex
+        summary_to_write = {
+            **summary,
+            "usage_journal_watermark": {
+                "marker_id": marker_id,
+                "covered_records": covered_records,
+            },
+        }
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(summary_to_write, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if request_journal is not None:
+        request_journal.record(
+            USAGE_RECORDED_EVENT,
+            marker_id=marker_id,
+            covered_records=covered_records,
+            usage=summary.get("usage"),
+        )
 
 
 REQUEST_JOURNAL_SETTING = "request_journal"
@@ -1110,15 +1524,63 @@ in-flight effort and is treated as missing history, never as zero effort.
 """
 
 
+def _apply_summary_watermark(
+    journal: list[dict] | None,
+    saved_usage: dict,
+    watermark: object,
+) -> list[dict] | None:
+    """Close the crash window between replacing `run_summary.json` and writing `USAGE_RECORDED_EVENT`."""
+    if journal is None or not isinstance(watermark, dict):
+        return journal
+    marker_id = watermark.get("marker_id")
+    covered_records = watermark.get("covered_records")
+    if (
+        not isinstance(covered_records, int)
+        or isinstance(covered_records, bool)
+        or covered_records < 0
+        or covered_records > len(journal)
+    ):
+        return journal
+    if isinstance(marker_id, str) and any(
+        record.get("event") == USAGE_RECORDED_EVENT
+        and record.get("marker_id") == marker_id
+        for record in journal
+    ):
+        return journal
+    last_marker_index = max(
+        (
+            index
+            for index, record in enumerate(journal)
+            if record.get("event") == USAGE_RECORDED_EVENT
+        ),
+        default=-1,
+    )
+    if last_marker_index >= covered_records:
+        return journal
+    return [
+        *journal[:covered_records],
+        {
+            "event": USAGE_RECORDED_EVENT,
+            "marker_id": marker_id,
+            "covered_records": covered_records,
+            "usage": saved_usage,
+            "synthesized_from_summary": True,
+        },
+        *journal[covered_records:],
+    ]
+
+
 def _resume_usage(trajectories_path, checkpoint, checkpoint_path, summary_path,
                   run_id: str, configuration_sha256: str) -> ResumeUsage:
     """The cumulative usage a resume restores before it makes any request."""
     saved_usage = {}
+    watermark = None
     if summary_path.exists():
         saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))
         if (saved_summary.get("run_id"), saved_summary.get("configuration_sha256")) != (run_id, configuration_sha256):
             raise ValueError("resume summary belongs to another run/configuration")
         saved_usage = saved_summary.get("usage", {})
+        watermark = saved_summary.get("usage_journal_watermark")
     # Every distinct attempt's effort counts, while outcomes count each node once.
     try:
         previous = tuple({
@@ -1127,9 +1589,11 @@ def _resume_usage(trajectories_path, checkpoint, checkpoint_path, summary_path,
         }.values()) if Path(trajectories_path).exists() else ()
     except OSError:
         previous = ()
+    journal = read_request_journal(request_journal_path(checkpoint_path), run_id, configuration_sha256)
+    journal = _apply_summary_watermark(journal, saved_usage, watermark)
     return reconcile_resume_usage(
         saved_usage=saved_usage, trajectories=previous,
-        journal=read_request_journal(request_journal_path(checkpoint_path), run_id, configuration_sha256),
+        journal=journal,
         journaled=checkpoint.operational_settings.get(REQUEST_JOURNAL_SETTING) == REQUEST_JOURNAL_VERSION,
         checkpointed_node_ids=checkpoint.steps_by_node,
     )
@@ -1206,6 +1670,30 @@ def _recover_finalized_steps(path, checkpoint, dataset, beam_width):
     return checkpoint
 
 
+def _validate_resume_loop_limit(
+    value: int | None,
+    *,
+    flag_name: str,
+    limit_label: str,
+) -> int | None:
+    """Validate an optional resume-only per-node limit (`>= 0`; `0` removes the cap)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or value < 0:
+        raise ValueError(f"{flag_name} must be >= 0 (0 removes the {limit_label})")
+    return value
+
+
+def _resolve_resume_loop_limit(
+    base_limit: int,
+    resume_override: int | None,
+) -> int | None:
+    """Apply a validated resume-only per-node override (`0` -> unlimited/`None`)."""
+    if resume_override is None:
+        return base_limit
+    return None if resume_override == 0 else resume_override
+
+
 def _command_infer(args: argparse.Namespace) -> None:
     if args.allow_truncation_backoff and args.truncation_max_tokens_ceiling is None:
         raise ValueError(
@@ -1213,6 +1701,32 @@ def _command_infer(args: argparse.Namespace) -> None:
             "--truncation-max-tokens-ceiling; the harness will not override a "
             "user-supplied provider option without an explicit bound"
         )
+    # Validate resume/recovery flags up front so invalid values fail fast before
+    # provider preflight or checkpoint/journal file creation.
+    unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
+        getattr(args, "unknown_cost_reserve_usd", None),
+        name="--unknown-cost-reserve-usd",
+    )
+    resume_max_turns = getattr(args, "resume_max_turns", None)
+    resume_max_tool_calls = getattr(args, "resume_max_tool_calls", None)
+    if (
+        resume_max_turns is not None or resume_max_tool_calls is not None
+    ) and not args.resume:
+        raise ValueError("--resume-max-turns and --resume-max-tool-calls require --resume")
+    resume_max_turns = _validate_resume_loop_limit(
+        resume_max_turns,
+        flag_name="--resume-max-turns",
+        limit_label="per-node turn limit",
+    )
+    resume_max_tool_calls = _validate_resume_loop_limit(
+        resume_max_tool_calls,
+        flag_name="--resume-max-tool-calls",
+        limit_label="per-node tool-call limit",
+    )
+    effective_max_turns = _resolve_resume_loop_limit(args.max_turns, resume_max_turns)
+    effective_max_tool_calls = _resolve_resume_loop_limit(
+        args.max_tool_calls, resume_max_tool_calls
+    )
     input_path = Path(args.input).expanduser()
     input_text = input_path.read_text(encoding="utf-8")
     payload = WorkbenchPayload.model_validate_json(input_text)
@@ -1228,6 +1742,12 @@ def _command_infer(args: argparse.Namespace) -> None:
     changed_run_caps = False
     orig_run_caps: dict[str, Any] = {}
     curr_run_caps: dict[str, Any] = {}
+    if (
+        args.resume
+        and checkpoint is not None
+        and checkpoint.compatibility_policy == "strict-v1"
+    ):
+        _validate_strict_v1_resume_flags(args)
     if (
         args.resume
         and checkpoint is not None
@@ -1354,9 +1874,13 @@ def _command_infer(args: argparse.Namespace) -> None:
     orchestrator = AgentOrchestrator(
         provider,
         instructions=_selected_instructions(args),
-        registry=default_tool_registry(inventory_protocol=getattr(args, "inventory_protocol", "stored-hypothesis")),
-        max_turns=args.max_turns,
-        max_tool_calls=args.max_tool_calls,
+        registry=default_tool_registry(
+            inventory_protocol=normalize_inventory_protocol(
+                getattr(args, "inventory_protocol", "stored-hypothesis")
+            )
+        ),
+        max_turns=effective_max_turns,
+        max_tool_calls=effective_max_tool_calls,
         max_retries=args.max_retries,
         retry_backoff_seconds=args.retry_backoff_seconds,
         max_retry_seconds=args.max_retry_seconds,
@@ -1365,6 +1889,7 @@ def _command_infer(args: argparse.Namespace) -> None:
         max_total_tool_calls=args.max_total_tool_calls,
         max_run_seconds=args.max_run_seconds,
         max_total_cost_usd=args.max_total_cost_usd,
+        unknown_cost_reserve_usd=unknown_cost_reserve_usd,
         max_repeated_tool_failures=args.max_repeated_tool_failures,
         stall_window_calls=args.stall_window_calls,
         max_truncated_responses=args.max_truncated_responses,
@@ -1382,6 +1907,17 @@ def _command_infer(args: argparse.Namespace) -> None:
         anchor_policy=AnchorPolicy(args.anchor_policy),
         anchor_match_factor=args.anchor_match_factor,
     )
+    compat_policy = (
+        checkpoint.compatibility_policy
+        if checkpoint is not None
+        else "operational-retry-v1"
+    )
+    beam_policy, report_extensions = _beam_policy_and_extensions_from_args(
+        args, compatibility_policy=compat_policy
+    )
+    phoneme_class_mode, _, phoneme_classes_spec, _ = _parse_phoneme_class_config(
+        args, compatibility_policy=compat_policy
+    )
     service = ReconstructionService(
         AgenticNodeReconstructor(
             orchestrator,
@@ -1389,6 +1925,13 @@ def _command_infer(args: argparse.Namespace) -> None:
             fail_fast=args.fail_fast,
             max_failed_nodes=args.max_failed_nodes,
             tied_confidence_threshold=args.tied_confidence_threshold,
+            beam_policy=beam_policy,
+            report_extensions=report_extensions,
+            phoneme_class_mode=phoneme_class_mode,
+            phoneme_classes_spec=phoneme_classes_spec,
+            proposed_phoneme_classes_dir=getattr(
+                args, "proposed_phoneme_classes_dir", None
+            ),
         )
     )
 
@@ -1441,6 +1984,44 @@ def _command_infer(args: argparse.Namespace) -> None:
                 original_run_caps=orig_run_caps,
                 current_run_caps=curr_run_caps,
             )
+        if unknown_cost_reserve_usd is not None:
+            print(
+                f"note: resuming with --unknown-cost-reserve-usd={unknown_cost_reserve_usd:.4f} "
+                "charged per unknown-cost provider request against --max-total-cost-usd.",
+                file=sys.stderr,
+            )
+            orchestrator._emit(
+                AgentEventKind.RESUME_SETTINGS_CHANGED,
+                "run",
+                "unknown-cost reserve enabled on resume",
+                component="unknown-cost reserve",
+                unknown_cost_reserve_usd=unknown_cost_reserve_usd,
+            )
+        if resume_max_turns is not None or resume_max_tool_calls is not None:
+            turns_label = (
+                "unlimited" if effective_max_turns is None else str(effective_max_turns)
+            )
+            tool_calls_label = (
+                "unlimited"
+                if effective_max_tool_calls is None
+                else str(effective_max_tool_calls)
+            )
+            print(
+                "note: resuming with overridden per-node loop limits "
+                f"(max_turns={turns_label}, max_tool_calls={tool_calls_label}) "
+                "while keeping the original checkpoint configuration digest.",
+                file=sys.stderr,
+            )
+            orchestrator._emit(
+                AgentEventKind.RESUME_SETTINGS_CHANGED,
+                "run",
+                "per-node loop limits overridden on resume",
+                component="per-node loop limits",
+                original_max_turns=args.max_turns,
+                current_max_turns=effective_max_turns,
+                original_max_tool_calls=args.max_tool_calls,
+                current_max_tool_calls=effective_max_tool_calls,
+            )
         if summary_path.exists():
             saved_summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
             if (
@@ -1451,6 +2032,9 @@ def _command_infer(args: argparse.Namespace) -> None:
                     saved_summary_data.get("compaction"),
                     keep_node_ids=checkpoint.steps_by_node,
                 )
+        if request_journal is not None:
+            request_journal._drop_torn_tail()
+            request_journal._tail_checked = True
         resumed = _resume_usage(args.trajectories, checkpoint, checkpoint_store.path,
                                 summary_path, run_id, configuration_sha256)
         _warn_incomplete_history(resumed)
@@ -1472,6 +2056,7 @@ def _command_infer(args: argparse.Namespace) -> None:
                 args=args,
                 decision=decision,
                 orchestrator=orchestrator,
+                compatibility_policy=compat_policy,
             ),
             request_journal,
         )
@@ -1488,6 +2073,7 @@ def _command_infer(args: argparse.Namespace) -> None:
                     args=args,
                     decision=decision,
                     orchestrator=orchestrator,
+                    compatibility_policy=compat_policy,
                 ),
                 request_journal,
             )
@@ -1501,6 +2087,7 @@ def _command_infer(args: argparse.Namespace) -> None:
             args=args,
             decision=decision,
             orchestrator=orchestrator,
+            compatibility_policy=compat_policy,
         ),
         request_journal,
     )
@@ -2271,9 +2858,9 @@ def _parser() -> argparse.ArgumentParser:
     infer.add_argument("--agent-instructions", help="Explicit system-text arm; content is hashed. Default: packaged corrected instructions.")
     infer.add_argument(
         "--inventory-protocol",
-        choices=("full-payload", "stored-hypothesis", "stored-hypothesis-v2"),
+        choices=(*INVENTORY_PROTOCOLS, "stored-hypothesis-v2"),
         default="stored-hypothesis",
-        help="Independently select compact choices/immutable handles (v1 or incremental v2) or full inventory payloads; both commit shapes remain supported.",
+        help="Select compact choices/immutable handles with incremental patching (stored-hypothesis, default; stored-hypothesis-v2 accepted as a backwards-compatible alias) or full inventory payloads (full-payload); both commit shapes remain supported.",
     )
     infer.add_argument("--max-tool-calls", type=int, default=64)
     infer.add_argument("--max-retries", type=int, default=6)
@@ -2285,6 +2872,38 @@ def _parser() -> argparse.ArgumentParser:
     infer.add_argument("--max-run-seconds", type=float)
     infer.add_argument("--max-total-cost-usd", type=float)
     infer.add_argument(
+        "--unknown-cost-reserve-usd",
+        type=float,
+        default=None,
+        help=(
+            "Optional positive worst-case USD reserve charged per unknown-cost "
+            "provider request against --max-total-cost-usd (for example when "
+            "resuming after an HTTP timeout with unknown response state). When "
+            "omitted, any unknown-cost request stops a cost-capped run. Does "
+            "not affect configuration_sha256."
+        ),
+    )
+    infer.add_argument(
+        "--resume-max-turns",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only override for per-node model turn cap (0 removes the "
+            "per-node turn limit, relying on cost/time/stall caps instead). "
+            "Requires --resume and keeps the checkpoint's configuration_sha256."
+        ),
+    )
+    infer.add_argument(
+        "--resume-max-tool-calls",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only override for per-node tool-call cap (0 removes the "
+            "per-node tool-call limit). Requires --resume and keeps the "
+            "checkpoint's configuration_sha256."
+        ),
+    )
+    infer.add_argument(
         "--tied-confidence-threshold",
         type=float,
         default=None,
@@ -2293,6 +2912,119 @@ def _parser() -> argparse.ArgumentParser:
             "retaining tied proto-segments in assembled intermediate beams "
             "(R05). Passed to both preview and committed ProtoInventoryAssembler "
             "call sites; joins configuration_sha256 only when set."
+        ),
+    )
+    infer.add_argument(
+        "--normalize-column-outcomes",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in BeamPolicy flag: normalize committed column outcome masses "
+            "per column so single-outcome committed columns carry log(1.0)=0.0 "
+            "(eliminating identity confidence length bias) while keeping "
+            "residue columns at log(0.25). Joins configuration_sha256 only when set."
+        ),
+    )
+    infer.add_argument(
+        "--soft-unequal-alternatives",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in BeamPolicy flag (Option 5B): expand committed columns with "
+            "confidence c < 1.0 (and <= --tied-confidence-threshold when set), "
+            "assigning chosen mass c and splitting (1-c)/(K-1) across competing "
+            "alternatives with uncommitted reflex rivals capped below committed "
+            "rivals and residue mass. Joins configuration_sha256 only when set."
+        ),
+    )
+    infer.add_argument(
+        "--expand-single-unit-residue-ties",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in BeamPolicy flag: on single-unit concepts, expand uncommitted "
+            "residue_policy columns with >= 2 distinct non-gap daughter reflexes "
+            "at equal log(0.25) mass. Joins configuration_sha256 only when set."
+        ),
+    )
+    infer.add_argument(
+        "--survey-child-beam-top-k",
+        action=_TrackExplicitStoreAction,
+        default=str(DEFAULT_SURVEY_CHILD_BEAM_TOP_K),
+        help=(
+            "Cap reconstructed internal child beam candidates during survey and "
+            "proto-assembly to the top K ranks (positive integer, or 'none'/'all'/'0' "
+            f"for uncapped; default {DEFAULT_SURVEY_CHILD_BEAM_TOP_K}). Observed leaf "
+            "forms are never capped. Joins configuration_sha256 when set."
+        ),
+    )
+    infer.add_argument(
+        "--max-group-deviations",
+        action=_TrackExplicitStoreAction,
+        default="auto",
+        help=(
+            "Maximum simultaneous subordinate outcome-group deviations during "
+            "tied/soft beam expansion (non-negative integer, 'auto', or "
+            "'none'/'unlimited'; default 'auto' -> 1 when --soft-unequal-alternatives "
+            "or --expand-single-unit-residue-ties is enabled, else none). Exact "
+            "equal-mass ties have zero deviation cost and are never suppressed."
+        ),
+    )
+    infer.add_argument(
+        "--peripheral-residue-policy",
+        action=_TrackExplicitStoreAction,
+        choices=("witness_default", "cladistic_tie"),
+        default="witness_default",
+        help=(
+            "How outer peripheral single-witness residue spans are scored when "
+            "--expand-single-unit-residue-ties is active ('witness_default' "
+            "preserves witness orientation; 'cladistic_tie' scores atomic span "
+            "retention vs deletion at 1/d vs (d-1)/d across d stem-attested children)."
+        ),
+    )
+    infer.add_argument(
+        "--phoneme-class-mode",
+        action=_TrackExplicitStoreAction,
+        choices=PHONEME_CLASS_MODES,
+        default="off",
+        help=(
+            "Phoneme class conditioning mode: 'off' (default, literal segments "
+            "and explicit disjunctions only), 'model' (agent may declare and "
+            "reference $CLASS_ID classes), or 'file' (read-only classes from "
+            "--phoneme-classes-file)."
+        ),
+    )
+    infer.add_argument(
+        "--phoneme-classes-file",
+        action=_TrackExplicitStoreAction,
+        type=str,
+        default=None,
+        help=(
+            "Path to a JSON or YAML phoneme class specification file. Required "
+            "when --phoneme-class-mode=file and disallowed otherwise."
+        ),
+    )
+    infer.add_argument(
+        "--proposed-phoneme-classes-dir",
+        action=_TrackExplicitStoreAction,
+        type=str,
+        default=None,
+        help=(
+            "Optional directory where per-node proposed phoneme-class JSON "
+            "artifacts are written in --phoneme-class-mode=model. Does not "
+            "affect configuration_sha256."
+        ),
+    )
+    infer.add_argument(
+        "--report-extension",
+        dest="report_extensions",
+        action=_TrackExplicitAppendAction,
+        choices=("assembly_provenance", "context_association"),
+        default=None,
+        help=(
+            "Opt-in live tool-report extension (repeatable). When omitted, tool "
+            "outputs omit extension keys and stay byte-identical; joins "
+            "configuration_sha256 only when set."
         ),
     )
     infer.add_argument(
@@ -2487,6 +3219,60 @@ def _parser() -> argparse.ArgumentParser:
         "--no-oracle",
         action="store_true",
         help="Skip the oracle-ceiling measurement of the same payload.",
+    )
+    sweep.add_argument(
+        "--normalize-column-outcomes",
+        action="store_true",
+        default=False,
+        help="Forwarded to every `infer` invocation; see `infer --normalize-column-outcomes`.",
+    )
+    sweep.add_argument(
+        "--soft-unequal-alternatives",
+        action="store_true",
+        default=False,
+        help="Forwarded to every `infer` invocation; see `infer --soft-unequal-alternatives`.",
+    )
+    sweep.add_argument(
+        "--expand-single-unit-residue-ties",
+        action="store_true",
+        default=False,
+        help="Forwarded to every `infer` invocation; see `infer --expand-single-unit-residue-ties`.",
+    )
+    sweep.add_argument(
+        "--survey-child-beam-top-k",
+        default=str(DEFAULT_SURVEY_CHILD_BEAM_TOP_K),
+        help="Forwarded to every `infer` invocation; see `infer --survey-child-beam-top-k`.",
+    )
+    sweep.add_argument(
+        "--max-group-deviations",
+        default="auto",
+        help="Forwarded to every `infer` invocation; see `infer --max-group-deviations`.",
+    )
+    sweep.add_argument(
+        "--peripheral-residue-policy",
+        choices=("witness_default", "cladistic_tie"),
+        default="witness_default",
+        help="Forwarded to every `infer` invocation; see `infer --peripheral-residue-policy`.",
+    )
+    sweep.add_argument(
+        "--phoneme-class-mode",
+        choices=PHONEME_CLASS_MODES,
+        default="off",
+        help="Forwarded to every `infer` invocation; see `infer --phoneme-class-mode`.",
+    )
+    sweep.add_argument(
+        "--phoneme-classes-file",
+        type=str,
+        default=None,
+        help="Forwarded to every `infer` invocation; see `infer --phoneme-classes-file`.",
+    )
+    sweep.add_argument(
+        "--report-extension",
+        dest="report_extensions",
+        action="append",
+        choices=("assembly_provenance", "context_association"),
+        default=None,
+        help="Forwarded to every `infer` invocation; see `infer --report-extension`.",
     )
     sweep.add_argument(
         "--infer-arg",

@@ -280,15 +280,63 @@ def test_search_forms_shows_the_slim_form_and_keeps_the_full_one() -> None:
 
 def test_cascade_final_forms_drop_provenance_and_convergence_still_reads_them() -> None:
     state = _context()
-    payload = _execute(
+    summary_payload = _execute(
         state,
         "test_rule_cascade",
-        call_id="cascade",
+        call_id="cascade-summary",
         rules=[{"dsl": "f > p / #_", "source_child_ids": ["B"]}],
     )
-    assert "provenance" not in json.dumps(payload["final_forms"])
-    assert payload["convergence"] is not None
-    stored = state.cascade_validations["cascade"]
+    assert summary_payload["final_forms"] == []
+    assert summary_payload["final_forms_truncated"] is True
+    assert summary_payload["total_form_count"] == 8
+    assert summary_payload["changed_form_count"] >= 1
+    assert (
+        summary_payload["changed_form_count"] + summary_payload["unchanged_form_count"]
+        == summary_payload["total_form_count"]
+    )
+    assert len(summary_payload["changed_form_samples"]) == summary_payload["changed_form_count"]
+    assert len(summary_payload["unchanged_form_samples"]) == summary_payload["unchanged_form_count"]
+    assert summary_payload["convergence"] is not None
+
+    # Default summary cascade remains 100% commit-compatible via validation_call_id.
+    committed = _execute(
+        state,
+        "commit_reconstruction",
+        call_id="commit-from-summary",
+        node_id="PROTO",
+        rules=[
+            {
+                "rule_id": summary_payload["rules"][0]["rule"]["rule_id"],
+                "dsl": "f > p / #_",
+                "source_child_ids": ["B"],
+                "confidence": 0.9,
+                "rationale": "initial f lenition in B",
+                "directionality_rationale": "B innovated initial lenition *p > f while A retained *p.",
+                "validation_call_id": "cascade-summary",
+            }
+        ],
+        anomalies=[],
+        summary="commit from summary cascade",
+    )
+    assert committed["status"] == "committed"
+    assert committed["reconstruction"]["request"]["node_id"] == "PROTO"
+    assert state.commit is not None
+    assert tuple(state.commit.request.rules[0].supporting_form_ids) == tuple(
+        summary_payload["report_summaries"][0]["applied_form_ids"]
+    )
+
+    full_payload = _execute(
+        state,
+        "test_rule_cascade",
+        call_id="cascade-full",
+        rules=[{"dsl": "f > p / #_", "source_child_ids": ["B"]}],
+        detail="full",
+    )
+    assert full_payload["final_forms"]
+    assert full_payload["final_forms_truncated"] is False
+    assert "provenance" not in json.dumps(full_payload["final_forms"])
+    assert full_payload["convergence"] == summary_payload["convergence"]
+    stored = state.cascade_validations["cascade-full"]
     assert all(final.form.provenance == _PROVENANCE for final in stored.final_forms)
 
 

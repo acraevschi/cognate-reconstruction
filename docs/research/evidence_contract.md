@@ -1,157 +1,171 @@
-# Evidence and execution contract — task03 units-v1
+# Evidence and execution contract — `units-v2`
 
-The bounded repair addresses two audited failures. In r2/01 CRAWL, the survey
-places Achang/Xiandao's core against Rangoon's first cognate morpheme, whereas
-whole-word execution places it against the second `tθ` morpheme at column 5.
-FLOWER's core set 7 occurs before the boundary in Achang/Xiandao and after it in
-Rangoon; whole-word execution couples the wrong onsets and leaves an orphan `w`.
-See audit (`docs/research/failure_audit.md`, local only) and traces (`docs/research/failure_audit_traces.md`, local only). NEEDLE's
-witness-gap loss is a separate sparse-material judgment: expose its exact column
-and permit an explicit disposition; never insert the reference onset automatically.
+> **Legacy compatibility (`units-v1` and legacy whole-string):** The initial
+> Task 03 `units-v1` contract is superseded and `units-v1` execution is
+> explicitly refused on the current runtime (requiring its original checkout to
+> execute). Historical `2.0`–`4.0` trajectories, `1.0`/`2.0` checkpoints, and
+> persisted `contract_version == "legacy"` whole-string inventories remain
+> audit-readable and replayable without restamping; persisted legacy
+> `proto_segment` strings (such as historical literal `"null"` or `"+"`) are
+> loaded losslessly via `tolerant_legacy_deserialization()` in
+> `cognate_reconstruction/schemas/inventory.py`. Current trajectories and
+> checkpoints write schema `5.0` / `3.0` (`units-v2` evidence, `units-v1` piece
+> representation).
 
-Two practical designs were considered. A saved per-concept assembly plan alone
-can freeze the inspected columns, but loses their meaning at the next node and
-cannot distinguish identical surfaces with different analyses. Typed candidate
-analysis alone preserves pieces, but matching commitments by reflex tuple still
-allows one unit's decision to fire in another. The chosen small combination is
-typed piece analysis plus exact column bindings built by a shared unit aligner.
-The model approves these bindings by previewing and committing the hypothesis.
-No new inference model or widened beam is proposed.
+## Piece provenance, alignment bindings, and candidate merging
 
-Source pieces carry source form, membership, cognate set, and exact zero-based
-segment positions. Reconstructed pieces carry emitted positions and source/column
-provenance, with cognacy inherited only from an explicit source unit. Unknown
-pieces stay unknown. Whole-form and unannotated forms have a conservative whole
-unit path. Alternative whole-form memberships become separate candidate analyses.
-Uncovered segments and structural boundaries remain explicit, never discarded.
+The evidence model pairs typed piece analysis (`FormAnalysis`) with exact column
+bindings built by the shared unit aligner
+(`cognate_reconstruction/alignment/units.py`):
 
-An evidence column names the concept, ordered child semantic inputs, piece,
-alignment reading, overlays and column position. Equal reflex tuples are only
-aggregated within compatible unit scopes. An inventory binds its set IDs to the
-exact columns it surveyed; execution cannot apply a set outside that binding.
-Survey, preview and commit use every retained candidate analysis, not a hidden
-first/last reading. Paginated tools return compact sample pointers; full previews
-return the source unit and column IDs needed to inspect a miss.
+- **Source and reconstructed pieces:** Source pieces record source form,
+  membership, `cognate_set_id`, and exact zero-based segment positions.
+  Reconstructed pieces record emitted positions and source/column provenance,
+  inheriting cognacy only from an explicit source unit. Unannotated or
+  whole-form inputs follow an equivalent whole-unit geometry; mixed,
+  overlapping, or discontinuous source annotations take an explicit
+  `whole:unknown` fallback retaining every supplied membership as provenance,
+  replaceable by the model via `analysis_claim`. Uncovered segments and
+  structural boundaries remain explicit and are never discarded.
+- **Exact column bindings and scope:** An evidence column names concept, ordered
+  child inputs, unit/piece, alignment reading, overlays, and column position.
+  Every inventory binds its local `csu-*` set IDs to the exact columns surveyed;
+  execution cannot fire a set outside that binding. Whole-form and full-span
+  simplex units share the same local scoping and geometry. Survey, preview, and
+  commit consider every retained candidate analysis (not a hidden first/last
+  reading).
+- **Piece order and overlays:** Piece order follows the union of source orders
+  when they agree; conflicting orders require an explicit `unit_orders` claim
+  (no lexical sorting or automatic splitting). Changing `unit_orders`,
+  `segmentation_overlay_id`, or `alignment_overlay_id` changes
+  `evidence_revision` and requires re-surveying and a fresh preview. Realignment
+  preserves tokens and source positions; ambiguous whole-word edits on partial
+  units are refused.
+- **Candidate merging and preflight caps:** Candidates merge by surface plus
+  compatible unit claims (unit ID, cognate ID, kind, emitted positions, and
+  order status), combining derivations without splitting branch-support mass.
+  Incompatible analyses with equal surfaces remain separate. Cartesian work is
+  counted before alignment against caps of **4,096** tuples per concept,
+  **65,536** per node, and **250,000** projected columns (and **4,096** for rule
+  combinations); exceeding a cap rejects explicitly with required/allowed counts
+  rather than silently dropping analyses (with best-first truncation where
+  explicitly bounded).
+- **Derived DSL boundary:** `derived_rules_scope="unscoped_view"` marks the
+  inventory's derived branch-rule view as an unscoped approximation rather than
+  an executable substitute for approved column-bound assembly. Individually
+  validated rule commits remain executable.
 
-Piece order follows the union of source orders when those agree. Conflicting
-orders require an explicit model claim specifying the unit order; no lexical
-sorting or convenient splitting chooses ancestral morphology. That claim changes
-the evidence reading and requires a new survey and preview. Realignment preserves
-tokens and source positions; ambiguous whole-word edits on partial units are
-refused with remediation to specify the unit. Segmentation remaps indices through
-boundary-only edits and changes the evidence revision.
+## Local sets, descriptive recurrence, and `shared_claims`
 
-Candidates merge by surface plus compatible unit claims (unit ID, cognate ID,
-kind, emitted positions and order status). Different source histories merge into
-the candidate's source/column unions and remain separately recorded in derivations;
-they do not split branch-support mass. Incompatible analyses with equal surfaces
-remain separate. Distributions record pre-prune/pruned counts; rule diagnostics
-also count pruned partial states. Cartesian work is counted before alignment:
-4,096 tuples per concept, 65,536 per node and a conservative 250,000 projected
-column limit. Exceeding a limit rejects the operation with required/allowed counts
-rather than dropping an analysis. Rule combinations also refuse a product above
-4,096. Caches include concept, child order, segments, full provenance and overlays.
+- **Survey readings:** `summarize_correspondences` defaults to
+  `reading="recurrence"`, returning descriptive `csp-*` pattern rows over
+  compatible reflex tuples with explicit local `member_set_ids`. Structural
+  boundary patterns stay separate from material patterns. Use
+  `reading="local", min_support=1` to inspect individual `csu-*` execution sets.
+  Recurrence rows do not declare cognacy or authorize execution on their own.
+- **Explicit shared expansion:** `shared_claims` select a `csp-*` `pattern_id`
+  with one `proto_segment` (including explicit `null`), `confidence`,
+  `rationale`, and optional `conditioning` / `directionality_rationale` (plus
+  optional `member_set_ids` or `exclude_set_ids`; see
+  [protocol_revision.md](protocol_revision.md)). Only selected local `csu-*`
+  members expand into ordinary column-bound local commitments. Persisted commits
+  store both expanded local commitments and materialized
+  `approved_shared_claims` provenance.
+- **Model vs. harness boundary:** The model chooses proto-values, deletions,
+  residue policy/dispositions, restorations, conditioning, and unresolved
+  ancestral piece orders. The harness aligns identified pieces, verifies exact
+  provenance/bindings, and reports uncertainty; it never infers cognacy from
+  spelling or imports scorer-only targets.
 
-Mixed, overlapping or discontinuous source annotations take an explicitly noted
-unknown whole-form fallback, retaining every supplied membership as provenance.
-The model can replace that unresolved partition through `analysis_claim`. This
-does not import reference memberships or equate units from their spelling.
+## Count semantics — `independent-etyma-v1`
 
-A validation is exact to hypothesis, evidence revision and overlays. Changing a
-proto value, confidence, conditioning, residue disposition, restoration, piece
-order or overlay requires previewing that hypothesis again. Re-surveying identical
-evidence is idempotent. New trajectories identify changed semantics; 2.0/3.0
-remain readable. Old inventories replay on their legacy execution path; old
-checkpoints cannot resume into units-v1 without an explicit incompatibility error.
+| Field | Meaning in `units-v2` |
+| --- | --- |
+| `etymon_count` | Distinct supplied `cognate_set_id` values across concepts/columns; a supplied ID is not proof of historical independence. |
+| `unresolved_unit_count` | Distinct `(concept_id, unit_id)` opportunities without a supplied etymon; explicitly unresolved, never inferred as independent etyma. |
+| `support` | `etymon_count + unresolved_unit_count`; computed by the harness, never a model estimate. |
+| `concept_count` | Distinct concepts; may exceed `support` when one supplied etymon recurs in multiple concepts. |
+| `source_column_count` | Distinct unit and positioned child-source combinations; repeated tuple executions deduplicate while alternatives may add combinations. |
+| `occurrence_count` | Distinct exact execution column IDs, including candidate/alternative-dependent possibilities. |
 
-The model chooses proto values, deletions, residue witness, restorations,
-conditioning and any unresolved ancestral order. The harness carries those
-claims, aligns identified pieces, checks exact provenance and reports uncertainty.
-It neither assigns cognacy from resemblance nor imports reference analysis.
-Task02-v1 and task01-v1 diagnostics retain their definitions. Offline probes are
-answer-key-assisted controls, not live quality estimates; real tone and OLD MAN
-scope remain unresolved. Results, measured costs and migration details will be
-recorded in the companion task 03 result document.
+Repeated positions or unrelated child alternatives never inflate independent
+`support`; `min_support` is an inspection filter, not a ban on sparse
+commitments. On internal nodes, `CorrespondenceSet.top1_support` reports rank-1
+child-beam support separately from total `support`. `realign.joins_set_id`
+verifies increased `source_column_count` (accepting a local `csu-*` or
+descriptive `csp-*` handle) and reports `joined_source_column_delta` separately
+from `joined_set_support_delta`.
 
-The conservative scope is an explicit tradeoff: partial-piece sets are scoped
-to their supplied unit ID. Their support is counted within that scope, rather
-than automatically pooling similar tuples across different etyma. Whole-form
-patterns retain their ordinary recurrence reading. This can increase set/tool
-size and lower reported support, and must be included in later cost/quality
-comparisons. It does not license interpreting support-1 material as innovation.
-`derived_rules_scope=unscoped_view` marks the inventory's DSL view: the DSL cannot
-express exact column/unit restrictions, so it is an approximation rather than
-an executable substitute for the approved assembly. Rule commits remain executable.
+## Contrast, choice identity, and scoped witness rules
 
-Runtime and migration details: [evidence migration](evidence_migration.md).
+- **Contrast and choice identity:** Contrast/merger detection requires differing
+  actual child reflex tuples among unconditioned sets sharing a `proto_segment`;
+  distinct scope IDs with identical reflexes are not a merger. `units-v2`
+  permits multiple conditioned values on one local `set_id` (refusing only
+  duplicate `(set_id, conditioning)` pairs) under the **Strict Elsewhere
+  Condition**: any satisfied conditioned claim supersedes `conditioning=null`
+  regardless of relative confidence, and ties among competing applicable claims
+  resolve by `(-confidence, proto_segment, set_id)`. Additive resolution
+  diagnostics record `ColumnResolution.competing_choices` /
+  `decided_by_equal_confidence` and
+  `ReconstructionDiagnostics.columns_with_competing_choices` /
+  `columns_decided_by_equal_confidence` (retaining `columns_decided_by_tie_break`
+  for its historical competing-set meaning).
+  `FamilyReconstructionResult.internal_nodes[].best_lexicon` exports the top
+  candidate's `FormAnalysis` as-is.
+- **Local outgroup retrieval and `polarize`:** Local outgroup lookup compares
+  each outgroup alternative separately within the named concept and unit and
+  verifies that the active children's exact token positions match the approved
+  column (a combined alignment shifting those positions cannot supply a local
+  witness). Known/partial units require a supplied matching outgroup
+  unit/cognacy; missing annotation is never filled from surface similarity.
+  Outgroup alternatives are not multiplied into a joint Cartesian product and
+  obey the same 65,536 pair / 250,000 projected-column cap (`outgroup_work`).
+  Survey profiles report presence only and sample up to 8 witness pointers
+  (`polarize` up to 24) with complete counts and explicit truncation; `polarize`
+  reports observed gaps diagnostically without treating absence as positive
+  witness support.
+- **Restorations and targets:** Partial restorations require a named `unit_id`
+  attested in the cited outgroup (a token in another morpheme of the same word
+  does not license restoration) and respect active segmentation/analysis
+  overlays. Hidden targets and `target_unit_layouts` remain strictly scorer-only
+  (`task04-units-v1`; see [evaluation_contract.md](evaluation_contract.md)).
 
-## Current amendment — task04 units-v2, 2026-10-04
+## Exact-reference, Wave 1/2, and Part 1 Stage 2 additions
 
-The task03 design above is historical. Current implementation/result:
-[evidence repair](evidence_repair.md), [machine results](evidence_repair_results.json).
-Exact local scopes and column bindings remain; whole-form/full-span simplex units
-now have equivalent geometry/local scoping. Default surveys return descriptive
-`reading="recurrence"` rows with `csp-*` IDs and explicit local `member_set_ids`.
-Use `reading="local", min_support=1` for individual `csu-*` commitments. Recurrence
-rows do not declare cognacy or automatically authorize execution.
-
-`shared_claims` explicitly selects a pattern's local members and one proto
-value/null, confidence, rationale and optional conditioning/directionality. Only
-those members expand into ordinary local commitments. Stored expanded requests
-and `approved_shared_claims` retain both execution and approval provenance.
-Different member collections/choices require exact re-preview; exceptions are
-excluded and committed locally, and competing conditioned values remain supported.
-
-Count semantics `independent-etyma-v1`: support is distinct supplied etyma plus
-separately reported unresolved concept/unit opportunities. `etymon_count`,
-`unresolved_unit_count`, `concept_count`, distinct positioned source combinations
-(`source_column_count`) and alternative execution columns (`occurrence_count`)
-are separate. A supplied etymon ID is not source attestation or proof of historical
-independence. Repeated columns/alternatives do not add independent support. Sparse
-values can be explicitly committed; the filter is not a linguistic prohibition.
-Realignment joins verify source-column gain, reporting that and independent-support
-gain separately. Contrast checks require actual reflex-tuple distinctions.
-
-Local outgroup profiles/scoped polarize retain concept/unit/column/source pointers;
-recurrence evidence is labelled separately. Counts are complete, witness examples
-bounded with explicit truncation; absence remains diagnostic, not a positive witness.
-Partial restorations require the named unit in the cited outgroup. Targets stay
-scorer-only. Normal diagnostic target layouts and reconstructed parent pieces reach
-ordinary serialized run evaluation, preserving task02-v1 raw scores and the
-underdetermined order/lost-contrast readings. Piece diagnostics record
-`task04-units-v1` where measured.
-
-Trajectories/checkpoints now write 5.0/3.0. Earlier records remain audit-readable;
-old checkpoints and units-v1 execution require their original semantics/checkout.
-The piece representation stays units-v1. Legacy whole-string replay is unchanged.
-
-
-## Task05 exact-reference amendment — 2026-10-05
-
-[Protocol revision](protocol_revision.md) adds compact local decisions resolved
-through exact IDs, executable versus commit-ready explanation reporting and an
-immutable same-session inventory handle. It changes instruction/native-schema/
-node-checklist hashes, not the units-v2 denominator or piece execution. Proto
-values/nulls, confidence and scientific reasoning are never inferred. Edited
-choices, collections, explanations, overlays or evidence require a new preview.
-Supplementary witness/anchor digests now join active-column revision checks for
-both inventory paths. Full payloads/rules and historical readers remain supported;
-handles are not checkpoint state. Live usability is qualified in the result, not
-inferred from scripted controls or a shorter prompt.
-
-## R01 amendment — choice identity and annotated export, 2026-10-23
-
-Units-v2 allows several conditioned values on one local set; only an identical
-`(set_id, conditioning)` pair is refused. Column resolution keeps the documented
-order `(-confidence, proto_segment, set_id)`. Reporting now identifies competing
-applicable claims by `(set_id, conditioning, proto_segment)`. Additive fields:
-
-- `ColumnResolution.competing_choices` and `decided_by_equal_confidence` (set
-  only when an equal-confidence rival has another value);
-- `ReconstructionDiagnostics.columns_with_competing_choices` and
-  `columns_decided_by_equal_confidence`.
-
-`columns_decided_by_tie_break` keeps its historical competing-set meaning.
-`FamilyReconstructionResult.internal_nodes[].best_lexicon` now carries the top
-candidate's analysis as-is; no membership is inferred from spelling. See
-[R01 repairs](post_review_contract_repairs.md).
+- **Exact-reference & supplementary validation (Task 05 / R01):** Compact local
+  `choices`, immutable same-session `hypothesis_id` handles, commit-readiness
+  gating, and supplementary witness/anchor digests join active-column
+  `evidence_revision` checks for both inventory profiles
+  ([protocol_revision.md](protocol_revision.md);
+  [model_diagnostics_r01_r04.md](model_diagnostics_r01_r04.md)).
+- **Co-occurrence components (`p0_components_v1`, Wave 1):**
+  `concept_unit_components` in `cognate_reconstruction/alignment/units.py`
+  partitions concepts with disjoint cognate-unit co-occurrence graphs into
+  separate competing etymon components assembled via `_assemble_component`
+  (eliminating cross-etymon concatenation chimeras, with single-component
+  `evidence_revision` bit-for-bit invariant and multi-component revisions tagged
+  `p0_components_v1`). `split_cognate_concepts` surfaces neutral diagnostics
+  without forcing unification.
+- **Reduplication, canonical boundaries, and strict epistemic separation (Stage 2):**
+  Repeated occurrences of the same cognate unit within one word receive
+  occurrence-indexed IDs (`cog:<id>`, `cog:<id>#2`) rather than colliding.
+  Structural boundaries carry canonical `boundary:{left}:{right}` IDs.
+  `whole:unknown` and explicit `cog:*` units remain strictly separated
+  epistemically (never merged or promoted by resemblance).
+- **Boundary-free LingPy alignment & seam re-insertion (Stage 2):** New runs
+  strip structural `+`/`-` tokens before LingPy SCA phonetic alignment and
+  deterministically re-insert them at their exact phonetic seam, keeping rule
+  and correspondence environments boundary-transparent unless `+` or `-` is
+  explicitly named. Opt-in `legacy_boundary_blocks=True` is reserved strictly
+  for replaying persisted `contract_version == "legacy"` inventories so
+  historical Burmish beams and score records remain unchanged.
+  `RuleBasedReconstructor` also preserves `FormAnalysis` when pieces remain
+  intact.
+- **Normalized beam scoring & tied-span mechanics (Wave 1/2 & Stage 2):**
+  `beam.normalize_and_prune` stores normalized
+  `log_score = min(0.0, score - normalizer)` (`ln(p) <= 0.0`) while retaining
+  pre-normalization `raw_log_mass` for component quality; capped child beams
+  (`survey_child_beam_top_k`) are renormalized; `max_group_deviations=1` prunes
+  multi-flip chimeras while preserving exact ties and `cladistic_tie` peripheral
+  spans.

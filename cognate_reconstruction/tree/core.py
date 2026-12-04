@@ -42,9 +42,18 @@ def _convert_newick_node(raw: object) -> TreeNode:
     raw_label = raw.name or None  # type: ignore[union-attr]
     if raw_label and len(raw_label) >= 2 and raw_label[0] == raw_label[-1] == "'":
         raw_label = raw_label[1:-1].replace("''", "'")
+    # ``newick.Node.length`` returns ``0.0`` even when no branch length was
+    # written; inspect ``_length`` to distinguish omitted lengths (``None``)
+    # from explicit ``:0`` / ``:0.0`` branch lengths.
+    raw_length = getattr(raw, "_length", None)
+    branch_length = (
+        None
+        if raw_length is None or str(raw_length).strip() == ""
+        else raw.length  # type: ignore[union-attr]
+    )
     node = TreeNode(
         label=raw_label,
-        branch_length=raw.length,  # type: ignore[union-attr]
+        branch_length=branch_length,
     )
     for raw_child in raw.descendants:  # type: ignore[union-attr]
         child = _convert_newick_node(raw_child)

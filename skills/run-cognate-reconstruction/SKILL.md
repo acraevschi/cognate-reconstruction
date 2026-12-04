@@ -7,59 +7,53 @@ description: Operate and inspect the cognate-reconstruction harness: determinist
 
 The harness gives each internal tree node a model session over its direct children.
 The model commits a proto-inventory or ordered child-to-parent rules; deterministic
-tools validate and construct parent beams. Execution and protocol completion do
-not establish linguistic correctness. There is a CLI and artifact reporting;
-local inference additionally needs a model server.
+tools validate and construct parent beams. Protocol completion does not establish
+linguistic correctness.
 
 The source of truth is `skills/run-cognate-reconstruction/driver.py` and this
 tracked skill. `.claude/skills/run-cognate-reconstruction/` is an installed copy
-and can lag. Prefer the tracked paths. Read `docs/current_state.md`,
-`docs/experiment_policy.md` and, where it exists, the local untracked
-`docs/session_handoff.md` before live work.
-The latest direct user instruction takes precedence. Do not infer permission to
-run a broad comparison from permission for a smoke.
+and can lag; prefer tracked paths. Read `docs/current_state.md`,
+`docs/experiment_policy.md`, and (where present) local untracked
+`docs/session_handoff.md` before live work. The latest direct user instruction
+takes precedence; do not infer permission for a broad sweep from smoke permission.
 
 ## Offline checks first
 
 Use the existing `llm_reconstruction` environment; the driver locates its Python,
-with optional COGNATE_PYTHON override. Verify the actual environment rather than
-assuming historical machine/version observations still apply. Do not install or
-rebuild dependencies merely because an environment check fails.
+with optional `COGNATE_PYTHON` override. Verify the actual environment rather than
+assuming historical observations apply, and do not rebuild dependencies merely
+because an environment check fails.
 
-Run relevant semantic tests after changes. One portable suite at completion is:
+Run relevant focused tests after edits, then one portable suite at completion:
 
 ```sh
 conda run -n llm_reconstruction python -m pytest -q -k 'not local_run_artifacts'
-```
-
-The deterministic driver additionally checks the small CLDF fixture:
-
-```sh
 python3 skills/run-cognate-reconstruction/driver.py smoke
 ```
 
-It runs the portable suite, so do not invoke it after the same suite has already
-passed unless a new change/failure justifies repetition. There is no fixed expected
-test count. If conda fails in the current environment, use the env interpreter
-directly; an old sandbox failure is not a permanent property of conda.
+`driver.py smoke` runs the portable suite plus a small CLDF check; skip repeating
+it if the same suite already passed without new edits. There is no fixed expected
+test count.
 
-Task04 ordinary evaluator controls and task05 stored-hypothesis controls:
+Offline deterministic probes and controls (fresh `--output-dir` where written):
 
 ```sh
-conda run -n llm_reconstruction python tools/evidence_repair_controls.py --output-dir /tmp/task04-controls-new
-conda run -n llm_reconstruction python tools/protocol_revision_probe.py --output-dir /tmp/task05-controls-new
+conda run -n llm_reconstruction python tools/evidence_repair_controls.py --output-dir /tmp/task04-controls
+conda run -n llm_reconstruction python tools/protocol_revision_probe.py --output-dir /tmp/task05-controls
+conda run -n llm_reconstruction python tools/hypothesis_critic_probe.py audit-run --run-dir RUN_DIR --definition burmish
+conda run -n llm_reconstruction python tools/forward_prediction_probe.py
+conda run -n llm_reconstruction python tools/experiment_batch.py ledger PLAN_JSON
 ```
 
-Use a fresh directory. These are operator-scripted controls, not live ability.
-Current evidence is units-v2/count independent-etyma-v1, piece representation
-units-v1, raw evaluator task02-v1 and explicit piece evaluator task04-units-v1.
-Preserve scorer-only targets and all alternatives. No source-backed tone category
-mapping is licensed. Read the evidence/evaluation contracts for denominators,
-proxy gold, unresolved units and failure/fallback readings.
+Current evidence uses `units-v2` / `independent-etyma-v1`, raw evaluator
+`task02-v1`, explicit piece evaluator `task04-units-v1`, additive
+`suprasegmental-stripped-v1`, and 2-pass relabelling-invariant `R06` forward
+metrics. Preserve scorer-only targets and all alternatives; no source-backed
+tone-category equivalence mapping is licensed.
 
 ## Discover and select a local model
 
-Check availability when ready for live use. Never choose an ID from memory:
+Check availability before live use; never pick an ID from memory:
 
 ```sh
 python3 skills/run-cognate-reconstruction/driver.py preflight --no-autostart
@@ -68,25 +62,19 @@ curl -s --max-time 8 http://127.0.0.1:1234/v1/models
 ~/.lmstudio/bin/lms ps --json
 ```
 
-The first checks dependencies and API reachability without starting the server.
-The endpoint may list downloaded models; confirm loaded status, quantization,
-context and idle state with lms/current metadata. An answering endpoint with zero
-loaded models is insufficient for a smoke. If unavailable, finish offline work
-and report the missing prerequisite; the owner can prepare the model. Do not load,
-download or displace models or switch to a paid provider automatically.
+Confirm loaded status, quantization, context, and idle state with `lms ps`; a
+reachable endpoint with zero loaded models cannot run a smoke. If unavailable,
+continue offline work and report the missing prerequisite. Never load, download,
+or displace a user's model, or silently fall back to a paid API.
 
-Prefer a currently loaded tool-capable Gemma 4 26B or Qwen3.6 35B MoE-class model,
-as the experiment policy specifies. Qwen3.8 27B is too slow for routine work here.
-If both preferred choices are loaded, select one and record why. A smaller model
-can check protocol with that limited interpretation. Pass the actual served ID
-verbatim, including vendor prefix; lm-studio adds openai/ in trajectory metadata.
-The driver also confirms actual loaded local instances and refuses catalogue-only or
-busy models before creating a run. Its lms loaded-state check is local; remote
-instances require their own loaded-state preflight.
-Keep inference serial; inspect existing harness processes and server traffic first.
-Do not kill unrelated jobs or assume a model's context fits another model.
-
-Read current help before launch:
+Follow `docs/experiment_policy.md` on the local speed-vs-capability tradeoff:
+smaller or MoE models (e.g., Gemma 4 26B A4B, Qwen3.6 35B-A3B) are faster for
+quick protocol smokes, whereas dense `qwen3.8-27b` with a `32,768` output cap
+matched Gemini 3.8 Flash (`19/19`) on Stage C multi-outgroup reasoning where
+3B-active `qwen3.6-35b-a3b` stalled. Pass the exact served ID verbatim; LM Studio
+adds `openai/` in trajectory metadata. `driver.py` verifies local loaded state
+and refuses catalogue-only or busy models before creating a run. Keep inference
+serial and check `--help` before launch:
 
 ```sh
 python3 skills/run-cognate-reconstruction/driver.py run --help
@@ -96,78 +84,75 @@ conda run -n llm_reconstruction python -m cognate_reconstruction.cli run-benchma
 
 ## Bound and freeze a smoke
 
-A smoke asks whether an interface works on one representative fixture. The default
-policy envelope is one node/run, at most 36 turns/80 calls and 1800 seconds; start
-smaller when sufficient. These are caps, not a promise of completion. The adapter shortens timeout to remaining
-request/run patience; synchronous requests still need the SDK/server to honor it.
-Backoff checks cancellation and caps every 0.25 seconds. Nested SDK retries are
-disabled. State request timeout/retries and the one-response cost headroom. Do not launch repeated broad
-sweeps because one smoke fails.
+A smoke tests interface wiring on one representative fixture. Default policy cap:
+one node/run, `--max-run-seconds 1800`, ≤36 turns and ≤80 tool calls per node
+(start smaller when sufficient). Nested SDK retries are disabled, backoff checks
+cancellation, and one-response cost headroom must be reserved under cost caps.
+Do not launch broad sweeps because one smoke fails.
 
 Freeze a manifest before inference: question, stopping/interpretation rules,
-code revision and dirty diff identity, input/tree hashes, target validity,
-evidence/evaluator versions, actual model/quantization/context, effective sampler
-and thinking settings, instruction/tool-schema/node-checklist hashes, protocol,
-selection/filter policy and per-node/run resources. A success needs the actual
-survey, inspected preview and nonempty commit followed by execution; a failed
-or identity-only shortcut does not demonstrate that workflow.
+commit/dirty diff, input/tree hashes, target validity, evidence/evaluator
+versions, actual model/quantization/context, effective sampler and reasoning
+settings, instruction/schema/checklist hashes, protocol, and budgets.
 
-Use the source driver, with an actual served ID substituted:
+Using `driver.py run` (for basic local smokes):
 
 ```sh
 python3 skills/run-cognate-reconstruction/driver.py run --model ACTUAL_SERVED_ID --input FROZEN_INPUT --provider-config MODEL_SAMPLING_JSON --temperature 0.1 --max-turns 24 --max-tool-calls 60 --max-run-seconds 1800 --timeout 300 --max-retries 0 --no-autostart
 ```
 
-Choose sampler and temperature for the stated question, not by copying this example
-across models. `examples/sampling/README.md` records model-specific provenance:
-Gemma's stored config uses top_k=64, top_p=.95, repeat_penalty=1;
-Qwen's uses top_k=20, top_p=.95, min_p=0, repeat_penalty=1. The files omit
-temperature; the CLI flag determines it. Historical Qwen sweeps used 1.0 rather
-than the documented thinking-mode .6; retain that deviation with their results.
-Task03's Gemma smoke used .1 and max_tokens=8192; it stalled without a commit.
-Neither sampler is a demonstrated universal optimum.
+Note flag scope: `driver.py run` forwards core smoke flags (`--model`, `--input`,
+`--preset`, `--provider-config`, `--temperature`, `--reasoning-effort`,
+`--inventory-protocol`, `--agent-instructions`, retry/turn/tool/time/cost caps).
+Use `python -m cognate_reconstruction.cli infer` directly when you need
+`cli.py`-only controls:
+- `--reasoning-history {drop,keep,auto}` (default `auto`: detects from chat
+  template when to resend thinking, keeping it for Gemma 4 and dropping for Qwen/Gemini)
+- `--price-table PATH` (`examples/pricing/`, versioned explicit pricing with
+  cached-token accounting)
+- `--compaction-watermark-tokens N` (prefix-cache-friendly compaction hysteresis)
+- `--tied-confidence-threshold FLOAT` (tied-outcome beam retention threshold)
+- `--stop-after-node NODE` (planned single-node Stage 1 gate before `--resume`)
+- Wave 1/2 controls: `--survey-child-beam-top-k`, `--max-group-deviations`,
+  `--peripheral-residue-policy {witness_default,cladistic_tie}`,
+  `--phoneme-class-mode {off,model,file}`, `--report-extension`
 
-LM Studio panel defaults fill omitted request settings and are invisible to the
-configuration hash. Send intended settings through provider-config, and record
-unobservable server/template thinking settings separately. Check safe request
-metadata after adapter changes. max_tokens must allow reasoning plus the proposed
-tool payload; a stored handle reduces final retranscription but does not eliminate
-preview output or reasoning. Seeded multi-turn histories are not exact replays.
+See `examples/sampling/README.md` for model-specific sampler provenance
+(`gemma-4-26b-a4b.json`, `qwen3.6-35b-a3b.json`); omit temperature in JSON files
+and pass `--temperature` explicitly (unset defaults to `1.0` for Gemini, `0.1`
+for local; Qwen thinking runs use `0.6`). LM Studio panel defaults fill omitted
+parameters invisibly, so pass explicit `--provider-config`. `max_tokens` must fit
+reasoning plus tool payloads (`32,768` for dense 27B thinking, `49,152` for heavy
+Gemini real-family nodes).
 
 ## Inventory protocol and exact linkage
 
-Default `--inventory-protocol stored-hypothesis` offers compact local choices
-(set_id, explicit proto_segment/null, confidence and explanations) and resolves
-only harness-owned reflexes/support. Shared claims explicitly select pattern members.
-`test_proto_assembly` reports executable versus commit_ready and missing explanations.
-A ready hypothesis_id freezes the exact inventory for commit with node_id, summary
-and anomalies. Handle commits reject payload/overlay edits; changed choices,
-collections, explanations or evidence need a new preview. Handles are session-local,
-not checkpoint state. The persisted commitment is the full validated inventory;
-trajectory preview calls retain submitted choices and approved_shared_claims retains
-shared selections.
+The canonical default `--inventory-protocol stored-hypothesis` (`stored-hypothesis-v2`
+remains a backwards-compatible alias) supports:
+- Compact `choices` and `shared_claims` (omitting `member_set_ids` auto-expands
+  all current local `csu-*` members; `exclude_set_ids` or local `choices` carve
+  exceptions), resolving only harness-owned reflexes/support.
+- Incremental `base_hypothesis_id` patching on `test_proto_assembly` (`choices`,
+  `shared_claims`, `drop_set_ids`, `drop_pattern_ids`, `span_dispositions`,
+  `residue_dispositions`, `restorations`, and `phoneme_classes` under
+  `--phoneme-class-mode model`). Changing overlays or `unit_orders` creates a new
+  `evidence_revision` and requires a fresh preview without `base_hypothesis_id`.
+- Structural guards: literal `+`, `-`, and `null` `proto_segment` commitments are
+  rejected on new runs (morpheme boundaries are synthesized structurally), and
+  excessive silent `residue_policy="drop"` concept erasure blocks `commit_ready`.
+- Handle commits freeze the exact validated inventory by `hypothesis_id`; handles
+  are session-local, while persisted commitments store the full validated inventory.
 
-`--inventory-protocol full-payload` disables compact choices/handles while keeping
-the full inventory and rule paths. `--agent-instructions PATH` independently selects
-system text by its content hash. Node commit notes and tool descriptions still
-belong to the runtime package; changing only that file is a system-text comparison,
-not an isolated ablation of every linguistic instruction. Freeze actual schemas
-and note hashes. No countdown is implemented: task01 had no 36-turn failure.
+`--inventory-protocol full-payload` keeps full inventory and rule paths without
+stored handles. `--agent-instructions PATH` overrides system text by content hash.
 
-Instruction/schema/evidence/node-checklist hashes are strict resume boundaries.
-New trajectories remain 5.0 and checkpoints 3.0; old trajectory/checkpoint audit
-readers remain supported, but checkpoints 1.0/2.0 cannot resume under units-v2.
-Changing semantic arms needs a new checkpoint/run. New 3.0 checkpoints declare
-operational-retry-v1: max-retries, retry-backoff-seconds, max-retry-seconds and
-retry-max-delay-seconds may change with recorded differences. Unmarked old 3.0
-checkpoints retain strict retry hashes; no automatic migration occurs. Token-
-backoff permission/ceiling stay semantic. See docs/research/provider_recovery.md.
-The tracked driver forwards all four controls; its smoke default is zero retries.
-Run caps include recorded effort across resumes and are per seed, not per experiment.
-Provider exhaustion/auth/quota/cancellation stop the tree and write incomplete
-run_summary.json; only protocol failures can fall back. Unknown/lost responses
-are not automatically replayed, and absent costs under a cost cap stop the run.
-Give-up thresholds do not waive validation or schema checks.
+Instruction, tool-schema, evidence, phoneme-class, and node-checklist hashes are
+strict resume boundaries. New trajectories write `5.0` and checkpoints `3.0`
+(`operational-retry-v1` allows recorded retry-only changes; legacy `1.0`/`2.0`
+checkpoints stay audit-only). Provider exhaustion, auth, quota, and cancellation
+stop the tree and write an incomplete `run_summary.json`; only protocol failures
+can fall back. Unknown/lost responses are never auto-replayed, and missing costs
+under a cost cap halt the run.
 
 ## Inspect and triage
 
@@ -175,36 +160,33 @@ Give-up thresholds do not waive validation or schema checks.
 python3 skills/run-cognate-reconstruction/driver.py triage --run-dir RUN_DIR
 conda run -n llm_reconstruction python -m cognate_reconstruction.cli inspect-run --run-dir RUN_DIR
 conda run -n llm_reconstruction python -m cognate_reconstruction.cli visualize-run --run-dir RUN_DIR
+conda run -n llm_reconstruction python tools/hypothesis_critic_probe.py audit-run --run-dir RUN_DIR
 ```
 
-Triage reads event rejection counts and the timeline. inspect-run reads stored
-hypotheses, beams and diagnostics; visualize-run shows requests/results together.
-Old records without counters require events; missing metadata is not zero usage
-or proof of provider cause. high_quality is a protocol/export diagnostic, not a
-linguistic grade. Report cumulative request tokens separately from the largest
-request/context size and cached subsets; character counts are not token counts.
+`triage` reads rejection counts and timelines; `inspect-run` reports beams,
+commitments, and diagnostics (including `suprasegmental-stripped-v1` and `R06`
+relabel-invariant corpus B-Cubed F1 where scored); `visualize-run` renders
+interactive HTML; `audit-run` runs the `$0` tiered `R07` critic distinguishing
+hard defects (`invalid_proto_symbol_commitment`, `unanimous_outgroup_contradiction`,
+`uninspected_outgroup_citation`) from non-blocking advisory warnings.
 
-ProtocolStallError means recorded repeated/mixed protocol failures or truncation;
-inspect exact codes/remediation before changing a budget. AgentLoopLimitError is
-a limit outcome. Provider interruptions, abstention, model commits, direct identity
-fallbacks and ancestors consuming failed nodes have different readings. A slow
-live request is not distinguishable from a stuck request by an idle process alone;
-use events and the stated timeout envelope. Do not silently retry a whole smoke.
-Preserve incomplete trajectories/checkpoints before any authorized recovery.
+`high_quality` is a protocol/export diagnostic, not a linguistic grade. Report
+cumulative request tokens separately from peak prompt size and cached subsets.
+Distinguish `ProtocolStallError` (inspect exact rejection codes/remediation),
+`AgentLoopLimitError`, provider interruptions, abstention, direct fallbacks, and
+ancestors consuming fallbacks. Preserve incomplete artifacts before any recovery.
 
 ## Comparative or hosted experiments
 
-Task07 requires instrument/cap/manifest checks, task05 usability, relevant task06
-completion or its bounded exception, and a focused independent interface/manifest
-review unless the owner scopes it out. Begin with one baseline and one candidate
-on identical small inputs, serially, within the policy's two-hour initial pilot.
-Identify an evidence/instruction package wherever pure isolation is unavailable.
-A shorter prompt or successful commitment alone is not better reconstruction.
-
-Hosted Gemini is optional only for task07 or a later explicitly authorized question;
-it is not a smoke fallback. Current default is one small pilot, US$2 total and
-30 minutes, with current model/pricing discovery and explicit worst-case bounds.
-Use existing credentials via the environment without displaying/reading secrets.
-Do not enable search/grounding or retrieve target reconstructions. Unknown costs
-are not zero and historical provider IDs, quota causes and caching percentages
-are not current facts. See experiment_policy.md for the full budget requirements.
+Follow `docs/experiment_policy.md` before any comparative or paid run:
+- Freeze a manifest and enforce whole-batch ceilings serially with
+  `tools/experiment_batch.py`.
+- Hosted Gemini Flash is optional and bounded (standing default: US$2 aggregate /
+  30 minutes; multi-node real-family benchmarks require explicit owner-approved
+  expansion).
+- Gate multi-node runs with `--stop-after-node` (Stage 1) and offline `audit-run`
+  inspection before `--resume` on the full tree.
+- Always pass a verified `--price-table` (`examples/pricing/`) when LiteLLM
+  lacks current rates, reserve one-response cost headroom, read API keys only
+  from environment variables, and never attempt web search or grounding
+  (mechanically refused by `load_provider_options`).

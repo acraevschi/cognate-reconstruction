@@ -117,17 +117,42 @@ class PanelBaseline(Scripted):
     def next_call(self, node, prompt, results):
         if node != self.node:
             return _identity(node)
-        if not results:
-            return "summarize_correspondences", {"reading": "local", "min_support": 1,
-                                                  "limit": SURVEY_LIMIT, "include_outgroup": True}
-        if len(results) == 1:
+        surveys = [r for r in results if "sets" in r]
+        if not surveys:
+            return "summarize_correspondences", {
+                "reading": "local",
+                "min_support": 1,
+                "segment": "Ø",
+                "limit": SURVEY_LIMIT,
+                "include_outgroup": True,
+            }
+        if surveys[-1].get("next_offset") is not None:
+            return "summarize_correspondences", {
+                "reading": "local",
+                "min_support": 1,
+                "segment": "Ø",
+                "offset": surveys[-1]["next_offset"],
+                "limit": SURVEY_LIMIT,
+                "include_outgroup": True,
+            }
+        searches = [r for r in results if "hits" in r]
+        if not searches:
             return "search_forms", {"scope": "available_tree", "node_ids": list(OUTGROUPS), "limit": 200}
-        survey, search = results[0], results[1]
-        witnesses = {row["set_id"]: {w["node_id"] for w in row["witnesses"] if w.get("segment")}
-                     for row in survey.get("outgroup_reflexes", ())}
+        search = searches[-1]
+        all_sets = [item for survey in surveys for item in survey["sets"]]
+        witnesses = {
+            row["set_id"]: {
+                nid
+                for r in row.get("reflexes", ())
+                if r.get("segment")
+                for nid in r.get("node_ids", ())
+            }
+            for survey in surveys
+            for row in survey.get("outgroup_reflexes", ())
+        }
         forms = {(hit["node_id"], hit["form"]["concept_id"]): hit["form"] for hit in search["hits"]}
         rows = []
-        for item in survey["sets"]:
+        for item in all_sets:
             if None not in item["segments"] or all(s is None for s in item["segments"]):
                 continue
             value, confidence = self.decide(item, witnesses.get(item["set_id"], set()), forms)

@@ -569,3 +569,223 @@ def test_resume_emits_each_node_commit_and_completion_once(tmp_path, monkeypatch
     changes = [e for e in events if e["kind"] == "resume_settings_changed"]
     assert changes[0]["details"]["original_retry_settings"]["max_retries"] == 0
     assert changes[0]["details"]["current_retry_settings"]["max_retries"] == 2
+
+
+def test_unknown_cost_reserve_enables_bounded_resume_after_timeout(tmp_path, monkeypatch, capsys):
+    from tests.workbench.test_node_failure_fallback import _infer as with_events
+    # First run completes X (cost 0.10) then hits an unknown-state Timeout on ROOT.
+    timeout_err = normalized_provider_error(TimeoutError("read timed out"))
+    provider1 = Fake(errors=(timeout_err,), fail_node="ROOT", cost=0.10)
+    with pytest.raises(SystemExit):
+        with_events(tmp_path, monkeypatch, "--max-total-cost-usd", "1.0", provider=provider1)
+    assert provider1.nodes == ["X", "ROOT"]
+
+    # Without --unknown-cost-reserve-usd, resuming under --max-total-cost-usd still stops before spending.
+    provider_blocked = Fake(cost=0.10)
+    with pytest.raises(SystemExit):
+        with_events(tmp_path, monkeypatch, "--resume", "--max-total-cost-usd", "1.0", provider=provider_blocked)
+    assert provider_blocked.nodes == []
+    assert "provider cost unavailable" in json.loads((tmp_path / "run_summary.json").read_text())["interruption_reason"]
+
+    # With a reserve that exceeds the cap (0.10 + 1 * 0.95 >= 1.0), resume stops before spending.
+    provider_over = Fake(cost=0.10)
+    with pytest.raises(SystemExit):
+        with_events(
+            tmp_path, monkeypatch, "--resume", "--max-total-cost-usd", "1.0",
+            "--unknown-cost-reserve-usd", "0.95", provider=provider_over,
+        )
+    assert provider_over.nodes == []
+    assert "unknown-cost reserve" in json.loads((tmp_path / "run_summary.json").read_text())["interruption_reason"]
+
+    # With a bounded reserve within the cap (0.10 + 1 * 0.50 < 1.0), X stays restored and ROOT completes.
+    provider_ok = Fake(cost=0.10)
+    with_events(
+        tmp_path, monkeypatch, "--resume", "--max-total-cost-usd", "1.0",
+        "--unknown-cost-reserve-usd", "0.50", provider=provider_ok,
+    )
+    assert provider_ok.nodes == ["ROOT"]
+    assert (tmp_path / "result.json").exists()
+    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    reserve_events = [
+        e for e in events
+        if e["kind"] == "resume_settings_changed" and e["details"].get("component") == "unknown-cost reserve"
+    ]
+    assert len(reserve_events) == 2
+    assert reserve_events[-1]["details"]["unknown_cost_reserve_usd"] == 0.50
+
+    # Non-positive reserve values are rejected.
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        with_events(
+            tmp_path, monkeypatch, "--resume", "--max-total-cost-usd", "1.0",
+            "--unknown-cost-reserve-usd", "0", provider=Fake(cost=0.10),
+        )
+    assert exc.value.code == 2
+    assert "--unknown-cost-reserve-usd must be finite and positive" in capsys.readouterr().err
+
+
+def test_resume_max_turns_zero_removes_per_node_cap_while_enforcing_cost_cap(tmp_path, monkeypatch):
+    from tests.workbench.test_node_failure_fallback import _infer as with_events
+    from cognate_reconstruction.agent.schemas import LLMMessage, LLMToolCall, MessageRole
+
+    class InspectManyThenCommit:
+        model = "test-model"
+
+        def __init__(self, inspect_turns_on_root: int = 3, cost: float = 0.05):
+            self.inspect_turns_on_root = inspect_turns_on_root
+            self.cost = cost
+            self.root_turns = 0
+            self.nodes: list[str] = []
+
+        def complete(self, messages, tools, **kwargs):
+            node = _node_id(messages)
+            self.nodes.append(node)
+            if node == "ROOT" and self.root_turns < self.inspect_turns_on_root:
+                self.root_turns += 1
+                msg = LLMMessage(
+                    role=MessageRole.ASSISTANT,
+                    tool_calls=(
+                        LLMToolCall(
+                            call_id=f"c-list-{self.root_turns}",
+                            name="list_available_nodes",
+                            arguments={},
+                        ),
+                    ),
+                )
+            else:
+                msg = _commit_message(node)
+            return ProviderResponse(
+                message=msg,
+                metadata=ProviderResponseMetadata(usage=ProviderUsage(cost_usd=self.cost)),
+            )
+
+    # Initial run with --max-turns 2 completes X (1 turn) and fails ROOT (needs 4 turns).
+    p1 = InspectManyThenCommit(inspect_turns_on_root=3, cost=0.05)
+    with pytest.raises(SystemExit):
+        with_events(
+            tmp_path, monkeypatch, "--max-turns", "2", "--max-tool-calls", "2",
+            "--max-failed-nodes", "0", "--max-total-cost-usd", "1.0", provider=p1,
+        )
+    assert "X" in p1.nodes and "ROOT" in p1.nodes
+
+    # Resume with --resume-max-turns 0 --resume-max-tool-calls 0 lifts per-node limits
+    # while preserving checkpoint hash and cost cap, allowing ROOT to finish in 4 turns.
+    p2 = InspectManyThenCommit(inspect_turns_on_root=3, cost=0.05)
+    with_events(
+        tmp_path, monkeypatch, "--resume", "--max-turns", "2", "--max-tool-calls", "2",
+        "--max-failed-nodes", "0", "--max-total-cost-usd", "1.0",
+        "--resume-max-turns", "0", "--resume-max-tool-calls", "0", provider=p2,
+    )
+    assert p2.nodes == ["ROOT", "ROOT", "ROOT", "ROOT"]
+    assert (tmp_path / "result.json").exists()
+    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    loop_events = [
+        e for e in events
+        if e["kind"] == "resume_settings_changed" and e["details"].get("component") == "per-node loop limits"
+    ]
+    assert len(loop_events) == 1
+    assert loop_events[0]["details"]["current_max_turns"] is None
+    assert loop_events[0]["details"]["current_max_tool_calls"] is None
+
+
+def test_resume_loop_limit_validation_fails_fast_without_writing_checkpoint(tmp_path, monkeypatch, capsys):
+    from tests.workbench.test_node_failure_fallback import _infer as with_events
+
+    # Resume-only flags without --resume must fail before creating checkpoint/journal files.
+    provider = Fake(cost=0.10)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        with_events(tmp_path, monkeypatch, "--resume-max-turns", "0", provider=provider)
+    assert exc.value.code == 2
+    assert "--resume-max-turns and --resume-max-tool-calls require --resume" in capsys.readouterr().err
+    assert provider.nodes == []
+    assert not (tmp_path / "checkpoint.json").exists()
+    assert not (tmp_path / "checkpoint.requests.jsonl").exists()
+
+    # Negative values are rejected even with --resume.
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        with_events(tmp_path, monkeypatch, "--resume", "--resume-max-turns", "-1", provider=provider)
+    assert exc.value.code == 2
+    assert "--resume-max-turns must be >= 0" in capsys.readouterr().err
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        with_events(tmp_path, monkeypatch, "--resume", "--resume-max-tool-calls", "-2", provider=provider)
+    assert exc.value.code == 2
+    assert "--resume-max-tool-calls must be >= 0" in capsys.readouterr().err
+
+    # Boolean limits are rejected on AgentOrchestrator directly.
+    with pytest.raises(ValueError, match="agent loop limits must be positive"):
+        AgentOrchestrator(Fake(), max_turns=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="agent loop limits must be positive"):
+        AgentOrchestrator(Fake(), max_tool_calls=False)  # type: ignore[arg-type]
+
+
+def test_stage2_resume_forwards_and_validates_recovery_overrides(tmp_path):
+    from tools import real_family_benchmark_probe as probe
+
+    exp_dir = tmp_path / "b09-burmish"
+    probe.freeze(exp_dir, stage="B09", family="burmish")
+    run_dir = probe.default_run_dir(exp_dir, stage="B09", family="burmish")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    CheckpointStore(run_dir / "checkpoint.json").save(
+        FamilyCheckpoint(
+            run_id="b09-burmish-gemini",
+            input_sha256="a" * 64,
+            configuration_sha256="b" * 64,
+            normalized_tree_sha256="c" * 64,
+        )
+    )
+    (run_dir / "run_summary.json").write_text(
+        json.dumps(
+            {
+                "run_id": "b09-burmish-gemini",
+                "configuration_sha256": "b" * 64,
+                "usage": {
+                    "usage_accounting_version": "abrupt-loss-v1",
+                    "reported_cost_usd": 0.5,
+                    "responses_without_cost": 1,
+                    "effort_counts_known": True,
+                    "history_complete": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "trajectories.jsonl").write_text("", encoding="utf-8")
+
+    # Without a reserve, unknown prior cost is refused before building argv.
+    refused = probe.run_stage2_resume(
+        exp_dir, dry_run=True, require_gate=False, stage="B09", family="burmish"
+    )
+    assert refused["refused"] is True
+    assert "stage1_cost_unknown" in refused["reason"]
+
+    # Dry-run forwards explicit recovery flags without duplicating --flag=val in extra_infer_args.
+    dry = probe.run_stage2_resume(
+        exp_dir,
+        dry_run=True,
+        require_gate=False,
+        stage="B09",
+        family="burmish",
+        unknown_cost_reserve_usd=0.5,
+        resume_max_turns=0,
+        resume_max_tool_calls=96,
+        extra_infer_args=("--unknown-cost-reserve-usd=0.5",),
+    )
+    assert dry["dry_run"] is True
+    argv = dry["argv"]
+    assert argv.count("--unknown-cost-reserve-usd") == 0
+    assert "--unknown-cost-reserve-usd=0.5" in argv
+    assert argv[argv.index("--resume-max-turns") + 1] == "0"
+    assert argv[argv.index("--resume-max-tool-calls") + 1] == "96"
+
+    # Invalid values fail fast with matching ValueErrors.
+    with pytest.raises(ValueError, match="--unknown-cost-reserve-usd must be finite and positive"):
+        probe.run_stage2_resume(exp_dir, dry_run=True, require_gate=False, unknown_cost_reserve_usd=0.0)
+    with pytest.raises(ValueError, match="--resume-max-turns must be >= 0"):
+        probe.run_stage2_resume(exp_dir, dry_run=True, require_gate=False, resume_max_turns=-1)
+    with pytest.raises(ValueError, match="--resume-max-tool-calls must be >= 0"):
+        probe.run_stage2_resume(exp_dir, dry_run=True, require_gate=False, resume_max_tool_calls=-1)
+

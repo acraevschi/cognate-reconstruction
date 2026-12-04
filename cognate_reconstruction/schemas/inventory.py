@@ -23,15 +23,31 @@ assembly algorithm these models are the input to.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+import json
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    SerializationInfo,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from cognate_reconstruction.schemas.alignment import GAP_SEGMENT_TOKENS
-from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
+from cognate_reconstruction.schemas.common import (
+    MORPHOLOGICAL_BOUNDARY_TOKENS,
+    NonEmptyStr,
+    WorkbenchModel,
+)
 from cognate_reconstruction.schemas.evidence import ColumnBinding, UnitOrderClaim, PieceSource
+from cognate_reconstruction.schemas.phoneme_classes import PhonemeClassDefinition
 from cognate_reconstruction.schemas.rules import (
     AnomalyReport,
     ReconstructionRule,
@@ -104,6 +120,160 @@ def normalize_written_gaps(row: object) -> object:
     )
 
 
+_LEGACY_TOLERANT_DESERIALIZATION: ContextVar[bool] = ContextVar(
+    "_LEGACY_TOLERANT_DESERIALIZATION",
+    default=False,
+)
+_PROTO_SEGMENT_GAP_SPELLINGS: frozenset[str] = GAP_SEGMENT_TOKENS | frozenset(
+    {"null", "None"}
+)
+
+
+@contextmanager
+def tolerant_legacy_deserialization() -> Iterator[None]:
+    """Preserve historical proto_segment strings (e.g. legacy 'null' or '+') during replay/load."""
+    token = _LEGACY_TOLERANT_DESERIALIZATION.set(True)
+    try:
+        yield
+    finally:
+        _LEGACY_TOLERANT_DESERIALIZATION.reset(token)
+
+
+def _is_legacy_tolerant(info: ValidationInfo | None = None) -> bool:
+    if _LEGACY_TOLERANT_DESERIALIZATION.get():
+        return True
+    ctx = info.context if info is not None else None
+    return isinstance(ctx, Mapping) and bool(ctx.get("legacy_tolerant"))
+
+
+def validate_live_proto_segment(
+    value: object,
+    info: ValidationInfo | None = None,
+) -> object:
+    """Normalize live proto_segment gap spellings and reject blank or boundary tokens.
+
+    Bypassed when ``legacy_tolerant`` is active via ``info.context`` or
+    ``tolerant_legacy_deserialization()`` so banked historical checkpoints and
+    trajectories remain losslessly readable and replayable.
+    """
+    if value is None or not isinstance(value, str):
+        return value
+    if _is_legacy_tolerant(info):
+        return value
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("proto_segment cannot be empty; use null for deletion")
+    if stripped in _PROTO_SEGMENT_GAP_SPELLINGS:
+        return None
+    if stripped in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        raise ValueError(
+            "morpheme boundary tokens '+' and '-' are structural separators, "
+            "not proto-phonemes; do not commit them as proto_segment"
+        )
+    return stripped
+
+
+def conditioning_to_env(
+    conditioning: RuleEnvironment | str | None,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
+) -> RuleEnvironment | None:
+    """Convert a compact DSL conditioning string or RuleEnvironment to canonical RuleEnvironment | None."""
+    if conditioning is None:
+        return None
+    if isinstance(conditioning, RuleEnvironment):
+        return None if conditioning == RuleEnvironment() else conditioning
+    if isinstance(conditioning, str):
+        from cognate_reconstruction.rules.parser import parse_environment
+
+        env = parse_environment(
+            conditioning,
+            phoneme_classes=phoneme_classes,
+            phoneme_class_mode=phoneme_class_mode,
+        )
+        return None if env == RuleEnvironment() else env
+    raise TypeError(f"unsupported conditioning value: {type(conditioning).__name__}")
+
+
+def normalize_conditioning_string(
+    value: object,
+    info: ValidationInfo | None = None,
+) -> object:
+    """Validate and canonicalize compact string conditioning (with legacy RuleEnvironment/dict shim).
+
+    Accepts ``None``, a ``RuleEnvironment`` instance, a legacy JSON/Python
+    mapping matching ``RuleEnvironment``, or a compact DSL conditioning string
+    (e.g. ``'ʔ _'``, ``'_ {i, e}'``, ``'{p, t, k, ʔ} _'``, ``'# _'``, ``'_ #'``,
+    or ``'$CLASS_ID _'``). Empty/unconstrained environments canonicalize to
+    ``None``; non-class strings canonicalize via ``parse_environment(...).to_dsl()``.
+    """
+    if value is None:
+        return None
+    if isinstance(value, RuleEnvironment):
+        return None if value == RuleEnvironment() else value.to_dsl()
+    if isinstance(value, Mapping):
+        env = (
+            RuleEnvironment.model_validate_json(json.dumps(value))
+            if info is not None and info.mode == "json"
+            else RuleEnvironment.model_validate(value)
+        )
+        return None if env == RuleEnvironment() else env.to_dsl()
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return stripped
+        if "$" not in stripped:
+            from cognate_reconstruction.rules.parser import parse_environment
+
+            env = parse_environment(stripped)
+            return None if env == RuleEnvironment() else env.to_dsl()
+        if "!" in stripped:
+            raise ValueError(
+                "negation ('!') is not supported in conditioning environments; "
+                "express the elsewhere branch with conditioning=None or rule ordering"
+            )
+        if ">" in stripped or "/" in stripped:
+            raise ValueError(
+                "conditioning environment must not contain '>' or '/'"
+            )
+        from cognate_reconstruction.rules.parser import (
+            _find_focus_positions,
+            _is_class_alnum,
+        )
+
+        # Count standalone '_' markers outside '$CLASS_ID' runs: more than one
+        # standalone '_' is unambiguously invalid, whereas unspaced forms like
+        # '$STOP_CODA_i' have 0 standalone '_' and >=1 internal underscores
+        # that PhonemeClassRegistry disambiguates during desugaring.
+        standalone_focus = 0
+        i = 0
+        n = len(stripped)
+        while i < n:
+            ch = stripped[i]
+            if ch == "$":
+                j = i + 1
+                while j < n:
+                    nxt = stripped[j]
+                    if _is_class_alnum(nxt):
+                        j += 1
+                    elif nxt == "_" and j + 1 < n and _is_class_alnum(stripped[j + 1]):
+                        j += 1
+                    else:
+                        break
+                i = j
+                continue
+            if ch == "_":
+                standalone_focus += 1
+            i += 1
+        if standalone_focus > 1 or not _find_focus_positions(stripped):
+            raise ValueError(
+                "conditioning environment must contain exactly one '_'"
+            )
+        return stripped
+    return value
+
+
 SET_ID_GAP = "\x1e"
 """Stands in for an alignment gap inside a set-ID digest.
 
@@ -173,6 +343,7 @@ class CorrespondenceCommitment(WorkbenchModel):
             'Optional environment evaluated on reconstructed neighbours, using literal left/right/word-edge DSL vocabulary.'
         ),
     )
+    _deferred_conditioning: str | None = PrivateAttr(default=None)
     merges_with_set_id: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -219,17 +390,82 @@ class CorrespondenceCommitment(WorkbenchModel):
         """
         return normalize_written_gaps(value)
 
+    @field_validator("proto_segment", mode="before")
+    @classmethod
+    def _validate_proto_segment(cls, value: object, info: ValidationInfo) -> object:
+        return validate_live_proto_segment(value, info)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _capture_deferred_class_conditioning(cls, data, handler):
+        deferred: str | None = None
+        if isinstance(data, CorrespondenceCommitment):
+            deferred = data._deferred_conditioning
+        elif isinstance(data, Mapping):
+            raw_cond = data.get("conditioning")
+            if isinstance(raw_cond, str) and "$" in raw_cond:
+                normalized = normalize_conditioning_string(raw_cond)
+                if isinstance(normalized, str):
+                    deferred = normalized
+                cleaned = dict(data)
+                cleaned["conditioning"] = None
+                data = cleaned
+        obj = handler(data)
+        if deferred is not None:
+            object.__setattr__(obj, "_deferred_conditioning", deferred)
+        if obj.merges_with_set_id is not None:
+            if obj.merges_with_set_id == obj.set_id:
+                raise ValueError("a correspondence set cannot merge with itself")
+            if obj.conditioning is None and obj._deferred_conditioning is None:
+                raise ValueError(
+                    "a commitment claiming a conditioned split must carry a "
+                    "'conditioning'"
+                )
+        return obj
+
+    @model_serializer(mode="wrap")
+    def _serialize_with_deferred_conditioning(
+        self,
+        handler: Any,
+        info: SerializationInfo,
+    ) -> Any:
+        data = handler(self)
+        if (
+            isinstance(data, dict)
+            and self._deferred_conditioning is not None
+            and self.conditioning is None
+        ):
+            excluded = info.exclude
+            is_excluded = (
+                isinstance(excluded, (set, frozenset, Mapping))
+                and "conditioning" in excluded
+            )
+            included = info.include
+            is_included = included is None or (
+                isinstance(included, (set, frozenset, Mapping))
+                and "conditioning" in included
+            )
+            if is_included and not is_excluded:
+                data["conditioning"] = self._deferred_conditioning
+        return data
+
+    @field_validator("conditioning", mode="before")
+    @classmethod
+    def accept_conditioning_string(cls, value):
+        """Accept compact DSL strings on CorrespondenceCommitment alongside RuleEnvironment."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("conditioning string must not be empty")
+            return conditioning_to_env(stripped)
+        return value
+
     @model_validator(mode="after")
     def validate_merger_claim(self) -> CorrespondenceCommitment:
         if self.merges_with_set_id is None:
             return self
         if self.merges_with_set_id == self.set_id:
             raise ValueError("a correspondence set cannot merge with itself")
-        if self.conditioning is None:
-            raise ValueError(
-                "a commitment claiming a conditioned split must carry a "
-                "'conditioning'"
-            )
         return self
 
 
@@ -239,6 +475,9 @@ def claim_key(item: CorrespondenceCommitment) -> tuple[str, str | None]:
     Adding the proto segment gives a choice identity, which is what makes two
     applicable claims on one column competitors (see `CompetingChoice`).
     """
+    deferred = getattr(item, "_deferred_conditioning", None)
+    if deferred is not None:
+        return (item.set_id, deferred)
     return (
         item.set_id,
         item.conditioning.model_dump_json() if item.conditioning is not None else None,
@@ -261,36 +500,95 @@ class ResiduePolicy(StrEnum):
 class ResidueDisposition(WorkbenchModel):
     """One named exception to the residue policy, for a column looked at."""
 
-    concept_id: NonEmptyStr
-    column_index: int = Field(ge=0)
-    evidence_column_id: NonEmptyStr | None = None
-    proto_segment: NonEmptyStr | None
-    explanation: NonEmptyStr
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID containing the residue column to resolve or override.",
+    )
+    column_index: int = Field(
+        ge=0,
+        description="0-based column index in the alignment under the active overlays and unit_orders.",
+    )
+    evidence_column_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional exact evidence_column_id; required to disambiguate when "
+            "multiple candidate analyses share column_index."
+        ),
+    )
+    proto_segment: NonEmptyStr | None = Field(
+        description=(
+            "Explicit proto-segment for this column, or null to drop the column "
+            "instead of applying residue_policy."
+        ),
+    )
+    explanation: NonEmptyStr = Field(
+        description="Required rationale explaining why this column overrides the node's residue_policy.",
+    )
+
+    @field_validator("proto_segment", mode="before")
+    @classmethod
+    def _validate_proto_segment(cls, value: object, info: ValidationInfo) -> object:
+        return validate_live_proto_segment(value, info)
+
+
+class SpanDisposition(WorkbenchModel):
+    """One explicit atomic retain/drop claim for a peripheral single-witness span."""
+
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID containing the peripheral single-witness span.",
+    )
+    peripheral_span_id: NonEmptyStr = Field(
+        description="Stable pspan-* identifier surfaced in assembly_provenance.peripheral_single_witness.",
+    )
+    action: Literal["retain", "drop"] = Field(
+        description="Whether to retain or drop the entire peripheral single-witness span (including any enclosing '+'/'-' boundary) atomically.",
+    )
+    rationale: NonEmptyStr = Field(
+        description="Historical/comparative rationale (e.g. outgroup attestation or clade-local innovation).",
+    )
 
 
 class SegmentRestoration(WorkbenchModel):
     """A segment every active child lost, restored on cited out-group evidence."""
 
-    concept_id: NonEmptyStr
-    before_evidence_column_id: NonEmptyStr | None = None
-    unit_id: NonEmptyStr | None = None
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID into whose assembled proto-form this lost segment is restored.",
+    )
+    before_evidence_column_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional exact evidence_column_id before which to insert; required "
+            "when before_column_index is ambiguous across candidate analyses."
+        ),
+    )
+    unit_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Unit ID scoping the restoration; required on multi-unit or "
+            "partial-evidence concepts (optional only on single-unit whole-form concepts)."
+        ),
+    )
     before_column_index: int = Field(
         ge=0,
         description=(
             "Insert before this column of the alignment under the committed "
-            "overlays. Indices are into that alignment and are unaffected by "
-            "other restorations, so they stay stable however many are "
-            "committed. At most one restoration per (concept_id, "
-            "before_column_index)."
+            "overlays (use before_column_index == len(columns) to append at word end). "
+            "Indices are into that alignment and are unaffected by other restorations, "
+            "so they stay stable however many are committed. At most one restoration "
+            "per (concept_id, before_column_index)."
         ),
     )
-    proto_segment: NonEmptyStr
+    proto_segment: NonEmptyStr = Field(
+        description=(
+            "Non-null proto-segment to restore; must be attested in the form/unit "
+            "of at least one non-descendant node cited in restored_from_node_ids."
+        ),
+    )
     restored_from_node_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=1,
         description=(
-            "Out-group nodes whose evidence licenses this. Verified: each must "
-            "genuinely attest the segment in the corresponding position, and "
-            "must be an out-group rather than a descendant. The root has no "
+            "Non-descendant out-group nodes whose evidence licenses this. Verified: "
+            "none may be a descendant or unknown node, and at least one cited node "
+            "must attest proto_segment in this concept's form/unit. The root has no "
             "out-group, so nothing licenses a restoration there."
         ),
     )
@@ -303,31 +601,123 @@ class SegmentRestoration(WorkbenchModel):
 
 
 class SharedCorrespondenceClaim(WorkbenchModel):
-    """One model-approved value over an explicit collection of local sets.
+    """One model-approved value over a recurrence pattern's local sets.
 
     A descriptive pattern is a retrieval handle, never automatic equivalence.
-    Exclude local exceptions or provide different conditioned values. Counts and
+    Omit member_set_ids to apply to all current local csu-* members of
+    pattern_id (optionally carving exceptions via exclude_set_ids or separate
+    local choices), or supply an explicit member_set_ids subset. Counts and
     reflexes are re-derived for each member, rather than retranscribed.
     """
-    pattern_id: NonEmptyStr
-    member_set_ids: tuple[NonEmptyStr, ...] = Field(min_length=1)
-    proto_segment: NonEmptyStr | None
-    confidence: float = Field(gt=0.0, le=1.0)
-    rationale: NonEmptyStr
-    directionality_rationale: NonEmptyStr | None = None
-    conditioning: RuleEnvironment | None = None
+    pattern_id: NonEmptyStr = Field(
+        description=(
+            "Active recurrence pattern ID (csp-*) from summarize_correspondences(reading='recurrence') "
+            "under current overlays."
+        ),
+    )
+    member_set_ids: tuple[NonEmptyStr, ...] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Optional explicit non-empty sequence of unique local csu-* IDs belonging to pattern_id. "
+            "Omit (or set null) to auto-expand to all current local csu-* members of pattern_id "
+            "(minus exclude_set_ids). Cannot be combined with non-empty exclude_set_ids, and expanded "
+            "members must not overlap choices or commitments under the same conditioning."
+        ),
+    )
+    exclude_set_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional unique local csu-* IDs belonging to pattern_id to exclude when member_set_ids "
+            "is omitted or null (for local exceptions). Cannot be combined with explicit member_set_ids, "
+            "and must leave at least one member set."
+        ),
+    )
+    proto_segment: NonEmptyStr | None = Field(
+        description="Required proto value for every named member set, or explicit null to delete them.",
+    )
+    confidence: float = Field(
+        gt=0.0,
+        le=1.0,
+        description="Required explicit confidence in (0, 1] applied to every expanded member commitment.",
+    )
+    rationale: NonEmptyStr = Field(
+        description="Required explanation of why these member sets reconstruct to proto_segment.",
+    )
+    directionality_rationale: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Required when proto_segment is null or when distinct reflex tuples "
+            "merge to the same proto_segment without complementary conditioning "
+            "across claims; explain proposed innovation and cite outgroup evidence "
+            "when external outgroups exist at non-root nodes."
+        ),
+    )
+    conditioning: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Compact conditioning environment in reconstructed proto-space "
+            "(e.g. 'ʔ _', '_ {i, e}', '{p, t, k, ʔ} _', '# _', '_ #', or '$CLASS_ID _'); "
+            "null/omit for unconditioned elsewhere branch."
+        ),
+    )
+
+    @field_validator("proto_segment", mode="before")
+    @classmethod
+    def _validate_proto_segment(cls, value: object, info: ValidationInfo) -> object:
+        return validate_live_proto_segment(value, info)
+
+    @field_validator("conditioning", mode="before")
+    @classmethod
+    def _normalize_conditioning(cls, value: object, info: ValidationInfo) -> object:
+        return normalize_conditioning_string(value, info)
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> SharedCorrespondenceClaim:
+        if update is not None and "conditioning" in update:
+            update = {
+                **update,
+                "conditioning": normalize_conditioning_string(update["conditioning"]),
+            }
+        return super().model_copy(update=update, deep=deep)
 
     @model_validator(mode="after")
-    def unique_members(self):
-        if len(set(self.member_set_ids)) != len(self.member_set_ids):
-            raise ValueError("shared claim must name each local set once")
+    def unique_members(self, info: ValidationInfo):
+        allow_materialized = bool(
+            isinstance(info.context, dict)
+            and info.context.get("allow_materialized_shared_claim")
+        )
+        if self.member_set_ids is not None:
+            if self.exclude_set_ids and not allow_materialized:
+                raise ValueError(
+                    "specify either member_set_ids or exclude_set_ids, not both"
+                )
+            if len(set(self.member_set_ids)) != len(self.member_set_ids):
+                raise ValueError("shared claim must name each local set once")
+        if len(set(self.exclude_set_ids)) != len(self.exclude_set_ids):
+            raise ValueError("shared claim must name each excluded local set once")
+        if self.member_set_ids is not None and self.exclude_set_ids:
+            if not set(self.member_set_ids).isdisjoint(self.exclude_set_ids):
+                raise ValueError(
+                    "shared claim member_set_ids and exclude_set_ids must be disjoint"
+                )
         return self
 
 
 class ProtoInventorySpec(WorkbenchModel):
     """The inventory a `commit_reconstruction` call carries, as the model sends it."""
 
-    unit_orders: tuple[UnitOrderClaim, ...] = ()
+    unit_orders: tuple[UnitOrderClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional explicit left-to-right morpheme unit orderings for multi-unit "
+            "concepts; changing unit_orders changes evidence_revision."
+        ),
+    )
 
     child_node_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=2,
@@ -349,7 +739,13 @@ class ProtoInventorySpec(WorkbenchModel):
             'Optional exact same-session preview ID; omitted IDs resolve from previews of identical hypotheses/evidence. Nonempty/structural claims require validation.'
         ),
     )
-    shared_claims: tuple[SharedCorrespondenceClaim, ...] = ()
+    shared_claims: tuple[SharedCorrespondenceClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional shared correspondence claims over active csp-* patterns and "
+            "their member csu-* sets."
+        ),
+    )
     commitments: tuple[CorrespondenceCommitment, ...] = Field(
         description=(
             'Local commitments; order has no meaning. Shared claims, structural decisions and residue policy also form part of the exact hypothesis.'
@@ -367,8 +763,35 @@ class ProtoInventorySpec(WorkbenchModel):
             "whose material is carried through where nothing explains it."
         ),
     )
-    residue_dispositions: tuple[ResidueDisposition, ...] = ()
-    restorations: tuple[SegmentRestoration, ...] = ()
+    residue_dispositions: tuple[ResidueDisposition, ...] = Field(
+        default=(),
+        description=(
+            "Optional per-column exceptions overriding residue_policy (at most one "
+            "per concept column)."
+        ),
+    )
+    span_dispositions: tuple[SpanDisposition, ...] = Field(
+        default=(),
+        description=(
+            "Optional atomic retain/drop dispositions for peripheral single-witness "
+            "spans identified by peripheral_span_id (at most one per concept_id "
+            "and peripheral_span_id)."
+        ),
+    )
+    restorations: tuple[SegmentRestoration, ...] = Field(
+        default=(),
+        description=(
+            "Optional segment restorations where every active child lost a segment "
+            "attested by out-groups (at most one per concept position)."
+        ),
+    )
+    phoneme_classes: tuple[PhonemeClassDefinition, ...] = Field(
+        default=(),
+        description=(
+            "Optional named phoneme/grapheme class definitions referenced as $CLASS_ID "
+            "in conditioning and sound rules (unique by class_id)."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_inventory(self) -> ProtoInventorySpec:
@@ -425,6 +848,14 @@ class ProtoInventorySpec(WorkbenchModel):
             raise ValueError(
                 "a residue disposition may name each concept column only once"
             )
+        span_keys = [
+            (item.concept_id, item.peripheral_span_id)
+            for item in self.span_dispositions
+        ]
+        if len(span_keys) != len(set(span_keys)):
+            raise ValueError(
+                "duplicate span disposition for concept_id and peripheral_span_id"
+            )
         restored = [
             (item.concept_id, item.before_evidence_column_id or item.before_column_index)
             for item in self.restorations
@@ -432,6 +863,11 @@ class ProtoInventorySpec(WorkbenchModel):
         if len(restored) != len(set(restored)):
             raise ValueError(
                 "a restoration may name each concept position only once"
+            )
+        class_ids = [item.class_id for item in self.phoneme_classes]
+        if len(class_ids) != len(set(class_ids)):
+            raise ValueError(
+                "phoneme_classes must define each class_id at most once"
             )
         return self
 
@@ -484,6 +920,44 @@ class CommittedProtoInventory(WorkbenchModel):
     convention `schemas/synthetic.py` already uses, so `score-synthetic`
     compares like with like across the migration.
     """
+    phoneme_classes: tuple[PhonemeClassDefinition, ...] = Field(
+        default=(),
+        description=(
+            "Phoneme/grapheme natural-class definitions persisted alongside this "
+            "committed inventory (populated from spec.phoneme_classes at commit)."
+        ),
+    )
+
+    @field_validator("approved_shared_claims", mode="wrap")
+    @classmethod
+    def _validate_approved_shared_claims(cls, value, handler, info: ValidationInfo):
+        if not isinstance(value, (list, tuple)):
+            return handler(value)
+        base_ctx = dict(info.context) if isinstance(info.context, Mapping) else {}
+        ctx = {**base_ctx, "allow_materialized_shared_claim": True}
+        validated = []
+        for item in value:
+            if isinstance(item, SharedCorrespondenceClaim):
+                validated.append(
+                    SharedCorrespondenceClaim.model_validate(
+                        {
+                            name: getattr(item, name)
+                            for name in SharedCorrespondenceClaim.model_fields
+                        },
+                        context=ctx,
+                    )
+                )
+            elif info.mode == "json":
+                validated.append(
+                    SharedCorrespondenceClaim.model_validate_json(
+                        json.dumps(item), context=ctx
+                    )
+                )
+            else:
+                validated.append(
+                    SharedCorrespondenceClaim.model_validate(item, context=ctx)
+                )
+        return tuple(validated)
 
     @model_validator(mode="after")
     def validate_evidence_contract(self):
@@ -491,10 +965,19 @@ class CommittedProtoInventory(WorkbenchModel):
             raise ValueError("unit inventory requires its evidence revision")
         if self.evidence_contract_version == "units-v2" and self.request.shared_claims:
             raise ValueError("persisted units-v2 request must contain expanded local commitments")
+        for item in self.request.commitments:
+            deferred = getattr(item, "_deferred_conditioning", None)
+            if deferred is not None:
+                raise ValueError(
+                    f"persisted commitment {item.set_id!r} contains undesugared conditioning {deferred!r}"
+                )
         for claim in self.approved_shared_claims:
+            if claim.member_set_ids is None:
+                raise ValueError("approved shared claim must carry resolved member_set_ids")
+            claim_env = conditioning_to_env(claim.conditioning)
             for set_id in claim.member_set_ids:
                 if not any(c.set_id == set_id and c.proto_segment == claim.proto_segment
-                           and c.confidence == claim.confidence and c.conditioning == claim.conditioning
+                           and c.confidence == claim.confidence and c.conditioning == claim_env
                            and c.rationale == claim.rationale and c.directionality_rationale == claim.directionality_rationale
                            for c in self.request.commitments):
                     raise ValueError("approved shared claim must match its expanded local commitments")
@@ -519,6 +1002,7 @@ class CommittedProtoInventory(WorkbenchModel):
         return not (
             self.request.commitments
             or self.request.residue_dispositions
+            or self.request.span_dispositions
             or self.request.restorations
             or self.request.unit_orders
         )
@@ -625,29 +1109,41 @@ class ConceptAssemblyReport(WorkbenchModel):
 class AlignmentOverride(WorkbenchModel):
     """One concept's alignment, re-laid by the model."""
 
-    analysis_ids: tuple[str | None, ...] = ()
+    analysis_ids: tuple[str | None, ...] = Field(
+        default=(),
+        description=(
+            "Optional form analysis IDs, one per child row in child_node_ids order "
+            "(or empty); must have len(analysis_ids) == len(rows) when provided."
+        ),
+    )
     unit_id: NonEmptyStr | None = Field(default=None, description="Exact evidence unit to realign; required for partial evidence. Whole-form legacy edits omit this.")
 
-    concept_id: NonEmptyStr
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID whose alignment is being overridden.",
+    )
     rows: tuple[tuple[str | None, ...], ...] = Field(
         min_length=2,
         description=(
             "The re-laid alignment, one row per child, positional against "
-            "child_node_ids, with null for a gap. Dropping the nulls from each "
-            "row must reproduce that child's form exactly."
+            "child_node_ids, with null for a gap; all rows must have equal width. "
+            "Dropping the nulls from each row must reproduce that unit's token slice "
+            "when unit_id is set (or the child's whole form when unit_id is null), "
+            "with an all-null row for any unattested child."
         ),
     )
     joins_set_id: NonEmptyStr | None = Field(
         default=None,
         description=(
             "The correspondence set this realignment claims the moved column "
-            "joins. Naming one turns an edit into a claim the harness can "
-            "verify: the named set must gain support by exactly the number of "
-            "columns claimed for it. Null selects new_set mode, which is legal, "
-            "is counted separately, and is the mode that bypasses that check."
+            "joins. Naming one turns an edit into a claim the harness verifies: "
+            "under units-v2 the named set must gain >= 1 aligned source column "
+            "(source_gained > 0). Null selects new_set mode, which is legal, "
+            "is counted separately, and bypasses that check."
         ),
     )
-    rationale: NonEmptyStr
+    rationale: NonEmptyStr = Field(
+        description="Required linguistic rationale explaining why this realignment is proposed.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -685,8 +1181,14 @@ __all__ = [
     "ResidueDisposition",
     "ResiduePolicy",
     "SegmentRestoration",
+    "SharedCorrespondenceClaim",
+    "SpanDisposition",
     "WRITTEN_GAP_SPELLINGS",
     "claim_key",
+    "conditioning_to_env",
     "derive_set_id",
+    "normalize_conditioning_string",
     "normalize_written_gaps",
+    "tolerant_legacy_deserialization",
+    "validate_live_proto_segment",
 ]

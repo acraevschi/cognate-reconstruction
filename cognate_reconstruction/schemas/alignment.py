@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.evidence import EvidenceColumn
@@ -51,6 +51,18 @@ class AlignmentMember(WorkbenchModel):
     source_slice_unit: Literal["segment", "morpheme"] | None = None
     aligned_segments: tuple[str | None, ...]
     is_anchor: bool = False
+    beam_rank: int | None = Field(
+        default=None,
+        ge=1,
+        description="1-indexed rank in a reconstructed child beam (omitted for observed leaves).",
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_beam_rank(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("beam_rank") is None:
+            data.pop("beam_rank", None)
+        return data
 
     @model_validator(mode="after")
     def validate_membership_metadata(self) -> AlignmentMember:
@@ -242,11 +254,29 @@ class CorrespondenceSet(WorkbenchModel):
     """
     segments: tuple[str | None, ...] = Field(min_length=2)
     support: int = Field(ge=1)
+    top1_support: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Count of supplied etyma plus unresolved units attested in at least "
+            "one alignment tuple where every participating reconstructed child "
+            "uses its rank-1 candidate (observed leaves are always top-1 eligible)."
+        ),
+    )
     concept_count: int = Field(ge=1)
     example_concept_ids: tuple[NonEmptyStr, ...] = ()
 
+    @model_serializer(mode="wrap")
+    def _omit_absent_top1_support(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("top1_support") is None:
+            data.pop("top1_support", None)
+        return data
+
     @model_validator(mode="after")
     def validate_support(self) -> CorrespondenceSet:
+        if self.top1_support is not None and self.top1_support > self.support:
+            raise ValueError("top1_support cannot exceed support")
         if self.count_semantics is not None:
             if self.etymon_count is None or self.unresolved_unit_count is None or self.support != self.etymon_count + self.unresolved_unit_count:
                 raise ValueError("unit support must equal supplied etyma plus unresolved concept/unit opportunities")
@@ -309,6 +339,148 @@ class ComplementaryCandidate(WorkbenchModel):
         return self
 
 
+class ContextAssociationQuery(WorkbenchModel):
+    """Compact survey pointer that retrieves both patterns in one call."""
+
+    reading: Literal["recurrence", "legacy"] = "recurrence"
+    segment: NonEmptyStr
+    segment_node_id: NonEmptyStr
+    node_ids: tuple[NonEmptyStr, ...] | None = None
+    segmentation_overlay_id: str | None = None
+    alignment_overlay_id: str | None = None
+    min_support: int | None = Field(default=None, ge=1)
+    limit: int | None = Field(default=None, ge=1)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_filters(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in (
+                "node_ids",
+                "segmentation_overlay_id",
+                "alignment_overlay_id",
+                "min_support",
+                "limit",
+            ):
+                if data.get(key) is None:
+                    data.pop(key, None)
+        return data
+
+
+class NeighborTupleCount(WorkbenchModel):
+    """Aligned per-daughter neighbor tuple count for one pattern in a ContextAssociationPair."""
+
+    set_id: NonEmptyStr = Field(
+        description=(
+            "Pattern or correspondence set ID (from ContextAssociationPair.set_ids) "
+            "where this aligned per-daughter neighbor tuple occurs."
+        )
+    )
+    neighbors: tuple[str | None, ...] = Field(
+        description=(
+            "Aligned immediate non-gap neighbor token on `side` for each active "
+            "child in `columns` order ('#' at word edge, null if child form is "
+            "absent or has no segment there)."
+        )
+    )
+    count: int = Field(
+        ge=1,
+        description=(
+            "Number of independent support units (etyma or cognate units) of "
+            "`set_id` exhibiting this neighbor tuple."
+        ),
+    )
+
+
+class ContextAssociationPair(WorkbenchModel):
+    """Two recurrence patterns with a shared reflex whose flanking-token or class counts differ."""
+
+    set_ids: tuple[NonEmptyStr, NonEmptyStr]
+    segments: tuple[tuple[str | None, ...], tuple[str | None, ...]]
+    supports: tuple[int, int]
+    side: Literal["left", "right"]
+    token: NonEmptyStr = Field(
+        description=(
+            "Winning flanking context label: a literal surface neighbor token "
+            "(e.g. 'i', '#') when `context_kind == 'token'`, or a '$CLASS_ID' "
+            "natural-class reference (e.g. '$STOP') when `context_kind == 'class'`."
+        ),
+    )
+    context_kind: Literal["token", "class"] = Field(
+        default="token",
+        description=(
+            "Whether `token` names a single surface neighbor token ('token') "
+            "or a natural class ('$CLASS_ID', 'class')."
+        ),
+    )
+    context_class_members: tuple[NonEmptyStr, ...] | None = Field(
+        default=None,
+        description=(
+            "Sorted distinct neighbor tokens attested in this pair that matched "
+            "the winning natural class when `context_kind == 'class'`; omitted "
+            "when `context_kind == 'token'`."
+        ),
+    )
+    with_token: tuple[int, int]
+    tested_token_count: int = Field(ge=1)
+    query: ContextAssociationQuery | None = None
+    contributing_node_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Active child node_ids in `columns` order that actually carry "
+            "`token` (or a member of `context_class_members` when "
+            "`context_kind == 'class'`) on `side` in at least one occurrence "
+            "of `set_ids`."
+        ),
+    )
+    top_neighbor_tuples: tuple[NeighborTupleCount, ...] = Field(
+        default=(),
+        description=(
+            "Top aligned per-daughter neighbor tuples on `side` for each "
+            "pattern in `set_ids` (up to 5 per pattern, sorted by descending "
+            "support unit count)."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_class_members(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("context_class_members") is None:
+            data.pop("context_class_members", None)
+        return data
+
+    @model_validator(mode="after")
+    def validate_pair(self) -> ContextAssociationPair:
+        if self.set_ids[0] == self.set_ids[1]:
+            raise ValueError("a context association pair needs two distinct sets")
+        if any(support < 1 for support in self.supports):
+            raise ValueError("context association supports must be positive")
+        for count, support in zip(self.with_token, self.supports, strict=True):
+            if count < 0 or count > support:
+                raise ValueError(
+                    "with_token counts must fall within [0, support] for each pattern"
+                )
+        if self.context_kind == "class":
+            if not self.token.startswith("$") or len(self.token) < 2:
+                raise ValueError(
+                    "context_kind='class' requires token to start with '$' (e.g. '$STOP')"
+                )
+            if not self.context_class_members:
+                raise ValueError(
+                    "context_kind='class' requires non-empty context_class_members"
+                )
+        elif self.context_class_members is not None:
+            raise ValueError(
+                "context_class_members is only valid when context_kind == 'class'"
+            )
+        for item in self.top_neighbor_tuples:
+            if item.set_id not in self.set_ids:
+                raise ValueError(
+                    f"top_neighbor_tuples set_id {item.set_id!r} must be one of {self.set_ids}"
+                )
+        return self
+
+
 class CorrespondenceInventory(WorkbenchModel):
     """Every correspondence set over one evidence selection, by support.
 
@@ -332,5 +504,10 @@ class CorrespondenceInventory(WorkbenchModel):
             if len(item.segments) != width:
                 raise ValueError(
                     "every correspondence set must have one segment per node"
+                )
+        for item in self.recurrence_patterns:
+            if len(item.segments) != width:
+                raise ValueError(
+                    "every recurrence pattern must have one segment per node"
                 )
         return self

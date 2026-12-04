@@ -258,7 +258,7 @@ def test_tied_confidence_threshold_propagates_to_preview_and_committed_beams() -
                             LLMToolCall(
                                 call_id=f"{node}-survey",
                                 name="summarize_correspondences",
-                                arguments={"reading": "local", "min_support": 1, "limit": 100},
+                                arguments={"reading": "local", "min_support": 1, "limit": 50},
                             ),
                         ),
                     )
@@ -569,7 +569,7 @@ class _CleanComparativeProvider:
                     LLMToolCall(
                         call_id=f"{node}-survey",
                         name="summarize_correspondences",
-                        arguments={"reading": "local", "min_support": 1, "limit": 100},
+                        arguments={"reading": "local", "min_support": 1, "limit": 50},
                     ),
                 ),
             )
@@ -737,7 +737,7 @@ def test_audit_run_directory_catches_all_five_real_family_defects(tmp_path: Path
                         LLMToolCall(
                             call_id=f"{node}-survey",
                             name="summarize_correspondences",
-                            arguments={"reading": "local", "min_support": 1, "limit": 100},
+                            arguments={"reading": "local", "min_support": 1, "limit": 50},
                         ),
                     ),
                 )
@@ -763,6 +763,7 @@ def test_audit_run_directory_catches_all_five_real_family_defects(tmp_path: Path
                                     }
                                 ],
                                 "residue_policy": "drop",
+                                "allow_high_drop_residue": True,
                             },
                         ),
                     ),
@@ -904,7 +905,7 @@ def test_audit_run_directory_catches_all_five_real_family_defects(tmp_path: Path
                         LLMToolCall(
                             call_id=f"{node}-survey",
                             name="summarize_correspondences",
-                            arguments={"reading": "local", "min_support": 1, "limit": 100},
+                            arguments={"reading": "local", "min_support": 1, "limit": 50},
                         ),
                     ),
                 )
@@ -993,7 +994,7 @@ def test_audit_run_directory_catches_all_five_real_family_defects(tmp_path: Path
                         LLMToolCall(
                             call_id=f"{node}-survey",
                             name="summarize_correspondences",
-                            arguments={"reading": "local", "min_support": 1, "limit": 100},
+                            arguments={"reading": "local", "min_support": 1, "limit": 50},
                         ),
                     ),
                 )
@@ -1620,7 +1621,7 @@ def test_offline_b02_two_stage_rehearsal_ledger_and_tone_preserving_evaluation(
             call = LLMToolCall(
                 call_id=f"{node}-survey",
                 name="summarize_correspondences",
-                arguments={"reading": "local", "min_support": 1, "limit": 100},
+                arguments={"reading": "local", "min_support": 1, "limit": 50},
             )
             in_tok, cached_tok, out_tok = 20_000, 0, 1_000
         elif len(results) == 1:
@@ -1646,7 +1647,7 @@ def test_offline_b02_two_stage_rehearsal_ledger_and_tone_preserving_evaluation(
                             "proto_segment": "b",
                             "confidence": 0.50,
                             "rationale": "1-1 labial tie hedged at 0.50.",
-                            "directionality_rationale": "Unpolarized labial correspondence.",
+                            "directionality_rationale": "Hedged parallel innovation hypothesis for tied-beam propagation.",
                         }
                     )
                 else:
@@ -1865,7 +1866,7 @@ def test_audit_run_directory_stalled_node_repeat_guard_resolves_preview_counts(
                 call = LLMToolCall(
                     call_id="survey-1",
                     name="summarize_correspondences",
-                    arguments={"reading": "local", "min_support": 1, "limit": 100},
+                    arguments={"reading": "local", "min_support": 1, "limit": 50},
                 )
                 in_tok = 80
             elif turn == 2:
@@ -2064,15 +2065,15 @@ def test_counterfactual_replay_rebinds_merges_with_set_id_and_honors_anchors(
             forms=(_form("proto_burmish", "c01", ("p", "a", "⁵⁵"), row=9),),
         ),
         HistoricalFormBinding(
-            source_variety_id="hillburmish:ProtoBurmish",
-            node_id="proto_burmish",
+            source_variety_id="hillburmish:ProtoBurmic",
+            node_id="burmic",
             role=HistoricalFormRole.TARGET,
             gold_evidence_kind=GoldEvidenceKind.RECONSTRUCTED,
             target_validity=TargetValidity.VALIDATED,
-            target_validity_note="Target with tones intact.",
+            target_validity_note="Target on distinct node from proto_burmish anchor.",
             forms=(
-                _form("proto_burmish", "c01", ("p", "a", "¹"), row=10),
-                _form("proto_burmish", "c02", ("k", "i", "k"), row=11),
+                _form("burmic", "c01", ("p", "a", "¹"), row=10),
+                _form("burmic", "c02", ("k", "i", "k"), row=11),
             ),
         ),
     )
@@ -2102,7 +2103,7 @@ def test_counterfactual_replay_rebinds_merges_with_set_id_and_honors_anchors(
                 call = LLMToolCall(
                     call_id=f"{node}-survey",
                     name="summarize_correspondences",
-                    arguments={"reading": "local", "min_support": 1, "limit": 100},
+                    arguments={"reading": "local", "min_support": 1, "limit": 50},
                 )
             elif len(results) == 1:
                 sets = results[0]["sets"]
@@ -2370,22 +2371,22 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
         col for c in full_res.result["concepts"] for col in c["unmatched_columns"]
     ]
     assert len(sum_unmatched) == len(full_unmatched) > 0
-    assert all(c["columns"] == [] for c in summary_res.result["concepts"])
+    assert all("columns" not in c for c in summary_res.result["concepts"])
     assert any(len(c["columns"]) > 0 for c in full_res.result["concepts"])
-    assert all(col["source_positions"] == [] for col in sum_unmatched)
+    assert all("source_positions" not in col for col in sum_unmatched)
     assert all(len(col["source_positions"]) > 0 for col in full_unmatched)
-    # Bounded unmatched-column pointers stay completely intact in `summary`:
+    # Bounded unmatched-column pointers stay intact in `summary` (with default reason/resolved_by hoisted to legend):
+    legend = summary_res.result["unmatched_column_legend"]
     for s_col, f_col in zip(sum_unmatched, full_unmatched, strict=True):
         for key in (
             "column_index",
             "unit_id",
             "evidence_column_id",
             "reflexes",
-            "set_id",
-            "unmatched_reason",
-            "resolved_by",
         ):
             assert s_col[key] == f_col[key]
+        assert s_col.get("unmatched_reason", legend["default_unmatched_reason"]) == f_col["unmatched_reason"]
+        assert s_col.get("resolved_by", legend["default_resolved_by"]) == f_col["resolved_by"]
     sum_unmatched_bytes = len(
         json.dumps(sum_unmatched, separators=(",", ":")).encode("utf-8")
     )
@@ -2394,7 +2395,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert sum_unmatched_bytes < full_unmatched_bytes
 
-    # Verify all 4 model-visible `stored-hypothesis` behavioural digests stay bit-for-bit invariant:
+    # Verify all 4 model-visible `stored-hypothesis` behavioural digests match canonical values:
     digests = b02_probe.behavioural_digests("stored-hypothesis", None)
     assert (
         digests["the evidence/assembly contract"]
@@ -2402,7 +2403,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert (
         digests["the agent instructions"]
-        == "0b9d91cf5f5fd469fea1f5ec277ab436b7a412d4d2a87b94a766ff37166dc46d"
+        == "8cb7fd072b66af8cb5be3966b296358c772c7ce64af9a0f077a49b8408086326"
     )
     assert (
         digests["the node commit requirements"]
@@ -2410,7 +2411,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
     )
     assert (
         digests["the tool schemas"]
-        == "628f0f32eca43a872c7fb72c90e67b1ba3e00b9a1f9b4057e1cf702175584a72"
+        == "5803626df825a4e5c00882796ab31b0696b756d29f2b1b768a225ca7eaa5b0bf"
     )
 
     r04_manifest_path = (
@@ -2430,7 +2431,7 @@ def test_b02_summary_assembly_strips_unmatched_source_positions_and_preserves_di
         )
         assert (
             recomputed_sha
-            == "339adb1338add17c78a0b5477d9c0b9dd85b64501e2be314951627861adce38a"
+            == "2f5ca89ab9826370db10d408c216440327da892dfba0a38e2cb32f7d31fb7920"
         )
 
 

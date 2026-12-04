@@ -13,22 +13,40 @@ the prototype it was derived from and produces the same sets.
 
 from __future__ import annotations
 
+import math
+import unicodedata
 from collections.abc import Sequence
+from typing import Literal
 
 from cognate_reconstruction.alignment.environments import (
+    WORD_EDGE_TOKEN,
     context_tokens,
     observed_readings,
 )
+from cognate_reconstruction.alignment.units import effective_cognate_set_ids
 from cognate_reconstruction.schemas.alignment import (
     MAX_CORRESPONDENCE_EXAMPLES,
     ComplementaryCandidate,
+    ContextAssociationPair,
+    ContextAssociationQuery,
     CorrespondenceInventory,
     CorrespondenceSet,
     MultipleAlignmentMap,
+    NeighborTupleCount,
 )
+from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.inventory import derive_set_id
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon
 from cognate_reconstruction.schemas.evidence import digest, COUNT_SEMANTICS_VERSION
+from cognate_reconstruction.schemas.phoneme_classes import PhonemeClassDefinition
+
+
+def is_boundary_only_column(reflexes: Sequence[str | None]) -> bool:
+    """Return True when every non-gap token in `reflexes` is a morpheme boundary (`+` or `-`)."""
+    non_gap = [token for token in reflexes if token is not None]
+    return bool(non_gap) and all(
+        token in MORPHOLOGICAL_BOUNDARY_TOKENS for token in non_gap
+    )
 
 MAX_COMPLEMENTARY_CANDIDATES = 20
 """Complementary pairs one report carries before it is truncated.
@@ -40,6 +58,294 @@ count of pairs found is reported beside the sample, so the truncation is never
 silent, and the sample is ordered by combined support so the pairs a reader is
 most likely to care about survive it.
 """
+
+MAX_CONTEXT_ASSOCIATION_PAIRS = 15
+DEFAULT_CONTEXT_ASSOCIATION_ALPHA = 0.05
+CONTEXT_TEST_MODES: tuple[str, ...] = (
+    "tokens_and_classes",
+    "tokens_only",
+    "classes_only",
+)
+
+# Suprasegmental, length, tone, and secondary-articulation modifiers stripped
+# when matching attested IPA glyphs against `BUILTIN_IPA_NATURAL_CLASSES`.
+# Note: standalone glottal stop 'ʔ' (U+0294) and 'h' (U+0068) are NOT in this
+# set so they remain intact as LARYNGEAL/STOP/FRICATIVE base symbols, whereas
+# modifier letters like 'ˀ' (U+02C0) and 'ʰ' (U+02B0) are stripped.
+_IPA_STRIP_MODIFIERS: frozenset[str] = frozenset(
+    "ːˑ:ʰʱʲʷˠˤʼˀⁿˡᵐᵑᵊ"
+    "˥˦˧˨˩"
+    "⁰¹²³⁴⁵⁶⁷⁸⁹"
+    "0123456789"
+)
+_IPA_DEVOICING_MARKS: frozenset[str] = frozenset({"\u0325", "\u030a"})
+_IPA_VOICING_MARKS: frozenset[str] = frozenset({"\u032c"})
+
+_BUILTIN_VOWELS: tuple[str, ...] = (
+    "i", "y", "ɨ", "ʉ", "ɯ", "u",
+    "ɪ", "ʏ", "ʊ",
+    "e", "ø", "ɘ", "ɵ", "ɤ", "o",
+    "ə",
+    "ɛ", "œ", "ɜ", "ɞ", "ʌ", "ɔ",
+    "æ", "ɐ", "a", "ɶ", "ɑ", "ɒ",
+)
+_BUILTIN_NASALS: tuple[str, ...] = ("m", "ɱ", "n", "ɳ", "ɲ", "ŋ", "ɴ")
+_BUILTIN_LIQUIDS: tuple[str, ...] = (
+    "l", "ɭ", "ʎ", "ʟ", "r", "ɾ", "ɽ", "ɹ", "ɻ", "ʀ", "ɺ", "ɫ",
+)
+_BUILTIN_GLIDES: tuple[str, ...] = ("j", "w", "ɥ", "ʋ", "ɰ")
+
+BUILTIN_IPA_NATURAL_CLASSES: tuple[PhonemeClassDefinition, ...] = (
+    PhonemeClassDefinition(
+        class_id="STOP",
+        features=("consonantal", "stop", "plosive"),
+        members=(
+            "p", "b", "t", "d", "ʈ", "ɖ", "c", "ɟ", "k", "g", "ɡ", "q", "ɢ", "ʔ",
+            "ɓ", "ɗ", "ʄ", "ɠ", "ʛ",
+            "pʰ", "tʰ", "ʈʰ", "cʰ", "kʰ", "qʰ",
+        ),
+        description="Built-in IPA oral, glottal, and implosive stops (incl. aspirated/ejective/unreleased variants).",
+    ),
+    PhonemeClassDefinition(
+        class_id="NASAL",
+        features=("consonantal", "sonorant", "nasal"),
+        members=_BUILTIN_NASALS,
+        description="Built-in IPA nasal consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="FRICATIVE",
+        features=("consonantal", "continuant", "obstruent", "fricative"),
+        members=(
+            "ɸ", "β", "f", "v", "θ", "ð", "s", "z", "ʃ", "ʒ", "ʂ", "ʐ",
+            "ɕ", "ʑ", "ç", "ʝ", "x", "ɣ", "χ", "ʁ", "ħ", "ʕ", "h", "ɦ", "ɬ", "ɮ",
+        ),
+        description="Built-in IPA fricatives.",
+    ),
+    PhonemeClassDefinition(
+        class_id="AFFRICATE",
+        features=("consonantal", "obstruent", "affricate"),
+        members=(
+            "pf", "bv", "ts", "dz", "tʃ", "dʒ", "tʂ", "dʐ", "tɕ", "dʑ",
+            "tɬ", "dɮ", "kx", "cç", "ɟʝ", "qχ",
+            "tsʰ", "tʃʰ", "tʂʰ", "tɕʰ",
+        ),
+        description="Built-in IPA affricates (plain, tie-bar, and aspirated).",
+    ),
+    PhonemeClassDefinition(
+        class_id="LIQUID",
+        features=("consonantal", "sonorant", "liquid"),
+        members=_BUILTIN_LIQUIDS,
+        description="Built-in IPA laterals and rhotics.",
+    ),
+    PhonemeClassDefinition(
+        class_id="GLIDE",
+        features=("sonorant", "approximant", "glide"),
+        members=_BUILTIN_GLIDES,
+        description="Built-in IPA semivowel glides.",
+    ),
+    PhonemeClassDefinition(
+        class_id="VOWEL",
+        features=("syllabic", "sonorant", "vowel"),
+        members=_BUILTIN_VOWELS,
+        description="Built-in IPA vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="SONORANT",
+        features=("sonorant",),
+        members=_BUILTIN_NASALS + _BUILTIN_LIQUIDS + _BUILTIN_GLIDES + _BUILTIN_VOWELS,
+        description="Built-in IPA sonorants (nasals, liquids, glides, and vowels).",
+    ),
+    PhonemeClassDefinition(
+        class_id="LABIAL",
+        features=("labial",),
+        members=(
+            "p", "b", "m", "ɱ", "ɸ", "β", "f", "v", "pf", "bv",
+            "w", "ɥ", "ʋ", "ɓ", "pʰ",
+        ),
+        description="Built-in IPA bilabial and labiodental consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="CORONAL",
+        features=("coronal",),
+        members=(
+            "t", "d", "ʈ", "ɖ", "n", "ɳ", "θ", "ð", "s", "z", "ʃ", "ʒ",
+            "ʂ", "ʐ", "ɕ", "ʑ", "ts", "dz", "tʃ", "dʒ", "tʂ", "dʐ", "tɕ", "dʑ",
+            "tɬ", "dɮ", "ɬ", "ɮ", "l", "ɭ", "r", "ɾ", "ɽ", "ɹ", "ɻ", "ɺ", "ɫ",
+            "ɗ", "tʰ", "ʈʰ", "tsʰ", "tʃʰ", "tʂʰ", "tɕʰ",
+        ),
+        description="Built-in IPA dental, alveolar, postalveolar, retroflex, and alveolo-palatal consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="DORSAL",
+        features=("dorsal",),
+        members=(
+            "c", "ɟ", "k", "g", "ɡ", "q", "ɢ", "ɲ", "ŋ", "ɴ",
+            "ç", "ʝ", "x", "ɣ", "χ", "ʁ", "cç", "ɟʝ", "kx", "qχ",
+            "j", "ɰ", "ʎ", "ʟ", "ʀ", "ʄ", "ɠ", "ʛ", "cʰ", "kʰ", "qʰ",
+        ),
+        description="Built-in IPA palatal, velar, and uvular consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="LARYNGEAL",
+        features=("laryngeal",),
+        members=("ʔ", "h", "ɦ", "ħ", "ʕ"),
+        description="Built-in IPA glottal and pharyngeal consonants.",
+    ),
+    PhonemeClassDefinition(
+        class_id="FRONT_VOWEL",
+        features=("syllabic", "vowel", "front"),
+        members=("i", "y", "ɪ", "ʏ", "e", "ø", "ɛ", "œ", "æ"),
+        description="Built-in IPA front vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="BACK_VOWEL",
+        features=("syllabic", "vowel", "back"),
+        members=("ɯ", "u", "ʊ", "ɤ", "o", "ʌ", "ɔ", "ɑ", "ɒ"),
+        description="Built-in IPA back vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="HIGH_VOWEL",
+        features=("syllabic", "vowel", "high"),
+        members=("i", "y", "ɨ", "ʉ", "ɯ", "u", "ɪ", "ʏ", "ʊ"),
+        description="Built-in IPA close and near-close vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="LOW_VOWEL",
+        features=("syllabic", "vowel", "low"),
+        members=("æ", "ɐ", "a", "ɶ", "ɑ", "ɒ"),
+        description="Built-in IPA open and near-open vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="ROUND_VOWEL",
+        features=("syllabic", "vowel", "round"),
+        members=("y", "ʏ", "ø", "œ", "ɶ", "ʉ", "ɵ", "ɞ", "u", "ʊ", "o", "ɔ", "ɒ"),
+        description="Built-in IPA rounded vowels.",
+    ),
+    PhonemeClassDefinition(
+        class_id="VOICED_OBSTRUENT",
+        features=("consonantal", "obstruent", "voiced"),
+        members=(
+            "b", "d", "ɖ", "ɟ", "g", "ɡ", "ɢ", "ɓ", "ɗ", "ʄ", "ɠ", "ʛ",
+            "β", "v", "ð", "z", "ʒ", "ʐ", "ʑ", "ʝ", "ɣ", "ʁ", "ʕ", "ɦ", "ɮ",
+            "bv", "dz", "dʒ", "dʐ", "dʑ", "dɮ", "ɟʝ",
+        ),
+        description="Built-in IPA voiced stops, fricatives, and affricates.",
+    ),
+    PhonemeClassDefinition(
+        class_id="VOICELESS_OBSTRUENT",
+        features=("consonantal", "obstruent", "voiceless"),
+        members=(
+            "p", "t", "ʈ", "c", "k", "q", "ʔ",
+            "pʰ", "tʰ", "ʈʰ", "cʰ", "kʰ", "qʰ",
+            "ɸ", "f", "θ", "s", "ʃ", "ʂ", "ɕ", "ç", "x", "χ", "ħ", "h", "ɬ",
+            "pf", "ts", "tʃ", "tʂ", "tɕ", "tɬ", "kx", "cç", "qχ",
+            "tsʰ", "tʃʰ", "tʂʰ", "tɕʰ",
+        ),
+        description="Built-in IPA voiceless stops, fricatives, and affricates.",
+    ),
+)
+"""Compact built-in IPA natural-class catalog for `context_association_pairs`.
+
+Each entry is a standard `PhonemeClassDefinition` whose members are matched
+either directly or after stripping length/tone/diacritic/secondary-articulation
+modifiers via `normalize_ipa_base_symbol`. Any inline `context_classes` or
+active `file`/`model` `phoneme_classes` with the same `class_id` override the
+built-in entry and match strictly by their declared exact `members`.
+"""
+
+
+def normalize_ipa_base_symbol(token: str) -> str:
+    """Strip combining diacritics, length, tone, and secondary modifiers from an IPA token.
+
+    Returns ``""`` for boundary/edge/tone-only tokens so suprasegmentals never
+    false-match segmental natural classes in `BUILTIN_IPA_NATURAL_CLASSES`.
+    """
+    if not token or token == WORD_EDGE_TOKEN or token in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        return ""
+    nfd = unicodedata.normalize("NFD", token)
+    chars = [
+        ch
+        for ch in nfd
+        if unicodedata.category(ch) != "Mn" and ch not in _IPA_STRIP_MODIFIERS
+    ]
+    return unicodedata.normalize("NFC", "".join(chars))
+
+
+def _boundary_transparent_readings(
+    rows: Sequence[Sequence[str | None]],
+) -> tuple[frozenset[str], ...]:
+    """Column readings stripping `+`/`-` boundary tokens so neighbor extraction steps over them."""
+    width = max((len(row) for row in rows), default=0)
+    return tuple(
+        frozenset(
+            seg
+            for row in rows
+            if col < len(row)
+            and (seg := row[col]) is not None
+            and seg not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        )
+        for col in range(width)
+    )
+
+
+def _merge_context_classes(
+    *,
+    context_classes: Sequence[PhonemeClassDefinition],
+    active_phoneme_classes: Sequence[PhonemeClassDefinition],
+) -> tuple[tuple[str, int, int, frozenset[str], bool], ...]:
+    """Merge classes by precedence: inline `context_classes` > `active_phoneme_classes` > built-in.
+
+    Returns entries ``(class_id, priority, catalog_size, member_set, is_builtin)``.
+    Lower ``priority`` wins on exact p-value tie (1=inline, 2=active file/model, 3=built-in).
+    Custom (inline/active) classes match exact tokens; built-in classes match
+    exact tokens or base-normalized IPA symbols.
+    """
+    seen_inline: set[str] = set()
+    for defn in context_classes:
+        if defn.class_id in seen_inline:
+            raise ValueError(
+                f"duplicate class_id in context_classes: {defn.class_id!r}"
+            )
+        seen_inline.add(defn.class_id)
+
+    merged: dict[str, tuple[int, int, frozenset[str], bool]] = {}
+    for defn in BUILTIN_IPA_NATURAL_CLASSES:
+        merged[defn.class_id] = (3, len(defn.members), frozenset(defn.members), True)
+    for defn in active_phoneme_classes:
+        merged[defn.class_id] = (2, len(defn.members), frozenset(defn.members), False)
+    for defn in context_classes:
+        merged[defn.class_id] = (1, len(defn.members), frozenset(defn.members), False)
+
+    return tuple(
+        (class_id, priority, catalog_size, members, is_builtin)
+        for class_id, (priority, catalog_size, members, is_builtin) in sorted(
+            merged.items()
+        )
+    )
+
+
+def _token_matches_context_class(
+    token: str,
+    *,
+    class_id: str,
+    members: frozenset[str],
+    is_builtin: bool,
+) -> bool:
+    if not token or token == WORD_EDGE_TOKEN or token in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        return False
+    if token in members:
+        return True
+    if not is_builtin:
+        return False
+    base = normalize_ipa_base_symbol(token)
+    if not base or base not in members:
+        return False
+    nfd = unicodedata.normalize("NFD", token)
+    if class_id == "VOICED_OBSTRUENT" and any(m in nfd for m in _IPA_DEVOICING_MARKS):
+        return False
+    if class_id == "VOICELESS_OBSTRUENT" and any(m in nfd for m in _IPA_VOICING_MARKS):
+        return False
+    return True
 
 
 def _column_rows(
@@ -96,10 +402,10 @@ def one_reading_per_node(
     """
     reduced = []
     for lexicon in lexicons:
-        seen: set[tuple[str, str | None]] = set()
+        seen: set[tuple[str, tuple[str, ...]]] = set()
         forms = []
         for form in lexicon.forms:
-            key = (form.concept_id, form.cognate_set_id)
+            key = (form.concept_id, effective_cognate_set_ids(form))
             if key in seen:
                 continue
             seen.add(key)
@@ -130,6 +436,8 @@ def build_correspondence_sets(
     max_example_concepts: int = MAX_CORRESPONDENCE_EXAMPLES,
     segmentation_overlay_id: str | None = None,
     alignment_overlay_id: str | None = None,
+    include_boundary_columns: bool | None = None,
+    contract_version: str | None = None,
 ) -> CorrespondenceInventory:
     """Build the complete correspondence-set inventory over one alignment map.
 
@@ -143,14 +451,35 @@ def build_correspondence_sets(
     an alignment overlay changes which columns exist, so either changes what a
     set *is*. Callers that are not building an ID a commit will cite may leave
     them alone.
+
+    Boundary-only columns (where every non-`None` reflex is in
+    `MORPHOLOGICAL_BOUNDARY_TOKENS`) are excluded by default under `units-v2`
+    (`alignment_map.evidence_revision is not None`) so live models never receive
+    `+`/`-` structural boundaries as committable `csu-*`/`csp-*` sets. Legacy
+    replays (`contract_version == "legacy"` or `evidence_revision is None`) and
+    explicit `include_boundary_columns=True` callers retain them.
     """
     if max_example_concepts < 0:
         raise ValueError("max_example_concepts must be non-negative")
     columns = tuple(node_ids) if node_ids is not None else alignment_map.variety_ids
     if len(columns) < 2 or len(set(columns)) != len(columns):
         raise ValueError("a correspondence inventory needs at least two distinct nodes")
+    if include_boundary_columns is None:
+        if contract_version == "legacy":
+            keep_boundaries = True
+        elif contract_version is not None:
+            keep_boundaries = False
+        else:
+            keep_boundaries = alignment_map.evidence_revision is None
+    else:
+        keep_boundaries = include_boundary_columns
     if alignment_map.evidence_revision is not None:
-        return _unit_sets(alignment_map, columns, max_example_concepts)
+        return _unit_sets(
+            alignment_map,
+            columns,
+            max_example_concepts,
+            include_boundary_columns=keep_boundaries,
+        )
 
     supports: dict[tuple[str | None, ...], int] = {}
     concepts: dict[tuple[str | None, ...], list[str]] = {}
@@ -161,6 +490,8 @@ def build_correspondence_sets(
         for column in range(len(node_rows[0])):
             key = tuple(row[column] for row in node_rows)
             if all(segment is None for segment in key):
+                continue
+            if not keep_boundaries and is_boundary_only_column(key):
                 continue
             supports[key] = supports.get(key, 0) + 1
             seen = concepts.setdefault(key, [])
@@ -196,38 +527,74 @@ def unit_set_id(reflexes, scope_id, child_ids, revision):
     return "csu-" + digest([reflexes, scope_id, child_ids, revision])
 
 
-def _unit_sets(alignment_map, columns, limit):
+def _unit_sets(
+    alignment_map,
+    columns,
+    limit,
+    *,
+    include_boundary_columns: bool = False,
+):
     # Keep local execution scopes and descriptive recurrence separate. A column
     # ID includes a complete candidate tuple; that is an execution possibility,
     # not an independent etymon. Source signatures deduplicate its repetitions.
+    col_set = set(columns)
     occurrences = {}
     for alignment in alignment_map.alignments:
         rows = _column_rows(alignment, columns)
         if rows is None:
             continue
+        is_top1 = all(
+            m.beam_rank is None or m.beam_rank == 1
+            for m in alignment.members
+            if not m.is_anchor and m.variety_id in col_set
+        )
         readings = observed_readings(rows)
         for index, evidence in enumerate(alignment.evidence_columns):
             reflexes = tuple(row[index] for row in rows)
             if all(t is None for t in reflexes):
                 continue
+            if not include_boundary_columns and is_boundary_only_column(reflexes):
+                continue
             left, right = context_tokens(readings, index)
             key = (reflexes, evidence.scope_id)
-            occurrences.setdefault(key, {})[evidence.column_id] = (
-                alignment.concept_id, evidence, left, right)
+            bucket = occurrences.setdefault(key, {})
+            prev = bucket.get(evidence.column_id)
+            bucket[evidence.column_id] = (
+                alignment.concept_id,
+                evidence,
+                left,
+                right,
+                is_top1 or (prev[4] if prev is not None else False),
+            )
 
     def make_set(reflexes, scope, records, set_id, members=()):
-        concepts = tuple(dict.fromkeys(c for c, _, _, _ in records.values()))
-        etyma = {e.etymon_id for _, e, _, _ in records.values() if e.etymon_id is not None}
-        unresolved = {(c, e.unit_id) for c, e, _, _ in records.values() if e.etymon_id is None}
-        source_columns = {digest([e.unit_id, [source.model_dump(mode="json") for source in e.sources]]) for _, e, _, _ in records.values()}
+        concepts = tuple(dict.fromkeys(c for c, _, _, _, _ in records.values()))
+        etyma = {e.etymon_id for _, e, _, _, _ in records.values() if e.etymon_id is not None}
+        unresolved = {(c, e.unit_id) for c, e, _, _, _ in records.values() if e.etymon_id is None}
+        top1_etyma = {
+            e.etymon_id
+            for _, e, _, _, top1 in records.values()
+            if top1 and e.etymon_id is not None
+        }
+        top1_unresolved = {
+            (c, e.unit_id)
+            for c, e, _, _, top1 in records.values()
+            if top1 and e.etymon_id is None
+        }
+        source_columns = {
+            digest([e.unit_id, [source.model_dump(mode="json") for source in e.sources]])
+            for _, e, _, _, _ in records.values()
+        }
         return CorrespondenceSet(set_id=set_id, segments=reflexes, scope_id=scope,
-            support=len(etyma) + len(unresolved), etymon_count=len(etyma),
+            support=len(etyma) + len(unresolved),
+            top1_support=len(top1_etyma) + len(top1_unresolved),
+            etymon_count=len(etyma),
             unresolved_unit_count=len(unresolved), count_semantics=COUNT_SEMANTICS_VERSION,
             source_column_count=len(source_columns), occurrence_count=len(records),
             concept_count=len(concepts), example_concept_ids=concepts[:limit],
             example_column_ids=tuple(records)[:limit], member_set_ids=members,
-            left_context_tokens=tuple(sorted({t for _, _, left, _ in records.values() for t in left})),
-            right_context_tokens=tuple(sorted({t for _, _, _, right in records.values() for t in right})))
+            left_context_tokens=tuple(sorted({t for _, _, left, _, _ in records.values() for t in left})),
+            right_context_tokens=tuple(sorted({t for _, _, _, right, _ in records.values() for t in right})))
 
     sets = []
     aggregates = {}
@@ -235,7 +602,7 @@ def _unit_sets(alignment_map, columns, limit):
         item = make_set(reflexes, scope, records,
             unit_set_id(reflexes, scope, columns, alignment_map.evidence_revision))
         sets.append(item)
-        category = "boundary" if all(e.kind == "boundary" for _, e, _, _ in records.values()) else "material"
+        category = "boundary" if all(e.kind == "boundary" for _, e, _, _, _ in records.values()) else "material"
         entry = aggregates.setdefault((reflexes, category), ({}, []))
         entry[0].update(records)
         entry[1].append(item.set_id)
@@ -305,16 +672,32 @@ def complementary_candidates(
     if limit < 0:
         raise ValueError("limit must be non-negative")
     columns = tuple(node_ids)
-    contexts = _set_contexts(alignment_map, columns)
+    raw_contexts = _set_contexts(alignment_map, columns)
+    resolved_contexts: list[tuple[set[str], set[str]] | None] = []
     for item in sets:
         if item.member_set_ids:
-            contexts[(item.segments, item.scope_id)] = (set(item.left_context_tokens), set(item.right_context_tokens))
+            # Key per item rather than by `(segments, scope_id)` so boundary vs
+            # material recurrence patterns with identical reflexes never overwrite
+            # each other's contexts.
+            resolved_contexts.append(
+                (set(item.left_context_tokens), set(item.right_context_tokens))
+            )
+        else:
+            lookup_key = (
+                (item.segments, item.scope_id)
+                if alignment_map.evidence_revision
+                else item.segments
+            )
+            resolved_contexts.append(raw_contexts.get(lookup_key))
     scored: list[tuple[tuple[int, str, str], ComplementaryCandidate]] = []
     for index, left_set in enumerate(sets):
-        for right_set in sets[index + 1 :]:
-            left_context = contexts.get((left_set.segments, left_set.scope_id) if alignment_map.evidence_revision else left_set.segments)
-            right_context = contexts.get((right_set.segments, right_set.scope_id) if alignment_map.evidence_revision else right_set.segments)
-            if left_context is None or right_context is None:
+        left_context = resolved_contexts[index]
+        if left_context is None:
+            continue
+        for right_index in range(index + 1, len(sets)):
+            right_set = sets[right_index]
+            right_context = resolved_contexts[right_index]
+            if right_context is None:
                 continue
             shares_left = bool(left_context[0] & right_context[0])
             shares_right = bool(left_context[1] & right_context[1])
@@ -360,9 +743,789 @@ def complementary_candidates(
     return tuple(candidate for _key, candidate in scored[:limit]), len(scored)
 
 
+def _fisher_exact_two_sided(a: int, b: int, c: int, d: int) -> float:
+    """Exact two-sided Fisher test for a 2x2 table ``[[a, b], [c, d]]`` via ``math.comb``."""
+    if min(a, b, c, d) < 0:
+        raise ValueError("Fisher exact counts must be non-negative")
+    row0 = a + b
+    row1 = c + d
+    col0 = a + c
+    col1 = b + d
+    total = row0 + row1
+    if row0 == 0 or row1 == 0 or col0 == 0 or col1 == 0:
+        return 1.0
+    denom = math.comb(total, row0)
+    obs_num = math.comb(col0, a) * math.comb(col1, b)
+    lo = max(0, row0 - col1)
+    hi = min(row0, col0)
+    tail_num = 0
+    for x in range(lo, hi + 1):
+        num = math.comb(col0, x) * math.comb(col1, row0 - x)
+        if num <= obs_num:
+            tail_num += num
+    return min(1.0, tail_num / denom)
+
+
+def _resolve_context_patterns(
+    alignment_map: MultipleAlignmentMap,
+    sets: Sequence[CorrespondenceSet],
+    recurrence_sets: Sequence[CorrespondenceSet],
+    *,
+    columns: tuple[str, ...],
+    min_support: int,
+) -> tuple[CorrespondenceSet, ...]:
+    """Normalize input sets to ``csp-*`` recurrence patterns (or legacy rows) >= ``min_support``."""
+    if alignment_map.evidence_revision is None:
+        return tuple(
+            sorted(
+                (item for item in sets if item.set_id and item.support >= min_support),
+                key=lambda item: (_sort_key(item), item.set_id),
+            )
+        )
+    has_local = any(
+        item.set_id
+        and item.scope_id is not None
+        and not item.member_set_ids
+        and not item.set_id.startswith("csp-")
+        for item in sets
+    )
+    if has_local and not recurrence_sets:
+        recurrence_sets = build_correspondence_sets(
+            alignment_map, node_ids=columns
+        ).recurrence_patterns
+
+    csu_to_csp: dict[str, CorrespondenceSet] = {}
+    for pattern in recurrence_sets:
+        for member_id in pattern.member_set_ids:
+            csu_to_csp[member_id] = pattern
+    for item in sets:
+        if item.member_set_ids:
+            for member_id in item.member_set_ids:
+                csu_to_csp.setdefault(member_id, item)
+
+    seen_ids: set[str] = set()
+    resolved: list[CorrespondenceSet] = []
+    for item in sets:
+        if not item.set_id:
+            continue
+        is_pattern = (
+            item.scope_id is None
+            or bool(item.member_set_ids)
+            or item.set_id.startswith("csp-")
+        )
+        pattern = item if is_pattern else csu_to_csp.get(item.set_id)
+        if (
+            pattern is not None
+            and pattern.set_id
+            and pattern.support >= min_support
+            and pattern.set_id not in seen_ids
+        ):
+            seen_ids.add(pattern.set_id)
+            resolved.append(pattern)
+    resolved.sort(key=lambda item: (_sort_key(item), item.set_id))
+    return tuple(resolved)
+
+
+def _collect_pattern_occurrences(
+    alignment_map: MultipleAlignmentMap,
+    patterns: Sequence[CorrespondenceSet],
+    columns: tuple[str, ...],
+) -> tuple[
+    list[tuple[tuple[tuple[str | None, ...], ...], tuple[bool, ...]]],
+    dict[str, dict[tuple[str, ...], list[tuple[int, int, tuple[bool, ...]]]]],
+    dict[str, tuple[bool, ...]],
+]:
+    """Index per-unit occurrences and per-occurrence presence masks per pattern over ``alignment_map``."""
+    col_set = set(columns)
+    aligned_rows: list[tuple[tuple[tuple[str | None, ...], ...], tuple[bool, ...]]] = []
+    pattern_units: dict[str, dict[tuple[str, ...], list[tuple[int, int, tuple[bool, ...]]]]] = {}
+    pattern_any_present: dict[str, list[bool]] = {}
+
+    if alignment_map.evidence_revision is not None:
+        csu_to_csp_id: dict[str, str] = {}
+        fallback_by_key: dict[tuple[tuple[str | None, ...], str], str] = {}
+        for pattern in patterns:
+            if pattern.member_set_ids:
+                for member_id in pattern.member_set_ids:
+                    csu_to_csp_id[member_id] = pattern.set_id
+            else:
+                boundary_id = "csp-" + digest(
+                    [pattern.segments, "boundary", columns, alignment_map.evidence_revision]
+                )
+                cat = "boundary" if pattern.set_id == boundary_id else "material"
+                fallback_by_key[(pattern.segments, cat)] = pattern.set_id
+
+        for alignment in alignment_map.alignments:
+            rows_by_node = {
+                member.variety_id: member.aligned_segments
+                for member in alignment.members
+                if not member.is_anchor and member.variety_id in col_set
+            }
+            if len(rows_by_node) < 2:
+                continue
+            width = len(next(iter(rows_by_node.values())))
+            node_rows = tuple(
+                rows_by_node[node] if node in rows_by_node else (None,) * width
+                for node in columns
+            )
+            al_idx = len(aligned_rows)
+            aligned_rows.append((node_rows, (True,) * len(columns)))
+
+            unit_cols: dict[str, list[int]] = {}
+            for col_idx, evidence in enumerate(alignment.evidence_columns):
+                unit_cols.setdefault(evidence.unit_id, []).append(col_idx)
+            unit_present_masks = {
+                uid: tuple(
+                    any(node_rows[pos][c] is not None for c in cols)
+                    for pos in range(len(columns))
+                )
+                for uid, cols in unit_cols.items()
+            }
+
+            for col_idx, evidence in enumerate(alignment.evidence_columns):
+                reflexes = tuple(row[col_idx] for row in node_rows)
+                if all(segment is None for segment in reflexes):
+                    continue
+                csu_id = unit_set_id(
+                    reflexes, evidence.scope_id, columns, alignment_map.evidence_revision
+                )
+                pattern_id = csu_to_csp_id.get(csu_id)
+                if pattern_id is None:
+                    cat = "boundary" if evidence.kind == "boundary" else "material"
+                    pattern_id = fallback_by_key.get((reflexes, cat))
+                if pattern_id is None:
+                    continue
+                unit_key = (
+                    ("etymon", evidence.etymon_id)
+                    if evidence.etymon_id is not None
+                    else ("unresolved", alignment.concept_id, evidence.unit_id)
+                )
+                present_mask = unit_present_masks[evidence.unit_id]
+                pattern_units.setdefault(pattern_id, {}).setdefault(unit_key, []).append(
+                    (al_idx, col_idx, present_mask)
+                )
+                pres = pattern_any_present.get(pattern_id)
+                if pres is None:
+                    pattern_any_present[pattern_id] = list(present_mask)
+                else:
+                    for pos, is_present in enumerate(present_mask):
+                        if is_present:
+                            pres[pos] = True
+    else:
+        by_segments = {pattern.segments: pattern.set_id for pattern in patterns}
+        for alignment in alignment_map.alignments:
+            rows_by_node = {
+                member.variety_id: member.aligned_segments
+                for member in alignment.members
+                if not member.is_anchor and member.variety_id in col_set
+            }
+            if len(rows_by_node) < 2:
+                continue
+            width = len(next(iter(rows_by_node.values())))
+            node_rows = tuple(
+                rows_by_node[node] if node in rows_by_node else (None,) * width
+                for node in columns
+            )
+            present_mask = tuple(
+                node in rows_by_node
+                and any(seg is not None for seg in rows_by_node[node])
+                for node in columns
+            )
+            al_idx = len(aligned_rows)
+            aligned_rows.append((node_rows, present_mask))
+
+            for col_idx in range(width):
+                reflexes = tuple(row[col_idx] for row in node_rows)
+                pattern_id = by_segments.get(reflexes)
+                if pattern_id is None:
+                    continue
+                unit_key = ("column", alignment.alignment_id, str(col_idx))
+                pattern_units.setdefault(pattern_id, {}).setdefault(unit_key, []).append(
+                    (al_idx, col_idx, present_mask)
+                )
+                pres = pattern_any_present.get(pattern_id)
+                if pres is None:
+                    pattern_any_present[pattern_id] = list(present_mask)
+                else:
+                    for pos, is_present in enumerate(present_mask):
+                        if is_present:
+                            pres[pos] = True
+
+    return (
+        aligned_rows,
+        pattern_units,
+        {pid: tuple(flags) for pid, flags in pattern_any_present.items()},
+    )
+
+
+def context_association_pairs(
+    alignment_map: MultipleAlignmentMap,
+    sets: Sequence[CorrespondenceSet],
+    *,
+    node_ids: Sequence[str],
+    recurrence_sets: Sequence[CorrespondenceSet] = (),
+    min_support: int = 1,
+    alpha: float = DEFAULT_CONTEXT_ASSOCIATION_ALPHA,
+    limit: int = MAX_CONTEXT_ASSOCIATION_PAIRS,
+    segmentation_overlay_id: str | None = None,
+    alignment_overlay_id: str | None = None,
+    query_min_support: int | None = None,
+    query_node_ids: Sequence[str] | None = None,
+    context_test_mode: Literal[
+        "tokens_and_classes", "tokens_only", "classes_only"
+    ] = "tokens_and_classes",
+    context_classes: Sequence[PhonemeClassDefinition] = (),
+    active_phoneme_classes: Sequence[PhonemeClassDefinition] = (),
+) -> tuple[tuple[ContextAssociationPair, ...], int]:
+    """Pairs of recurrence patterns sharing a reflex whose flanking contexts differ.
+
+    Operates at ``csp-*`` pattern level (or legacy rows when ``evidence_revision`` is
+    ``None``), counting 2x2 tables directly from ``alignment_map`` in support units
+    (distinct etyma + unresolved units) rather than raw occurrences.
+
+    Flanking-token extraction for each candidate pair is restricted to daughters
+    that are word-present across occurrences of both patterns (distinguishing
+    word-absent daughters from attested segment deletions ``Ø``), steps cleanly
+    over ``+``/``-`` boundary-only columns, and ranks surviving pairs by two-sided
+    Fisher exact p-value (default ``alpha = 0.05``) before truncation so sharp
+    phonological splits are never evicted by noisy high-support pairs.
+
+    ``context_test_mode`` controls whether single neighbor tokens, merged natural
+    classes (precedence: inline ``context_classes`` > ``active_phoneme_classes``
+    > ``BUILTIN_IPA_NATURAL_CLASSES``), or both are screened. In the default
+    ``"tokens_and_classes"`` mode, single tokens win exact p-value ties so
+    concrete single-segment environments stay crisp.
+    """
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
+    if min_support < 1:
+        raise ValueError("min_support must be at least 1")
+    if not (0.0 < alpha <= 1.0):
+        raise ValueError("alpha must be in (0, 1]")
+    if context_test_mode not in CONTEXT_TEST_MODES:
+        raise ValueError(
+            f"context_test_mode must be one of {CONTEXT_TEST_MODES}; "
+            f"got {context_test_mode!r}"
+        )
+
+    test_tokens = context_test_mode in ("tokens_and_classes", "tokens_only")
+    test_classes = context_test_mode in ("tokens_and_classes", "classes_only")
+    merged_classes = (
+        _merge_context_classes(
+            context_classes=context_classes,
+            active_phoneme_classes=active_phoneme_classes,
+        )
+        if test_classes
+        else ()
+    )
+    class_meta: dict[str, tuple[int, int]] = {
+        class_id: (priority, catalog_size)
+        for class_id, priority, catalog_size, _members, _is_builtin in merged_classes
+    }
+    token_classes_cache: dict[str, tuple[str, ...]] = {}
+
+    def _classes_for_token(token: str) -> tuple[str, ...]:
+        cached = token_classes_cache.get(token)
+        if cached is not None:
+            return cached
+        matched_ids = tuple(
+            class_id
+            for class_id, _priority, _catalog_size, members, is_builtin in merged_classes
+            if _token_matches_context_class(
+                token,
+                class_id=class_id,
+                members=members,
+                is_builtin=is_builtin,
+            )
+        )
+        token_classes_cache[token] = matched_ids
+        return matched_ids
+
+    columns = tuple(node_ids)
+    patterns = _resolve_context_patterns(
+        alignment_map,
+        sets,
+        recurrence_sets,
+        columns=columns,
+        min_support=min_support,
+    )
+    if len(patterns) < 2:
+        return (), 0
+
+    aligned_rows, pattern_units, pattern_any_present = _collect_pattern_occurrences(
+        alignment_map, patterns, columns
+    )
+    pattern_unit_masks: dict[str, tuple[tuple[bool, ...], ...]] = {
+        pid: tuple(
+            tuple(
+                any(occ_mask[pos] for _, _, occ_mask in occs)
+                for pos in range(len(columns))
+            )
+            for occs in units.values()
+        )
+        for pid, units in pattern_units.items()
+    }
+
+    by_reflex: dict[tuple[int, str], list[int]] = {}
+    for index, pattern in enumerate(patterns):
+        for node_idx, segment in enumerate(pattern.segments):
+            if segment is not None and segment != "":
+                by_reflex.setdefault((node_idx, segment), []).append(index)
+
+    pair_shared: dict[tuple[int, int], list[tuple[int, str]]] = {}
+    for (node_idx, segment), indices in by_reflex.items():
+        if len(indices) < 2:
+            continue
+        for pos, left_idx in enumerate(indices):
+            for right_idx in indices[pos + 1 :]:
+                pair_shared.setdefault((left_idx, right_idx), []).append(
+                    (node_idx, segment)
+                )
+
+    readings_cache: dict[tuple[int, tuple[int, ...]], tuple[frozenset[str], ...]] = {}
+    token_counts_cache: dict[
+        tuple[str, tuple[int, ...]],
+        tuple[
+            dict[str, int],
+            dict[str, int],
+            dict[str, set[int]],
+            dict[str, set[int]],
+            dict[str, int],
+            dict[str, int],
+            dict[str, set[int]],
+            dict[str, set[int]],
+        ],
+    ] = {}
+
+    def _token_counts_for(
+        pattern_id: str, shared_cols: tuple[int, ...]
+    ) -> tuple[
+        dict[str, int],
+        dict[str, int],
+        dict[str, set[int]],
+        dict[str, set[int]],
+        dict[str, int],
+        dict[str, int],
+        dict[str, set[int]],
+        dict[str, set[int]],
+    ]:
+        cache_key = (pattern_id, shared_cols)
+        cached = token_counts_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        left_counts: dict[str, int] = {}
+        right_counts: dict[str, int] = {}
+        left_sources: dict[str, set[int]] = {}
+        right_sources: dict[str, set[int]] = {}
+        left_class_counts: dict[str, int] = {}
+        right_class_counts: dict[str, int] = {}
+        left_class_sources: dict[str, set[int]] = {}
+        right_class_sources: dict[str, set[int]] = {}
+        for occs in pattern_units.get(pattern_id, {}).values():
+            left_unit: set[str] = set()
+            right_unit: set[str] = set()
+            for al_idx, col_idx, occ_present in occs:
+                occ_cols = tuple(idx for idx in shared_cols if occ_present[idx])
+                if not occ_cols:
+                    continue
+                r_key = (al_idx, occ_cols)
+                readings = readings_cache.get(r_key)
+                node_rows, _ = aligned_rows[al_idx]
+                if readings is None:
+                    sub_rows = tuple(node_rows[idx] for idx in occ_cols)
+                    readings = _boundary_transparent_readings(sub_rows)
+                    readings_cache[r_key] = readings
+                left_toks, right_toks = context_tokens(readings, col_idx)
+                left_unit.update(left_toks)
+                right_unit.update(right_toks)
+                left_nb = next((p for p in range(col_idx - 1, -1, -1) if readings[p]), None)
+                if left_nb is None:
+                    for tok in left_toks:
+                        if tok:
+                            left_sources.setdefault(tok, set()).update(occ_cols)
+                else:
+                    for idx in occ_cols:
+                        seg = node_rows[idx][left_nb]
+                        if seg and seg not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                            left_sources.setdefault(seg, set()).add(idx)
+                            if test_classes:
+                                for cid in _classes_for_token(seg):
+                                    left_class_sources.setdefault(cid, set()).add(idx)
+                right_nb = next((p for p in range(col_idx + 1, len(readings)) if readings[p]), None)
+                if right_nb is None:
+                    for tok in right_toks:
+                        if tok:
+                            right_sources.setdefault(tok, set()).update(occ_cols)
+                else:
+                    for idx in occ_cols:
+                        seg = node_rows[idx][right_nb]
+                        if seg and seg not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                            right_sources.setdefault(seg, set()).add(idx)
+                            if test_classes:
+                                for cid in _classes_for_token(seg):
+                                    right_class_sources.setdefault(cid, set()).add(idx)
+            for token in left_unit:
+                if token:
+                    left_counts[token] = left_counts.get(token, 0) + 1
+            for token in right_unit:
+                if token:
+                    right_counts[token] = right_counts.get(token, 0) + 1
+            if test_classes:
+                left_unit_classes = {
+                    cid
+                    for token in left_unit
+                    if token
+                    for cid in _classes_for_token(token)
+                }
+                for cid in left_unit_classes:
+                    left_class_counts[cid] = left_class_counts.get(cid, 0) + 1
+                right_unit_classes = {
+                    cid
+                    for token in right_unit
+                    if token
+                    for cid in _classes_for_token(token)
+                }
+                for cid in right_unit_classes:
+                    right_class_counts[cid] = right_class_counts.get(cid, 0) + 1
+        result = (
+            left_counts,
+            right_counts,
+            left_sources,
+            right_sources,
+            left_class_counts,
+            right_class_counts,
+            left_class_sources,
+            right_class_sources,
+        )
+        token_counts_cache[cache_key] = result
+        return result
+
+    single_readings_cache: dict[tuple[int, int], tuple[frozenset[str], ...] | None] = {}
+
+    def _single_child_neighbor(
+        al_idx: int,
+        c_idx: int,
+        col_idx: int,
+        side: Literal["left", "right"],
+    ) -> str | None:
+        key = (al_idx, c_idx)
+        if key not in single_readings_cache:
+            node_rows, _ = aligned_rows[al_idx]
+            row = node_rows[c_idx]
+            single_readings_cache[key] = (
+                _boundary_transparent_readings((row,))
+                if any(seg is not None for seg in row)
+                else None
+            )
+        readings = single_readings_cache[key]
+        if readings is None:
+            return None
+        left_toks, right_toks = context_tokens(readings, col_idx)
+        toks = left_toks if side == "left" else right_toks
+        return next(iter(toks)) if toks else None
+
+    effective_query_node_ids: tuple[str, ...] | None = (
+        tuple(query_node_ids)
+        if query_node_ids is not None
+        else (columns if columns != alignment_map.variety_ids else None)
+    )
+    query_reading: Literal["recurrence", "legacy"] = (
+        "legacy" if alignment_map.evidence_revision is None else "recurrence"
+    )
+    effective_query_min_support = (
+        query_min_support
+        if query_min_support is not None
+        else (min_support if min_support != 2 else None)
+    )
+
+    scored: list[
+        tuple[
+            tuple[float, int, str, str, Literal["left", "right"], str],
+            ContextAssociationPair,
+        ]
+    ] = []
+    for (left_idx, right_idx), shared_positions in pair_shared.items():
+        left_set = patterns[left_idx]
+        right_set = patterns[right_idx]
+        if left_set.segments == right_set.segments:
+            continue
+        units_a = pattern_units.get(left_set.set_id)
+        units_b = pattern_units.get(right_set.set_id)
+        if not units_a or not units_b:
+            continue
+        n_a = len(units_a)
+        n_b = len(units_b)
+        if n_a < min_support or n_b < min_support:
+            continue
+        if alpha < 1.0:
+            min_possible_p = (2 if n_a == n_b else 1) / math.comb(n_a + n_b, n_a)
+            if min_possible_p > alpha:
+                continue
+
+        left_pres = pattern_any_present[left_set.set_id]
+        right_pres = pattern_any_present[right_set.set_id]
+        shared_cols = tuple(
+            pos
+            for pos in range(len(columns))
+            if left_pres[pos] and right_pres[pos]
+        )
+        if not shared_cols:
+            continue
+
+        (
+            left_a,
+            right_a,
+            left_src_a,
+            right_src_a,
+            left_cls_a,
+            right_cls_a,
+            left_cls_src_a,
+            right_cls_src_a,
+        ) = _token_counts_for(left_set.set_id, shared_cols)
+        (
+            left_b,
+            right_b,
+            left_src_b,
+            right_src_b,
+            left_cls_b,
+            right_cls_b,
+            left_cls_src_b,
+            right_cls_src_b,
+        ) = _token_counts_for(right_set.set_id, shared_cols)
+        left_tokens = set(left_a) | set(left_b)
+        right_tokens = set(right_a) | set(right_b)
+        left_classes = (set(left_cls_a) | set(left_cls_b)) if test_classes else set()
+        right_classes = (set(right_cls_a) | set(right_cls_b)) if test_classes else set()
+        tested_token_count = (
+            (len(left_tokens) + len(right_tokens)) if test_tokens else 0
+        ) + ((len(left_classes) + len(right_classes)) if test_classes else 0)
+        if tested_token_count == 0:
+            continue
+
+        unit_masks_a = pattern_unit_masks[left_set.set_id]
+        unit_masks_b = pattern_unit_masks[right_set.set_id]
+        best_key: tuple[float, int, int, Literal["left", "right"], str] | None = None
+        best_kind: Literal["token", "class"] = "token"
+        best_class_members: tuple[str, ...] | None = None
+        best_counts: tuple[int, int] = (0, 0)
+        sides: tuple[
+            tuple[
+                Literal["left", "right"],
+                dict[str, int],
+                dict[str, int],
+                dict[str, set[int]],
+                dict[str, set[int]],
+                set[str],
+                dict[str, int],
+                dict[str, int],
+                dict[str, set[int]],
+                dict[str, set[int]],
+                set[str],
+            ],
+            ...,
+        ] = (
+            (
+                "left",
+                left_a,
+                left_b,
+                left_src_a,
+                left_src_b,
+                left_tokens,
+                left_cls_a,
+                left_cls_b,
+                left_cls_src_a,
+                left_cls_src_b,
+                left_classes,
+            ),
+            (
+                "right",
+                right_a,
+                right_b,
+                right_src_a,
+                right_src_b,
+                right_tokens,
+                right_cls_a,
+                right_cls_b,
+                right_cls_src_a,
+                right_cls_src_b,
+                right_classes,
+            ),
+        )
+        for (
+            side,
+            counts_a,
+            counts_b,
+            src_a,
+            src_b,
+            tokens,
+            cls_counts_a,
+            cls_counts_b,
+            cls_src_a,
+            cls_src_b,
+            active_classes,
+        ) in sides:
+            if test_tokens:
+                for token in tokens:
+                    a = counts_a.get(token, 0)
+                    b = counts_b.get(token, 0)
+                    tok_cols = src_a.get(token, set()) | src_b.get(token, set())
+                    if tok_cols:
+                        att_a = sum(
+                            1 for mask in unit_masks_a if any(mask[c] for c in tok_cols)
+                        )
+                        att_b = sum(
+                            1 for mask in unit_masks_b if any(mask[c] for c in tok_cols)
+                        )
+                    else:
+                        att_a = n_a
+                        att_b = n_b
+                    p_val = _fisher_exact_two_sided(
+                        a, max(0, att_a - a), b, max(0, att_b - b)
+                    )
+                    cand_key = (p_val, 0, 1, side, token)
+                    if best_key is None or cand_key < best_key:
+                        best_key = cand_key
+                        best_kind = "token"
+                        best_class_members = None
+                        best_counts = (a, b)
+            if test_classes:
+                for cid in active_classes:
+                    a = cls_counts_a.get(cid, 0)
+                    b = cls_counts_b.get(cid, 0)
+                    cls_cols = cls_src_a.get(cid, set()) | cls_src_b.get(cid, set())
+                    if cls_cols:
+                        att_a = sum(
+                            1 for mask in unit_masks_a if any(mask[c] for c in cls_cols)
+                        )
+                        att_b = sum(
+                            1 for mask in unit_masks_b if any(mask[c] for c in cls_cols)
+                        )
+                    else:
+                        att_a = n_a
+                        att_b = n_b
+                    p_val = _fisher_exact_two_sided(
+                        a, max(0, att_a - a), b, max(0, att_b - b)
+                    )
+                    priority, catalog_size = class_meta[cid]
+                    cand_key = (p_val, priority, catalog_size, side, f"${cid}")
+                    if best_key is None or cand_key < best_key:
+                        matched_members = tuple(
+                            sorted(
+                                tok for tok in tokens if cid in _classes_for_token(tok)
+                            )
+                        )
+                        if not matched_members:
+                            continue
+                        best_key = cand_key
+                        best_kind = "class"
+                        best_class_members = matched_members
+                        best_counts = (a, b)
+
+        if best_key is None or best_key[0] > alpha:
+            continue
+
+        best_p, _best_prio, _best_cat_size, best_side, best_token = best_key
+        best_member_set = (
+            frozenset(best_class_members) if best_class_members is not None else None
+        )
+        q_node_idx, q_seg = min(
+            shared_positions,
+            key=lambda pos: (len(by_reflex[pos]), pos[0], pos[1]),
+        )
+        shared_row_count = len(by_reflex[(q_node_idx, q_seg)])
+        contributing_indices: set[int] = set()
+        top_neighbor_tuples: list[NeighborTupleCount] = []
+        for pid in (left_set.set_id, right_set.set_id):
+            tuple_counts: dict[tuple[str | None, ...], int] = {}
+            for occs in pattern_units.get(pid, {}).values():
+                unit_tuples: set[tuple[str | None, ...]] = set()
+                for al_idx, col_idx, occ_present in occs:
+                    neighbor_tuple = tuple(
+                        _single_child_neighbor(al_idx, c_idx, col_idx, best_side)
+                        if occ_present[c_idx]
+                        else None
+                        for c_idx in range(len(columns))
+                    )
+                    unit_tuples.add(neighbor_tuple)
+                    for c_idx in shared_cols:
+                        nb = neighbor_tuple[c_idx]
+                        if (
+                            nb in best_member_set
+                            if best_member_set is not None
+                            else nb == best_token
+                        ):
+                            contributing_indices.add(c_idx)
+                for neighbor_tuple in unit_tuples:
+                    tuple_counts[neighbor_tuple] = tuple_counts.get(neighbor_tuple, 0) + 1
+            ranked_tuples = sorted(
+                tuple_counts.items(),
+                key=lambda item: (
+                    -item[1],
+                    tuple((tok is None, tok or "") for tok in item[0]),
+                ),
+            )[:5]
+            for neighbor_tuple, count in ranked_tuples:
+                top_neighbor_tuples.append(
+                    NeighborTupleCount(
+                        set_id=pid,
+                        neighbors=neighbor_tuple,
+                        count=count,
+                    )
+                )
+        contributing_node_ids = tuple(
+            columns[c_idx] for c_idx in shared_cols if c_idx in contributing_indices
+        )
+        pair = ContextAssociationPair(
+            set_ids=(left_set.set_id, right_set.set_id),
+            segments=(left_set.segments, right_set.segments),
+            supports=(n_a, n_b),
+            side=best_side,
+            token=best_token,
+            context_kind=best_kind,
+            context_class_members=best_class_members,
+            with_token=best_counts,
+            tested_token_count=tested_token_count,
+            query=ContextAssociationQuery(
+                reading=query_reading,
+                segment=q_seg,
+                segment_node_id=columns[q_node_idx],
+                node_ids=effective_query_node_ids,
+                segmentation_overlay_id=segmentation_overlay_id,
+                alignment_overlay_id=alignment_overlay_id,
+                min_support=effective_query_min_support,
+                limit=min(shared_row_count, 50) if shared_row_count > 25 else None,
+            ),
+            contributing_node_ids=contributing_node_ids,
+            top_neighbor_tuples=tuple(top_neighbor_tuples),
+        )
+        scored.append(
+            (
+                (
+                    best_p,
+                    -(n_a + n_b),
+                    left_set.set_id,
+                    right_set.set_id,
+                    best_side,
+                    best_token,
+                ),
+                pair,
+            )
+        )
+
+    scored.sort(key=lambda item: item[0])
+    return tuple(pair for _key, pair in scored[:limit]), len(scored)
+
+
 __all__ = [
+    "BUILTIN_IPA_NATURAL_CLASSES",
+    "CONTEXT_TEST_MODES",
+    "DEFAULT_CONTEXT_ASSOCIATION_ALPHA",
     "MAX_COMPLEMENTARY_CANDIDATES",
+    "MAX_CONTEXT_ASSOCIATION_PAIRS",
     "build_correspondence_sets",
     "complementary_candidates",
+    "context_association_pairs",
+    "is_boundary_only_column",
+    "normalize_ipa_base_symbol",
     "one_reading_per_node",
 ]

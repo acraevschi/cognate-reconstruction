@@ -104,32 +104,29 @@ PINNED_BY_WIDTH = {
     1: (22, 22),
     3: (26, 36),
     5: (27, 40),
-    10: (26, 40),
+    10: (27, 40),
 }
 
-# The second measure, recorded 2026-08-22. Pinned *beside* the figures above,
-# never in place of them.
-PINNED_CONTEXTUAL_TOP_EXACT = 33
-PINNED_CONTEXTUAL_BEAM_EXACT = 40
+# The second measure, updated under attested rule-level topological ordering,
+# SCC-scoped cycle dropping, and nearest-alternative alignment.
+PINNED_CONTEXTUAL_TOP_EXACT = 32
+PINNED_CONTEXTUAL_BEAM_EXACT = 41
 PINNED_CONTEXTUAL_BY_WIDTH = {
-    1: (22, 22),
-    3: (32, 39),
-    5: (33, 40),
-    10: (33, 40),
+    1: (23, 23),
+    3: (32, 40),
+    5: (32, 41),
+    10: (32, 41),
 }
 
-# The third measure, recorded 2026-08-24, and the first pinned figure in this
-# module that is not a rule cascade at all. Beam width barely moves it — 39/39
-# from width 1 to width 10 — which is the same fact the gap assertion below
-# states from the other side: assembly has no whole-string selection step for a
-# wider beam to feed.
-PINNED_ASSEMBLY_TOP_EXACT = 39
-PINNED_ASSEMBLY_BEAM_EXACT = 39
+# The third measure, updated under Stage 1 Branch 2b structural boundary
+# handling (no live `proto_segment="+"` commitments, 0.0 unaccounted rate).
+PINNED_ASSEMBLY_TOP_EXACT = 41
+PINNED_ASSEMBLY_BEAM_EXACT = 41
 PINNED_ASSEMBLY_BY_WIDTH = {
-    1: (39, 39),
-    3: (39, 39),
-    5: (39, 39),
-    10: (39, 39),
+    1: (41, 41),
+    3: (41, 41),
+    5: (41, 41),
+    10: (41, 41),
 }
 
 # What the design asks this test to watch under the new architecture, in place
@@ -223,7 +220,7 @@ def test_graded_oracle_distances_are_recorded_beside_the_exact_counts(
     # beam-exact and for the same reason: `compare_to_nearest` now grades
     # against the nearest gold alternative rather than the last-listed one.
     assert result.mean_top_normalized_edit_distance == pytest.approx(
-        0.147, abs=0.005
+        0.153, abs=0.005
     )
     assert result.mean_beam_best_normalized_edit_distance == pytest.approx(
         0.030, abs=0.005
@@ -319,7 +316,7 @@ def test_the_contextual_oracle_is_pinned_beside_the_context_free_one(
     assert result.top_exact == PINNED_CONTEXTUAL_TOP_EXACT
     assert result.beam_exact == PINNED_CONTEXTUAL_BEAM_EXACT
     assert result.branches == 16
-    assert result.rules_written == 249
+    assert result.rules_written == 162
     assert result.fallback_branches == 1
 
 
@@ -359,12 +356,12 @@ def test_contextual_graded_distances_are_recorded_too(payload) -> None:
         payload, PINNED_BEAM_WIDTH, oracle="contextual"
     )
     assert result.mean_top_normalized_edit_distance == pytest.approx(
-        0.097, abs=0.005
+        0.105, abs=0.005
     )
     assert result.mean_beam_best_normalized_edit_distance == pytest.approx(
-        0.024, abs=0.005
+        0.018, abs=0.005
     )
-    assert result.mean_top_bcubed_f1 == pytest.approx(0.964, abs=0.005)
+    assert result.mean_top_bcubed_f1 == pytest.approx(0.959, abs=0.005)
 
 
 def test_every_gold_alternative_is_scored_not_only_the_last(payload) -> None:
@@ -498,12 +495,12 @@ def test_assembly_graded_distances_and_mechanism_reports_are_recorded(
         payload, PINNED_BEAM_WIDTH, oracle="assembly"
     )
     assert result.mean_top_normalized_edit_distance == pytest.approx(
-        0.031, abs=0.005
+        0.0275, abs=0.005
     )
     assert result.mean_beam_best_normalized_edit_distance == pytest.approx(
-        0.031, abs=0.005
+        0.0275, abs=0.005
     )
-    assert result.mean_top_bcubed_f1 == pytest.approx(0.983, abs=0.005)
+    assert result.mean_top_bcubed_f1 == pytest.approx(0.987, abs=0.005)
     assert result.nodes_with_cross_branch_assembly == 7
     assert result.mean_cross_branch_assembly_rate > 0.5
     # Every column of every reported assembly was explained by a committed set.
@@ -769,7 +766,7 @@ PINNED_SELECTION_BAR = 38
 PINNED_OUTSIDE_THE_BAR = {
     "context_free": ("2098",),
     "contextual": ("2098", "646"),
-    "assembly": ("1439", "2098", "646"),
+    "assembly": ("1028", "1239", "1439"),
 }
 
 

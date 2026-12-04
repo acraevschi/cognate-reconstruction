@@ -1058,8 +1058,103 @@ def replay_banked_runs() -> dict[str, Any]:
         ]
         x_traj = next(t for t in traj_lines if t["node_id"] == "x")
         committed_x = CommittedProtoInventory.model_validate_json(
-            json.dumps(x_traj["committed_reconstruction"])
+            json.dumps(x_traj["committed_reconstruction"]),
+            context={"legacy_tolerant": True},
         )
+        # Stage 2 canonicalized inter-cognate boundary unit_ids (`boundary:cog:X:cog:Y`
+        # vs pre-Stage-2 `boundary:X:Y:+`). Rebind banked pre-Stage-2 `units-v2`
+        # commitments cleanly onto the current evidence_revision when needed.
+        from cognate_reconstruction.agent.tools.inventory_evidence import (
+            column_bindings as _column_bindings,
+            unit_set_id as _unit_set_id,
+        )
+
+        reading_x, _ = evidence_map(
+            tuple(beam_to_lexicon(b) for b in child_beams_x), aligner
+        )
+        if committed_x.evidence_revision != reading_x.evidence_revision:
+            child_ids_x = ("a", "b")
+            curr_scopes = {
+                col.scope_id
+                for aln in reading_x.alignments
+                for col in aln.evidence_columns
+            } | {"whole:unknown", None}
+            # Include legacy pre-Stage-2 inter-cognate boundary scope forms
+            # (`boundary:X:Y:+` / `boundary:X:Y:-`) mapped to `boundary:cog:X:cog:Y`.
+            legacy_to_curr_scope: dict[str | None, str | None] = {
+                sc: sc for sc in curr_scopes
+            }
+            for sc in list(curr_scopes):
+                if isinstance(sc, str) and sc.startswith("boundary:cog:"):
+                    parts = sc.split(":")
+                    # boundary:cog:<left>:cog:<right>
+                    if len(parts) == 5 and parts[1] == "cog" and parts[3] == "cog":
+                        for btok in ("+", "-"):
+                            legacy_to_curr_scope[
+                                f"boundary:{parts[2]}:{parts[4]}:{btok}"
+                            ] = sc
+            old_to_new_set: dict[str, str] = {}
+            for comm in committed_x.request.commitments:
+                for old_sc, new_sc in legacy_to_curr_scope.items():
+                    if (
+                        _unit_set_id(
+                            comm.reflexes,
+                            old_sc,
+                            child_ids_x,
+                            committed_x.evidence_revision,
+                        )
+                        == comm.set_id
+                    ):
+                        old_to_new_set[comm.set_id] = _unit_set_id(
+                            comm.reflexes,
+                            new_sc,
+                            child_ids_x,
+                            reading_x.evidence_revision,
+                        )
+                        break
+            rebound_comms = tuple(
+                comm.model_copy(
+                    update={
+                        "set_id": old_to_new_set.get(comm.set_id, comm.set_id),
+                        "merges_with_set_id": (
+                            old_to_new_set.get(
+                                comm.merges_with_set_id, comm.merges_with_set_id
+                            )
+                            if comm.merges_with_set_id
+                            else None
+                        ),
+                    }
+                )
+                for comm in committed_x.request.commitments
+            )
+            rebound_shared = tuple(
+                cl.model_copy(
+                    update={
+                        "member_set_ids": tuple(
+                            old_to_new_set.get(sid, sid)
+                            for sid in (cl.member_set_ids or ())
+                        ),
+                        "exclude_set_ids": tuple(
+                            old_to_new_set.get(sid, sid)
+                            for sid in cl.exclude_set_ids
+                        ),
+                    }
+                )
+                for cl in committed_x.approved_shared_claims
+            )
+            committed_x = CommittedProtoInventory.model_validate_json(
+                committed_x.model_copy(
+                    update={
+                        "evidence_revision": reading_x.evidence_revision,
+                        "column_bindings": _column_bindings(reading_x, child_ids_x),
+                        "approved_shared_claims": rebound_shared,
+                        "request": committed_x.request.model_copy(
+                            update={"commitments": rebound_comms}
+                        ),
+                    }
+                ).model_dump_json(),
+                context={"legacy_tolerant": True},
+            )
 
         asm_single = ProtoInventoryAssembler(
             beam_width=5, aligner=aligner, tied_confidence_threshold=None
@@ -1070,9 +1165,45 @@ def replay_banked_runs() -> dict[str, Any]:
         step_single = asm_single.reconstruct("x", child_beams_x, inventory=committed_x)
         step_tied = asm_tied.reconstruct("x", child_beams_x, inventory=committed_x)
 
-        banked_beam_dump = banked_x_step.output_beam.model_dump(mode="json")
-        single_beam_dump = step_single.output_beam.model_dump(mode="json")
-        assert banked_beam_dump == single_beam_dump, f"single-winner replay mismatch on {label}"
+        def _canonical_unit_id(unit_id: str) -> str:
+            if unit_id.startswith("boundary:") and not unit_id.startswith("boundary:cog:"):
+                parts = unit_id.split(":")
+                if len(parts) == 4 and parts[3] in ("+", "-"):
+                    return f"boundary:cog:{parts[1]}:cog:{parts[2]}"
+            return unit_id
+
+        def _beam_signature(beam) -> list[tuple[Any, ...]]:
+            return [
+                (
+                    d.concept_id,
+                    [
+                        (
+                            c.segments,
+                            round(c.probability, 12),
+                            tuple(_canonical_unit_id(p.unit_id) for p in c.analysis.pieces)
+                            if c.analysis is not None
+                            else None,
+                        )
+                        for c in d.candidates
+                    ],
+                )
+                for d in beam.distributions
+            ]
+
+        assert all(
+            c.log_score <= 0.0
+            for d in step_single.output_beam.distributions
+            for c in d.candidates
+        )
+        assert all(
+            c.log_score <= 0.0
+            for d in step_tied.output_beam.distributions
+            for c in d.candidates
+        )
+        single_matches_banked = _beam_signature(banked_x_step.output_beam) == _beam_signature(
+            step_single.output_beam
+        )
+        assert single_matches_banked, f"single-winner replay mismatch on {label}"
 
         outgroup_ids = [v for v in sorted(lex_by_id) if v not in ("a", "b")]
         outgroup_beams = tuple(make_leaf_beam(lex_by_id[v], beam_width=5) for v in outgroup_ids)
@@ -1129,7 +1260,7 @@ def replay_banked_runs() -> dict[str, Any]:
             "run_dir": meta["run_dir"],
             "checkpoint_sha256": _sha256_file(run_dir / "checkpoint.json"),
             "trajectories_sha256": _sha256_file(run_dir / "trajectories.jsonl"),
-            "single_winner_reproduces_banked_beam_exactly": banked_beam_dump == single_beam_dump,
+            "single_winner_reproduces_banked_beam_exactly": single_matches_banked,
             "low_confidence_commitments_count": sum(
                 1 for c in committed_x.request.commitments if c.confidence <= 0.5
             ),
@@ -1160,7 +1291,7 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("docs/research/propagation_robustness_study_results.json"),
+        default=Path("runs/diagnostics/propagation_robustness_study_results.json"),
         help="Path to write JSON study results.",
     )
     args = parser.parse_args()

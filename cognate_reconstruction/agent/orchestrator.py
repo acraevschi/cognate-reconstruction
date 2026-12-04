@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import time
@@ -40,6 +41,7 @@ from cognate_reconstruction.agent.schemas import (
     CommittedHypothesis,
     CommittedReconstruction,
     ConceptHoldout,
+    EvidenceScope,
     GetAlignmentsArgs,
     GetNodeReconstructionArgs,
     LLMMessage,
@@ -68,7 +70,10 @@ from cognate_reconstruction.agent.trajectory import (
     AgentTrajectory,
     TrajectorySink,
 )
-from cognate_reconstruction.schemas.common import WorkbenchModel
+from cognate_reconstruction.schemas.common import (
+    MORPHOLOGICAL_BOUNDARY_TOKENS,
+    WorkbenchModel,
+)
 from cognate_reconstruction.schemas.inventory import CommittedProtoInventory
 from cognate_reconstruction.schemas.traversal import ReconstructionStep
 
@@ -203,9 +208,11 @@ PREVIEW_TOOL_NAMES: frozenset[str] = frozenset(
 Below `compaction_watermark_tokens` (or when it is `None`), preview results are
 never rewritten so provider prefix caches remain intact. Once observed prompt
 tokens cross the watermark, older accepted previews superseded by a newer
-accepted preview of the same tool are replaced in `_MessageLog.prompt` with a
-deterministic stub preserving validation/hypothesis handles and outcome counts,
-while `_MessageLog.audit` (`trajectories.jsonl`) remains completely uncompacted.
+accepted preview of the same tool—or across mutually exclusive commit
+representations (`test_proto_assembly` <-> `test_rule_cascade` / `test_sound_law`)
+—are replaced in `_MessageLog.prompt` with a deterministic stub preserving
+validation/hypothesis handles and outcome counts, while `_MessageLog.audit`
+(`trajectories.jsonl`) remains completely uncompacted.
 """
 
 MIN_PREVIEW_COMPACTION_SAVINGS_BYTES: int = 256
@@ -221,15 +228,43 @@ WATERMARK_COMPACTABLE_READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "summarize_correspondences",
         "get_alignments",
         "search_forms",
+        "polarize",
+        "get_node_reconstruction",
+        "list_concepts",
+        "list_available_nodes",
     }
 )
-"""High-volume read-only survey/inspection tools eligible for watermark page stubbing."""
+"""Read-only survey/inspection tools eligible for watermark page stubbing."""
+
+MAX_PROMPT_CONCEPT_IDS: int = 100
+"""Maximum total concepts listed inline in Turn-1 NodePromptPayload.concept_holdout."""
 
 WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL: int = 2
 """Newest accepted live pages per high-volume read-only tool kept verbatim above watermark."""
 
+WATERMARK_READ_ONLY_KEEP_LIVE_GLOBAL: int = 2
+"""Globally newest accepted live read-only pages across all tools protected from Tier-3 single-call escalation."""
+
 MIN_READ_ONLY_COMPACTION_SAVINGS_BYTES: int = 1024
 """Minimum positive UTF-8 byte reduction required to stub an older read-only page."""
+
+WATERMARK_LOW_TARGET_RATIO: float = 0.65
+"""Default low-watermark target fraction of `compaction_watermark_tokens` for hysteresis."""
+
+WATERMARK_ESCALATED_PAGE_MIN_BYTES: int = 16_384
+"""Minimum net UTF-8 byte savings to escalate a 2nd-newest read-only page (`keep_live = 1`) when needed to reach the low watermark."""
+
+PREFIX_CACHE_GUARD_PROMPT_TOKENS: int = 128_000
+"""Prompt-token threshold at which mid-prefix compactions must save a meaningful batch to justify prefix-cache invalidation."""
+
+MIN_LARGE_PREFIX_BATCH_SAVINGS_BYTES: int = 32_768
+"""Minimum batch UTF-8 byte savings required above `PREFIX_CACHE_GUARD_PROMPT_TOKENS` when the invalidated suffix outweighs savings >= 8x."""
+
+MICRO_CANDIDATE_MAX_BYTES: int = 4096
+"""Maximum candidate savings treated as a micro-compaction eligible for prefix-preserving peel-off."""
+
+MICRO_CANDIDATE_PREFIX_RATIO: int = 16
+"""Minimum ratio of extra invalidated prefix bytes to candidate savings to skip a leading micro-candidate above `PREFIX_CACHE_GUARD_PROMPT_TOKENS`."""
 
 _PAGINATION_ARGUMENT_KEYS: frozenset[str] = frozenset({"offset", "limit"})
 
@@ -278,7 +313,16 @@ def _normalize_tool_arguments(
         validated = args_model.model_validate_json(json.dumps(dict(arguments)))
     except Exception:
         return dict(arguments)
-    return validated.model_dump(mode="json")
+    dumped = validated.model_dump(mode="json")
+    if issubclass(args_model, SearchFormsArgs):
+        if dumped.get("include_boundaries") is None:
+            pattern = dumped.get("segment_pattern") or ()
+            dumped["include_boundaries"] = any(
+                tok in MORPHOLOGICAL_BOUNDARY_TOKENS for tok in pattern
+            )
+        if dumped.get("scope") is None and not (dumped.get("node_ids") or ()):
+            dumped["scope"] = EvidenceScope.ACTIVE_CHILDREN.value
+    return dumped
 
 
 def _pagination_bounds(arguments: Mapping[str, object]) -> tuple[int, int] | None:
@@ -358,7 +402,18 @@ def _supersedes(
     return True
 
 
-def _compaction_placeholder(name: str, call_id: str, superseded_by: str) -> str:
+def _compaction_placeholder(
+    name: str,
+    call_id: str,
+    superseded_by: str,
+    *,
+    superseding_still_live: bool = True,
+) -> str:
+    tail_clause = (
+        "and its result is still here"
+        if superseding_still_live
+        else "(later compacted above context watermark)"
+    )
     return json.dumps(
         {
             "compacted": True,
@@ -368,8 +423,8 @@ def _compaction_placeholder(name: str, call_id: str, superseded_by: str) -> str:
             "note": (
                 f"The result of this {name} call was removed from the "
                 f"conversation to save context, because the later {name} call "
-                f"{superseded_by} requested the same evidence and its result is "
-                "still here. Call the tool again if you need it back."
+                f"{superseded_by} requested the same evidence {tail_clause}. "
+                "Call the tool again if you need it back."
             ),
         }
     )
@@ -400,6 +455,7 @@ class _PreviewResultRecord:
     covered_set_count: int | None
     unaccounted_column_rate: float | None
     residue_policy: str | None = None
+    model_phoneme_classes: tuple[Any, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -418,6 +474,29 @@ class _CompactedPreviewRecord:
     residue_policy: str | None
     superseded_by: str
     stub: dict[str, Any]
+    model_phoneme_classes: tuple[Any, ...] | None = None
+
+
+def _message_utf8_bytes(message: LLMMessage) -> int:
+    return len((message.content or "").encode("utf-8")) + sum(
+        len(json.dumps(tc.arguments, ensure_ascii=False).encode("utf-8"))
+        for tc in message.tool_calls
+    )
+
+
+def _prompt_utf8_bytes(messages: Sequence[LLMMessage]) -> int:
+    return sum(_message_utf8_bytes(m) for m in messages)
+
+
+def _definitions_utf8_bytes(definitions: Sequence[LLMToolDefinition]) -> int:
+    if not definitions:
+        return 0
+    return len(
+        json.dumps(
+            [d.model_dump(mode="json") for d in definitions],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
 
 
 def _estimate_prompt_tokens(messages: list[LLMMessage]) -> int:
@@ -434,6 +513,8 @@ def _extract_preview_record(
     call: LLMToolCall,
     argument_sha256: str,
     payload: Mapping[str, Any],
+    *,
+    model_phoneme_classes: tuple[Any, ...] | None = None,
 ) -> _PreviewResultRecord:
     validation_id = str(payload.get("validation_call_id") or call.call_id)
     raw_hyp_id = payload.get("hypothesis_id")
@@ -470,13 +551,17 @@ def _extract_preview_record(
         covered_set_count=covered_set_count,
         unaccounted_column_rate=unaccounted_column_rate,
         residue_policy=residue_policy,
+        model_phoneme_classes=model_phoneme_classes,
     )
 
 
 def _build_preview_compaction_stub(
     record: _PreviewResultRecord,
     superseded_by: str,
+    *,
+    superseded_by_tool: str | None = None,
 ) -> dict[str, Any]:
+    superseding_tool = superseded_by_tool or record.name
     return {
         "compacted": True,
         "tool": record.name,
@@ -493,7 +578,7 @@ def _build_preview_compaction_stub(
         "superseded_by": superseded_by,
         "note": (
             f"The full output of this {record.name} preview was compacted after "
-            f"crossing the prompt token watermark because later {record.name} "
+            f"crossing the prompt token watermark because later {superseding_tool} "
             f"call {superseded_by} superseded it. Its validation_id / inventory_id "
             "handles remain valid for commit_reconstruction; do not re-submit "
             "identical arguments."
@@ -504,6 +589,8 @@ def _build_preview_compaction_stub(
 def _extract_read_only_summary(
     record: _ToolResultRecord,
     live_content: str,
+    *,
+    default_survey_limit: int = 25,
 ) -> dict[str, Any]:
     payload: Mapping[str, Any] = {}
     try:
@@ -520,7 +607,7 @@ def _extract_read_only_summary(
         summary: dict[str, Any] = {
             "reading": payload.get("reading") or args.get("reading", "recurrence"),
             "offset": args.get("offset", 0),
-            "limit": args.get("limit", 30),
+            "limit": args.get("limit", default_survey_limit),
             "min_support": payload.get("min_support", args.get("min_support", 2)),
             "total_set_count": payload.get("total_set_count"),
             "matched_set_count": payload.get("matched_set_count"),
@@ -539,6 +626,8 @@ def _extract_read_only_summary(
             summary["min_attested_children"] = args["min_attested_children"]
         if args.get("segment") is not None:
             summary["segment"] = args.get("segment")
+        if payload.get("filter_note") is not None:
+            summary["filter_note"] = payload["filter_note"]
         return summary
 
     if record.name == "get_alignments":
@@ -556,6 +645,7 @@ def _extract_read_only_summary(
         ) or list(args.get("concept_ids") or ())
         return {
             "detail": amap.get("detail") or args.get("detail", "summary"),
+            "candidate_mode": args.get("candidate_mode", "top1"),
             "node_ids": list(amap.get("variety_ids") or args.get("node_ids") or ()),
             "concept_ids": concept_ids,
             "alignment_count": len(align_list),
@@ -572,15 +662,111 @@ def _extract_read_only_summary(
             else 0
         )
         next_offset = payload.get("next_offset")
-        total_matches = offset + len(hit_list) if next_offset is None else None
-        return {
-            "scope": args.get("scope", "active_children"),
+        raw_total = payload.get("total_match_count")
+        total_matches = (
+            raw_total
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+            else (offset + len(hit_list) if next_offset is None else None)
+        )
+        summary: dict[str, Any] = {
+            "scope": args.get("scope") or (
+                "auto" if args.get("node_ids") else "active_children"
+            ),
             "offset": offset,
             "limit": args.get("limit", 50),
             "hit_count": len(hit_list),
             "total_matches": total_matches,
             "next_offset": next_offset,
         }
+        if isinstance(payload.get("matched_concept_ids"), list):
+            summary["matched_concept_ids"] = payload["matched_concept_ids"]
+        if payload.get("matched_concept_ids_truncated") is True:
+            summary["matched_concept_ids_truncated"] = True
+        if isinstance(payload.get("match_counts_by_node"), Mapping):
+            summary["match_counts_by_node"] = dict(payload["match_counts_by_node"])
+        for filter_key in (
+            "segment_pattern",
+            "node_ids",
+            "concept_ids",
+            "concept_query",
+            "position",
+            "token_match",
+        ):
+            val = args.get(filter_key)
+            if val:
+                summary[filter_key] = val
+        return summary
+
+    if record.name == "polarize":
+        nodes = payload.get("nodes")
+        node_list = nodes if isinstance(nodes, list) else ()
+        summary = {
+            "reading": payload.get("reading"),
+            "set_id": payload.get("set_id") or args.get("set_id"),
+            "child_ids": list(payload.get("child_ids") or args.get("child_ids") or ()),
+            "correspondence": list(
+                payload.get("correspondence") or args.get("correspondence") or ()
+            ),
+            "columns_matched": payload.get("columns_matched"),
+            "matched_concept_count": payload.get("matched_concept_count"),
+            "witness_count": payload.get("witness_count"),
+            "node_count": len(node_list),
+        }
+        return summary
+
+    if record.name == "get_node_reconstruction":
+        inv = payload.get("inventory")
+        rec = payload.get("reconstruction")
+        if isinstance(inv, Mapping):
+            sets = inv.get("sets")
+            return {
+                "node_id": inv.get("node_id") or args.get("node_id"),
+                "commit_shape": "inventory",
+                "committed_set_count": len(sets) if isinstance(sets, list) else 0,
+                "identity_reconstruction": inv.get("identity_reconstruction"),
+            }
+        if isinstance(rec, Mapping):
+            rules = rec.get("rules")
+            return {
+                "node_id": rec.get("node_id") or args.get("node_id"),
+                "commit_shape": "rules",
+                "rule_count": len(rules) if isinstance(rules, list) else 0,
+                "identity_reconstruction": rec.get("identity_reconstruction"),
+            }
+        return {"node_id": args.get("node_id")}
+
+    if record.name == "list_concepts":
+        concepts = payload.get("concepts")
+        concept_list = concepts if isinstance(concepts, list) else ()
+        summary = {
+            "scope": args.get("scope", "active_children"),
+            "offset": args.get("offset", 0),
+            "limit": args.get("limit", 50),
+            "returned_concept_count": len(concept_list),
+            "next_offset": payload.get("next_offset"),
+        }
+        if args.get("query"):
+            summary["query"] = args["query"]
+        if args.get("node_ids"):
+            summary["node_ids"] = list(args["node_ids"])
+        return summary
+
+    if record.name == "list_available_nodes":
+        nodes = payload.get("nodes")
+        node_list = nodes if isinstance(nodes, list) else ()
+        summary = {
+            "node_count": len(node_list),
+            "node_ids": [
+                item["node_id"]
+                for item in node_list[:20]
+                if isinstance(item, Mapping) and isinstance(item.get("node_id"), str)
+            ],
+        }
+        if args.get("kinds"):
+            summary["kinds"] = list(args["kinds"])
+        if args.get("relations"):
+            summary["relations"] = list(args["relations"])
+        return summary
 
     return {"arguments": dict(args)}
 
@@ -589,6 +775,8 @@ def _build_read_only_compaction_stub(
     record: _ToolResultRecord,
     live_content: str,
     argument_sha256: str,
+    *,
+    default_survey_limit: int = 25,
 ) -> dict[str, Any]:
     return {
         "ok": True,
@@ -597,7 +785,9 @@ def _build_read_only_compaction_stub(
         "tool": record.name,
         "call_id": record.call_id,
         "argument_sha256": argument_sha256,
-        "summary": _extract_read_only_summary(record, live_content),
+        "summary": _extract_read_only_summary(
+            record, live_content, default_survey_limit=default_survey_limit
+        ),
         "note": (
             "Earlier read-only inspection page compacted above context watermark; "
             "re-issue the tool call if exact rows are needed again."
@@ -695,10 +885,14 @@ class _RunState:
     compacted_preview_results: int = 0
     compacted_read_only_results: int = 0
     watermark_trigger_count: int = 0
+    deferred_compaction_count: int = 0
     repeat_guard_hits: int = 0
     latest_prompt_tokens: int = 0
     peak_prompt_tokens: int = 0
     last_response_had_input_tokens: bool = False
+    last_observed_input_tokens: int = 0
+    last_observed_prompt_bytes: int = 0
+    last_observed_request_bytes: int = 0
     pending_audit_message: LLMMessage | None = None
     # Concepts named in tool arguments over the session, so a commit made after
     # looking at 5 of 46 concepts is legible as such.
@@ -711,14 +905,27 @@ def _sha256_json(value: object) -> str:
     ).hexdigest()
 
 
+def validate_unknown_cost_reserve_usd(
+    value: float | None,
+    *,
+    name: str = "unknown_cost_reserve_usd",
+) -> float | None:
+    """Validate an optional positive finite per-request USD reserve."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive")
+    return float(value)
+
+
 class AgentOrchestrator:
     def __init__(
         self,
         provider: LLMProvider,
         *,
         registry: ToolRegistry | None = None,
-        max_turns: int = 24,
-        max_tool_calls: int = 64,
+        max_turns: int | None = 24,
+        max_tool_calls: int | None = 64,
         max_retries: int = 6,
         retry_backoff_seconds: float = 10.0,
         max_retry_seconds: float = 300.0,
@@ -727,6 +934,7 @@ class AgentOrchestrator:
         max_total_tool_calls: int | None = None,
         max_run_seconds: float | None = None,
         max_total_cost_usd: float | None = None,
+        unknown_cost_reserve_usd: float | None = None,
         max_repeated_tool_failures: int = 3,
         stall_window_calls: int | None = None,
         max_window_protocol_failures: int | None = None,
@@ -735,6 +943,7 @@ class AgentOrchestrator:
         truncation_max_tokens_ceiling: int | None = None,
         compact_superseded_tool_results: bool = True,
         compaction_watermark_tokens: int | None = None,
+        compaction_low_watermark_tokens: int | None = None,
         instructions: str | None = None,
         trajectory_sink: TrajectorySink | None = None,
         event_sink: AgentEventSink | None = None,
@@ -746,7 +955,12 @@ class AgentOrchestrator:
         cancelled_fn: Callable[[], bool] = lambda: False,
         request_journal: RequestJournal | None = None,
     ) -> None:
-        if max_turns < 1 or max_tool_calls < 1:
+        if (
+            max_turns is not None and (isinstance(max_turns, bool) or max_turns < 1)
+        ) or (
+            max_tool_calls is not None
+            and (isinstance(max_tool_calls, bool) or max_tool_calls < 1)
+        ):
             raise ValueError("agent loop limits must be positive")
         if max_retries < 0 or not math.isfinite(retry_backoff_seconds) or retry_backoff_seconds < 0:
             raise ValueError("retry controls must be finite and non-negative")
@@ -760,6 +974,9 @@ class AgentOrchestrator:
             raise ValueError("max_run_seconds must be positive")
         if max_total_cost_usd is not None and (not math.isfinite(max_total_cost_usd) or max_total_cost_usd <= 0):
             raise ValueError("max_total_cost_usd must be positive")
+        unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
+            unknown_cost_reserve_usd
+        )
         if max_repeated_tool_failures < 1 or max_truncated_responses < 1:
             raise ValueError("unproductive-turn thresholds must be positive")
         window = (
@@ -801,6 +1018,20 @@ class AgentOrchestrator:
             )
         ):
             raise ValueError("compaction_watermark_tokens must be positive")
+        if compaction_low_watermark_tokens is not None:
+            if (
+                isinstance(compaction_low_watermark_tokens, bool)
+                or compaction_low_watermark_tokens < 1
+            ):
+                raise ValueError("compaction_low_watermark_tokens must be positive")
+            if compaction_watermark_tokens is None:
+                raise ValueError(
+                    "compaction_low_watermark_tokens requires compaction_watermark_tokens"
+                )
+            if compaction_low_watermark_tokens >= compaction_watermark_tokens:
+                raise ValueError(
+                    "compaction_low_watermark_tokens must be strictly less than compaction_watermark_tokens"
+                )
         self.provider = provider
         self.registry = registry or default_tool_registry()
         self.max_turns = max_turns
@@ -813,6 +1044,7 @@ class AgentOrchestrator:
         self.max_total_tool_calls = max_total_tool_calls
         self.max_run_seconds = max_run_seconds
         self.max_total_cost_usd = max_total_cost_usd
+        self.unknown_cost_reserve_usd = unknown_cost_reserve_usd
         self.max_repeated_tool_failures = max_repeated_tool_failures
         self.stall_window_calls = window
         self.max_window_protocol_failures = saturation
@@ -821,6 +1053,7 @@ class AgentOrchestrator:
         self.truncation_max_tokens_ceiling = truncation_max_tokens_ceiling
         self.compact_superseded_tool_results = compact_superseded_tool_results
         self.compaction_watermark_tokens = compaction_watermark_tokens
+        self.compaction_low_watermark_tokens = compaction_low_watermark_tokens
         self.instructions = instructions or load_agent_instructions()
         self.trajectory_sink = trajectory_sink
         self.event_sink = event_sink
@@ -866,8 +1099,21 @@ class AgentOrchestrator:
             public_configuration["compaction_watermark_tokens"] = (
                 compaction_watermark_tokens
             )
+        if compaction_low_watermark_tokens is not None:
+            public_configuration["compaction_low_watermark_tokens"] = (
+                compaction_low_watermark_tokens
+            )
         self.configuration_sha256 = (
             configuration_sha256 or _sha256_json(public_configuration)
+        )
+
+    def _effective_low_watermark_tokens(self) -> int | None:
+        if self.compaction_watermark_tokens is None:
+            return None
+        if self.compaction_low_watermark_tokens is not None:
+            return self.compaction_low_watermark_tokens
+        return max(
+            1, int(self.compaction_watermark_tokens * WATERMARK_LOW_TARGET_RATIO)
         )
 
     def compaction_summary(self) -> dict[str, Any]:
@@ -875,8 +1121,13 @@ class AgentOrchestrator:
         nodes = self._node_compaction
         return {
             "compaction_watermark_tokens": self.compaction_watermark_tokens,
+            "effective_low_watermark_tokens": self._effective_low_watermark_tokens(),
             "watermark_trigger_count": sum(
                 int(item.get("watermark_trigger_count", 0))
+                for item in nodes.values()
+            ),
+            "deferred_compaction_count": sum(
+                int(item.get("deferred_compaction_count", 0))
                 for item in nodes.values()
             ),
             "compacted_preview_results": sum(
@@ -931,7 +1182,7 @@ class AgentOrchestrator:
             self._node_compaction[node_id] = dict(entry)
 
     def usage_snapshot(self) -> dict[str, int | float]:
-        return {
+        snapshot: dict[str, int | float] = {
             "turns": self._total_turns, "tool_calls": self._total_tool_calls,
             "reported_cost_usd": self._total_cost_usd,
             "responses_without_cost": self._responses_without_cost,
@@ -941,6 +1192,9 @@ class AgentOrchestrator:
             "unrecorded_requests": self._unrecorded_requests,
             "usage_accounting_version": USAGE_ACCOUNTING_VERSION,
         }
+        if self.unknown_cost_reserve_usd is not None:
+            snapshot["unknown_cost_reserve_usd"] = self.unknown_cost_reserve_usd
+        return snapshot
 
     def restore_usage(self, usage: dict) -> None:
         """Restore the same seed's cumulative caps without replaying requests."""
@@ -1012,16 +1266,30 @@ class AgentOrchestrator:
             raise RunCancelled("run cancelled")
         self._check_usage_history()
         if self.max_total_cost_usd is not None and self._responses_without_cost:
-            if self._unrecorded_requests:
+            if self.unknown_cost_reserve_usd is None:
+                if self._unrecorded_requests:
+                    raise RunBudgetExceeded(
+                        "provider cost unavailable; cannot enforce the run cost cap: "
+                        f"{self._responses_without_cost} request(s) have no recorded cost, and "
+                        f"{self._unrecorded_requests} request(s) were lost to an abrupt exit, so "
+                        "their spend is unknown. Caps are part of the resume configuration, "
+                        "so start a fresh run (new checkpoint and run ID) with a cap "
+                        "reduced by the provider-reported spend of the lost requests, or pass "
+                        "--unknown-cost-reserve-usd with a worst-case per-request reserve"
+                    )
                 raise RunBudgetExceeded(
-                    "provider cost unavailable; cannot enforce the run cost cap: "
-                    f"{self._responses_without_cost} request(s) have no recorded cost, and "
-                    f"{self._unrecorded_requests} request(s) were lost to an abrupt exit, so "
-                    "their spend is unknown. Caps are part of the resume configuration, "
-                    "so start a fresh run (new checkpoint and run ID) with a cap "
-                    "reduced by the provider-reported spend of the lost requests"
+                    "provider cost unavailable; cannot enforce the run cost cap "
+                    "(pass --unknown-cost-reserve-usd on --resume to charge an explicit "
+                    "worst-case reserve per unknown-cost request)"
                 )
-            raise RunBudgetExceeded("provider cost unavailable; cannot enforce the run cost cap")
+            reserved_cost = self._responses_without_cost * self.unknown_cost_reserve_usd
+            if self._total_cost_usd + reserved_cost >= self.max_total_cost_usd:
+                raise RunBudgetExceeded(
+                    "run exceeded its provider cost limit including unknown-cost reserve "
+                    f"(${self._total_cost_usd:.4f} reported + "
+                    f"{self._responses_without_cost} * ${self.unknown_cost_reserve_usd:.4f} reserve "
+                    f">= ${self.max_total_cost_usd:.4f})"
+                )
         if (
             self.max_run_seconds is not None
             and self.clock_fn() - self._run_started >= self.max_run_seconds
@@ -1033,18 +1301,34 @@ class AgentOrchestrator:
         ):
             raise RunBudgetExceeded("run exceeded its reported provider cost limit")
 
+    def _check_run_budget_with_pending_error(
+        self, error: ProviderError | None
+    ) -> None:
+        try:
+            self._check_run_budget()
+        except (RunBudgetExceeded, RunCancelled):
+            if (
+                error is not None
+                and error.metadata.response_state == "unknown"
+                and error.metadata.retryable
+            ):
+                self._responses_without_cost += 1
+            raise
+
     def _wait_for_retry(self, delay: float, *, deadline: float, error: ProviderError) -> None:
         # Poll cancellation and caps during backoff, even with a long Retry-After.
         remaining = delay
         while remaining > 0:
-            self._check_run_budget()
+            self._check_run_budget_with_pending_error(error)
             if self.clock_fn() >= deadline:
                 error.stop_reason = "retry_elapsed_limit"
+                if error.metadata.response_state == "unknown" and error.metadata.retryable:
+                    self._responses_without_cost += 1
                 raise error
             interval = min(remaining, 0.25)
             self.sleep_fn(interval)
             remaining -= interval
-        self._check_run_budget()
+        self._check_run_budget_with_pending_error(error)
 
     def _complete_with_retry(
         self,
@@ -1055,12 +1339,16 @@ class AgentOrchestrator:
         tool_choice: str = "auto",
     ) -> ProviderResponse:
         definitions = self.registry.definitions()
+        pre_prompt_bytes = _prompt_utf8_bytes(messages)
+        defs_bytes = _definitions_utf8_bytes(definitions)
         request_started = self.clock_fn()
         last_error = None
         for retry_index in range(self.max_retries + 1):
-            self._check_run_budget()
+            self._check_run_budget_with_pending_error(last_error)
             if last_error is not None and self.clock_fn() - request_started >= self.max_retry_seconds:
                 last_error.stop_reason = "retry_elapsed_limit"
+                if last_error.metadata.response_state == "unknown" and last_error.metadata.retryable:
+                    self._responses_without_cost += 1
                 raise last_error
             state.provider_attempts += 1
             self._journal("request_start", node_id, state, attempt=state.provider_attempts)
@@ -1095,9 +1383,15 @@ class AgentOrchestrator:
                 usage = response.metadata.usage
                 if usage is not None and usage.input_tokens is not None:
                     state.last_response_had_input_tokens = True
+                    state.last_observed_input_tokens = usage.input_tokens
+                    state.last_observed_prompt_bytes = pre_prompt_bytes
+                    state.last_observed_request_bytes = pre_prompt_bytes + defs_bytes
                     state.latest_prompt_tokens = usage.input_tokens
                 else:
                     state.last_response_had_input_tokens = False
+                    state.last_observed_input_tokens = 0
+                    state.last_observed_prompt_bytes = 0
+                    state.last_observed_request_bytes = 0
                     state.latest_prompt_tokens = _estimate_prompt_tokens(messages)
                 state.peak_prompt_tokens = max(
                     state.peak_prompt_tokens, state.latest_prompt_tokens
@@ -1148,6 +1442,8 @@ class AgentOrchestrator:
                           ("retry_after_exceeds_budget" if metadata.retry_after_seconds is not None else "backoff_exceeds_budget") if delay >= remaining else None)
                 if reason is not None:
                     error.stop_reason = reason
+                    if metadata.response_state == "unknown" and metadata.retryable:
+                        self._responses_without_cost += 1
                     raise
                 self._emit(
                     AgentEventKind.PROVIDER_RETRY, node_id,
@@ -1160,6 +1456,22 @@ class AgentOrchestrator:
                 self._wait_for_retry(delay, deadline=request_started + self.max_retry_seconds, error=error)
                 state.retry_count += 1
         raise AssertionError("unreachable provider retry loop")
+
+    @staticmethod
+    def _is_forced_tool_choice_rejection(error: ProviderError) -> bool:
+        """Whether a rejected ProviderError indicates the backend refused tool_choice='required'."""
+        meta = error.metadata
+        if meta.retryable or meta.response_state != "rejected":
+            return False
+        if meta.structured_code in {
+            "invalid_api_key",
+            "authentication_error",
+            "permission_denied",
+            "unauthenticated",
+            "model_not_found",
+        }:
+            return False
+        return meta.http_status in {400, 422} or meta.structured_code == "invalid_argument"
 
     def _request_turn(
         self,
@@ -1207,9 +1519,23 @@ class AgentOrchestrator:
                 state,
                 tool_choice="required",
             )
-        except (ProviderError, RunBudgetExceeded, RunCancelled):
-            # Neither is about `tool_choice`; retries and budgets own them.
+        except (RunBudgetExceeded, RunCancelled):
             raise
+        except ProviderError as error:
+            if not self._is_forced_tool_choice_rejection(error):
+                # Transient, auth, quota, and transport failures belong to retries/budgets.
+                raise
+            state.forced_tool_choice_refused = True
+            self._emit(
+                AgentEventKind.TRUNCATION_RECOVERY,
+                node_id,
+                "provider rejected a required tool call; retrying with auto "
+                "and not requiring one again on this node",
+                action="forced_tool_choice_rejected",
+                error_type=type(error).__name__,
+                error=str(error),
+            )
+            return self._complete_with_retry(node_id, messages, state), "auto"
         except Exception as error:
             state.forced_tool_choice_refused = True
             self._emit(
@@ -1571,6 +1897,11 @@ class AgentOrchestrator:
         """
         if not self.compact_superseded_tool_results:
             return
+        if self.compaction_watermark_tokens is not None:
+            # Defer mid-prefix replacement until `_compact_above_watermark` so
+            # prefix caches stay 100% intact below the watermark and batch
+            # thrash guards apply uniformly above it.
+            return
         if call.name not in COMPACTABLE_TOOL_NAMES:
             return
         spec = getattr(self.registry, "_tools", {}).get(call.name)
@@ -1603,44 +1934,67 @@ class AgentOrchestrator:
                 compacted_tool_results=state.compacted_tool_results,
             )
 
-    def _compact_watermark_previews(
+    def _collect_preview_compaction_candidates(
         self,
-        context: AgentContext,
         state: _RunState,
         messages: _MessageLog,
-        *,
-        record_trigger: bool = True,
-    ) -> int:
-        """Compact older superseded preview results once observed prompt tokens cross the watermark."""
-        if (
-            not self.compact_superseded_tool_results
-            or self.compaction_watermark_tokens is None
-            or state.latest_prompt_tokens < self.compaction_watermark_tokens
-        ):
-            return 0
+    ) -> list[tuple[_PreviewResultRecord, str, dict[str, Any], str, int]]:
         newest_by_tool: dict[str, _PreviewResultRecord] = {}
         for record in state.live_preview_results:
-            newest_by_tool[record.name] = record
-        candidates = [
-            record
-            for record in state.live_preview_results
-            if newest_by_tool[record.name].call_id != record.call_id
-        ]
-        eligible: list[tuple[_PreviewResultRecord, str, dict[str, Any], str]] = []
-        for record in candidates:
-            superseded_by = newest_by_tool[record.name].call_id
-            stub = _build_preview_compaction_stub(record, superseded_by)
+            existing = newest_by_tool.get(record.name)
+            if existing is None or record.index >= existing.index:
+                newest_by_tool[record.name] = record
+        newest_assembly = newest_by_tool.get("test_proto_assembly")
+        newest_cascade = newest_by_tool.get("test_rule_cascade")
+        eligible: list[
+            tuple[_PreviewResultRecord, str, dict[str, Any], str, int]
+        ] = []
+        for record in state.live_preview_results:
+            superseder: _PreviewResultRecord | None = None
+            same_tool_newest = newest_by_tool[record.name]
+            if same_tool_newest.call_id != record.call_id:
+                superseder = same_tool_newest
+            elif (
+                record.name in ("test_rule_cascade", "test_sound_law")
+                and newest_assembly is not None
+                and record.index < newest_assembly.index
+            ):
+                superseder = newest_assembly
+            elif (
+                record.name in ("test_proto_assembly", "test_sound_law")
+                and newest_cascade is not None
+                and record.index < newest_cascade.index
+            ):
+                superseder = newest_cascade
+            if superseder is None:
+                continue
+            superseded_by = superseder.call_id
+            stub = _build_preview_compaction_stub(
+                record,
+                superseded_by,
+                superseded_by_tool=superseder.name,
+            )
             stub_json = json.dumps(stub)
             live_content = messages.prompt[record.index].content or ""
             live_bytes = len(live_content.encode("utf-8"))
             stub_bytes = len(stub_json.encode("utf-8"))
-            if live_bytes - stub_bytes >= MIN_PREVIEW_COMPACTION_SAVINGS_BYTES:
-                eligible.append((record, superseded_by, stub, stub_json))
-        if not eligible:
-            return 0
-        if record_trigger:
-            state.watermark_trigger_count += 1
-        for record, superseded_by, stub, stub_json in eligible:
+            saved_bytes = live_bytes - stub_bytes
+            if saved_bytes >= MIN_PREVIEW_COMPACTION_SAVINGS_BYTES:
+                eligible.append(
+                    (record, superseded_by, stub, stub_json, saved_bytes)
+                )
+        return eligible
+
+    def _apply_preview_compactions(
+        self,
+        context: AgentContext,
+        state: _RunState,
+        messages: _MessageLog,
+        eligible: list[
+            tuple[_PreviewResultRecord, str, dict[str, Any], str, int]
+        ],
+    ) -> int:
+        for record, superseded_by, stub, stub_json, saved_bytes in eligible:
             messages.replace_prompt_content(record.index, stub_json)
             state.live_preview_results.remove(record)
             state.compacted_previews[(record.name, record.argument_sha256)] = (
@@ -1657,6 +2011,7 @@ class AgentOrchestrator:
                     residue_policy=record.residue_policy,
                     superseded_by=superseded_by,
                     stub=stub,
+                    model_phoneme_classes=record.model_phoneme_classes,
                 )
             )
             state.compacted_tool_results += 1
@@ -1672,6 +2027,7 @@ class AgentOrchestrator:
                 validation_id=record.validation_id,
                 inventory_id=record.inventory_id,
                 superseded_by=superseded_by,
+                saved_bytes=saved_bytes,
                 observed_prompt_tokens=state.latest_prompt_tokens,
                 compaction_watermark_tokens=self.compaction_watermark_tokens,
                 compacted_tool_results=state.compacted_tool_results,
@@ -1679,7 +2035,7 @@ class AgentOrchestrator:
             )
         return len(eligible)
 
-    def _compact_watermark_read_only(
+    def _compact_watermark_previews(
         self,
         context: AgentContext,
         state: _RunState,
@@ -1687,41 +2043,242 @@ class AgentOrchestrator:
         *,
         record_trigger: bool = True,
     ) -> int:
-        """Compact 3rd-newest and older high-volume read-only pages once prompt tokens cross the watermark."""
+        """Compact older superseded preview results once observed prompt tokens cross the watermark."""
         if (
             not self.compact_superseded_tool_results
             or self.compaction_watermark_tokens is None
             or state.latest_prompt_tokens < self.compaction_watermark_tokens
         ):
             return 0
+        eligible = self._collect_preview_compaction_candidates(state, messages)
+        if not eligible:
+            return 0
+        if record_trigger:
+            state.watermark_trigger_count += 1
+        return self._apply_preview_compactions(
+            context, state, messages, eligible
+        )
+
+    def _collect_superseded_read_only_candidates(
+        self,
+        state: _RunState,
+        messages: _MessageLog,
+    ) -> list[tuple[_ToolResultRecord, str, str, int]]:
+        eligible: list[tuple[_ToolResultRecord, str, str, int]] = []
+        for idx, earlier in enumerate(state.live_tool_results):
+            if earlier.name not in COMPACTABLE_TOOL_NAMES:
+                continue
+            spec = getattr(self.registry, "_tools", {}).get(earlier.name)
+            args_model = getattr(
+                spec, "args_model", None
+            ) or _COMPACTABLE_ARGS_MODELS.get(earlier.name)
+            superseded_by: str | None = None
+            for later in reversed(state.live_tool_results[idx + 1 :]):
+                if later.name == earlier.name and _supersedes(
+                    later.arguments, earlier.arguments, args_model=args_model
+                ):
+                    superseded_by = later.call_id
+                    break
+            if superseded_by is None:
+                continue
+            placeholder = _compaction_placeholder(
+                earlier.name, earlier.call_id, superseded_by
+            )
+            live_content = messages.prompt[earlier.index].content or ""
+            saved_bytes = len(live_content.encode("utf-8")) - len(
+                placeholder.encode("utf-8")
+            )
+            if saved_bytes >= MIN_PREVIEW_COMPACTION_SAVINGS_BYTES:
+                eligible.append(
+                    (earlier, superseded_by, placeholder, saved_bytes)
+                )
+        return eligible
+
+    def _default_survey_limit(self) -> int:
+        spec = getattr(self.registry, "_tools", {}).get("summarize_correspondences")
+        model = getattr(spec, "args_model", None)
+        if model is not None:
+            field_info = getattr(model, "model_fields", {}).get("limit")
+            default_val = getattr(field_info, "default", None)
+            if isinstance(default_val, int) and not isinstance(default_val, bool):
+                return default_val
+        return 25
+
+    def _effective_bytes_per_token(
+        self, state: _RunState, messages: _MessageLog
+    ) -> float:
+        if (
+            state.last_response_had_input_tokens
+            and state.last_observed_input_tokens > 0
+            and state.last_observed_request_bytes > 0
+        ):
+            return max(
+                2.0,
+                min(
+                    4.5,
+                    state.last_observed_request_bytes
+                    / state.last_observed_input_tokens,
+                ),
+            )
+        total_bytes = max(
+            1,
+            _prompt_utf8_bytes(messages.prompt)
+            + _definitions_utf8_bytes(self.registry.definitions()),
+        )
+        return max(
+            1.5,
+            min(4.5, total_bytes / max(1, state.latest_prompt_tokens)),
+        )
+
+    def _collect_watermark_read_only_candidates(
+        self,
+        state: _RunState,
+        messages: _MessageLog,
+        *,
+        exclude_call_ids: set[str] | None = None,
+        prior_saved_bytes: int = 0,
+        escalate_to_low_watermark: bool = False,
+    ) -> list[tuple[_ToolResultRecord, str, str, int]]:
+        excluded = exclude_call_ids or set()
+        default_survey_limit = self._default_survey_limit()
         by_tool: dict[str, list[_ToolResultRecord]] = {}
+        all_ro: list[_ToolResultRecord] = []
         for record in state.live_tool_results:
-            if record.name in WATERMARK_COMPACTABLE_READ_ONLY_TOOLS:
+            if (
+                record.call_id not in excluded
+                and record.name in WATERMARK_COMPACTABLE_READ_ONLY_TOOLS
+            ):
                 by_tool.setdefault(record.name, []).append(record)
+                all_ro.append(record)
+        all_ro.sort(key=lambda record: record.index)
         older_call_ids: set[str] = set()
+        second_newest_records: list[_ToolResultRecord] = []
+        newest_records: list[_ToolResultRecord] = []
         for records in by_tool.values():
+            records.sort(key=lambda record: record.index)
             if len(records) > WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL:
                 for record in records[:-WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL]:
                     older_call_ids.add(record.call_id)
-        if not older_call_ids:
-            return 0
+            if len(records) >= WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL:
+                second_newest_records.append(
+                    records[-WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL]
+                )
+            newest_records.append(records[-1])
         eligible: list[tuple[_ToolResultRecord, str, str, int]] = []
         for record in state.live_tool_results:
             if record.call_id not in older_call_ids:
                 continue
             live_content = messages.prompt[record.index].content or ""
             arg_sha = _sha256_json(record.arguments)
-            stub = _build_read_only_compaction_stub(record, live_content, arg_sha)
+            stub = _build_read_only_compaction_stub(
+                record,
+                live_content,
+                arg_sha,
+                default_survey_limit=default_survey_limit,
+            )
             stub_json = json.dumps(stub)
-            live_bytes = len(live_content.encode("utf-8"))
-            stub_bytes = len(stub_json.encode("utf-8"))
-            saved_bytes = live_bytes - stub_bytes
+            saved_bytes = len(live_content.encode("utf-8")) - len(
+                stub_json.encode("utf-8")
+            )
             if saved_bytes >= MIN_READ_ONLY_COMPACTION_SAVINGS_BYTES:
                 eligible.append((record, arg_sha, stub_json, saved_bytes))
-        if not eligible:
-            return 0
-        if record_trigger:
-            state.watermark_trigger_count += 1
+
+        low_target = self._effective_low_watermark_tokens()
+        if escalate_to_low_watermark and low_target is not None and all_ro:
+            bytes_per_token = self._effective_bytes_per_token(state, messages)
+            running_saved = prior_saved_bytes + sum(
+                item[3] for item in eligible
+            )
+            est_post_tokens = state.latest_prompt_tokens - int(
+                running_saved / bytes_per_token
+            )
+            if est_post_tokens > low_target:
+                protected_recent_ids = {
+                    record.call_id
+                    for record in all_ro[-WATERMARK_READ_ONLY_KEEP_LIVE_GLOBAL:]
+                }
+                # Escalation priority protects the globally newest 2 read-only pages
+                # (`protected_recent_ids`) ahead of stale pages from other tools:
+                #   Tier 2a: non-recent 2nd-newest pages (`records[-2]` not in `all_ro[-2:]`)
+                #   Tier 3:  stale sole/newest pages (`records[-1]` not in `all_ro[-2:]`)
+                #   Tier 2b: recent 2nd-newest page (`records[-2]` in `all_ro[-2:]`) only as
+                #            a last resort if still above `low_target`; `all_ro[-1]` stays live.
+                tier2a_records = [
+                    record
+                    for record in second_newest_records
+                    if record.call_id not in protected_recent_ids
+                ]
+                tier3_records = [
+                    record
+                    for record in newest_records
+                    if record.call_id not in protected_recent_ids
+                    and record.call_id not in older_call_ids
+                ]
+                tier2b_records = [
+                    record
+                    for record in second_newest_records
+                    if record.call_id in protected_recent_ids
+                ]
+                chosen_escalated: list[
+                    tuple[_ToolResultRecord, str, str, int]
+                ] = []
+                chosen_ids: set[str] = set()
+
+                def _select_from_tier(
+                    tier_records: list[_ToolResultRecord],
+                ) -> None:
+                    nonlocal running_saved, est_post_tokens
+                    if est_post_tokens <= low_target or not tier_records:
+                        return
+                    pool: list[tuple[_ToolResultRecord, str, str, int]] = []
+                    for record in tier_records:
+                        if record.call_id in chosen_ids:
+                            continue
+                        live_content = messages.prompt[record.index].content or ""
+                        arg_sha = _sha256_json(record.arguments)
+                        stub = _build_read_only_compaction_stub(
+                            record,
+                            live_content,
+                            arg_sha,
+                            default_survey_limit=default_survey_limit,
+                        )
+                        stub_json = json.dumps(stub)
+                        saved_bytes = len(live_content.encode("utf-8")) - len(
+                            stub_json.encode("utf-8")
+                        )
+                        if saved_bytes >= WATERMARK_ESCALATED_PAGE_MIN_BYTES:
+                            pool.append(
+                                (record, arg_sha, stub_json, saved_bytes)
+                            )
+                    pool.sort(key=lambda item: (-item[3], item[0].index))
+                    for cand in pool:
+                        if est_post_tokens <= low_target:
+                            break
+                        chosen_escalated.append(cand)
+                        chosen_ids.add(cand[0].call_id)
+                        running_saved += cand[3]
+                        est_post_tokens = state.latest_prompt_tokens - int(
+                            running_saved / bytes_per_token
+                        )
+
+                _select_from_tier(tier2a_records)
+                _select_from_tier(tier3_records)
+                _select_from_tier(tier2b_records)
+
+                if chosen_escalated:
+                    eligible = sorted(
+                        (*eligible, *chosen_escalated),
+                        key=lambda item: item[0].index,
+                    )
+        return eligible
+
+    def _apply_watermark_read_only_compactions(
+        self,
+        context: AgentContext,
+        state: _RunState,
+        messages: _MessageLog,
+        eligible: list[tuple[_ToolResultRecord, str, str, int]],
+    ) -> int:
         for record, arg_sha, stub_json, saved_bytes in eligible:
             messages.replace_prompt_content(record.index, stub_json)
             state.live_tool_results.remove(record)
@@ -1743,21 +2300,192 @@ class AgentOrchestrator:
             )
         return len(eligible)
 
+    def _compact_watermark_read_only(
+        self,
+        context: AgentContext,
+        state: _RunState,
+        messages: _MessageLog,
+        *,
+        record_trigger: bool = True,
+    ) -> int:
+        """Compact 3rd-newest and older high-volume read-only pages once prompt tokens cross the watermark."""
+        if (
+            not self.compact_superseded_tool_results
+            or self.compaction_watermark_tokens is None
+            or state.latest_prompt_tokens < self.compaction_watermark_tokens
+        ):
+            return 0
+        eligible = self._collect_watermark_read_only_candidates(state, messages)
+        if not eligible:
+            return 0
+        if record_trigger:
+            state.watermark_trigger_count += 1
+        return self._apply_watermark_read_only_compactions(
+            context, state, messages, eligible
+        )
+
     def _compact_above_watermark(
         self,
         context: AgentContext,
         state: _RunState,
         messages: _MessageLog,
     ) -> None:
-        """Run watermark-gated preview and read-only page compaction, counting one trigger if either fires."""
-        compacted_previews = self._compact_watermark_previews(
-            context, state, messages, record_trigger=False
+        """Run hysteresis-bounded watermark compaction with prefix-cache thrash protection."""
+        if (
+            not self.compact_superseded_tool_results
+            or self.compaction_watermark_tokens is None
+            or state.latest_prompt_tokens < self.compaction_watermark_tokens
+        ):
+            return
+        preview_candidates = self._collect_preview_compaction_candidates(
+            state, messages
         )
-        compacted_read_only = self._compact_watermark_read_only(
-            context, state, messages, record_trigger=False
+        superseded_ro_candidates = (
+            self._collect_superseded_read_only_candidates(state, messages)
         )
-        if compacted_previews or compacted_read_only:
-            state.watermark_trigger_count += 1
+        superseded_ro_ids = {
+            item[0].call_id for item in superseded_ro_candidates
+        }
+        prior_saved = sum(item[4] for item in preview_candidates) + sum(
+            item[3] for item in superseded_ro_candidates
+        )
+        watermark_ro_candidates = self._collect_watermark_read_only_candidates(
+            state,
+            messages,
+            exclude_call_ids=superseded_ro_ids,
+            prior_saved_bytes=prior_saved,
+            escalate_to_low_watermark=True,
+        )
+        if not (
+            preview_candidates
+            or superseded_ro_candidates
+            or watermark_ro_candidates
+        ):
+            return
+
+        if state.latest_prompt_tokens >= PREFIX_CACHE_GUARD_PROMPT_TOKENS:
+            # Peel leading micro-candidates whose sole prefix invalidation dwarfs
+            # their marginal byte savings, preserving early cached prefix segments
+            # while allowing bulky tail compactions to proceed.
+            peeled_any = False
+            while True:
+                ordered_entries = sorted(
+                    (
+                        *(
+                            (item[0].index, item[4], "preview", item[0].call_id)
+                            for item in preview_candidates
+                        ),
+                        *(
+                            (item[0].index, item[3], "sup_ro", item[0].call_id)
+                            for item in superseded_ro_candidates
+                        ),
+                        *(
+                            (item[0].index, item[3], "wm_ro", item[0].call_id)
+                            for item in watermark_ro_candidates
+                        ),
+                    ),
+                    key=lambda row: row[0],
+                )
+                if not ordered_entries:
+                    if peeled_any:
+                        state.deferred_compaction_count += 1
+                    return
+                first_idx, first_saved, first_kind, first_cid = ordered_entries[0]
+                if first_saved >= MICRO_CANDIDATE_MAX_BYTES:
+                    break
+                next_idx = (
+                    ordered_entries[1][0]
+                    if len(ordered_entries) > 1
+                    else len(messages.prompt)
+                )
+                extra_invalidated = _prompt_utf8_bytes(
+                    messages.prompt[first_idx + 1 : next_idx]
+                )
+                if extra_invalidated < MICRO_CANDIDATE_PREFIX_RATIO * first_saved:
+                    break
+                peeled_any = True
+                if first_kind == "preview":
+                    preview_candidates = [
+                        x for x in preview_candidates if x[0].call_id != first_cid
+                    ]
+                elif first_kind == "sup_ro":
+                    superseded_ro_candidates = [
+                        x
+                        for x in superseded_ro_candidates
+                        if x[0].call_id != first_cid
+                    ]
+                else:
+                    watermark_ro_candidates = [
+                        x
+                        for x in watermark_ro_candidates
+                        if x[0].call_id != first_cid
+                    ]
+
+        total_saved_bytes = (
+            sum(item[4] for item in preview_candidates)
+            + sum(item[3] for item in superseded_ro_candidates)
+            + sum(item[3] for item in watermark_ro_candidates)
+        )
+        mutated_indices = [
+            *(item[0].index for item in preview_candidates),
+            *(item[0].index for item in superseded_ro_candidates),
+            *(item[0].index for item in watermark_ro_candidates),
+        ]
+        first_mutated_index = min(mutated_indices)
+        if (
+            state.latest_prompt_tokens >= PREFIX_CACHE_GUARD_PROMPT_TOKENS
+            and total_saved_bytes < MIN_LARGE_PREFIX_BATCH_SAVINGS_BYTES
+        ):
+            invalidated_suffix_bytes = _prompt_utf8_bytes(
+                messages.prompt[first_mutated_index + 1 :]
+            )
+            if invalidated_suffix_bytes >= 8 * total_saved_bytes:
+                state.deferred_compaction_count += 1
+                return
+
+        bytes_per_token = self._effective_bytes_per_token(state, messages)
+        watermark_ro_ids = {item[0].call_id for item in watermark_ro_candidates}
+        self._apply_preview_compactions(
+            context, state, messages, preview_candidates
+        )
+        for record, superseded_by, placeholder, saved_bytes in (
+            superseded_ro_candidates
+        ):
+            if superseded_by in watermark_ro_ids:
+                placeholder = _compaction_placeholder(
+                    record.name,
+                    record.call_id,
+                    superseded_by,
+                    superseding_still_live=False,
+                )
+                live_bytes = len(
+                    (messages.prompt[record.index].content or "").encode("utf-8")
+                )
+                saved_bytes = live_bytes - len(placeholder.encode("utf-8"))
+            messages.replace_prompt_content(record.index, placeholder)
+            state.live_tool_results.remove(record)
+            state.compacted_tool_results += 1
+            state.compacted_read_only_results += 1
+            self._emit(
+                AgentEventKind.CONTEXT_COMPACTION,
+                context.node_id,
+                f"dropped a superseded {record.name} result from the prompt",
+                tool_name=record.name,
+                call_id=record.call_id,
+                superseded_by=superseded_by,
+                saved_bytes=saved_bytes,
+                observed_prompt_tokens=state.latest_prompt_tokens,
+                compaction_watermark_tokens=self.compaction_watermark_tokens,
+                compacted_tool_results=state.compacted_tool_results,
+            )
+        self._apply_watermark_read_only_compactions(
+            context, state, messages, watermark_ro_candidates
+        )
+        state.watermark_trigger_count += 1
+        state.latest_prompt_tokens = max(
+            0,
+            state.latest_prompt_tokens - int(total_saved_bytes / bytes_per_token),
+        )
 
     @staticmethod
     def _usage_total(
@@ -1944,6 +2672,7 @@ class AgentOrchestrator:
         )
         self._node_compaction[context.node_id] = {
             "watermark_trigger_count": state.watermark_trigger_count,
+            "deferred_compaction_count": state.deferred_compaction_count,
             "compacted_preview_results": state.compacted_preview_results,
             "compacted_read_only_results": state.compacted_read_only_results,
             "compacted_tool_results": state.compacted_tool_results,
@@ -2061,6 +2790,37 @@ class AgentOrchestrator:
         )
 
     def run(self, context: AgentContext) -> AgentRunResult:
+        file_phoneme_classes = (
+            context.active_phoneme_class_registry().definitions or None
+            if context.phoneme_class_mode == "file"
+            else None
+        )
+        total_concept_count = (
+            len(context.concept_split.development_concept_ids)
+            + len(context.concept_split.held_out_concept_ids)
+        )
+        omit_concept_ids = total_concept_count > MAX_PROMPT_CONCEPT_IDS
+        concept_holdout = ConceptHoldout(
+            development_concept_ids=(
+                ()
+                if omit_concept_ids
+                else context.concept_split.development_concept_ids
+            ),
+            held_out_concept_ids=(
+                ()
+                if omit_concept_ids
+                else context.concept_split.held_out_concept_ids
+            ),
+            held_out_share=context.concept_split.held_out_share,
+        )
+        concept_ids_note = (
+            f"Omitted {total_concept_count} concept IDs from Turn-1 payload "
+            f"({len(context.concept_split.development_concept_ids)} development, "
+            f"{len(context.concept_split.held_out_concept_ids)} held-out) to keep "
+            "context compact; call list_concepts to browse concepts."
+            if omit_concept_ids
+            else None
+        )
         payload = NodePromptPayload(
             node_id=context.node_id,
             active_children=tuple(
@@ -2073,16 +2833,20 @@ class AgentOrchestrator:
                 for lexicon in context.child_lexicons
             ),
             anchor_policy=context.anchor_policy,
-            anchors=context.anchors,
+            anchors=context.active_anchors,
             # Stated before the session starts rather than discovered through a
             # rejection: a requirement that lives only in code teaches the model
             # that the harness is capricious, not that the claim needs making.
-            concept_holdout=ConceptHoldout(
-                development_concept_ids=context.concept_split.development_concept_ids,
-                held_out_concept_ids=context.concept_split.held_out_concept_ids,
-                held_out_share=context.concept_split.held_out_share,
-            ),
+            concept_holdout=concept_holdout,
+            concept_ids_omitted=omit_concept_ids,
+            concept_ids_note=concept_ids_note,
             commit_requirements=COMMIT_REQUIREMENT_NOTES,
+            phoneme_class_mode=(
+                context.phoneme_class_mode
+                if context.phoneme_class_mode != "off"
+                else None
+            ),
+            phoneme_classes=file_phoneme_classes,
         )
         messages = _MessageLog()
         messages.append(
@@ -2108,13 +2872,18 @@ class AgentOrchestrator:
             "starting reconstruction",
             active_child_ids=list(context.child_ids),
             anchor_policy=context.anchor_policy.value,
-            anchor_count=len(context.anchors),
+            anchor_count=len(context.active_anchors),
             available_evidence_nodes=len(context.evidence),
             provider_adapter=type(self.provider).__name__,
             model_id=getattr(self.provider, "model", None),
         )
         try:
-            for turn_index in range(1, self.max_turns + 1):
+            turn_iter = (
+                range(1, self.max_turns + 1)
+                if self.max_turns is not None
+                else itertools.count(1)
+            )
+            for turn_index in turn_iter:
                 # Unknown history outranks a count that only looks exhausted.
                 self._check_usage_history()
                 if (
@@ -2235,7 +3004,10 @@ class AgentOrchestrator:
                 pending_correction: str | None = None
                 pending_stall: str | None = None
                 for call in reply.tool_calls:
-                    if state.tool_call_count >= self.max_tool_calls:
+                    if (
+                        self.max_tool_calls is not None
+                        and state.tool_call_count >= self.max_tool_calls
+                    ):
                         raise AgentLoopLimitError(
                             "agent exceeded its per-node tool-call limit"
                         )
@@ -2286,8 +3058,26 @@ class AgentOrchestrator:
                             call.name == "test_proto_assembly"
                             and prior_compacted.call_id in context.assembly_validations
                         ):
-                            context.assembly_validations[call.call_id] = (
-                                context.assembly_validations[prior_compacted.call_id]
+                            prior_validation = context.assembly_validations[
+                                prior_compacted.call_id
+                            ]
+                            context.assembly_validations[call.call_id] = prior_validation
+                            if context.phoneme_class_mode == "model":
+                                if prior_compacted.model_phoneme_classes is not None:
+                                    context.latest_model_phoneme_classes = (
+                                        prior_compacted.model_phoneme_classes
+                                    )
+                                else:
+                                    context.latest_model_phoneme_classes = (
+                                        prior_validation.active_phoneme_classes or ()
+                                    )
+                        elif (
+                            call.name == "test_proto_assembly"
+                            and context.phoneme_class_mode == "model"
+                            and prior_compacted.model_phoneme_classes is not None
+                        ):
+                            context.latest_model_phoneme_classes = (
+                                prior_compacted.model_phoneme_classes
                             )
                         elif (
                             call.name == "test_rule_cascade"
@@ -2403,6 +3193,12 @@ class AgentOrchestrator:
                                     call,
                                     arg_sha,
                                     result.result,
+                                    model_phoneme_classes=(
+                                        context.latest_model_phoneme_classes
+                                        if context.phoneme_class_mode == "model"
+                                        and call.name == "test_proto_assembly"
+                                        else None
+                                    ),
                                 )
                             )
                     if context.commit is not None:
@@ -2434,6 +3230,22 @@ class AgentOrchestrator:
                     state.peak_prompt_tokens = max(
                         state.peak_prompt_tokens, state.latest_prompt_tokens
                     )
+                elif state.last_observed_input_tokens > 0:
+                    raw_bpt = (
+                        state.last_observed_request_bytes
+                        / state.last_observed_input_tokens
+                    )
+                    if raw_bpt <= 12.0:
+                        post_prompt_bytes = _prompt_utf8_bytes(messages.prompt)
+                        delta_bytes = max(
+                            0,
+                            post_prompt_bytes - state.last_observed_prompt_bytes,
+                        )
+                        projection_bpt = max(2.5, raw_bpt)
+                        state.latest_prompt_tokens = (
+                            state.last_observed_input_tokens
+                            + int(delta_bytes / projection_bpt)
+                        )
                 self._compact_above_watermark(context, state, messages)
                 if pending_stall is not None:
                     raise ProtocolStallError(pending_stall)

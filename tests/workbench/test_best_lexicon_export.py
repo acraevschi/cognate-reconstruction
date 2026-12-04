@@ -51,7 +51,7 @@ class _RetainingProvider:
             assert json.loads(message.content)["ok"], message.content
         if not calls:
             name, args = "summarize_correspondences", {
-                "reading": "local", "min_support": 1, "limit": 200, "include_outgroup": False}
+                "reading": "local", "min_support": 1, "limit": 50, "include_outgroup": False}
         else:
             survey = json.loads(next(m.content for m in calls
                                      if m.name == "summarize_correspondences"))["result"]

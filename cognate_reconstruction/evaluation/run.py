@@ -1,13 +1,24 @@
 """Planned-set coverage, faithful completed-step salvage and labelled provenance."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 import json
 from typing import Any
 from pathlib import Path
 
-from cognate_reconstruction.evaluation.targets import _evaluate_target
-from cognate_reconstruction.evaluation.diagnostics import diagnostic_text
+from cognate_reconstruction.evaluation.targets import (
+    TIE_DIAGNOSTICS_VERSION,
+    _evaluate_target,
+    evaluate_target_tie_diagnostics,
+    summarize_tie_diagnostics,
+)
+from cognate_reconstruction.evaluation.diagnostics import (
+    SEGMENT_ONLY_DIAGNOSTICS_VERSION,
+    diagnostic_text,
+    summarize_segment_only_targets,
+    summarize_target_segment_only,
+)
 from cognate_reconstruction.schemas.evaluation import (
     EvaluationSummary, NodeEvaluationOutcome, RunEvaluationReport, OperationalNodeOutcome,
 )
@@ -37,7 +48,10 @@ def step_from_artifact(raw) -> ReconstructionStep:
         {k: v for k, v in report.items() if k not in {"words_applied", "anchors_matched", "exceptions"}}
         for report in raw.get("rule_reports", ())
     ]
-    return ReconstructionStep.model_validate_json(json.dumps(cleaned))
+    return ReconstructionStep.model_validate_json(
+        json.dumps(cleaned),
+        context={"legacy_tolerant": True},
+    )
 
 
 def trajectory_from_artifact(raw):
@@ -47,7 +61,10 @@ def trajectory_from_artifact(raw):
         cleaned["reconstruction_step"] = step_from_artifact(raw["reconstruction_step"]).model_dump(
             mode="json", exclude_computed_fields=True,
         )
-    return AgentTrajectory.model_validate_json(json.dumps(cleaned))
+    return AgentTrajectory.model_validate_json(
+        json.dumps(cleaned),
+        context={"legacy_tolerant": True},
+    )
 
 
 def failure_kind(error_type: str | None) -> str | None:
@@ -98,6 +115,140 @@ def summarize(targets: Sequence[NodeEvaluationOutcome]) -> EvaluationSummary:
     )
 
 
+def _resolve_steps_and_trajectories(
+    result: Mapping[str, Any] | None,
+    trajectories: Sequence = (),
+) -> tuple[tuple[Any, ...], dict[str, ReconstructionStep], set[str], list[str]]:
+    artifact_run_id = (result or {}).get("run_id") or ((result or {}).get("lifecycle_summary") or {}).get("run_id")
+    lifecycle = (result or {}).get("lifecycle_summary") or result or {}
+    active_ids = lifecycle.get("active_trajectory_ids")
+    resolved_trajectories = tuple({t.node_id: t for t in trajectories
+                                   if (artifact_run_id is None or t.run_id == artifact_run_id)
+                                   and (active_ids is None or t.trajectory_id in active_ids)}.values())
+    steps: dict[str, ReconstructionStep] = {}
+    for raw in ((result or {}).get("snapshot") or {}).get("steps", ()):
+        step = step_from_artifact(raw)
+        steps[step.parent_node_id] = step
+    completed = {t.node_id for t in resolved_trajectories if t.completed}
+    notes: list[str] = []
+    for trajectory in resolved_trajectories:
+        if trajectory.completed and trajectory.reconstruction_step is not None:
+            step = trajectory.reconstruction_step
+            if trajectory.node_id in steps and steps[trajectory.node_id] != step:
+                raise ValueError(f"conflicting saved steps for {trajectory.node_id}")
+            if trajectory.node_id not in steps:
+                steps[trajectory.node_id] = step
+                notes.append(f"salvaged completed deterministic step: {trajectory.node_id}")
+    return resolved_trajectories, steps, completed, notes
+
+
+def evaluate_run_diagnostics(
+    payload,
+    result: Mapping[str, Any] | None,
+    trajectories: Sequence = (),
+    *,
+    report: RunEvaluationReport | None = None,
+) -> dict[str, Any]:
+    """Compute additive `ties-v1` tie diagnostics and `task01-v1` segment-only rollups.
+
+    Leaves `task02-v1` `RunEvaluationReport` schemas and headline rates untouched.
+    """
+    if report is None:
+        report = evaluate_run(payload, result, trajectories)
+    _, steps, _, _ = _resolve_steps_and_trajectories(result, trajectories)
+
+    bindings_by_key = {
+        (binding.node_id, binding.source_variety_id): binding
+        for binding in payload.historical_form_bindings
+        if binding.role is HistoricalFormRole.TARGET
+    }
+    bindings_by_node = {
+        binding.node_id: binding
+        for binding in payload.historical_form_bindings
+        if binding.role is HistoricalFormRole.TARGET
+    }
+    node_binding_counts = Counter(target.node_id for target in report.targets)
+    tie_by_target: dict[str, dict[str, Any]] = {}
+    seg_by_target: dict[str, dict[str, Any]] = {}
+    tie_by_target_key: dict[str, dict[str, Any]] = {}
+    seg_by_target_key: dict[str, dict[str, Any]] = {}
+    raw_tie_list: list[dict[str, Any]] = []
+    raw_tie_output_kinds: list[str] = []
+    val_tie_list: list[dict[str, Any]] = []
+    val_tie_output_kinds: list[str] = []
+    raw_seg_list: list[dict[str, Any]] = []
+    raw_seg_output_kinds: list[str] = []
+    val_seg_list: list[dict[str, Any]] = []
+    val_seg_output_kinds: list[str] = []
+
+    for target in report.targets:
+        node_id = target.node_id
+        source_variety_id = target.evaluation.source_variety_id
+        target_key = f"{node_id}::{source_variety_id}"
+        by_target_label = (
+            target_key if node_binding_counts[node_id] > 1 else node_id
+        )
+        step = steps.get(node_id)
+        binding = bindings_by_key.get((node_id, source_variety_id)) or (
+            bindings_by_node.get(node_id)
+            if node_binding_counts[node_id] == 1
+            else None
+        )
+        if binding is not None:
+            tie_rep = {
+                **evaluate_target_tie_diagnostics(binding, step),
+                "source_variety_id": source_variety_id,
+            }
+            tie_by_target_key[target_key] = tie_rep
+            tie_by_target[by_target_label] = tie_rep
+            raw_tie_list.append(tie_rep)
+            raw_tie_output_kinds.append(target.output_kind)
+            if target.evaluation.target_validity is TargetValidity.VALIDATED:
+                val_tie_list.append(tie_rep)
+                val_tie_output_kinds.append(target.output_kind)
+
+        seg_rep = {
+            **summarize_target_segment_only(target.evaluation, step),
+            "source_variety_id": source_variety_id,
+        }
+        seg_by_target_key[target_key] = seg_rep
+        seg_by_target[by_target_label] = seg_rep
+        raw_seg_list.append(seg_rep)
+        raw_seg_output_kinds.append(target.output_kind)
+        if target.evaluation.target_validity is TargetValidity.VALIDATED:
+            val_seg_list.append(seg_rep)
+            val_seg_output_kinds.append(target.output_kind)
+
+    return {
+        "tie_diagnostics": {
+            "version": TIE_DIAGNOSTICS_VERSION,
+            "raw_target_summary": summarize_tie_diagnostics(
+                raw_tie_list, output_kinds=raw_tie_output_kinds
+            ),
+            "validated_target_summary": summarize_tie_diagnostics(
+                val_tie_list, output_kinds=val_tie_output_kinds
+            ),
+            "by_target": tie_by_target,
+            "by_target_key": tie_by_target_key,
+        },
+        "segment_only_diagnostics": {
+            "version": SEGMENT_ONLY_DIAGNOSTICS_VERSION,
+            "has_superscript_tones_in_gold": any(
+                bool(item["has_superscript_tones_in_gold"])
+                for item in raw_seg_list
+            ),
+            "raw_target_summary": summarize_segment_only_targets(
+                raw_seg_list, output_kinds=raw_seg_output_kinds
+            ),
+            "validated_target_summary": summarize_segment_only_targets(
+                val_seg_list, output_kinds=val_seg_output_kinds
+            ),
+            "by_target": seg_by_target,
+            "by_target_key": seg_by_target_key,
+        },
+    }
+
+
 def evaluate_run(
     payload,
     result: Mapping[str, Any] | None,
@@ -113,26 +264,9 @@ def evaluate_run(
     """
     # Attempts remain in append-only JSONL; outcomes use the latest node record.
     # A resumed ancestor can legitimately replace an earlier fallback-tainted one.
-    artifact_run_id = (result or {}).get("run_id") or ((result or {}).get("lifecycle_summary") or {}).get("run_id")
-    lifecycle = (result or {}).get("lifecycle_summary") or result or {}
-    active_ids = lifecycle.get("active_trajectory_ids")
-    trajectories = tuple({t.node_id: t for t in trajectories
-                          if (artifact_run_id is None or t.run_id == artifact_run_id)
-                          and (active_ids is None or t.trajectory_id in active_ids)}.values())
-    steps = {}
-    for raw in ((result or {}).get("snapshot") or {}).get("steps", ()):
-        step = step_from_artifact(raw)
-        steps[step.parent_node_id] = step
-    completed = {t.node_id for t in trajectories if t.completed}
-    notes = []
-    for trajectory in trajectories:
-        if trajectory.completed and trajectory.reconstruction_step is not None:
-            step = trajectory.reconstruction_step
-            if trajectory.node_id in steps and steps[trajectory.node_id] != step:
-                raise ValueError(f"conflicting saved steps for {trajectory.node_id}")
-            if trajectory.node_id not in steps:
-                steps[trajectory.node_id] = step
-                notes.append(f"salvaged completed deterministic step: {trajectory.node_id}")
+    trajectories, steps, completed, notes = _resolve_steps_and_trajectories(
+        result, trajectories
+    )
     failures = {f["node_id"]: f for f in (result or {}).get("node_failures", ())}
     direct_fallbacks = {
         node for node, step in steps.items() if step.diagnostics.failure_fallback
@@ -206,6 +340,14 @@ def evaluate_run(
             evaluation=e,
         ))
     validated = [t for t in targets if t.evaluation.target_validity is TargetValidity.VALIDATED]
+    target_node_counts = Counter(t.node_id for t in targets)
+    excluded_from_validated = tuple(
+        f"{t.node_id}::{t.evaluation.source_variety_id}"
+        if target_node_counts[t.node_id] > 1
+        else t.node_id
+        for t in targets
+        if t not in validated
+    )
     status = ("abandoned_no_result" if result is None else "result_written_incomplete_or_unknown"
               if any(n.status not in {"committed", "identity_fallback"} for n in operational)
               else "finished_with_fallbacks" if direct_fallbacks else "finished")
@@ -217,10 +359,10 @@ def evaluate_run(
         attempted_node_ids=tuple(sorted(set(latest))),
         completed_node_ids=tuple(sorted(completed & set(steps) - direct_fallbacks)),
         interruption_reason=(result or {}).get("interruption_reason"),
-        run_status=status, planned_node_ids=tuple(t.node_id for t in targets),
+        run_status=status, planned_node_ids=tuple(dict.fromkeys(t.node_id for t in targets)),
         targets=tuple(targets), raw_target_summary=summarize(targets),
         validated_target_summary=summarize(validated),
-        excluded_from_validated_node_ids=tuple(t.node_id for t in targets if t not in validated),
+        excluded_from_validated_node_ids=excluded_from_validated,
         notes=tuple(notes),
         operational_nodes=tuple(operational),
         selection_provenance=selection_provenance,

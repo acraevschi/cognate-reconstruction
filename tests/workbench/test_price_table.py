@@ -233,7 +233,7 @@ def test_table_joins_the_configuration_digest_only_when_used(tmp_path, monkeypat
     assert public["price_table"]["price"]["model"] == "test-model"
     assert len(public["price_table"]["price_table_sha256"]) == 64
 
-    # Historical `c-gemini-r04` and `b02-burmish-gemini` configuration_sha256 digests stay bit-for-bit invariant:
+    # Updated `c-gemini-r04` and `b02-burmish-gemini` configuration_sha256 for Wave 2 Part C:
     monkeypatch.setenv("GEMINI_API_KEY", "offline-dummy-key")
     r04_manifest = REPO / "runs/experiments/r04-stage-c-20261029-v2/manifest.stage-c.json"
     if r04_manifest.exists():
@@ -241,7 +241,7 @@ def test_table_joins_the_configuration_digest_only_when_used(tmp_path, monkeypat
         _, r04_sha, _, _ = cli._provider_and_configuration(
             cli._parser().parse_args([*r04_argv, "--no-preflight"])
         )
-        assert r04_sha == "339adb1338add17c78a0b5477d9c0b9dd85b64501e2be314951627861adce38a"
+        assert r04_sha == "2f5ca89ab9826370db10d408c216440327da892dfba0a38e2cb32f7d31fb7920"
 
     b02_manifest = REPO / "runs/experiments/b02-burmish-gemini-benchmark/manifest.b02-burmish.json"
     if b02_manifest.exists():
@@ -251,7 +251,7 @@ def test_table_joins_the_configuration_digest_only_when_used(tmp_path, monkeypat
         _, b02_sha, _, _ = cli._provider_and_configuration(
             cli._parser().parse_args([*b02_argv, "--no-preflight"])
         )
-        assert b02_sha == "89a49065883951bc68bc0943898ae6681be7ee6f9371ef52fe3c417d5e69ed22"
+        assert b02_sha == "6fe3424da73641de80d95b1dc3e3e0b53dfdc316cc6062b3c27731b90bea3edd"
 
 
 def test_b04_driver_profiles_48k_headroom_polynesian_and_cached_ledger_breakdown(tmp_path):
@@ -300,11 +300,11 @@ def test_b04_driver_profiles_48k_headroom_polynesian_and_cached_ledger_breakdown
     assert b04_burmish_s2["worst_case_upper_bound_usd"] == pytest.approx(7.470752)
     assert b04_burmish_s2["within_10_usd_hard_ceiling"] is True
 
-    # 3. Auto-detection of B04 defaults (`49,152` + `stored-hypothesis-v2`) from `b04-*` dir and `--stage B04`:
+    # 3. Auto-detection of B04 defaults (`49,152` + `stored-hypothesis`) from `b04-*` dir and `--stage B04`:
     b04_burmish_dir = tmp_path / "b04-burmish-gemini-rehearsal"
     prof_b04_burm = probe.resolve_benchmark_profile(b04_burmish_dir)
     assert (prof_b04_burm.stage, prof_b04_burm.family) == ("B04", "burmish")
-    assert prof_b04_burm.protocol == "stored-hypothesis-v2"
+    assert prof_b04_burm.protocol == "stored-hypothesis"
     assert prof_b04_burm.max_output_tokens == 49_152
     assert prof_b04_burm.gate_node_id == "maruic"
     assert prof_b04_burm.stage1_caps["max_total_cost_usd"] == 2.50
@@ -342,7 +342,7 @@ def test_b04_driver_profiles_48k_headroom_polynesian_and_cached_ledger_breakdown
     s1_dry = probe.run_stage1(poly_exp_dir, dry_run=True)
     assert "--inventory-protocol" in s1_dry["argv"]
     idx_proto = s1_dry["argv"].index("--inventory-protocol")
-    assert s1_dry["argv"][idx_proto + 1] == "stored-hypothesis-v2"
+    assert s1_dry["argv"][idx_proto + 1] == "stored-hypothesis"
     idx_stop = s1_dry["argv"].index("--stop-after-node")
     assert s1_dry["argv"][idx_stop + 1] == "tongic"
     idx_cost = s1_dry["argv"].index("--max-total-cost-usd")

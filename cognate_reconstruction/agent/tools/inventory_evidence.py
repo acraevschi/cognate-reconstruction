@@ -21,7 +21,7 @@ is refused. Neither is a judgement about the linguistics.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from cognate_reconstruction.agent.context import AgentContext
@@ -47,9 +47,16 @@ from cognate_reconstruction.schemas.alignment import (
 from cognate_reconstruction.schemas.inventory import (
     AlignmentOverride,
     CorrespondenceCommitment,
+    ProtoInventorySpec,
     ResiduePolicy,
     SegmentRestoration,
+    conditioning_to_env,
 )
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PhonemeClassDefinition,
+    PhonemeClassRegistry,
+)
+from cognate_reconstruction.schemas.rules import RuleEnvironment
 from cognate_reconstruction.schemas.traversal import EvidenceRelation
 from cognate_reconstruction.traversal.assembler import build_plan, resolve_columns
 from cognate_reconstruction.alignment.units import evidence_map
@@ -81,7 +88,8 @@ def node_alignments(
             unit_orders=unit_orders,
             overrides=context.alignment_overrides(alignment_overlay_id),
             overlay_ids=(segmentation_overlay_id, alignment_overlay_id),
-            cache=context.unit_alignment_cache)
+            cache=context.unit_alignment_cache,
+            survey_child_beam_top_k=context.survey_child_beam_top_k)
     except ValueError as error:
         raise ToolInputError(str(error), code="alignment-failed",
             remediation="Re-survey with unit_orders for conflicting morphology, or realign the named unit; no analysis was inferred or discarded.") from error
@@ -92,12 +100,57 @@ def node_alignments(
     return alignment_map
 
 
+def reindex_alignment_overrides(
+    overrides: Sequence[AlignmentOverride],
+    source_child_ids: Sequence[str],
+    target_node_ids: Sequence[str],
+) -> tuple[AlignmentOverride, ...]:
+    """Reindex override rows and analysis_ids from `source_child_ids` to `target_node_ids`.
+
+    Returns `overrides` unchanged when orders already match, or an empty tuple
+    when `target_node_ids` includes any node absent from `source_child_ids`.
+    """
+    if not overrides or tuple(source_child_ids) == tuple(target_node_ids):
+        return tuple(overrides)
+    source_index = {cid: idx for idx, cid in enumerate(source_child_ids)}
+    if any(nid not in source_index for nid in target_node_ids):
+        return ()
+    indices = tuple(source_index[nid] for nid in target_node_ids)
+    if len(indices) < 2:
+        return ()
+    reindexed: list[AlignmentOverride] = []
+    for override in overrides:
+        if any(idx >= len(override.rows) for idx in indices):
+            continue
+        new_rows = tuple(override.rows[idx] for idx in indices)
+        new_analysis_ids = (
+            tuple(override.analysis_ids[idx] for idx in indices)
+            if override.analysis_ids and len(override.analysis_ids) == len(override.rows)
+            else ()
+        )
+        reindexed.append(
+            override.model_copy(
+                update={
+                    "rows": new_rows,
+                    "analysis_ids": new_analysis_ids,
+                }
+            )
+        )
+    return tuple(reindexed)
+
+
 def apply_alignment_overrides(
     alignment_map: MultipleAlignmentMap,
     overrides: Sequence[AlignmentOverride],
     child_ids: Sequence[str],
+    preserve_non_child_members: bool = True,
 ) -> MultipleAlignmentMap:
-    """Substitute the model's columns for the aligner's, concept by concept.
+    """Substitute the model's columns for the aligner's, concept/unit by concept/unit.
+
+    Maps rows by `variety_id` against `child_ids` (the override's canonical
+    child order) and keys multi-unit overrides by `(concept_id, unit_id)` so
+    reordered `node_ids` or multi-unit overrides never corrupt or overwrite
+    each other.
 
     The pairwise correspondence views are dropped rather than recomputed: they
     are the quadratic term, nothing in this path reads them, and leaving stale
@@ -105,28 +158,110 @@ def apply_alignment_overrides(
     """
     if not overrides:
         return alignment_map
-    by_concept = {override.concept_id: override for override in overrides}
+    by_concept_unit: dict[tuple[str, str | None], AlignmentOverride] = {
+        (override.concept_id, override.unit_id): override for override in overrides
+    }
+    by_concept_all: dict[str, list[AlignmentOverride]] = {}
+    for override in overrides:
+        by_concept_all.setdefault(override.concept_id, []).append(override)
     order = {child_id: index for index, child_id in enumerate(child_ids)}
     rebuilt = []
     for alignment in alignment_map.alignments:
-        override = by_concept.get(alignment.concept_id)
+        concept_overrides = by_concept_all.get(alignment.concept_id)
+        if not concept_overrides:
+            rebuilt.append(alignment)
+            continue
+        override: AlignmentOverride | None = None
+        if alignment.evidence_columns:
+            aln_units = {col.unit_id for col in alignment.evidence_columns}
+            if len(aln_units) == 1:
+                unit = next(iter(aln_units))
+                override = by_concept_unit.get((alignment.concept_id, unit))
+            if override is None:
+                override = by_concept_unit.get((alignment.concept_id, None))
+        else:
+            override = by_concept_unit.get((alignment.concept_id, None))
+            if override is None and len(concept_overrides) == 1:
+                candidate = concept_overrides[0]
+                child_members = [
+                    m
+                    for m in alignment.members
+                    if not m.is_anchor and m.variety_id in order
+                ]
+                if len(child_members) >= 2 and all(
+                    order[m.variety_id] < len(candidate.rows)
+                    and tuple(s for s in candidate.rows[order[m.variety_id]] if s is not None)
+                    == tuple(s for s in m.aligned_segments if s is not None)
+                    for m in child_members
+                ):
+                    override = candidate
         if override is None:
             rebuilt.append(alignment)
             continue
-        members = []
-        for member in alignment.members:
-            index = order.get(member.variety_id)
-            if member.is_anchor or index is None or index >= len(override.rows):
+        overridden_by_member_idx: dict[int, tuple[str | None, ...]] = {}
+        matched_non_anchor = 0
+        valid_match = True
+        for member_idx, member in enumerate(alignment.members):
+            if member.is_anchor:
                 continue
-            members.append(
-                member.model_copy(
-                    update={"aligned_segments": override.rows[index]}
-                )
-            )
-        if len(members) < 2:
+            index = order.get(member.variety_id)
+            if index is None or index >= len(override.rows):
+                continue
+            new_row = override.rows[index]
+            old_gapless = tuple(s for s in member.aligned_segments if s is not None)
+            new_gapless = tuple(s for s in new_row if s is not None)
+            if old_gapless != new_gapless:
+                valid_match = False
+                break
+            matched_non_anchor += 1
+            overridden_by_member_idx[member_idx] = new_row
+        if not valid_match or matched_non_anchor < 2:
             rebuilt.append(alignment)
             continue
-        rebuilt.append(alignment.model_copy(update={"members": tuple(members)}))
+        child_rows = tuple(overridden_by_member_idx.values())
+        override_width = len(child_rows[0])
+        profile = tuple(
+            tuple(row[col_idx] for row in child_rows)
+            for col_idx in range(override_width)
+        )
+        has_profile_aligned_members = any(
+            member_idx not in overridden_by_member_idx
+            and (preserve_non_child_members or member.is_anchor)
+            for member_idx, member in enumerate(alignment.members)
+        )
+        if has_profile_aligned_members:
+            from cognate_reconstruction.agent.tools.local_witnesses import (
+                align_sequence_to_profile,
+            )
+        members = []
+        for member_idx, member in enumerate(alignment.members):
+            if member_idx in overridden_by_member_idx:
+                members.append(
+                    member.model_copy(
+                        update={"aligned_segments": overridden_by_member_idx[member_idx]}
+                    )
+                )
+            elif preserve_non_child_members or member.is_anchor:
+                member_tokens = tuple(
+                    s for s in member.aligned_segments if s is not None
+                )
+                mapping = align_sequence_to_profile(profile, member_tokens)
+                aligned_member = tuple(
+                    member_tokens[tok_idx] if tok_idx is not None else None
+                    for tok_idx in mapping
+                )
+                members.append(
+                    member.model_copy(
+                        update={"aligned_segments": aligned_member}
+                    )
+                )
+        update_fields: dict[str, object] = {"members": tuple(members)}
+        if (
+            alignment.evidence_columns
+            and override_width != len(alignment.evidence_columns)
+        ):
+            update_fields["evidence_columns"] = ()
+        rebuilt.append(alignment.model_copy(update=update_fields))
     return alignment_map.model_copy(
         update={
             "alignments": tuple(rebuilt),
@@ -396,6 +531,9 @@ def check_complementary_splits(
     by_id: dict[str, list[CorrespondenceCommitment]] = {}
     for item in commitments:
         by_id.setdefault(item.set_id, []).append(item)
+    unconditioned_set_ids = frozenset(
+        item.set_id for item in commitments if item.conditioning is None
+    )
     plan = build_plan(
         context.child_ids,
         commitments,
@@ -419,7 +557,39 @@ def check_complementary_splits(
                     "needs both values and both conditionings to check it."
                 ),
             )
-        partner = partners[0]
+        conditioned_partners = [p for p in partners if p.conditioning is not None]
+        if not conditioned_partners:
+            partner = partners[0]
+            raise ToolInputError(
+                f"the partner set {partner.set_id!r} of a claimed conditioned "
+                "split carries no 'conditioning'",
+                code="non-complementary-split",
+                remediation=(
+                    "A split says each set occurs where the other does not, so "
+                    "each half needs the environment it is confined to and must "
+                    "symmetrically name its partner in merges_with_set_id."
+                ),
+            )
+        partner = next(
+            (
+                p
+                for p in conditioned_partners
+                if p.merges_with_set_id == claim.set_id
+            ),
+            None,
+        )
+        if partner is None:
+            raise ToolInputError(
+                f"commitment {claim.set_id!r} claims a conditioned split with "
+                f"{claim.merges_with_set_id!r}, but {claim.merges_with_set_id!r} "
+                f"does not symmetrically set merges_with_set_id={claim.set_id!r}",
+                code="non-complementary-split",
+                remediation=(
+                    "Conditioned split claims must be symmetric: both halves "
+                    "must carry conditioning and point to each other via "
+                    "merges_with_set_id, or drop merges_with_set_id from both."
+                ),
+            )
         if (
             claim.proto_segment is None
             or partner.proto_segment is None
@@ -437,17 +607,14 @@ def check_complementary_splits(
                     "are not a split; drop merges_with_set_id."
                 ),
             )
-        if partner.conditioning is None:
-            raise ToolInputError(
-                f"the partner set {partner.set_id!r} of a claimed conditioned "
-                "split carries no 'conditioning'",
-                code="non-complementary-split",
-                remediation=(
-                    "A split says each set occurs where the other does not, so "
-                    "each half needs the environment it is confined to."
-                ),
-            )
-        _check_one_split(claim, partner, alignment_map, plan, context)
+        _check_one_split(
+            claim,
+            partner,
+            alignment_map,
+            plan,
+            context,
+            unconditioned_set_ids=unconditioned_set_ids,
+        )
 
 
 def _check_one_split(
@@ -456,13 +623,26 @@ def _check_one_split(
     alignment_map: MultipleAlignmentMap,
     plan,
     context: AgentContext,
+    *,
+    unconditioned_set_ids: frozenset[str] = frozenset(),
 ) -> None:
     order = {child_id: index for index, child_id in enumerate(context.child_ids)}
+    matched_counts: dict[str, int] = {left.set_id: 0, right.set_id: 0}
     for alignment in alignment_map.alignments:
         rows = _rows_for(alignment, order, len(context.child_ids))
         if rows is None:
             continue
-        outcomes, _stats = resolve_columns(rows, alignment.concept_id, plan, evidence_columns=alignment.evidence_columns)
+        outcomes, stats = resolve_columns(
+            rows,
+            alignment.concept_id,
+            plan,
+            evidence_columns=alignment.evidence_columns,
+        )
+        outcome_by_column = {
+            outcome.resolution.column_index: outcome
+            for outcome in outcomes
+        }
+        cyclic_cols = set(stats.cyclic_columns)
         decided = {
             outcome.resolution.column_index: outcome.reading
             for outcome in outcomes
@@ -477,25 +657,18 @@ def _check_one_split(
                     continue
                 if item.conditioning is None:
                     continue
+                col_outcome = outcome_by_column.get(column)
+                resolved_by = (
+                    col_outcome.resolution.resolved_by
+                    if col_outcome is not None
+                    else None
+                )
+                is_cyclic = (alignment.concept_id, column) in cyclic_cols
                 own = environment_matches(item.conditioning, readings, column)
-                if own is not True:
-                    raise ToolInputError(
-                        f"set {item.set_id!r} occurs in concept "
-                        f"{alignment.concept_id!r} at column {column}, where its "
-                        "own conditioning does not hold, so it is not confined "
-                        "to the environment the split claims",
-                        code="non-complementary-split",
-                        remediation=(
-                            "A conditioned split says every occurrence of this "
-                            "set is in that environment. Widen or drop the "
-                            "conditioning, or drop merges_with_set_id and "
-                            "commit the two sets as two phonemes."
-                        ),
-                    )
-                if other.conditioning is None:
-                    continue
-                theirs = environment_matches(
-                    other.conditioning, readings, column
+                theirs = (
+                    environment_matches(other.conditioning, readings, column)
+                    if other.conditioning is not None
+                    else None
                 )
                 if theirs is True:
                     raise ToolInputError(
@@ -510,6 +683,54 @@ def _check_one_split(
                             "or drop merges_with_set_id."
                         ),
                     )
+                if (
+                    not is_cyclic
+                    and resolved_by == "set"
+                    and item.set_id in unconditioned_set_ids
+                ):
+                    if own is True:
+                        raise ToolInputError(
+                            f"set {item.set_id!r} in concept {alignment.concept_id!r} "
+                            f"column {column} satisfies its split conditioning but "
+                            "resolved via an unconditioned elsewhere claim instead",
+                            code="non-complementary-split",
+                            remediation=(
+                                "Ensure the conditioned split claim fires in its "
+                                "claimed environment rather than being shadowed by "
+                                "an unconditioned elsewhere claim."
+                            ),
+                        )
+                    # Explicit unconditioned elsewhere commitment on the same set
+                    # covers non-conditioned outlier occurrences outside both split
+                    # environments without falling through to residue_policy.
+                    continue
+                if is_cyclic or resolved_by != "conditioned_set" or own is not True:
+                    raise ToolInputError(
+                        f"set {item.set_id!r} occurs in concept "
+                        f"{alignment.concept_id!r} at column {column}, where its "
+                        "own conditioning does not hold, so it is not confined "
+                        "to the environment the split claims",
+                        code="non-complementary-split",
+                        remediation=(
+                            "A conditioned split says every occurrence of this "
+                            "set is in that environment. Widen or drop the "
+                            "conditioning, or drop merges_with_set_id and "
+                            "commit the two sets as two phonemes."
+                        ),
+                    )
+                matched_counts[item.set_id] += 1
+    for item in (left, right):
+        if matched_counts[item.set_id] == 0:
+            raise ToolInputError(
+                f"conditioned split set {item.set_id!r} matched 0 occurrences "
+                "in its claimed conditioning environment",
+                code="non-complementary-split",
+                remediation=(
+                    "Each half of a conditioned split must fire on at least one "
+                    "column in its claimed environment. Widen the conditioning "
+                    "or drop merges_with_set_id."
+                ),
+            )
 
 
 def _rows_for(
@@ -608,8 +829,22 @@ def verify_restorations(
                     "cite, with its relation to this one."
                 ),
             )
-        candidates = [a for a in alignment_map.alignments if a.concept_id == restoration.concept_id
-            and (restoration.before_evidence_column_id is None or any(c.column_id == restoration.before_evidence_column_id for c in a.evidence_columns))]
+        candidates = [
+            a
+            for a in alignment_map.alignments
+            if a.concept_id == restoration.concept_id
+            and (
+                restoration.unit_id is None
+                or any(c.unit_id == restoration.unit_id for c in a.evidence_columns)
+            )
+            and (
+                restoration.before_evidence_column_id is None
+                or any(
+                    c.column_id == restoration.before_evidence_column_id
+                    for c in a.evidence_columns
+                )
+            )
+        ]
         alignment = max(candidates, key=lambda a: len(a.evidence_columns), default=None)
         if alignment is None:
             raise ToolInputError(
@@ -699,38 +934,397 @@ def _restoration_is_attested(
 __all__ = [
     "apply_alignment_overrides",
     "check_complementary_splits",
+    "desugar_conditioning_or_reject",
+    "expand_shared_claims",
+    "materialize_shared_claims",
     "node_alignments",
     "node_inventory",
+    "reindex_alignment_overrides",
+    "resolve_and_desugar_spec",
+    "resolve_shared_claim_members",
     "verify_commitments",
     "verify_restorations",
 ]
 
 
-def expand_shared_claims(spec, inventory):
-    """Expand only explicitly approved members, using their measured counts.
+def desugar_conditioning_or_reject(
+    raw_conditioning: RuleEnvironment | str | None,
+    *,
+    registry: PhonemeClassRegistry,
+    mode: str,
+    fallback_code: str = "dsl-parse-error",
+) -> RuleEnvironment | None:
+    """Desugar a conditioning string or `RuleEnvironment` under the active mode/registry."""
+    if raw_conditioning is None:
+        return None
+    if isinstance(raw_conditioning, RuleEnvironment):
+        return None if raw_conditioning == RuleEnvironment() else raw_conditioning
+    parser_map = None if mode == "off" else registry.as_parser_map()
+    try:
+        return conditioning_to_env(
+            raw_conditioning,
+            phoneme_classes=parser_map,
+            phoneme_class_mode=mode,
+        )
+    except ValueError as error:
+        msg = str(error)
+        if mode == "off" and (
+            "phoneme classes are disabled" in msg
+            or ("phoneme class" in msg and "$" in raw_conditioning)
+        ):
+            raise ToolInputError(
+                msg,
+                code="phoneme-classes-disabled",
+                remediation=(
+                    "Phoneme classes are disabled (--phoneme-class-mode off). "
+                    "Write explicit segment disjunctions like '{p, t, k, ʔ} _' "
+                    "instead of '$CLASS_ID', or enable --phoneme-class-mode model|file."
+                ),
+            ) from error
+        if (
+            "unknown phoneme class" in msg
+            or "invalid phoneme class" in msg
+            or "phoneme class reference" in msg
+        ):
+            known = [f"${defn.class_id}" for defn in registry.definitions]
+            hint = (
+                f"Active phoneme classes: {known}."
+                if known
+                else "No phoneme classes are currently active."
+            )
+            raise ToolInputError(
+                msg,
+                code="invalid-phoneme-class",
+                remediation=(
+                    f"{hint} Define classes in phoneme_classes (in model mode) "
+                    "or write explicit '{a, b}' disjunctions."
+                ),
+            ) from error
+        raise ToolInputError(
+            msg,
+            code=fallback_code,
+            remediation=(
+                "Supply a valid compact conditioning environment string "
+                "(e.g. 'ʔ _', '_ {i, e}', '{p, t, k, ʔ} _', '# _', '_ #') or null."
+            ),
+        ) from error
 
-    Patterns never grant execution by tuple equality. Changed selections or
-    claims remain part of the submitted hypothesis digest and require preview.
+
+def resolve_and_desugar_spec(
+    context: AgentContext,
+    spec: ProtoInventorySpec,
+    *,
+    segmentation_overlay_id: str | None = None,
+    allow_locked_file_match: bool = False,
+) -> tuple[ProtoInventorySpec, PhonemeClassRegistry, tuple[str, ...]]:
+    """Enforce `phoneme_class_mode`, validate collisions, and desugar all `$CLASS_ID` refs."""
+    mode = context.phoneme_class_mode
+    if mode == "off":
+        if spec.phoneme_classes:
+            raise ToolInputError(
+                "phoneme_classes cannot be supplied when phoneme classes are "
+                "disabled (--phoneme-class-mode off)",
+                code="phoneme-classes-disabled",
+                remediation=(
+                    "Remove phoneme_classes and write explicit segment "
+                    "disjunctions like '{p, t, k, ʔ} _', or enable "
+                    "--phoneme-class-mode model."
+                ),
+            )
+        registry = PhonemeClassRegistry(
+            (),
+            node_id=context.node_id,
+            child_ids=context.child_ids,
+        )
+        resolved_classes: tuple[PhonemeClassDefinition, ...] = ()
+    elif mode == "file":
+        registry = context.active_phoneme_class_registry()
+        file_defs = registry.definitions
+        if spec.phoneme_classes:
+            canonical_incoming = tuple(
+                sorted(spec.phoneme_classes, key=lambda c: c.class_id)
+            )
+            if not (allow_locked_file_match and canonical_incoming == file_defs):
+                raise ToolInputError(
+                    "phoneme_classes are locked by --phoneme-class-mode=file "
+                    "and cannot be redefined or overwritten by the model",
+                    code="phoneme-class-locked",
+                    remediation=(
+                        "Omit phoneme_classes and drop_phoneme_class_ids; "
+                        "reference the read-only active phoneme classes supplied "
+                        "by --phoneme-classes-file via $CLASS_ID."
+                    ),
+                )
+        resolved_classes = file_defs
+    else:
+        resolved_classes = tuple(
+            sorted(spec.phoneme_classes, key=lambda c: c.class_id)
+        )
+        registry = PhonemeClassRegistry(
+            resolved_classes,
+            node_id=context.node_id,
+            child_ids=context.child_ids,
+        )
+
+    attested = context.attested_glyphs(segmentation_overlay_id)
+    if registry.definitions:
+        try:
+            registry.validate_against_glyphs(attested)
+        except ValueError as error:
+            raise ToolInputError(
+                str(error),
+                code="invalid-phoneme-class",
+                remediation=(
+                    "Rename the colliding phoneme class_id so '$CLASS_ID' does "
+                    "not match any literal attested glyph."
+                ),
+            ) from error
+
+    desugared_commitments: list[CorrespondenceCommitment] = []
+    for item in spec.commitments:
+        raw_deferred = getattr(item, "_deferred_conditioning", None)
+        if raw_deferred is not None:
+            env = desugar_conditioning_or_reject(
+                raw_deferred,
+                registry=registry,
+                mode=mode,
+                fallback_code="dsl-parse-error",
+            )
+            updated = item.model_copy(update={"conditioning": env})
+            object.__setattr__(updated, "_deferred_conditioning", None)
+            desugared_commitments.append(updated)
+        else:
+            desugared_commitments.append(item)
+
+    desugared_shared = []
+    for claim in spec.shared_claims:
+        if isinstance(claim.conditioning, str) and "$" in claim.conditioning:
+            env = desugar_conditioning_or_reject(
+                claim.conditioning,
+                registry=registry,
+                mode=mode,
+                fallback_code="invalid-shared-claim",
+            )
+            canon_dsl = env.to_dsl() if env is not None else None
+            desugared_shared.append(
+                claim.model_copy(update={"conditioning": canon_dsl})
+            )
+        else:
+            desugared_shared.append(claim)
+
+    try:
+        desugared_spec = ProtoInventorySpec.model_validate(
+            {
+                **dict(spec),
+                "commitments": tuple(desugared_commitments),
+                "shared_claims": tuple(desugared_shared),
+                "phoneme_classes": resolved_classes,
+            }
+        )
+    except ValueError as error:
+        raise ToolInputError(
+            str(error),
+            code="invalid-shared-claim",
+            remediation=(
+                "After desugaring $CLASS_ID references, each correspondence set "
+                "may be committed at most once per conditioning environment."
+            ),
+        ) from error
+
+    warnings: tuple[str, ...] = ()
+    if registry.definitions:
+        proto_glyphs = (
+            {
+                item.proto_segment
+                for item in desugared_spec.commitments
+                if item.proto_segment is not None
+            }
+            | {
+                claim.proto_segment
+                for claim in desugared_spec.shared_claims
+                if claim.proto_segment is not None
+            }
+            | {rest.proto_segment for rest in desugared_spec.restorations}
+        )
+        warnings = registry.unattested_member_warnings(attested, proto_glyphs)
+    return desugared_spec, registry, warnings
+
+
+def resolve_shared_claim_members(claim, inventory) -> tuple[str, ...]:
+    """Resolve and validate the concrete local `csu-*` member IDs for one shared claim.
+
+    - Explicit `member_set_ids`: validates every ID belongs to `claim.pattern_id`
+      and returns them in deterministic sorted order.
+    - `member_set_ids=None`: validates every `exclude_set_ids` entry belongs to
+      `claim.pattern_id`, auto-expands to `sorted(pattern.member_set_ids - exclude_set_ids)`,
+      and rejects empty results.
     """
-    from cognate_reconstruction.schemas.inventory import ProtoInventorySpec
     patterns = {p.set_id: p for p in inventory.recurrence_patterns}
     locals_by_id = {s.set_id: s for s in inventory.sets}
-    expanded = list(spec.commitments)
-    for claim in spec.shared_claims:
-        pattern = patterns.get(claim.pattern_id)
-        if pattern is None or not set(claim.member_set_ids) <= set(pattern.member_set_ids):
-            raise ToolInputError("shared claim names a stale pattern or unrelated local member",
+    pattern = patterns.get(claim.pattern_id)
+    if pattern is None:
+        if claim.pattern_id in locals_by_id:
+            raise ToolInputError(
+                f"shared claim names {claim.pattern_id!r}, which is a local csu-* "
+                "correspondence set rather than an active csp-* recurrence pattern",
                 code="unknown-correspondence-set",
-                remediation="Re-survey reading='recurrence' under these overlays/unit_orders; explicitly choose member_set_ids. Exclude local exceptions or give them separate values.")
-        for set_id in claim.member_set_ids:
+                remediation=(
+                    "Use choices (or commitments) for local csu-* set IDs, or "
+                    "re-survey summarize_correspondences(reading='recurrence') under "
+                    "these overlays/unit_orders to select an active csp-* pattern_id."
+                ),
+            )
+        raise ToolInputError(
+            f"shared claim names unknown or stale recurrence pattern {claim.pattern_id!r}, "
+            "which this node's evidence does not produce under the current overlays and unit_orders",
+            code="unknown-correspondence-set",
+            remediation=(
+                "Re-survey summarize_correspondences(reading='recurrence') under these "
+                "overlays/unit_orders and cite an active csp-* pattern_id."
+            ),
+        )
+
+    valid_members = set(pattern.member_set_ids)
+    sorted_valid = sorted(valid_members)
+    if claim.member_set_ids is not None:
+        invalid_ids = sorted(set(claim.member_set_ids) - valid_members)
+        if invalid_ids:
+            raise ToolInputError(
+                f"shared claim for pattern {claim.pattern_id!r} names invalid or stale "
+                f"member_set_ids={invalid_ids} not belonging to {claim.pattern_id!r} "
+                f"(valid_member_set_ids={sorted_valid})",
+                code="unknown-correspondence-set",
+                remediation=(
+                    f"Use only valid_member_set_ids={sorted_valid} for {claim.pattern_id!r}, "
+                    "or omit member_set_ids to auto-expand all current members of "
+                    f"{claim.pattern_id!r} (optionally passing exclude_set_ids)."
+                ),
+            )
+        return tuple(sorted(claim.member_set_ids))
+
+    invalid_excludes = sorted(set(claim.exclude_set_ids) - valid_members)
+    if invalid_excludes:
+        raise ToolInputError(
+            f"shared claim for pattern {claim.pattern_id!r} names invalid or stale "
+            f"exclude_set_ids={invalid_excludes} not belonging to {claim.pattern_id!r} "
+            f"(valid_member_set_ids={sorted_valid})",
+            code="unknown-correspondence-set",
+            remediation=(
+                f"Every entry in exclude_set_ids for {claim.pattern_id!r} must be one of "
+                f"its valid_member_set_ids={sorted_valid}."
+            ),
+        )
+    resolved = tuple(sorted(valid_members - set(claim.exclude_set_ids)))
+    if not resolved:
+        raise ToolInputError(
+            f"shared claim for pattern {claim.pattern_id!r} excludes all "
+            f"{len(valid_members)} member set(s) ({sorted_valid}), leaving no members to claim",
+            code="invalid-shared-claim",
+            remediation=(
+                f"Remove at least one set from exclude_set_ids for {claim.pattern_id!r}, "
+                "or omit this shared claim altogether."
+            ),
+        )
+    return resolved
+
+
+def materialize_shared_claims(shared_claims, inventory):
+    """Materialize concrete `member_set_ids` onto auto-expanded shared claims for persistence.
+
+    Explicit `member_set_ids` claims are preserved unchanged; auto-expanded
+    (`member_set_ids=None`) claims receive their resolved sorted `member_set_ids`
+    tuple while preserving `exclude_set_ids` for provenance.
+    """
+    from cognate_reconstruction.schemas.inventory import SharedCorrespondenceClaim
+
+    materialized = []
+    for claim in shared_claims:
+        if claim.member_set_ids is not None:
+            resolve_shared_claim_members(claim, inventory)
+            materialized.append(claim)
+            continue
+        resolved = resolve_shared_claim_members(claim, inventory)
+        fields = {
+            name: getattr(claim, name)
+            for name in SharedCorrespondenceClaim.model_fields
+        }
+        fields["member_set_ids"] = resolved
+        materialized.append(
+            SharedCorrespondenceClaim.model_validate(
+                fields,
+                context={"allow_materialized_shared_claim": True},
+            )
+        )
+    return tuple(materialized)
+
+
+def expand_shared_claims(
+    spec,
+    inventory,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    phoneme_class_mode: str = "off",
+):
+    """Expand shared claims into local commitments using their measured counts.
+
+    Patterns never grant execution by tuple equality. Changed selections or
+    exclusions remain part of the submitted hypothesis digest and require preview.
+    """
+    from cognate_reconstruction.schemas.inventory import ProtoInventorySpec
+
+    locals_by_id = {s.set_id: s for s in inventory.sets}
+    expanded = list(spec.commitments)
+    effective_classes = None if phoneme_class_mode == "off" else phoneme_classes
+    for claim in spec.shared_claims:
+        resolved_members = resolve_shared_claim_members(claim, inventory)
+        try:
+            claim_env = conditioning_to_env(
+                claim.conditioning,
+                phoneme_classes=effective_classes,
+                phoneme_class_mode=phoneme_class_mode,
+            )
+        except ValueError as error:
+            msg = str(error)
+            if phoneme_class_mode == "off" and "phoneme classes are disabled" in msg:
+                raise ToolInputError(
+                    msg,
+                    code="phoneme-classes-disabled",
+                    remediation=(
+                        "Phoneme classes are disabled (--phoneme-class-mode off). "
+                        "Write explicit segment disjunctions like '{p, t, k, ʔ} _' "
+                        "instead of '$CLASS_ID', or enable --phoneme-class-mode model|file."
+                    ),
+                ) from error
+            if (
+                "unknown phoneme class" in msg
+                or "invalid phoneme class" in msg
+                or "phoneme class reference" in msg
+            ):
+                raise ToolInputError(
+                    msg,
+                    code="invalid-phoneme-class",
+                    remediation=(
+                        "Define the referenced class in phoneme_classes (in model mode) "
+                        "or write explicit '{a, b}' disjunctions."
+                    ),
+                ) from error
+            raise ToolInputError(
+                msg,
+                code="invalid-shared-claim",
+                remediation=(
+                    "Supply a valid compact conditioning environment string "
+                    "(e.g. 'ʔ _', '_ {i, e}', '{p, t, k, ʔ} _', '# _', '_ #') or null."
+                ),
+            ) from error
+        for set_id in resolved_members:
             local = locals_by_id[set_id]
             expanded.append(CorrespondenceCommitment(set_id=set_id, reflexes=local.segments,
                 support=local.support, proto_segment=claim.proto_segment,
-                confidence=claim.confidence, conditioning=claim.conditioning,
+                confidence=claim.confidence, conditioning=claim_env,
                 rationale=claim.rationale, directionality_rationale=claim.directionality_rationale))
     # Existing uniqueness/environment validation covers local+shared overlaps.
     try:
         return ProtoInventorySpec.model_validate({**dict(spec), 'commitments': tuple(expanded), 'shared_claims': ()})
     except ValueError as error:
         raise ToolInputError(str(error), code="invalid-shared-claim",
-            remediation="Exclude exceptions from the shared member collection. A local set may carry one value per conditioning; competing environments remain expressible.") from error
+            remediation="Exclude exceptions from the shared member collection (via exclude_set_ids or an explicit member_set_ids subset). A local set may carry one value per conditioning; competing environments remain expressible.") from error

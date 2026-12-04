@@ -111,7 +111,8 @@ is explicit. Extra/missing/wrong pieces and order remain separate. Reordered
 complete pieces can score exact in the piece reading while raw whole-word exact
 is false. Ancestral-order and lost-contrast validity stay underdetermined.
 
-The five [scripted controls](evidence_repair.md) use actual preview/commit, parent
+The five scripted controls (`tools/evidence_repair_controls.py`; see
+[evidence contract](evidence_contract.md)) use actual preview/commit, parent
 propagation, JSONL and `evaluate_run`; their success verifies the measurement
 instrument, not linguistic/model improvement. Real unannotated targets and
 OLD MAN's unresolved scope still have unknown piece quality.
@@ -119,7 +120,7 @@ OLD MAN's unresolved scope still have unknown piece quality.
 ## R02 amendment — additive stage diagnostics, 2026-10-25
 
 task02-v1 and task04-units-v1 readings are unchanged. Two additive, report-only
-versions sit beside them for the R02 stages ([design](model_diagnostic_design.md)):
+versions sit beside them for the R02 stages ([R01–R04 diagnostics](model_diagnostics_r01_r04.md)):
 
 - `r02-usability-v1` (Stage A): exact execution of a supplied hypothesis. Claims
   are compared after expansion to local sets with canonical conditions; prose is
@@ -138,10 +139,10 @@ payloads from observed pieces; their operator fields never enter model evidence.
 
 ## R04 amendment — Stage C multi-outgroup judgment, 2026-10-30
 
-- `r04-judgment-v1` (Stage C, [focused study](focused_interface_study.md)): sits
+- `r04-judgment-v1` (Stage C, [R01–R04 diagnostics](model_diagnostics_r01_r04.md)): sits
   beside `r02-decisions-v1` (whose value readings it reuses unchanged),
   `task02-v1` and `task04-units-v1` on `r04-stage-c-v1`
-  (`benchmarks/diagnostic/r04-stage-c-v1.json`). It adds the deciding committed
+  (`benchmarks/diagnostic/stage-c-multi-outgroup-v1.json`). It adds the deciding committed
   claim's confidence and rationale per opportunity, warranted-uncertainty
   readings (`confidence ≤ 0.5` on tied items; hedged decided items; false
   confident claims), shallow-rule error-set scores, outgroup navigation
@@ -170,3 +171,23 @@ payloads from observed pieces; their operator fields never enter model evidence.
   lexical-exception accounting (`ForwardComplexityReport`), DiaSim-style
   channel-labelled residual context autopsies (`build_residual_autopsy`), and
   before/after cascade diffs (`compare_forward_hypotheses`).
+
+## Part 1 Stage 2 amendment — suprasegmental-stripped & 2-pass R06, 2026-11-27
+
+All `task02-v1`, `task01-v1`, `task04-units-v1`, and legacy `r06-forward-v1`
+fields retain their frozen definitions unchanged; two additive report-only views
+sit beside them:
+
+- `suprasegmental-stripped-v1` (`cognate_reconstruction/evaluation/diagnostics.py`,
+  `suprasegmental_stripped_view` / `summarize_target_suprasegmental_stripped`):
+  strips suprasegmental/prosodic tokens (and optional boundaries) to report
+  top-1 and beam-best exactness and NED alongside frozen `task01-v1` without
+  mutating raw or `task01-v1` scores.
+- 2-pass correspondence-weighted `R06` (`cognate_reconstruction/evaluation/forward.py`):
+  `compute_corpus_contrast_equivalence` adds
+  `relabel_invariant_corpus_bcubed_precision` / `_recall` / `_f1`,
+  `relabel_invariant_is_bijective`, and `relabel_invariant_correspondence_map`
+  (using a second-pass alignment weighted by empirical first-pass symbol
+  correspondences so relabelled symbols do not misalign), and
+  `compute_beam_best_corpus_contrast_equivalence` adds beam-best `R06` contrast
+  scoring across candidate beams.

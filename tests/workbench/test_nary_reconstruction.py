@@ -81,7 +81,9 @@ def test_rule_scope_can_target_one_child_in_polytomy() -> None:
     )
     candidate = step.output_beam.distributions[0].candidates[0]
     assert candidate.segments == ("p",)
-    assert math.isclose(candidate.log_score, math.log(0.9))
+    # Stage 2 normalizes candidate.log_score to true ln(p) <= 0.0 (0.0 for a single-candidate beam).
+    assert math.isclose(candidate.probability, 1.0)
+    assert math.isclose(candidate.log_score, 0.0)
 
 
 def test_anchor_factor_is_configurable_and_applied_before_pruning() -> None:

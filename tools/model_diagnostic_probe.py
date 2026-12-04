@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STAGE_A = ROOT / "benchmarks/diagnostic/stage-a-usability-v1.json"
 STAGE_B = ROOT / "benchmarks/diagnostic/stage-b-retention-v1.json"
 PROTOCOLS = ("stored-hypothesis", "full-payload")
-SURVEY_LIMIT = 200
+SURVEY_LIMIT = 50
 
 
 def _node(prompt: str) -> str:
@@ -102,7 +102,14 @@ class StageAOperator(Scripted):
         spec, protocol = self.spec, self.protocol
         shared = []
         for claim in spec["shared_claims"]:
-            pattern = next(p for p in patterns if p["segments"] == claim["reflexes"])
+            pattern = next(
+                (p for p in patterns if p["segments"] == claim["reflexes"]),
+                None,
+            )
+            if pattern is None and all(s in (None, "+", "-") for s in claim["reflexes"]):
+                continue
+            if pattern is None:
+                raise StopIteration(f"missing pattern for {claim['reflexes']!r}")
             confidence = claim["confidence"]
             if revised and spec["revision"]["label"] == claim["label"]:
                 confidence = spec["revision"]["to"]
@@ -180,15 +187,37 @@ class StageBBaseline(Scripted):
     def next_call(self, node, prompt, results):
         if node != self.node or self.policy == "identity":
             return _identity(node)
-        if not results:
-            return "summarize_correspondences", {"reading": "local", "min_support": 1,
-                                                  "limit": SURVEY_LIMIT, "include_outgroup": True}
-        survey = results[0]
-        witnesses = {row["set_id"]: [w for w in row["witnesses"] if w.get("segment")]
-                     for row in survey.get("outgroup_reflexes", ())}
+        surveys = [r for r in results if "sets" in r]
+        if not surveys:
+            return "summarize_correspondences", {
+                "reading": "local",
+                "min_support": 1,
+                "segment": "Ø",
+                "limit": SURVEY_LIMIT,
+                "include_outgroup": True,
+                "exclude_singleton_boundaries": False,
+            }
+        if surveys[-1].get("next_offset") is not None:
+            return "summarize_correspondences", {
+                "reading": "local",
+                "min_support": 1,
+                "segment": "Ø",
+                "offset": surveys[-1]["next_offset"],
+                "limit": SURVEY_LIMIT,
+                "include_outgroup": True,
+                "exclude_singleton_boundaries": False,
+            }
+        all_sets = [item for survey in surveys for item in survey["sets"]]
+        witnesses = {
+            row["set_id"]: [r for r in row.get("reflexes", ()) if r.get("segment")]
+            for survey in surveys
+            for row in survey.get("outgroup_reflexes", ())
+        }
         rows = []
-        for item in survey["sets"]:
+        for item in all_sets:
             if None not in item["segments"] or all(s is None for s in item["segments"]):
+                continue
+            if all(s in (None, "+", "-") for s in item["segments"]):
                 continue
             value = self.decide(item, witnesses)
             rows.append(_row(item, value, .7, self.protocol,

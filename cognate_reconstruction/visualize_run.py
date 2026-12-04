@@ -29,7 +29,9 @@ trajectory at full fidelity and a node still in flight renders from its events.
 
 from __future__ import annotations
 
+import html
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -111,6 +113,7 @@ RESULT_DIGEST_FIELDS: Mapping[str, tuple[tuple[str, str], ...]] = {
         ("rate", "convergence.child_convergence_rate"),
     ),
     "test_proto_assembly": (
+        ("hypothesis", "hypothesis_id"),
         ("concepts assembled", "assembled_concept_count"),
         ("unaccounted columns", "unaccounted_column_rate"),
         ("cross-branch", "cross_branch_assembly_rate"),
@@ -118,6 +121,8 @@ RESULT_DIGEST_FIELDS: Mapping[str, tuple[tuple[str, str], ...]] = {
     "commit_reconstruction": (
         ("status", "status"),
         ("convergence", "convergence.child_convergence_rate"),
+        ("concepts assembled", "assembly.assembled_concept_count"),
+        ("unaccounted columns", "assembly.unaccounted_column_rate"),
     ),
 }
 """Fields lifted out of a successful result into the one-line digest.
@@ -201,18 +206,68 @@ def digest_arguments(name: str, arguments: Mapping[str, Any]) -> str:
             head = "; ".join(laws[:2])
             parts.append(head if len(laws) <= 2 else f"{head}; +{len(laws) - 2} more")
     elif name == "test_proto_assembly":
-        commitments = arguments.get("commitments") or []
-        parts.append(f"{len(commitments)} commitment(s)")
+        base_id = arguments.get("base_hypothesis_id")
+        if isinstance(base_id, str) and base_id:
+            parts.append(f"patch {base_id}")
+        choices = arguments.get("choices")
+        commitments = arguments.get("commitments")
+        shared_claims = arguments.get("shared_claims")
+        if isinstance(choices, list) and (
+            choices or (not commitments and not shared_claims and not base_id)
+        ):
+            parts.append(f"{len(choices)} choice(s)")
+        if isinstance(commitments, list) and (
+            commitments or (not choices and not shared_claims and not base_id)
+        ):
+            parts.append(f"{len(commitments)} commitment(s)")
+        if isinstance(shared_claims, list) and shared_claims:
+            parts.append(f"{len(shared_claims)} shared claim(s)")
+        for label, key in (
+            ("drop set(s)", "drop_set_ids"),
+            ("drop pattern(s)", "drop_pattern_ids"),
+            ("span disposition(s)", "span_dispositions"),
+            ("residue disposition(s)", "residue_dispositions"),
+            ("restoration(s)", "restorations"),
+            ("class(es)", "phoneme_classes"),
+        ):
+            val = arguments.get(key)
+            if isinstance(val, list) and val:
+                parts.append(f"{len(val)} {label}")
+        if not parts and isinstance(arguments.get("residue_policy"), str):
+            parts.append(f"policy {arguments['residue_policy']}")
+        if not parts:
+            parts.append("0 commitment(s)")
     elif name == "commit_reconstruction":
+        hypothesis_id = arguments.get("hypothesis_id")
+        if isinstance(hypothesis_id, str) and hypothesis_id:
+            parts.append(f"hypothesis {hypothesis_id}")
         rules = arguments.get("rules")
         commitments = arguments.get("commitments")
-        if isinstance(commitments, list):
+        inventory = arguments.get("inventory")
+        if isinstance(inventory, Mapping):
+            inv_choices = inventory.get("choices")
+            inv_commitments = inventory.get("commitments")
+            inv_shared = inventory.get("shared_claims")
+            if isinstance(inv_choices, list) and inv_choices:
+                parts.append(f"{len(inv_choices)} choice(s)")
+            if isinstance(inv_commitments, list) and (
+                inv_commitments or (not inv_choices and not inv_shared)
+            ):
+                parts.append(f"{len(inv_commitments)} commitment(s)")
+            if isinstance(inv_shared, list) and inv_shared:
+                parts.append(f"{len(inv_shared)} shared claim(s)")
+        elif isinstance(commitments, list):
             parts.append(f"{len(commitments)} commitment(s)")
         elif isinstance(rules, list):
             parts.append(f"{len(rules)} rule(s)")
         anomalies = arguments.get("anomalies")
         if isinstance(anomalies, list) and anomalies:
             parts.append(f"{len(anomalies)} anomaly/-ies")
+        summary = arguments.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            rendered_summary = _render_scalar(summary.strip())
+            if rendered_summary is not None:
+                parts.append(rendered_summary)
 
     concepts = _concept_digest(arguments.get("concept_ids"))
     if concepts:
@@ -1020,7 +1075,7 @@ const filters = { text: "", rejectionsOnly: false };
 
 const esc = (value) => String(value === null || value === undefined ? "" : value)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-  .replace(/"/g, "&quot;");
+  .replace(/"/g, "&quot;").replace(/'/g, "&#x27;");
 
 const el = (id) => document.getElementById(id);
 
@@ -1378,6 +1433,11 @@ window.__LIVE__ = %%LIVE%%; window.__POLL_MS__ = %%POLL%%;</script>
 """
 
 
+_TEMPLATE_TOKEN_RE = re.compile(
+    r"%%(?:TITLE|STYLE|STATE|LIVE|POLL|SCRIPT)%%"
+)
+
+
 def render_page(
     state: Mapping[str, Any],
     *,
@@ -1386,13 +1446,18 @@ def render_page(
 ) -> str:
     """One self-contained page. The live server serves the same one."""
     payload = json.dumps(state, ensure_ascii=False).replace("</", "<\\/")
-    return (
-        _SHELL.replace("%%TITLE%%", f"Trajectory view {state.get('run_dir', '')}")
-        .replace("%%STYLE%%", _STYLE)
-        .replace("%%STATE%%", payload)
-        .replace("%%LIVE%%", "true" if live else "false")
-        .replace("%%POLL%%", str(int(poll_ms)))
-        .replace("%%SCRIPT%%", _SCRIPT)
+    replacements = {
+        "%%TITLE%%": html.escape(
+            f"Trajectory view {state.get('run_dir', '')}", quote=True
+        ),
+        "%%STYLE%%": _STYLE,
+        "%%STATE%%": payload,
+        "%%LIVE%%": "true" if live else "false",
+        "%%POLL%%": str(int(poll_ms)),
+        "%%SCRIPT%%": _SCRIPT,
+    }
+    return _TEMPLATE_TOKEN_RE.sub(
+        lambda match: replacements[match.group(0)], _SHELL
     )
 
 

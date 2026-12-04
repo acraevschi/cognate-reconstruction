@@ -69,8 +69,8 @@ def _validate_anomaly_references(
 _RuleIdentity = tuple[
     tuple[str, ...],
     tuple[str, ...],
-    tuple[str, ...],
-    tuple[str, ...],
+    tuple[tuple[str, ...], ...],
+    tuple[tuple[str, ...], ...],
     bool,
     bool,
 ]
@@ -92,8 +92,8 @@ def _rule_identity(rule: ParsedSoundRule) -> _RuleIdentity:
     return (
         rule.target.tokens,
         rule.replacement.tokens,
-        environment.left.tokens if environment.left is not None else (),
-        environment.right.tokens if environment.right is not None else (),
+        environment.left.slots if environment.left is not None else (),
+        environment.right.slots if environment.right is not None else (),
         environment.word_initial,
         environment.word_final,
     )
@@ -611,6 +611,15 @@ def _require_rationales_on_multi_set_commits(
     )
 
 
+def _is_unanimous_identity_retention(item: CorrespondenceCommitment) -> bool:
+    """True when every active child preserves the reconstructed proto_segment unchanged."""
+    return (
+        item.proto_segment is not None
+        and bool(item.reflexes)
+        and all(reflex == item.proto_segment for reflex in item.reflexes)
+    )
+
+
 def _require_directionality_on_reducing_sets(
     commitments: tuple[CorrespondenceCommitment, ...],
     reductions: tuple[ContrastReducingSet, ...],
@@ -619,9 +628,10 @@ def _require_directionality_on_reducing_sets(
 
     Detected mechanically off the inventory — a non-null reflex against a null
     `proto_segment` is a deletion, distinct reflex tuples sharing one `proto_segment` without
-    complementary conditioning is a detected reduction — and rejected on *absence* only. The
-    harness never evaluates whether the stated reason is good; the whole point of
-    demanding the sentence is that a human reviewer can read it later.
+    complementary conditioning is a detected reduction — and rejected on *absence* only.
+    Strict unanimous identity retentions (`[x, x, ...] -> *x`) are exempted when paired
+    with an innovating merger set, since no active child innovated in the unanimous half;
+    the innovating partner still carries the directionality obligation.
     """
     if not reductions:
         return
@@ -629,7 +639,9 @@ def _require_directionality_on_reducing_sets(
     missing = [
         item.set_id
         for item in commitments
-        if item.set_id in notes and item.directionality_rationale is None
+        if item.set_id in notes
+        and item.directionality_rationale is None
+        and not _is_unanimous_identity_retention(item)
     ]
     if not missing:
         return
@@ -671,10 +683,13 @@ def _resolve_assembly_validation(
     are the claims.
     """
     from cognate_reconstruction.agent.tools.proto_assembly import hypothesis_digest, context_evidence_digest
-    from cognate_reconstruction.agent.tools.inventory_evidence import node_inventory
+    from cognate_reconstruction.agent.tools.inventory_evidence import (
+        node_inventory,
+        resolve_shared_claim_members,
+    )
     # Empty/identity remains usable without a preview. Dispositions and
     # restorations are claims even when the set list is empty.
-    if not (spec.commitments or spec.shared_claims or spec.residue_dispositions or spec.restorations or spec.unit_orders):
+    if not (spec.commitments or spec.shared_claims or spec.residue_dispositions or spec.span_dispositions or spec.restorations or spec.unit_orders):
         return spec.assembly_validation_call_id or ""
     _inventory, reading = node_inventory(context,
         segmentation_overlay_id=segmentation_overlay_id,
@@ -688,12 +703,16 @@ def _resolve_assembly_validation(
     named = spec.assembly_validation_call_id
     if named is not None:
         matching = [(call_id, preview) for call_id, preview in matching if call_id == named]
-    required = {item.set_id for item in spec.commitments} | {sid for claim in spec.shared_claims for sid in claim.member_set_ids}
+    required = {item.set_id for item in spec.commitments} | {
+        sid
+        for claim in spec.shared_claims
+        for sid in resolve_shared_claim_members(claim, _inventory)
+    }
     covered = set().union(*(set(preview.covered_set_ids) for _, preview in matching))
     if not matching or not required <= covered:
         raise ToolInputError("no current assembly preview validates this exact hypothesis and evidence",
             code="missing-assembly-validation",
-            remediation="Call test_proto_assembly with exactly the committed proto values, confidences, conditioning, residue policy/dispositions, restorations, unit_orders and overlays. A re-survey is safe; changed evidence or claims require a new preview. "
+            remediation="Call test_proto_assembly with exactly the committed proto values, confidences, conditioning, residue policy/dispositions, span_dispositions, restorations, unit_orders and overlays. A re-survey is safe; changed evidence or claims require a new preview. "
                         + _describe_assembly_validations(context))
     return matching[-1][0]
 
@@ -758,12 +777,36 @@ def _commit_inventory(
     if spec.alignment_overlay_id is not None:
         # Raises unknown-overlay for a stale or fabricated ID.
         context.alignment_overrides(spec.alignment_overlay_id)
-    from cognate_reconstruction.agent.tools.inventory_evidence import node_inventory, expand_shared_claims
+    from cognate_reconstruction.agent.tools.inventory_evidence import (
+        expand_shared_claims,
+        node_inventory,
+        resolve_and_desugar_spec,
+    )
+    spec, registry, pc_warnings = resolve_and_desugar_spec(
+        context,
+        spec,
+        segmentation_overlay_id=arguments.segmentation_overlay_id,
+        allow_locked_file_match=True,
+    )
     sets, _ = node_inventory(context, segmentation_overlay_id=arguments.segmentation_overlay_id,
         alignment_overlay_id=spec.alignment_overlay_id, unit_orders=spec.unit_orders)
     expanded = expand_shared_claims(spec, sets)
     _require_rationales_on_multi_set_commits(expanded.commitments)
     validation_call_id = _resolve_assembly_validation(context, spec, arguments.segmentation_overlay_id)
+    if validation_call_id:
+        matched_preview = context.assembly_validations.get(validation_call_id)
+        if matched_preview is not None:
+            drop_reqs = [
+                req
+                for req in matched_preview.missing_commit_requirements
+                if req.code == "excessive-unaccounted-residue-drop"
+            ]
+            if drop_reqs:
+                raise ToolInputError(
+                    drop_reqs[0].message,
+                    code=drop_reqs[0].code,
+                    remediation=drop_reqs[0].remediation,
+                )
     reductions = inventory_contrast_reductions(expanded.commitments)
     _require_directionality_on_reducing_sets(expanded.commitments, reductions)
 
@@ -773,12 +816,18 @@ def _commit_inventory(
     # Re-derives every cited set, checks the complementarity claims and the
     # restorations, and assembles the whole node. A refusal here is the same
     # refusal test_proto_assembly would have given.
-    step, committed = assemble_node(
-        context,
-        resolved,
-        node_id=arguments.node_id,
-        segmentation_overlay_id=arguments.segmentation_overlay_id,
-        summary=arguments.summary,
+    from cognate_reconstruction.agent.tools.proto_assembly import (
+        _assemble_node_with_inventory,
+    )
+
+    step, committed, recurrence_sets, firing_records, cyclic_columns = (
+        _assemble_node_with_inventory(
+            context,
+            resolved,
+            node_id=arguments.node_id,
+            segmentation_overlay_id=arguments.segmentation_overlay_id,
+            summary=arguments.summary,
+        )
     )
     committed = committed.model_copy(
         update={
@@ -798,6 +847,11 @@ def _commit_inventory(
             segmentation_overlay_id=arguments.segmentation_overlay_id,
             detail=AssemblyDetail.SUMMARY,
             context=context,
+            recurrence_sets=recurrence_sets,
+            conditioned_firing_records=firing_records,
+            cyclic_columns=cyclic_columns,
+            active_phoneme_classes=registry.definitions or None,
+            phoneme_class_warnings=pc_warnings or None,
         ),
         held_out_unaccounted_column_rate=held_out_unaccounted_column_rate(
             context,
@@ -846,7 +900,12 @@ def commit_reconstruction(
                 f"rule {committed.rule_id!r} targets inactive children: {unknown}",
                 code="inactive-children",
             )
-        parsed = parse_rule_or_reject(committed.dsl, rule_id=committed.rule_id)
+        parsed = parse_rule_or_reject(
+            committed.dsl,
+            rule_id=committed.rule_id,
+            phoneme_classes=context.parser_phoneme_classes(),
+            phoneme_class_mode=context.phoneme_class_mode,
+        )
         validation = _resolve_validation(
             committed,
             parsed,
@@ -930,17 +989,38 @@ def commit_reconstruction(
                 "ordered cascade was not tested on the committed segmentation overlay",
                 code="overlay-mismatch",
             )
+        if cascade.scoped_concept_ids:
+            all_node_concepts = {
+                form.concept_id
+                for child_id in context.child_ids
+                for form in context.lexicon(
+                    child_id, arguments.segmentation_overlay_id
+                ).forms
+            }
+            if not all_node_concepts.issubset(set(cascade.scoped_concept_ids)):
+                raise ToolInputError(
+                    "cascade_validation_call_id points to a concept-scoped "
+                    f"preview covering only {len(cascade.scoped_concept_ids)} "
+                    f"of {len(all_node_concepts)} node concept(s); whole-node "
+                    "commits require a full-node cascade preview",
+                    code="cascade-scope-incomplete",
+                    remediation=(
+                        "Re-run test_rule_cascade with concept_ids omitted so "
+                        "the ordered cascade is validated over every concept at "
+                        "this node before committing."
+                    ),
+                )
         committed_signature = tuple(
             (
                 _rule_identity(rule.rule),
-                rule.source_child_ids,
+                tuple(sorted(rule.source_child_ids)),
             )
             for rule in parsed_rules
         )
         validated_signature = tuple(
             (
                 _rule_identity(rule.rule),
-                rule.source_child_ids,
+                tuple(sorted(rule.source_child_ids)),
             )
             for rule in cascade.rules
         )

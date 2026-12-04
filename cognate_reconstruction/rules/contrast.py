@@ -62,7 +62,12 @@ class ContrastReduction:
         hold different segments — and the rule is one object in the commit, so
         the report has to be one object too.
         """
-        if other.rule_id != self.rule_id:
+        if (
+            other.rule_id != self.rule_id
+            or other.source != self.source
+            or other.discarded_segments != self.discarded_segments
+            or other.merged_into != self.merged_into
+        ):
             raise ValueError("contrast reductions for different rules cannot merge")
         return ContrastReduction(
             rule_id=self.rule_id,
@@ -149,27 +154,24 @@ def cascade_contrast_reductions(
     merges into.
     """
     engine = engine or RuleEngine()
-    reductions: dict[str, ContrastReduction] = {}
+    reductions: dict[int, ContrastReduction] = {}
     for child_id, forms in forms_by_child.items():
         current = tuple(forms)
         if not current:
             continue
-        for scoped in rules:
+        for rule_index, scoped in enumerate(rules):
             if child_id not in scoped.source_child_ids:
                 continue
             reduction = rule_contrast_reduction(
                 scoped.rule, current, child_id=child_id, engine=engine
             )
             if reduction is not None:
-                existing = reductions.get(reduction.rule_id)
-                reductions[reduction.rule_id] = (
+                existing = reductions.get(rule_index)
+                reductions[rule_index] = (
                     reduction if existing is None else existing.merged(reduction)
                 )
             current, _reports = engine.apply_rules((scoped.rule,), current)
-    order = {rule.rule.rule_id: index for index, rule in enumerate(rules)}
-    return tuple(
-        sorted(reductions.values(), key=lambda item: order.get(item.rule_id, 0))
-    )
+    return tuple(reductions[index] for index in sorted(reductions))
 
 
 __all__ = [

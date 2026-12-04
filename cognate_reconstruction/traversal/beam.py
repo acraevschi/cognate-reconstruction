@@ -6,6 +6,8 @@ import hashlib
 import math
 from collections import defaultdict
 from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from cognate_reconstruction.schemas.beam import (
     CandidateDerivation,
@@ -18,6 +20,111 @@ from cognate_reconstruction.alignment.units import source_analyses
 from cognate_reconstruction.schemas.evidence import digest, merge_compatible_analyses
 
 RawCandidate = tuple[tuple[str, ...], float, CandidateDerivation]
+
+DEFAULT_SURVEY_CHILD_BEAM_TOP_K = 3
+"""Default child-beam rank cap for reconstructed internal children during survey/assembly."""
+
+
+@dataclass(frozen=True)
+class BeamPolicy:
+    """Opt-in column scoring and tie/residue expansion policy for proto-assembly.
+
+    All options default to off/None so existing assembly trajectories and
+    configuration digests stay bit-for-bit identical unless opted in.
+    """
+
+    normalize_column_outcomes: bool = False
+    soft_unequal_alternatives: bool = False
+    expand_single_unit_residue_ties: bool = False
+    tied_confidence_threshold: float | None = None
+    survey_child_beam_top_k: int | None = None
+    max_group_deviations: int | None = None
+    peripheral_residue_policy: Literal["witness_default", "cladistic_tie"] = (
+        "witness_default"
+    )
+
+    def __post_init__(self) -> None:
+        for flag_name in (
+            "normalize_column_outcomes",
+            "soft_unequal_alternatives",
+            "expand_single_unit_residue_ties",
+        ):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise ValueError(f"{flag_name} must be a bool")
+        threshold = self.tied_confidence_threshold
+        if threshold is not None:
+            if (
+                isinstance(threshold, bool)
+                or not isinstance(threshold, (int, float))
+                or not math.isfinite(threshold)
+                or not (0.0 <= threshold <= 1.0)
+            ):
+                raise ValueError(
+                    "tied_confidence_threshold must be finite and in (0, 1] (or 0.0/None)"
+                )
+            if threshold == 0.0:
+                object.__setattr__(self, "tied_confidence_threshold", None)
+            else:
+                object.__setattr__(self, "tied_confidence_threshold", float(threshold))
+        top_k = self.survey_child_beam_top_k
+        if top_k is not None:
+            if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+                raise ValueError(
+                    "survey_child_beam_top_k must be a positive integer or None"
+                )
+        max_dev = self.max_group_deviations
+        if max_dev is not None:
+            if isinstance(max_dev, bool) or not isinstance(max_dev, int) or max_dev < 0:
+                raise ValueError(
+                    "max_group_deviations must be a non-negative integer or None"
+                )
+        if self.peripheral_residue_policy not in ("witness_default", "cladistic_tie"):
+            raise ValueError(
+                "peripheral_residue_policy must be 'witness_default' or 'cladistic_tie'"
+            )
+
+    @property
+    def is_default(self) -> bool:
+        return (
+            not self.normalize_column_outcomes
+            and not self.soft_unequal_alternatives
+            and not self.expand_single_unit_residue_ties
+            and self.tied_confidence_threshold is None
+            and self.survey_child_beam_top_k is None
+            and self.max_group_deviations is None
+            and self.peripheral_residue_policy == "witness_default"
+        )
+
+    def settings_dict(self) -> dict[str, Any]:
+        """Return only non-default entries for configuration hashing and metadata."""
+        settings: dict[str, Any] = {}
+        if self.normalize_column_outcomes:
+            settings["normalize_column_outcomes"] = True
+        if self.soft_unequal_alternatives:
+            settings["soft_unequal_alternatives"] = True
+        if self.expand_single_unit_residue_ties:
+            settings["expand_single_unit_residue_ties"] = True
+        if self.tied_confidence_threshold is not None:
+            settings["tied_confidence_threshold"] = self.tied_confidence_threshold
+        if self.survey_child_beam_top_k is not None:
+            settings["survey_child_beam_top_k"] = self.survey_child_beam_top_k
+        if self.max_group_deviations is not None:
+            settings["max_group_deviations"] = self.max_group_deviations
+        if self.peripheral_residue_policy != "witness_default":
+            settings["peripheral_residue_policy"] = self.peripheral_residue_policy
+        return settings
+
+    def assembler_kwargs(self) -> dict[str, Any]:
+        """Return keyword arguments matching `ProtoInventoryAssembler.__init__`."""
+        return {
+            "normalize_column_outcomes": self.normalize_column_outcomes,
+            "soft_unequal_alternatives": self.soft_unequal_alternatives,
+            "expand_single_unit_residue_ties": self.expand_single_unit_residue_ties,
+            "tied_confidence_threshold": self.tied_confidence_threshold,
+            "survey_child_beam_top_k": self.survey_child_beam_top_k,
+            "max_group_deviations": self.max_group_deviations,
+            "peripheral_residue_policy": self.peripheral_residue_policy,
+        }
 
 TIE_BREAK_POLICY = "segment-lexicographic"
 """How equal-mass candidates are ordered, chosen rather than inherited.
@@ -48,8 +155,8 @@ is decided here, blindly and on purpose.
 
 
 def _logsumexp(values: Iterable[float]) -> float:
-    materialized = tuple(values)
-    maximum = max(materialized)
+    materialized = sorted(values)
+    maximum = materialized[-1]
     return maximum + math.log(sum(math.exp(value - maximum) for value in materialized))
 
 
@@ -120,10 +227,35 @@ def normalize_and_prune(
         grouped_derivations[key].append(derivation)
     if not grouped_scores:
         raise ValueError(f"no viable candidates for concept {concept_id!r}")
-    merged = sorted(
-        ((segments, _logsumexp(scores)) for segments, scores in grouped_scores.items()),
-        key=lambda item: (-item[1], _tie_break_key(item[0][0]), item[0][1]),
-    )[:beam_width]
+    scored = sorted(
+        ((key, _logsumexp(scores)) for key, scores in grouped_scores.items()),
+        key=lambda item: -item[1],
+    )
+    def _flush_bucket(entries: list[tuple[tuple, float]]) -> list[tuple[tuple, float]]:
+        entries.sort(key=lambda entry: (_tie_break_key(entry[0][0]), entry[0][1]))
+        if len(entries) <= 1:
+            return entries
+        # Snap tied candidates within TIE_BREAK_EPSILON to the bucket's exact
+        # mean log-score so ConceptCandidateDistribution's descending-probability
+        # invariant holds cleanly after lexicographic tie-breaking.
+        snapped = math.fsum(score for _, score in entries) / len(entries)
+        return [(key, snapped) for key, _ in entries]
+
+    bucketed: list[tuple[tuple, float]] = []
+    bucket: list[tuple[tuple, float]] = []
+    anchor_score: float | None = None
+    for item in scored:
+        if anchor_score is None or (anchor_score - item[1]) < TIE_BREAK_EPSILON:
+            if anchor_score is None:
+                anchor_score = item[1]
+            bucket.append(item)
+        else:
+            bucketed.extend(_flush_bucket(bucket))
+            bucket = [item]
+            anchor_score = item[1]
+    if bucket:
+        bucketed.extend(_flush_bucket(bucket))
+    merged = bucketed[:beam_width]
     normalizer = _logsumexp(score for _, score in merged)
     candidates = tuple(
         ReconstructionCandidate(
@@ -131,8 +263,8 @@ def normalize_and_prune(
                           + (":" + digest(key[1]) if key[1] else "")),
             segments=key[0],
             analysis=merge_compatible_analyses(analyses[key]),
-            probability=math.exp(score - normalizer),
-            log_score=score,
+            probability=math.exp(min(0.0, score - normalizer)),
+            log_score=min(0.0, score - normalizer),
             derivations=tuple(grouped_derivations[key]),
         )
         for key, score in merged
@@ -166,6 +298,7 @@ def make_leaf_beam(lexicon: LanguageLexicon, *, beam_width: int, carry_analysis:
 
 def beam_to_lexicon(beam: NodeBeamState) -> LanguageLexicon:
     """Expose every retained candidate as a read-only node lexicon."""
+    is_reconstructed = beam.source_child_ids is not None
     return LanguageLexicon(
         variety_id=beam.node_id,
         name=beam.node_id,
@@ -176,8 +309,11 @@ def beam_to_lexicon(beam: NodeBeamState) -> LanguageLexicon:
                 concept_id=distribution.concept_id,
                 segments=candidate.segments,
                 analysis=candidate.analysis,
+                beam_rank=rank if is_reconstructed else None,
+                beam_log_score=candidate.log_score if is_reconstructed else None,
+                prior_probability=candidate.probability if is_reconstructed else None,
             )
             for distribution in beam.distributions
-            for candidate in distribution.candidates
+            for rank, candidate in enumerate(distribution.candidates, start=1)
         ),
     )

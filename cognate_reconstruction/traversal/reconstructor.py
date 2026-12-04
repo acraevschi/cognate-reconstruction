@@ -13,7 +13,7 @@ from cognate_reconstruction.alignment.protocol import (
     AlignmentProvider,
 )
 from cognate_reconstruction.rules.contrast import cascade_contrast_reductions
-from cognate_reconstruction.rules.engine import RuleEngine
+from cognate_reconstruction.rules.engine import RuleEngine, remap_form_analysis_for_rule
 from cognate_reconstruction.schemas.alignment import (
     CorrespondenceDetail,
     CorrespondenceMap,
@@ -37,6 +37,7 @@ from cognate_reconstruction.schemas.traversal import (
 )
 from cognate_reconstruction.traversal.beam import (
     RawCandidate,
+    TIE_BREAK_EPSILON,
     beam_to_lexicon,
     decided_by_tie_break,
     normalize_and_prune,
@@ -78,8 +79,9 @@ class _PartialCombination:
 
 
 def _logsumexp(values: Sequence[float]) -> float:
-    maximum = max(values)
-    return maximum + math.log(sum(math.exp(value - maximum) for value in values))
+    materialized = sorted(values)
+    maximum = materialized[-1]
+    return maximum + math.log(sum(math.exp(value - maximum) for value in materialized))
 
 
 def _ordered_unique(values: Sequence[str]) -> tuple[str, ...]:
@@ -94,7 +96,7 @@ def _extend_supports(
     supports = {segments: list(child_ids) for segments, child_ids in existing}
     supports.setdefault(output, []).append(child_id)
     return tuple(
-        (segments, tuple(child_ids))
+        (segments, tuple(sorted(child_ids)))
         for segments, child_ids in sorted(supports.items())
     )
 
@@ -145,9 +147,73 @@ def _extend_anchor_matches(
 
 
 def _partial_signature(partial):
-    return (_support_signature(partial.branch_supports), partial.anchor_matches,
-            tuple((a.child_id, a.segments, a.analysis.compatibility_key())
-                  for a in partial.derivations[0].branch_analyses if a.analysis is not None))
+    return (
+        _support_signature(partial.branch_supports),
+        partial.anchor_matches,
+        tuple(
+            sorted(
+                (a.child_id, a.segments, a.analysis.compatibility_key())
+                for a in partial.derivations[0].branch_analyses
+                if a.analysis is not None
+            )
+        ),
+    )
+
+
+def _remap_analysis_for_reports(
+    analysis: FormAnalysis,
+    reports: Sequence[RuleApplicationReport],
+    final_segments: tuple[str, ...],
+) -> FormAnalysis | None:
+    """Preserve `FormAnalysis` piece indices across a cascade of applied rules.
+
+    Falls back to `unresolved_rules` (`whole:unknown`, retaining all original
+    sources and column_ids) only when a multi-token rule spans across two
+    distinct morpheme pieces or when a deletion empties a piece cleanly.
+    """
+    current: FormAnalysis | None = analysis
+    for report in reports:
+        if current is None:
+            break
+        result = report.results[0]
+        if not result.locations:
+            continue
+        current = remap_form_analysis_for_rule(current, report.rule, result)
+    if current is not None:
+        positions = tuple(
+            idx for piece in current.pieces for idx in piece.segment_indices
+        )
+        if positions == tuple(range(len(final_segments))):
+            return current
+    if not final_segments:
+        return None
+    return FormAnalysis(
+        claim="unresolved_rules",
+        pieces=(
+            EvidencePiece(
+                unit_id="whole:unknown",
+                kind="whole",
+                segment_indices=tuple(range(len(final_segments))),
+                sources=tuple(
+                    source for piece in analysis.pieces for source in piece.sources
+                ),
+                column_ids=tuple(
+                    column for piece in analysis.pieces for column in piece.column_ids
+                ),
+            ),
+        ),
+    )
+
+
+def _select_canonical_branch_supports(
+    items: Sequence[_PartialCombination],
+) -> BranchSupports:
+    max_score = max(item.log_score for item in items)
+    tied = [
+        item for item in items if (max_score - item.log_score) < TIE_BREAK_EPSILON
+    ]
+    return min(tied, key=lambda item: item.branch_supports).branch_supports
+
 
 def _merge_and_prune_partials(
     partials: Sequence[_PartialCombination],
@@ -176,9 +242,7 @@ def _merge_and_prune_partials(
         ].append(partial)
     merged = [
         _PartialCombination(
-            branch_supports=max(
-                items, key=lambda item: item.log_score
-            ).branch_supports,
+            branch_supports=_select_canonical_branch_supports(items),
             anchor_matches=anchor_matches,
             log_score=_logsumexp([item.log_score for item in items]),
             # Bound provenance growth along with hypothesis growth.
@@ -191,18 +255,47 @@ def _merge_and_prune_partials(
         )
         for (_signature, anchor_matches, _analysis_signature), items in grouped.items()
     ]
-    return sorted(
-        merged,
-        key=lambda item: (
-            -(
-                item.log_score
-                + max((len(ids) for _, ids in item.anchor_matches), default=0)
-                * anchor_match_log_boost
-            ),
-            _support_signature(item.branch_supports),
-            item.anchor_matches,
-        ),
-    )[:beam_width]
+
+    def _effective_score(item: _PartialCombination) -> float:
+        return (
+            item.log_score
+            + max((len(ids) for _, ids in item.anchor_matches), default=0)
+            * anchor_match_log_boost
+        )
+
+    scored = sorted(
+        ((item, _effective_score(item)) for item in merged),
+        key=lambda pair: -pair[1],
+    )
+    ordered: list[_PartialCombination] = []
+    bucket: list[_PartialCombination] = []
+    anchor_score: float | None = None
+    for item, score in scored:
+        if anchor_score is None or (anchor_score - score) < TIE_BREAK_EPSILON:
+            if anchor_score is None:
+                anchor_score = score
+            bucket.append(item)
+        else:
+            bucket.sort(
+                key=lambda entry: (
+                    _support_signature(entry.branch_supports),
+                    entry.anchor_matches,
+                    entry.branch_supports,
+                )
+            )
+            ordered.extend(bucket)
+            bucket = [item]
+            anchor_score = score
+    if bucket:
+        bucket.sort(
+            key=lambda entry: (
+                _support_signature(entry.branch_supports),
+                entry.anchor_matches,
+                entry.branch_supports,
+            )
+        )
+        ordered.extend(bucket)
+    return ordered[:beam_width]
 
 
 class RuleBasedReconstructor:
@@ -297,20 +390,19 @@ class RuleBasedReconstructor:
         )
         applied_rule_ids: list[str] = []
         confidence_score = 0.0
-        matched_anchor_ids: set[str] = set()
         for scoped_rule, report in zip(child_rules, reports, strict=True):
             result = report.results[0]
             if result.locations:
                 applied_rule_ids.append(scoped_rule.rule.rule_id)
                 confidence_score += math.log(scoped_rule.confidence)
-            matched_anchor_ids.update(result.matched_anchor_ids)
         final_segments = transformed[0].segments
-        final_anchor_ids = {
+        # Match active anchors on the final form symmetrically for both mutated
+        # rules and unchanged conservative retentions (including 0-rule branches).
+        matched_anchor_ids = {
             anchor.form_id
             for anchor in active_anchors
             if anchor.segments == final_segments
         }
-        matched_anchor_ids.intersection_update(final_anchor_ids)
         return (
             _TransformedCandidate(
                 segments=final_segments,
@@ -424,13 +516,18 @@ class RuleBasedReconstructor:
         tie_broken_concepts = 0
         partial_states_pruned = 0
         for concept_id in concept_ids:
-            available = [
-                (child, distributions[concept_id])
-                for child, distributions in zip(
-                    child_beams, distributions_by_child, strict=True
-                )
-                if concept_id in distributions
-            ]
+            # Canonicalize polytomy folding/pruning order by child node_id so
+            # rotating Newick sibling order never alters pruning winners.
+            available = sorted(
+                (
+                    (child, distributions[concept_id])
+                    for child, distributions in zip(
+                        child_beams, distributions_by_child, strict=True
+                    )
+                    if concept_id in distributions
+                ),
+                key=lambda pair: pair[0].node_id,
+            )
             required = math.prod(len(distribution.candidates) for _, distribution in available)
             if preserve_analysis and required > 4096:
                 raise ValueError(f"rule combination requires {required} candidate-analysis tuples; limit 4096; reduce input beam explicitly, no analysis discarded")
@@ -453,10 +550,9 @@ class RuleBasedReconstructor:
                     transformed_candidates.append((candidate, transformed))
                     analysis = candidate.analysis
                     if analysis is not None and transformed.applied_rule_ids:
-                        analysis = FormAnalysis(claim="unresolved_rules", pieces=(EvidencePiece(
-                            unit_id="whole:unknown", kind="whole", segment_indices=tuple(range(len(transformed.segments))),
-                            sources=tuple(source for piece in analysis.pieces for source in piece.sources),
-                            column_ids=tuple(column for piece in analysis.pieces for column in piece.column_ids)),)) if transformed.segments else None
+                        analysis = _remap_analysis_for_reports(
+                            analysis, reports, transformed.segments
+                        )
                     analysis_outputs[(child.node_id, candidate.candidate_id, transformed.segments)] = analysis
                 # Candidates are sorted by descending mass, so the first is the
                 # form this child would report on its own.
@@ -631,12 +727,12 @@ class RuleBasedReconstructor:
             + len(rule.rule.target.tokens)
             + len(rule.rule.replacement.tokens)
             + (
-                len(rule.rule.environment.left.tokens)
+                sum(len(slot) for slot in rule.rule.environment.left.slots)
                 if rule.rule.environment.left is not None
                 else 0
             )
             + (
-                len(rule.rule.environment.right.tokens)
+                sum(len(slot) for slot in rule.rule.environment.right.slots)
                 if rule.rule.environment.right is not None
                 else 0
             )

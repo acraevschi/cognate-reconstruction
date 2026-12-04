@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 
 from cognate_reconstruction.agent.error_codes import ToolInputError
 from cognate_reconstruction.agent.holdout import (
@@ -14,13 +15,21 @@ from cognate_reconstruction.agent.holdout import (
 )
 from cognate_reconstruction.alignment.protocol import AlignmentProvider
 from cognate_reconstruction.rules.engine import RuleEngine
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PHONEME_CLASS_MODES,
+    PhonemeClassDefinition,
+    PhonemeClassFileSpec,
+    PhonemeClassRegistry,
+)
 from cognate_reconstruction.schemas.rules import AnchorPolicy
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
 from cognate_reconstruction.schemas.lexicon import ConceptMetadata
-from cognate_reconstruction.schemas.traversal import NodeEvidence
+from cognate_reconstruction.schemas.traversal import NodeEvidence, build_topology_tree
+from cognate_reconstruction.tree import TreeNode, assign_node_ids
 
 from cognate_reconstruction.schemas.inventory import AlignmentOverride
 from cognate_reconstruction.schemas.beam import NodeBeamState
+from cognate_reconstruction.traversal.beam import BeamPolicy
 
 from .schemas import (
     CommittedHypothesis,
@@ -31,6 +40,10 @@ from .schemas import (
     TestSoundLawResult,
 )
 
+ALLOWED_REPORT_EXTENSIONS: frozenset[str] = frozenset(
+    {"assembly_provenance", "context_association"}
+)
+
 
 @dataclass
 class AgentContext:
@@ -39,8 +52,10 @@ class AgentContext:
     aligner: AlignmentProvider
     anchors: tuple[LexicalForm, ...] = ()
     anchor_policy: AnchorPolicy = AnchorPolicy.ADVISORY
+    anchor_match_factor: float = 100.0
     evidence: tuple[NodeEvidence, ...] = ()
     concepts: tuple[ConceptMetadata, ...] = ()
+    tree: object | None = None
     # Read-only hypotheses committed at nodes already completed in this run.
     # They are prior claims, never evidence, and never influence scoring.
     prior_reconstructions: tuple[PriorNodeReconstruction, ...] = ()
@@ -63,6 +78,12 @@ class AgentContext:
     unit_alignment_cache: dict = field(default_factory=dict)
     child_beams: tuple[NodeBeamState, ...] = ()
     tied_confidence_threshold: float | None = None
+    survey_child_beam_top_k: int | None = None
+    beam_policy: BeamPolicy = field(default_factory=BeamPolicy)
+    report_extensions: frozenset[str] = field(default_factory=frozenset)
+    phoneme_class_mode: str = "off"
+    file_phoneme_classes: PhonemeClassFileSpec | None = None
+    latest_model_phoneme_classes: tuple[PhonemeClassDefinition, ...] = ()
     commit: CommittedHypothesis | None = None
     held_out_share: float = DEFAULT_HELD_OUT_SHARE
     # Derived, never supplied: the split is a function of the node ID and the
@@ -70,15 +91,92 @@ class AgentContext:
     concept_split: ConceptSplit = field(init=False)
 
     def __post_init__(self) -> None:
+        if isinstance(self.tree, TreeNode):
+            self.tree = build_topology_tree(self.tree, assign_node_ids(self.tree))
         ids = [lexicon.variety_id for lexicon in self.child_lexicons]
         if len(ids) < 2 or len(ids) != len(set(ids)):
             raise ValueError("an agent context needs at least two distinct children")
+        if (
+            isinstance(self.anchor_match_factor, bool)
+            or not isinstance(self.anchor_match_factor, (int, float))
+            or not math.isfinite(self.anchor_match_factor)
+            or self.anchor_match_factor < 1.0
+        ):
+            raise ValueError("anchor_match_factor must be finite and at least 1")
+        self.anchor_match_factor = float(self.anchor_match_factor)
         if self.tied_confidence_threshold is not None and (
             isinstance(self.tied_confidence_threshold, bool)
             or not math.isfinite(self.tied_confidence_threshold)
             or not (0.0 <= self.tied_confidence_threshold <= 1.0)
         ):
             raise ValueError("tied_confidence_threshold must be in [0, 1]")
+        if self.survey_child_beam_top_k is not None and (
+            isinstance(self.survey_child_beam_top_k, bool)
+            or not isinstance(self.survey_child_beam_top_k, int)
+            or self.survey_child_beam_top_k < 1
+        ):
+            raise ValueError("survey_child_beam_top_k must be a positive integer or None")
+        if not isinstance(self.beam_policy, BeamPolicy):
+            raise ValueError("beam_policy must be a BeamPolicy instance")
+        normalized_threshold = (
+            None
+            if self.tied_confidence_threshold == 0.0
+            else (
+                float(self.tied_confidence_threshold)
+                if self.tied_confidence_threshold is not None
+                else None
+            )
+        )
+        if self.tied_confidence_threshold is not None:
+            if (
+                self.beam_policy.tied_confidence_threshold is not None
+                and self.beam_policy.tied_confidence_threshold != normalized_threshold
+            ):
+                raise ValueError(
+                    "tied_confidence_threshold disagrees with beam_policy.tied_confidence_threshold"
+                )
+            if self.beam_policy.tied_confidence_threshold is None and normalized_threshold is not None:
+                self.beam_policy = replace(
+                    self.beam_policy,
+                    tied_confidence_threshold=normalized_threshold,
+                )
+        elif self.beam_policy.tied_confidence_threshold is not None:
+            self.tied_confidence_threshold = self.beam_policy.tied_confidence_threshold
+        if self.survey_child_beam_top_k is not None:
+            if (
+                self.beam_policy.survey_child_beam_top_k is not None
+                and self.beam_policy.survey_child_beam_top_k != self.survey_child_beam_top_k
+            ):
+                raise ValueError(
+                    "survey_child_beam_top_k disagrees with beam_policy.survey_child_beam_top_k"
+                )
+            if self.beam_policy.survey_child_beam_top_k is None:
+                self.beam_policy = replace(
+                    self.beam_policy,
+                    survey_child_beam_top_k=self.survey_child_beam_top_k,
+                )
+        elif self.beam_policy.survey_child_beam_top_k is not None:
+            self.survey_child_beam_top_k = self.beam_policy.survey_child_beam_top_k
+        if isinstance(self.report_extensions, (str, bytes)):
+            raise ValueError(
+                "report_extensions must be a collection of extension names, not a bare string"
+            )
+        self.report_extensions = frozenset(self.report_extensions)
+        unknown_extensions = sorted(self.report_extensions - ALLOWED_REPORT_EXTENSIONS)
+        if unknown_extensions:
+            raise ValueError(
+                f"unknown report extensions: {unknown_extensions}; "
+                f"allowed: {sorted(ALLOWED_REPORT_EXTENSIONS)}"
+            )
+        if self.phoneme_class_mode not in PHONEME_CLASS_MODES:
+            raise ValueError(
+                f"phoneme_class_mode must be one of {PHONEME_CLASS_MODES}; "
+                f"got {self.phoneme_class_mode!r}"
+            )
+        if self.phoneme_class_mode == "file" and self.file_phoneme_classes is None:
+            raise ValueError(
+                "file_phoneme_classes is required when phoneme_class_mode='file'"
+            )
         self.concept_split = split_concepts(
             self.node_id,
             (form.concept_id for form in self.all_forms),
@@ -113,6 +211,59 @@ class AgentContext:
         if self.anchor_policy is AnchorPolicy.IGNORE:
             return ()
         return self.anchors
+
+    def active_phoneme_class_registry(
+        self,
+        extra_classes: Sequence[PhonemeClassDefinition] = (),
+    ) -> PhonemeClassRegistry:
+        """Build the node-active phoneme-class registry for the current mode."""
+        if self.phoneme_class_mode == "off":
+            return PhonemeClassRegistry(
+                (),
+                node_id=self.node_id,
+                child_ids=self.child_ids,
+            )
+        if self.phoneme_class_mode == "file":
+            resolved = (
+                self.file_phoneme_classes.resolved_classes()
+                if self.file_phoneme_classes is not None
+                else ()
+            )
+            return PhonemeClassRegistry(
+                resolved,
+                node_id=self.node_id,
+                child_ids=self.child_ids,
+            )
+        merged_by_id: dict[str, PhonemeClassDefinition] = {
+            defn.class_id: defn for defn in self.latest_model_phoneme_classes
+        }
+        for defn in extra_classes:
+            merged_by_id[defn.class_id] = defn
+        return PhonemeClassRegistry(
+            tuple(merged_by_id.values()),
+            node_id=self.node_id,
+            child_ids=self.child_ids,
+        )
+
+    def parser_phoneme_classes(
+        self,
+        extra_classes: Sequence[PhonemeClassDefinition] = (),
+    ) -> dict[str, tuple[str, ...]] | None:
+        """Return `{class_id: members}` for parser calls, or `None` when mode is `off`."""
+        if self.phoneme_class_mode == "off":
+            return None
+        return self.active_phoneme_class_registry(extra_classes).as_parser_map()
+
+    def attested_glyphs(self, overlay_id: str | None = None) -> frozenset[str]:
+        """All distinct segment/grapheme tokens attested in active child lexicons."""
+        glyphs: set[str] = set()
+        for child_id in self.child_ids:
+            lexicon = self.lexicon(child_id, overlay_id)
+            for form in lexicon.forms:
+                for token in form.segments:
+                    if token:
+                        glyphs.add(token)
+        return frozenset(glyphs)
 
     def evidence_lexicon(
         self,

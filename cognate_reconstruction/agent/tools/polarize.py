@@ -205,6 +205,33 @@ def polarize(
         context.lexicon(child_id, arguments.segmentation_overlay_id)
         for child_id in arguments.child_ids
     )
+    # Always validate alignment_overlay_id and unit_orders regardless of
+    # len(child_ids) or respect_cognate_sets.
+    overrides = context.alignment_overrides(arguments.alignment_overlay_id)
+    if arguments.unit_orders:
+        order_concepts = [claim.concept_id for claim in arguments.unit_orders]
+        if len(order_concepts) != len(set(order_concepts)):
+            raise ToolInputError(
+                "unit_orders may name each concept only once",
+                code="alignment-failed",
+            )
+        available_concepts = {
+            form.concept_id
+            for lex in child_lexicons
+            for form in lex.forms
+        }
+        unknown_order_concepts = sorted(set(order_concepts) - available_concepts)
+        if unknown_order_concepts:
+            raise ToolInputError(
+                f"unit_orders names {unknown_order_concepts}, which have no form here",
+                code="alignment-failed",
+            )
+    if arguments.set_id is not None and len(arguments.child_ids) < 2:
+        raise ToolInputError(
+            "polarize set_id requires at least two child_ids matching the surveyed correspondence set",
+            code="unknown-correspondence-set",
+            remediation="Pass all compared child_ids for set_id, or omit set_id when polarizing a single child.",
+        )
     outside = outside_nodes(context, arguments.node_ids)
     # Already normalized: `PolarizeArgs` maps every written spelling of a gap
     # to None at the boundary, so a gap is None here exactly as it is in an
@@ -252,6 +279,117 @@ def polarize(
         raise
     except ValueError as error:
         raise ToolInputError(str(error), code="alignment-failed") from error
+    if overrides:
+        from cognate_reconstruction.agent.tools.inventory_evidence import (
+            apply_alignment_overrides,
+        )
+        from cognate_reconstruction.agent.tools.local_witnesses import (
+            align_sequence_to_profile,
+        )
+
+        # Apply child overrides while retaining outgroup members in each alignment.
+        # For any alignment whose child rows changed (including width-changing
+        # overrides), align outgroup sequences against the overridden child profile.
+        child_only_map = apply_alignment_overrides(
+            alignment_map,
+            overrides,
+            context.child_ids,
+            preserve_non_child_members=False,
+        )
+        child_rows_by_aln = {
+            aln.alignment_id: {
+                m.variety_id: m.aligned_segments for m in aln.members if not m.is_anchor
+            }
+            for aln in child_only_map.alignments
+        }
+        updated_alns = []
+        for aln in alignment_map.alignments:
+            overridden = child_rows_by_aln.get(aln.alignment_id, {})
+            child_changed = bool(overridden) and any(
+                m.variety_id in overridden
+                and m.aligned_segments != overridden[m.variety_id]
+                for m in aln.members
+            )
+            if child_changed:
+                child_rows = tuple(
+                    overridden[m.variety_id]
+                    for m in aln.members
+                    if m.variety_id in overridden
+                )
+                override_width = len(child_rows[0])
+                profile = tuple(
+                    tuple(row[col_idx] for row in child_rows)
+                    for col_idx in range(override_width)
+                )
+                new_members = []
+                for m in aln.members:
+                    if m.variety_id in overridden:
+                        new_members.append(
+                            m.model_copy(
+                                update={"aligned_segments": overridden[m.variety_id]}
+                            )
+                        )
+                    else:
+                        out_tokens = tuple(
+                            s for s in m.aligned_segments if s is not None
+                        )
+                        mapping = align_sequence_to_profile(profile, out_tokens)
+                        aligned_out = tuple(
+                            out_tokens[tok_idx] if tok_idx is not None else None
+                            for tok_idx in mapping
+                        )
+                        new_members.append(
+                            m.model_copy(
+                                update={"aligned_segments": aligned_out}
+                            )
+                        )
+                updated_alns.append(
+                    aln.model_copy(update={"members": tuple(new_members)})
+                )
+            else:
+                updated_alns.append(aln)
+        alignment_map = alignment_map.model_copy(
+            update={"alignments": tuple(updated_alns)}
+        )
+    if arguments.set_id is not None:
+        from cognate_reconstruction.alignment.correspondence_sets import (
+            build_correspondence_sets,
+            one_reading_per_node,
+        )
+        from cognate_reconstruction.agent.tools.inventory_evidence import (
+            apply_alignment_overrides,
+        )
+
+        child_whole_map = context.aligner.align_multiple(
+            one_reading_per_node(
+                [restrict(lexicon, selected_concepts) for lexicon in child_lexicons]
+            ),
+            respect_cognate_sets=False,
+            correspondence_detail=CorrespondenceDetail.SUMMARY,
+        )
+        if overrides:
+            child_whole_map = apply_alignment_overrides(
+                child_whole_map, overrides, context.child_ids
+            )
+        inv = build_correspondence_sets(
+            child_whole_map,
+            node_ids=arguments.child_ids,
+            segmentation_overlay_id=arguments.segmentation_overlay_id,
+            alignment_overlay_id=arguments.alignment_overlay_id,
+        )
+        known = next(
+            (
+                s
+                for s in (*inv.sets, *inv.recurrence_patterns)
+                if s.set_id == arguments.set_id
+            ),
+            None,
+        )
+        if known is None or known.segments != arguments.correspondence:
+            raise ToolInputError(
+                "polarize set_id is stale or disagrees with correspondence",
+                code="unknown-correspondence-set",
+            )
 
     columns_matched = 0
     matched_concepts: list[str] = []
@@ -363,27 +501,107 @@ __all__ = ["polarize"]
 def _polarize_local(arguments, context, outside):
     from cognate_reconstruction.alignment.units import evidence_map
     from cognate_reconstruction.alignment.correspondence_sets import build_correspondence_sets
-    from cognate_reconstruction.agent.tools.inventory_evidence import column_bindings
+    from cognate_reconstruction.agent.tools.inventory_evidence import (
+        column_bindings,
+        reindex_alignment_overrides,
+    )
     from cognate_reconstruction.agent.tools.local_witnesses import local_witnesses
-    lexicons = tuple(context.evidence_lexicon(n, arguments.segmentation_overlay_id) for n in arguments.child_ids)
+
+    overrides = context.alignment_overrides(arguments.alignment_overlay_id)
+    arg_child_ids = tuple(arguments.child_ids)
+    ctx_child_ids = tuple(context.child_ids)
+
+    def _build_reading_and_inv(target_ids: tuple[str, ...]):
+        lexicons = tuple(
+            context.evidence_lexicon(n, arguments.segmentation_overlay_id)
+            for n in target_ids
+        )
+        reindexed = reindex_alignment_overrides(overrides, ctx_child_ids, target_ids)
+        reading_obj, _ = evidence_map(
+            lexicons,
+            context.aligner,
+            unit_orders=arguments.unit_orders,
+            overrides=reindexed,
+            overlay_ids=(
+                arguments.segmentation_overlay_id,
+                arguments.alignment_overlay_id,
+            ),
+            cache=context.unit_alignment_cache,
+            survey_child_beam_top_k=context.survey_child_beam_top_k,
+        )
+        inv_obj = build_correspondence_sets(
+            reading_obj,
+            node_ids=target_ids,
+            segmentation_overlay_id=arguments.segmentation_overlay_id,
+            alignment_overlay_id=arguments.alignment_overlay_id,
+        )
+        return reading_obj, inv_obj
+
     try:
-        reading, _ = evidence_map(lexicons, context.aligner, unit_orders=arguments.unit_orders,
-            overrides=context.alignment_overrides(arguments.alignment_overlay_id),
-            overlay_ids=(arguments.segmentation_overlay_id, arguments.alignment_overlay_id), cache=context.unit_alignment_cache)
-        inventory = build_correspondence_sets(reading, node_ids=arguments.child_ids)
+        if arguments.set_id is None and set(arg_child_ids) <= set(ctx_child_ids):
+            # Align under canonical context.child_ids so full-node overrides
+            # apply cleanly even when arguments.child_ids is a subset or
+            # permutation, then match columns on arguments.child_ids.
+            reading_node_ids = ctx_child_ids
+            reading, inventory = _build_reading_and_inv(ctx_child_ids)
+        else:
+            reading_node_ids = arg_child_ids
+            reading, inventory = _build_reading_and_inv(arg_child_ids)
     except ValueError as error:
         raise ToolInputError(str(error), code='alignment-failed') from error
+
     kind = 'recurrence'
     selected_sets = None
     if arguments.set_id:
         local = next((s for s in inventory.sets if s.set_id == arguments.set_id), None)
-        pattern = next((s for s in inventory.recurrence_patterns if s.set_id == arguments.set_id), None)
+        pattern = next(
+            (s for s in inventory.recurrence_patterns if s.set_id == arguments.set_id),
+            None,
+        )
         known = local or pattern
-        if known is None or known.segments != arguments.correspondence:
-            raise ToolInputError('polarize set_id is stale or disagrees with correspondence', code='unknown-correspondence-set')
+        matched_corr = arguments.correspondence
+        if (
+            (known is None or known.segments != matched_corr)
+            and set(arg_child_ids) == set(ctx_child_ids)
+            and arg_child_ids != ctx_child_ids
+        ):
+            # Fall back to canonical context.child_ids order when caller passed
+            # a full-node set_id with reordered child_ids.
+            try:
+                ctx_reading, ctx_inv = _build_reading_and_inv(ctx_child_ids)
+            except ValueError as error:
+                raise ToolInputError(str(error), code='alignment-failed') from error
+            idx_by_arg = {cid: idx for idx, cid in enumerate(arg_child_ids)}
+            ctx_corr = tuple(
+                arguments.correspondence[idx_by_arg[cid]] for cid in ctx_child_ids
+            )
+            ctx_local = next(
+                (s for s in ctx_inv.sets if s.set_id == arguments.set_id), None
+            )
+            ctx_pattern = next(
+                (
+                    s
+                    for s in ctx_inv.recurrence_patterns
+                    if s.set_id == arguments.set_id
+                ),
+                None,
+            )
+            ctx_known = ctx_local or ctx_pattern
+            if ctx_known is not None and ctx_known.segments == ctx_corr:
+                reading = ctx_reading
+                inventory = ctx_inv
+                reading_node_ids = ctx_child_ids
+                local = ctx_local
+                known = ctx_known
+                matched_corr = ctx_corr
+        if known is None or known.segments != matched_corr:
+            raise ToolInputError(
+                'polarize set_id is stale or disagrees with correspondence',
+                code='unknown-correspondence-set',
+            )
         kind = 'local' if local else 'recurrence'
         selected_sets = set(known.member_set_ids or (known.set_id,))
-    bindings = {b.column_id: b for b in column_bindings(reading, arguments.child_ids)}
+    bindings = {b.column_id: b for b in column_bindings(reading, reading_node_ids)}
     ids = set()
     concepts = set()
     for alignment in reading.alignments:

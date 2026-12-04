@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
+import re
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -62,6 +64,7 @@ from cognate_reconstruction.synthesis.generator import (
 
 FORWARD_EVALUATOR_VERSION = "r06-forward-v1"
 ETYMON_SPLIT_VERSION = "r06-etymon-split-v1"
+RULE_SUPPORT_VERSION = "p5-rule-support-v1"
 
 
 class AncestorSourceKind(StrEnum):
@@ -167,6 +170,16 @@ def build_etymon_cluster_split(
                     units.add(form.cognate_set_id)
                 for membership in form.cognate_memberships:
                     units.add(membership.cognate_set_id)
+                if form.analysis is not None:
+                    for piece in form.analysis.pieces:
+                        if piece.kind == "boundary":
+                            continue
+                        if piece.unit_id in allowed_affixes:
+                            continue
+                        if piece.cognate_set_id is not None:
+                            units.add(piece.cognate_set_id)
+                        elif piece.unit_id and piece.unit_id.startswith("cog:"):
+                            units.add(piece.unit_id.removeprefix("cog:"))
                 units -= allowed_affixes
                 if form.concept_id in dev_concept_set:
                     dev_units.update(units)
@@ -231,6 +244,7 @@ def verify_no_target_leakage(
     withheld_forms: Mapping[str, Sequence[str]],
     answer_key: SyntheticAnswerKey | None = None,
     tool_exchanges: Sequence[Mapping[str, Any]] = (),
+    withheld_form_ids: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Verify that withheld target-daughter forms and answer-key rules never leaked."""
     bindings_empty = len(masked_payload.historical_form_bindings) == 0
@@ -257,10 +271,72 @@ def verify_no_target_leakage(
     combined_blob = payload_json + "\n" + exchanges_json
 
     leaked_form_ids: list[str] = []
+    seen_leaks: set[str] = set()
+
+    def _record_leak(fid: str) -> None:
+        if fid not in seen_leaks:
+            seen_leaks.add(fid)
+            leaked_form_ids.append(fid)
+
+    for explicit_fid in withheld_form_ids:
+        if explicit_fid and explicit_fid in combined_blob:
+            _record_leak(str(explicit_fid))
+
+    short_daughter = (
+        target_daughter_id.split(":", 1)[1]
+        if ":" in target_daughter_id
+        else None
+    )
     for cid in withheld_forms:
-        form_id = f"{target_daughter_id}:{cid}"
-        if form_id in combined_blob:
-            leaked_form_ids.append(form_id)
+        exact_form_id = f"{target_daughter_id}:{cid}"
+        if exact_form_id in combined_blob:
+            _record_leak(exact_form_id)
+        # Match real CLDF form IDs such as `dataset:Variety-concept-1` or `dataset:Variety_concept_1`
+        cldf_pat = re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(target_daughter_id)}[:\-_]{re.escape(cid)}(?:[\-_][A-Za-z0-9]+)*(?![A-Za-z0-9_])"
+        )
+        for m in cldf_pat.finditer(combined_blob):
+            _record_leak(m.group(0))
+        if short_daughter:
+            short_pat = re.compile(
+                rf"(?<![A-Za-z0-9_:])(?:[A-Za-z0-9_]+:)?{re.escape(short_daughter)}[\-_]{re.escape(cid)}(?:[\-_][A-Za-z0-9]+)+(?![A-Za-z0-9_])"
+            )
+            for m in short_pat.finditer(combined_blob):
+                _record_leak(m.group(0))
+
+    withheld_cid_set = set(withheld_forms.keys())
+
+    def _scan_exchange_obj(obj: Any) -> None:
+        if isinstance(obj, Mapping):
+            vid = obj.get("variety_id") or obj.get("node_id")
+            cid_val = obj.get("concept_id")
+            segs = obj.get("segments")
+            fid = obj.get("form_id")
+            is_missing_stub = isinstance(fid, str) and fid.startswith("missing:")
+            has_form_data = (
+                isinstance(segs, (list, tuple)) and len(segs) > 0
+            ) or (isinstance(fid, str) and bool(fid) and not is_missing_stub)
+            if (
+                vid == target_daughter_id
+                and isinstance(cid_val, str)
+                and cid_val in withheld_cid_set
+                and has_form_data
+                and not is_missing_stub
+            ):
+                _record_leak(
+                    str(fid)
+                    if isinstance(fid, str) and fid
+                    else f"{target_daughter_id}:{cid_val}"
+                )
+            for val in obj.values():
+                if isinstance(val, (Mapping, list, tuple)):
+                    _scan_exchange_obj(val)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                if isinstance(item, (Mapping, list, tuple)):
+                    _scan_exchange_obj(item)
+
+    _scan_exchange_obj(tool_exchanges)
 
     answer_key_rules_in_payload = False
     if answer_key is not None:
@@ -462,6 +538,18 @@ def check_forward_cascade_invertibility(
     common_concepts = tuple(
         cid for cid in parent_forms if cid in child_forms
     )
+    non_empty_concepts = tuple(
+        cid
+        for cid in common_concepts
+        if tuple(parent_forms[cid]) and tuple(child_forms[cid])
+    )
+    empty_form_concept_ids = tuple(
+        cid for cid in common_concepts if cid not in set(non_empty_concepts)
+    )
+    empty_mismatch = any(
+        bool(tuple(parent_forms[cid])) != bool(tuple(child_forms[cid]))
+        for cid in empty_form_concept_ids
+    )
     parent_lexical_forms = tuple(
         LexicalForm(
             form_id=f"{parent_node_id}:{cid}",
@@ -469,7 +557,7 @@ def check_forward_cascade_invertibility(
             concept_id=cid,
             segments=tuple(parent_forms[cid]),
         )
-        for cid in common_concepts
+        for cid in non_empty_concepts
     )
     child_lexical_forms = tuple(
         LexicalForm(
@@ -478,12 +566,14 @@ def check_forward_cascade_invertibility(
             concept_id=cid,
             segments=tuple(child_forms[cid]),
         )
-        for cid in common_concepts
+        for cid in non_empty_concepts
     )
 
     current_forms = parent_lexical_forms
     reductions: list[dict[str, Any]] = []
     for rule in parsed_rules:
+        if not current_forms:
+            continue
         reduction: ContrastReduction | None = rule_contrast_reduction(
             rule,
             current_forms,
@@ -503,8 +593,11 @@ def check_forward_cascade_invertibility(
             )
         current_forms, _ = engine.apply_rules((rule,), current_forms)
 
-    if not rule_sources:
+    if empty_mismatch:
         verified_inverse: tuple[str, ...] = ()
+        invertible = False
+    elif not rule_sources:
+        verified_inverse = ()
         invertible = all(
             tuple(parent_forms[cid]) == tuple(child_forms[cid])
             for cid in common_concepts
@@ -512,6 +605,9 @@ def check_forward_cascade_invertibility(
     elif syntactically_non_invertible_rules:
         verified_inverse = ()
         invertible = False
+    elif not non_empty_concepts:
+        verified_inverse = tuple(reversed(inverted_by_rule))
+        invertible = True
     else:
         candidate = tuple(reversed(inverted_by_rule))
         verified_inverse, invertible = _verified_inverse(
@@ -522,7 +618,7 @@ def check_forward_cascade_invertibility(
         )
 
     def _recovery_rate(candidate_rules: Sequence[str]) -> float:
-        if not common_concepts:
+        if not non_empty_concepts:
             return 0.0
         parsed_cand = tuple(parse_rule(r) for r in candidate_rules)
         recovered_forms, _ = engine.apply_rules(parsed_cand, child_lexical_forms)
@@ -544,6 +640,7 @@ def check_forward_cascade_invertibility(
         "naive_arrow_swap_recovery_rate": naive_reverse_rate,
         "naive_reverse_recovery_rate": naive_reverse_rate,
         "naive_forward_recovery_rate": naive_forward_rate,
+        "empty_form_concept_ids": list(empty_form_concept_ids),
     }
 
 
@@ -554,72 +651,256 @@ def _strip_boundaries(segments: Sequence[str]) -> tuple[str, ...]:
     return stripped if stripped else tuple(segments)
 
 
-def compute_corpus_contrast_equivalence(
-    inferred_forms: Mapping[str, Sequence[str] | None],
-    reference_forms: Mapping[str, Sequence[str] | None],
-    concept_ids: Sequence[str],
-) -> dict[str, Any]:
-    """Compare inferred vs. reference forms by both symbol identity and corpus-wide contrast structure.
+def _clean_phonetic_segments(segments: Sequence[str] | None) -> tuple[str, ...]:
+    """Return non-empty, non-boundary segments, or `()` for empty/boundary-only inputs."""
+    if not segments:
+        return ()
+    return tuple(
+        tok
+        for tok in segments
+        if isinstance(tok, str)
+        and tok.strip()
+        and tok not in MORPHOLOGICAL_BOUNDARY_TOKENS
+    )
 
-    Because unanchored proto-reconstruction from daughter reflexes alone is
-    identifiable only up to arbitrary proto-symbol relabelling unless anchored by
-    typology or external attestations, this function reports both:
-    - ``raw_exact_rate`` and ``mean_ned`` (which penalise unanchored symbol choice), and
-    - ``corpus_bcubed_precision``, ``corpus_bcubed_recall``, ``corpus_bcubed_f1``, and
-      ``is_bijective_relabelling`` computed over the concatenated alignment columns
-      of the entire split.
-    """
-    evaluated_concepts: list[str] = []
-    exact_count = 0
-    ned_values: list[float] = []
-    edit_distances: list[int] = []
-    word_bcubed_f1s: list[float] = []
-    corpus_columns: list[tuple[str, str]] = []
-    has_gap_mismatch = False
-    correspondence_counts: dict[str, dict[str, int]] = {}
 
-    for cid in concept_ids:
-        inf_raw = inferred_forms.get(cid)
-        ref_raw = reference_forms.get(cid)
-        if inf_raw is None or ref_raw is None:
+def _update_form_segments(
+    form: LexicalForm,
+    new_segments: Sequence[str],
+) -> LexicalForm:
+    """Return a validated ``LexicalForm`` with updated segments, clearing stale analysis on change."""
+    updated_segments = tuple(new_segments)
+    if updated_segments == form.segments:
+        return form
+    if not updated_segments:
+        raise ValueError(
+            f"Rule application produced empty segments for form {form.form_id!r}"
+        )
+    data = form.model_dump(mode="python")
+    data["segments"] = updated_segments
+    # Clear segment-index-bound analysis/memberships when segment sequence changes
+    data["analysis"] = None
+    data["cognate_memberships"] = ()
+    return LexicalForm.model_validate(data)
+
+
+def _is_dev_split_name(split_name: str) -> bool:
+    """Return True only when ``split_name`` explicitly names a development split."""
+    tokens = [
+        tok for tok in re.split(r"[^a-z0-9]+", split_name.strip().lower()) if tok
+    ]
+    if not tokens:
+        return False
+    if any(tok in {"held", "test", "eval", "holdout"} for tok in tokens):
+        return False
+    return tokens[0] in {"dev", "development"}
+
+
+def _display_correspondence_symbol(sym: str) -> str:
+    """Render internal ``metrics.GAP`` sentinel cleanly in JSON correspondence maps."""
+    return "Ø" if sym == GAP else sym
+
+
+_RELABEL_LOG_ODDS_LAMBDA = 0.5
+_RELABEL_MARGINAL_EPS = 0.5
+_RELABEL_BASE_ALIGN_BONUS = 0.5
+_RELABEL_LOG_ODDS_MIN = -2.0
+_RELABEL_LOG_ODDS_MAX = 3.0
+_RELABEL_GAP_PENALTY = -0.8
+_RELABEL_TIE_EPS = 1e-12
+
+
+def _align_positional_initial(
+    left: Sequence[str],
+    right: Sequence[str],
+) -> tuple[tuple[str | None, ...], tuple[str | None, ...]]:
+    """Position-proportional global alignment independent of symbol string identity."""
+    m, n = len(left), len(right)
+    if m == 0:
+        return (None,) * n, tuple(right)
+    if n == 0:
+        return tuple(left), (None,) * m
+
+    gap_pen = -0.25
+    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
+    back = [[0] * (n + 1) for _ in range(m + 1)]  # 0=diag, 1=up(del), 2=left(ins)
+    for i in range(1, m + 1):
+        dp[i][0] = i * gap_pen
+        back[i][0] = 1
+    for j in range(1, n + 1):
+        dp[0][j] = j * gap_pen
+        back[0][j] = 2
+
+    denom_m = max(1, m - 1)
+    denom_n = max(1, n - 1)
+    for i in range(1, m + 1):
+        pos_i = (i - 1) / denom_m
+        for j in range(1, n + 1):
+            pos_j = (j - 1) / denom_n
+            sub = dp[i - 1][j - 1] + (1.0 - abs(pos_i - pos_j))
+            up = dp[i - 1][j] + gap_pen
+            ins = dp[i][j - 1] + gap_pen
+            best = sub
+            choice = 0
+            if up > best + _RELABEL_TIE_EPS:
+                best = up
+                choice = 1
+            if ins > best + _RELABEL_TIE_EPS:
+                best = ins
+                choice = 2
+            dp[i][j] = best
+            back[i][j] = choice
+
+    aligned_left: list[str | None] = []
+    aligned_right: list[str | None] = []
+    i, j = m, n
+    while i > 0 or j > 0:
+        step = back[i][j]
+        if step == 0 and i > 0 and j > 0:
+            aligned_left.append(left[i - 1])
+            aligned_right.append(right[j - 1])
+            i -= 1
+            j -= 1
+        elif step == 1 and i > 0:
+            aligned_left.append(left[i - 1])
+            aligned_right.append(None)
+            i -= 1
+        else:
+            aligned_left.append(None)
+            aligned_right.append(right[j - 1])
+            j -= 1
+    return tuple(reversed(aligned_left)), tuple(reversed(aligned_right))
+
+
+def _build_correspondence_log_odds(
+    aligned_pairs: Sequence[tuple[str | None, str | None]],
+    all_left: frozenset[str],
+    all_right: frozenset[str],
+) -> dict[tuple[str, str], float]:
+    """Compute smoothed symmetric conditional log-odds (PMI) per `(left_sym, right_sym)`."""
+    pair_counts: dict[tuple[str, str], int] = {}
+    left_counts: dict[str, int] = {}
+    right_counts: dict[str, int] = {}
+    total = 0
+    for a, b in aligned_pairs:
+        if a is None or b is None:
             continue
-        inf_segs = _strip_boundaries(inf_raw)
-        ref_segs = _strip_boundaries(ref_raw)
-        evaluated_concepts.append(cid)
+        pair_counts[(a, b)] = pair_counts.get((a, b), 0) + 1
+        left_counts[a] = left_counts.get(a, 0) + 1
+        right_counts[b] = right_counts.get(b, 0) + 1
+        total += 1
 
-        if inf_segs == ref_segs:
-            exact_count += 1
-        edit_distances.append(edit_distance(inf_segs, ref_segs))
-        ned_values.append(normalized_edit_distance(inf_segs, ref_segs))
-        word_bcubed_f1s.append(bcubed(inf_segs, ref_segs).f1)
+    v_l = max(1, len(all_left))
+    v_r = max(1, len(all_right))
+    lam = _RELABEL_LOG_ODDS_LAMBDA
+    eps = _RELABEL_MARGINAL_EPS
 
-        aligned_left, aligned_right = align(inf_segs, ref_segs)
-        for a, b in zip(aligned_left, aligned_right, strict=True):
-            if (a is None) != (b is None):
-                has_gap_mismatch = True
-            left_sym = GAP if a is None else a
-            right_sym = GAP if b is None else b
-            corpus_columns.append((left_sym, right_sym))
-            correspondence_counts.setdefault(left_sym, {})[right_sym] = (
-                correspondence_counts.get(left_sym, {}).get(right_sym, 0) + 1
+    p_left = {
+        sym: (left_counts.get(sym, 0) + eps) / (total + eps * v_l)
+        for sym in all_left
+    }
+    p_right = {
+        sym: (right_counts.get(sym, 0) + eps) / (total + eps * v_r)
+        for sym in all_right
+    }
+
+    scores: dict[tuple[str, str], float] = {}
+    for a in all_left:
+        ca = left_counts.get(a, 0)
+        pa = p_left[a]
+        for b in all_right:
+            cb = right_counts.get(b, 0)
+            pb = p_right[b]
+            cab = pair_counts.get((a, b), 0)
+            # Symmetric Bayesian conditional log-odds against independence:
+            # unseen (ca == 0 and cb == 0) yields exact 0.0; strong co-occurrence > 0;
+            # contradicted pairs < 0. Completely invariant to symbol relabelling.
+            p_b_given_a = (cab + lam * pb) / (ca + lam)
+            p_a_given_b = (cab + lam * pa) / (cb + lam)
+            log_odds = 0.5 * (
+                math.log(p_b_given_a / pb) + math.log(p_a_given_b / pa)
             )
+            clamped = max(
+                _RELABEL_LOG_ODDS_MIN, min(_RELABEL_LOG_ODDS_MAX, log_odds)
+            )
+            scores[(a, b)] = _RELABEL_BASE_ALIGN_BONUS + clamped
+    return scores
 
+
+def _align_correspondence_weighted(
+    left: Sequence[str],
+    right: Sequence[str],
+    score_matrix: Mapping[tuple[str, str], float],
+    *,
+    default_pair_score: float = _RELABEL_BASE_ALIGN_BONUS,
+    gap_penalty: float = _RELABEL_GAP_PENALTY,
+) -> tuple[tuple[str | None, ...], tuple[str | None, ...]]:
+    """Needleman-Wunsch global alignment maximizing learned corpus correspondence log-odds."""
+    m, n = len(left), len(right)
+    if m == 0:
+        return (None,) * n, tuple(right)
+    if n == 0:
+        return tuple(left), (None,) * m
+
+    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
+    back = [[0] * (n + 1) for _ in range(m + 1)]  # 0=diag, 1=up(del), 2=left(ins)
+    for i in range(1, m + 1):
+        dp[i][0] = i * gap_penalty
+        back[i][0] = 1
+    for j in range(1, n + 1):
+        dp[0][j] = j * gap_penalty
+        back[0][j] = 2
+
+    for i in range(1, m + 1):
+        sym_l = left[i - 1]
+        for j in range(1, n + 1):
+            sym_r = right[j - 1]
+            sub = dp[i - 1][j - 1] + score_matrix.get(
+                (sym_l, sym_r), default_pair_score
+            )
+            up = dp[i - 1][j] + gap_penalty
+            ins = dp[i][j - 1] + gap_penalty
+            best = sub
+            choice = 0
+            if up > best + _RELABEL_TIE_EPS:
+                best = up
+                choice = 1
+            if ins > best + _RELABEL_TIE_EPS:
+                best = ins
+                choice = 2
+            dp[i][j] = best
+            back[i][j] = choice
+
+    aligned_left: list[str | None] = []
+    aligned_right: list[str | None] = []
+    i, j = m, n
+    while i > 0 or j > 0:
+        step = back[i][j]
+        if step == 0 and i > 0 and j > 0:
+            aligned_left.append(left[i - 1])
+            aligned_right.append(right[j - 1])
+            i -= 1
+            j -= 1
+        elif step == 1 and i > 0:
+            aligned_left.append(left[i - 1])
+            aligned_right.append(None)
+            i -= 1
+        else:
+            aligned_left.append(None)
+            aligned_right.append(right[j - 1])
+            j -= 1
+    return tuple(reversed(aligned_left)), tuple(reversed(aligned_right))
+
+
+def _compute_corpus_bcubed_stats(
+    corpus_columns: Sequence[tuple[str, str]],
+    *,
+    missing_prediction_count: int,
+    has_gap_mismatch: bool,
+) -> tuple[float, float, float, bool]:
+    """Compute corpus-wide B-Cubed precision, recall, F1, and bijectivity."""
     if not corpus_columns:
-        return {
-            "evaluated_concept_count": 0,
-            "raw_exact_count": 0,
-            "raw_exact_rate": 0.0,
-            "exact_count": 0,
-            "exact_rate": 0.0,
-            "mean_edit_distance": None,
-            "mean_ned": None,
-            "mean_word_bcubed_f1": None,
-            "corpus_bcubed_precision": 0.0,
-            "corpus_bcubed_recall": 0.0,
-            "corpus_bcubed_f1": 0.0,
-            "is_bijective_relabelling": False,
-            "symbol_correspondence_map": {},
-        }
+        return 0.0, 0.0, 0.0, False
 
     left_classes: dict[str, int] = {}
     right_classes: dict[str, int] = {}
@@ -646,15 +927,227 @@ def compute_corpus_contrast_equivalence(
     )
 
     is_bijective = (
-        not has_gap_mismatch
+        missing_prediction_count == 0
+        and not has_gap_mismatch
         and all(len(targets) == 1 for targets in left_to_rights.values())
         and all(len(sources) == 1 for sources in right_to_lefts.values())
+    )
+    return corpus_precision, corpus_recall, corpus_f1, is_bijective
+
+
+def _align_corpus_relabel_invariant(
+    word_pairs: Sequence[tuple[tuple[str, ...], tuple[str, ...]]],
+    *,
+    max_iterations: int = 3,
+) -> tuple[list[tuple[str, str]], bool, dict[str, dict[str, int]]]:
+    """2-pass (up to 3 EM iterations) correspondence-weighted corpus alignment.
+
+    Pass 1 estimates symbol correspondence probabilities without relying on
+    string identity: equal-length pairs are paired position-by-position first,
+    falling back to position-proportional alignment when no equal-length pairs
+    exist. Subsequent EM passes re-align every word pair via Needleman-Wunsch
+    under the learned correspondence log-odds matrix until fixed point or
+    ``max_iterations``.
+    """
+    non_empty_pairs = [(inf, ref) for inf, ref in word_pairs if inf and ref]
+    all_left = frozenset(sym for inf, _ in non_empty_pairs for sym in inf)
+    all_right = frozenset(sym for _, ref in non_empty_pairs for sym in ref)
+
+    # Pass 1 seed (strictly independent of string identity)
+    eq_pairs = [(inf, ref) for inf, ref in non_empty_pairs if len(inf) == len(ref)]
+    est_pairs: list[tuple[str | None, str | None]] = []
+    if eq_pairs:
+        for inf, ref in eq_pairs:
+            est_pairs.extend(zip(inf, ref, strict=True))
+    elif non_empty_pairs:
+        for inf, ref in non_empty_pairs:
+            al, ar = _align_positional_initial(inf, ref)
+            est_pairs.extend(zip(al, ar, strict=True))
+
+    aligned_words: list[tuple[tuple[str | None, ...], tuple[str | None, ...]]] = []
+    if non_empty_pairs:
+        prev_alignments: list[tuple[tuple[str | None, ...], tuple[str | None, ...]]] | None = None
+        for _iteration in range(max(1, max_iterations)):
+            score_matrix = _build_correspondence_log_odds(
+                est_pairs, all_left, all_right
+            )
+            current_alignments: list[
+                tuple[tuple[str | None, ...], tuple[str | None, ...]]
+            ] = []
+            next_est_pairs: list[tuple[str | None, str | None]] = []
+            for inf_segs, ref_segs in word_pairs:
+                if not inf_segs:
+                    al = (None,) * len(ref_segs)
+                    ar: tuple[str | None, ...] = tuple(ref_segs)
+                elif not ref_segs:
+                    al = tuple(inf_segs)
+                    ar = (None,) * len(inf_segs)
+                else:
+                    al, ar = _align_correspondence_weighted(
+                        inf_segs, ref_segs, score_matrix
+                    )
+                    next_est_pairs.extend(zip(al, ar, strict=True))
+                current_alignments.append((al, ar))
+            aligned_words = current_alignments
+            if prev_alignments is not None and current_alignments == prev_alignments:
+                break
+            prev_alignments = current_alignments
+            est_pairs = next_est_pairs
+    else:
+        for inf_segs, ref_segs in word_pairs:
+            if not inf_segs:
+                aligned_words.append(((None,) * len(ref_segs), tuple(ref_segs)))
+            else:
+                aligned_words.append((tuple(inf_segs), (None,) * len(inf_segs)))
+
+    relabel_columns: list[tuple[str, str]] = []
+    has_gap_mismatch = False
+    correspondence_counts: dict[str, dict[str, int]] = {}
+    for al, ar in aligned_words:
+        for a, b in zip(al, ar, strict=True):
+            if (a is None) != (b is None):
+                has_gap_mismatch = True
+            left_sym = GAP if a is None else a
+            right_sym = GAP if b is None else b
+            relabel_columns.append((left_sym, right_sym))
+            left_disp = _display_correspondence_symbol(left_sym)
+            right_disp = _display_correspondence_symbol(right_sym)
+            correspondence_counts.setdefault(left_disp, {})[right_disp] = (
+                correspondence_counts.get(left_disp, {}).get(right_disp, 0) + 1
+            )
+    return relabel_columns, has_gap_mismatch, correspondence_counts
+
+
+def compute_corpus_contrast_equivalence(
+    inferred_forms: Mapping[str, Sequence[str] | None],
+    reference_forms: Mapping[str, Sequence[str] | None],
+    concept_ids: Sequence[str],
+) -> dict[str, Any]:
+    """Compare inferred vs. reference forms by both symbol identity and corpus-wide contrast structure.
+
+    Because unanchored proto-reconstruction from daughter reflexes alone is
+    identifiable only up to arbitrary proto-symbol relabelling unless anchored by
+    typology or external attestations, this function reports:
+    - ``raw_exact_rate`` and ``mean_ned`` (which penalise unanchored symbol choice),
+    - legacy string-identity Levenshtein ``corpus_bcubed_precision``,
+      ``corpus_bcubed_recall``, ``corpus_bcubed_f1``, and
+      ``is_bijective_relabelling`` (preserved intact for comparability with
+      historical ``B04``–``B09`` results), and
+    - additive 2-pass correspondence-weighted (PMI / log-odds DP)
+      ``relabel_invariant_corpus_bcubed_precision``,
+      ``relabel_invariant_corpus_bcubed_recall``,
+      ``relabel_invariant_corpus_bcubed_f1``,
+      ``relabel_invariant_is_bijective``, and
+      ``relabel_invariant_correspondence_map`` which remain invariant under
+      arbitrary bijective symbol relabelling even in the presence of indels.
+    """
+    evaluated_concepts: list[str] = []
+    missing_prediction_count = 0
+    exact_count = 0
+    ned_values: list[float] = []
+    edit_distances: list[int] = []
+    word_bcubed_f1s: list[float] = []
+    corpus_columns: list[tuple[str, str]] = []
+    word_pairs: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    has_gap_mismatch = False
+    correspondence_counts: dict[str, dict[str, int]] = {}
+
+    for cid in concept_ids:
+        ref_raw = reference_forms.get(cid)
+        if ref_raw is None:
+            continue
+        inf_raw = inferred_forms.get(cid)
+        ref_segs = _strip_boundaries(ref_raw)
+        if inf_raw is None:
+            missing_prediction_count += 1
+            has_gap_mismatch = True
+            inf_segs: tuple[str, ...] = ()
+        else:
+            inf_segs = _strip_boundaries(inf_raw)
+        evaluated_concepts.append(cid)
+        word_pairs.append((inf_segs, ref_segs))
+
+        if inf_raw is not None and inf_segs == ref_segs:
+            exact_count += 1
+        edit_distances.append(edit_distance(inf_segs, ref_segs))
+        ned_values.append(normalized_edit_distance(inf_segs, ref_segs))
+        word_bcubed_f1s.append(bcubed(inf_segs, ref_segs).f1)
+
+        aligned_left, aligned_right = align(inf_segs, ref_segs)
+        for a, b in zip(aligned_left, aligned_right, strict=True):
+            if (a is None) != (b is None):
+                has_gap_mismatch = True
+            left_sym = GAP if a is None else a
+            right_sym = GAP if b is None else b
+            corpus_columns.append((left_sym, right_sym))
+            left_disp = _display_correspondence_symbol(left_sym)
+            right_disp = _display_correspondence_symbol(right_sym)
+            correspondence_counts.setdefault(left_disp, {})[right_disp] = (
+                correspondence_counts.get(left_disp, {}).get(right_disp, 0) + 1
+            )
+
+    if not corpus_columns:
+        count = len(evaluated_concepts)
+        raw_rate = exact_count / count if count else 0.0
+        return {
+            "evaluated_concept_count": count,
+            "missing_prediction_count": missing_prediction_count,
+            "raw_exact_count": exact_count,
+            "raw_exact_rate": raw_rate,
+            "exact_count": exact_count,
+            "exact_rate": raw_rate,
+            "mean_edit_distance": (
+                statistics.fmean(edit_distances) if edit_distances else None
+            ),
+            "mean_ned": statistics.fmean(ned_values) if ned_values else None,
+            "mean_word_bcubed_f1": (
+                statistics.fmean(word_bcubed_f1s) if word_bcubed_f1s else None
+            ),
+            "corpus_bcubed_precision": 0.0,
+            "corpus_bcubed_recall": 0.0,
+            "corpus_bcubed_f1": 0.0,
+            "is_bijective_relabelling": False,
+            "symbol_correspondence_map": {},
+            "relabel_invariant_corpus_bcubed_precision": 0.0,
+            "relabel_invariant_corpus_bcubed_recall": 0.0,
+            "relabel_invariant_corpus_bcubed_f1": 0.0,
+            "relabel_invariant_is_bijective": False,
+            "relabel_invariant_correspondence_map": {},
+        }
+
+    (
+        corpus_precision,
+        corpus_recall,
+        corpus_f1,
+        is_bijective,
+    ) = _compute_corpus_bcubed_stats(
+        corpus_columns,
+        missing_prediction_count=missing_prediction_count,
+        has_gap_mismatch=has_gap_mismatch,
+    )
+
+    (
+        relabel_columns,
+        relabel_has_gap_mismatch,
+        relabel_correspondence_map,
+    ) = _align_corpus_relabel_invariant(word_pairs)
+    (
+        relabel_precision,
+        relabel_recall,
+        relabel_f1,
+        relabel_is_bijective,
+    ) = _compute_corpus_bcubed_stats(
+        relabel_columns,
+        missing_prediction_count=missing_prediction_count,
+        has_gap_mismatch=relabel_has_gap_mismatch
+        or missing_prediction_count > 0,
     )
 
     count = len(evaluated_concepts)
     raw_rate = exact_count / count if count else 0.0
     return {
         "evaluated_concept_count": count,
+        "missing_prediction_count": missing_prediction_count,
         "raw_exact_count": exact_count,
         "raw_exact_rate": raw_rate,
         "exact_count": exact_count,
@@ -667,7 +1160,74 @@ def compute_corpus_contrast_equivalence(
         "corpus_bcubed_f1": corpus_f1,
         "is_bijective_relabelling": is_bijective,
         "symbol_correspondence_map": correspondence_counts,
+        "relabel_invariant_corpus_bcubed_precision": relabel_precision,
+        "relabel_invariant_corpus_bcubed_recall": relabel_recall,
+        "relabel_invariant_corpus_bcubed_f1": relabel_f1,
+        "relabel_invariant_is_bijective": relabel_is_bijective,
+        "relabel_invariant_correspondence_map": relabel_correspondence_map,
     }
+
+
+def compute_beam_best_corpus_contrast_equivalence(
+    beam_candidates_by_concept: Mapping[
+        str, Sequence[Sequence[str] | None] | None
+    ],
+    reference_forms: Mapping[str, Sequence[str] | None],
+    concept_ids: Sequence[str],
+) -> dict[str, Any]:
+    """Compute beam-level corpus contrast equivalence alongside top-1.
+
+    For each concept with a reference form, selects the best candidate in the
+    beam by lowest normalized edit distance, then lowest edit distance, then
+    highest word-level B-Cubed F1, with deterministic tie-breaking by earlier
+    beam rank (and candidate token tuple). Returns the full
+    ``compute_corpus_contrast_equivalence`` report (including both legacy and
+    2-pass relabelling-invariant metrics) augmented with beam-selection
+    diagnostics.
+    """
+    selected_forms: dict[str, tuple[str, ...] | None] = {}
+    selected_ranks: dict[str, int | None] = {}
+    non_top1_selected_count = 0
+
+    for cid in concept_ids:
+        ref_raw = reference_forms.get(cid)
+        if ref_raw is None:
+            continue
+        ref_segs = _strip_boundaries(ref_raw)
+        raw_cands = beam_candidates_by_concept.get(cid)
+        indexed_cands: list[tuple[int, tuple[str, ...]]] = []
+        if raw_cands is not None:
+            for rank, cand in enumerate(raw_cands):
+                if cand is None:
+                    continue
+                indexed_cands.append((rank, _strip_boundaries(cand)))
+        if not indexed_cands:
+            selected_forms[cid] = None
+            selected_ranks[cid] = None
+            continue
+
+        best_rank, best_segs = min(
+            indexed_cands,
+            key=lambda item: (
+                normalized_edit_distance(item[1], ref_segs),
+                edit_distance(item[1], ref_segs),
+                -bcubed(item[1], ref_segs).f1,
+                item[0],
+                item[1],
+            ),
+        )
+        selected_forms[cid] = best_segs
+        selected_ranks[cid] = best_rank
+        if best_rank > 0:
+            non_top1_selected_count += 1
+
+    result = compute_corpus_contrast_equivalence(
+        selected_forms, reference_forms, concept_ids
+    )
+    result["selection_mode"] = "beam_best"
+    result["selected_candidate_ranks"] = selected_ranks
+    result["non_top1_selected_count"] = non_top1_selected_count
+    return result
 
 
 def _compute_complexity_report(
@@ -682,8 +1242,16 @@ def _compute_complexity_report(
     total_target_tokens = sum(len(r.target.tokens) for r in rules)
     total_replacement_tokens = sum(len(r.replacement.tokens) for r in rules)
     total_context_tokens = sum(
-        (len(r.environment.left.tokens) if r.environment.left else 0)
-        + (len(r.environment.right.tokens) if r.environment.right else 0)
+        (
+            sum(len(slot) for slot in r.environment.left.slots)
+            if r.environment.left
+            else 0
+        )
+        + (
+            sum(len(slot) for slot in r.environment.right.slots)
+            if r.environment.right
+            else 0
+        )
         for r in rules
     )
     boundary_constraint_count = sum(
@@ -706,10 +1274,10 @@ def _compute_complexity_report(
             form_id=f"{hypothesis.parent_node_id}:{cid}",
             variety_id=hypothesis.parent_node_id,
             concept_id=cid,
-            segments=tuple(segs),
+            segments=cleaned,
         )
         for cid, segs in dev_ancestor_forms.items()
-        if segs is not None and len(segs) > 0
+        if (cleaned := _clean_phonetic_segments(segs))
     )
 
     single_etymon_rule_ids: list[str] = []
@@ -736,7 +1304,7 @@ def _compute_complexity_report(
         if len(applied_etymons) <= 1:
             single_etymon_rule_ids.append(rule.rule_id)
         current_forms = tuple(
-            form.model_copy(update={"segments": result.output_segments})
+            _update_form_segments(form, result.output_segments)
             for form, result in zip(current_forms, report.results, strict=True)
         )
 
@@ -760,6 +1328,215 @@ def _compute_complexity_report(
             "rules whose APPLIED locations occur in <= 1 development etymon."
         ),
     )
+
+
+def _etymon_support_key(
+    concept_id: str,
+    concept_to_etymon_id: Mapping[str, str | None] | None,
+) -> tuple[str, str]:
+    raw = concept_to_etymon_id.get(concept_id) if concept_to_etymon_id is not None else None
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return ("concept", concept_id)
+    return ("etymon", str(raw))
+
+
+def compute_forward_rule_support(
+    hypothesis: ForwardBranchHypothesis,
+    *,
+    dev_ancestor_forms: Mapping[str, Sequence[str] | None] | None,
+    dev_target_daughter_forms: Mapping[str, Sequence[str]] | None = None,
+    dev_concept_to_etymon_id: Mapping[str, str | None] | None = None,
+    eval_per_concept_results: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute display-only per-rule etymon support and leave-one-etymon-out summaries.
+
+    For each rule ``r_idx`` in cascade order, counts:
+    - ``dev_scope_etymon_count`` (``n``): distinct dev etyma (or ``("concept", cid)``
+      when etymon ID is ``None``) where ``r_idx`` fires at its cascade position on
+      the intermediate form reaching ``r_idx``.
+    - ``dev_exact_hit_etymon_count`` (``x``): subset of those ``n`` dev etyma whose
+      full-cascade prediction matches ``dev_target_daughter_forms``.
+    - Display-only support indicators (never gates):
+      ``passes_majority_min3`` (``n >= 3 and 2 * x > n``) and
+      ``passes_ge2hit`` (``x >= 2 and 2 * x > n``).
+    - Leave-one-etymon-out (``loo``) counts checking, for each exact dev etymon ``e``,
+      whether all rules firing on ``e`` pass ``majority_min3`` / ``ge2hit`` on ``dev \\ {e}``.
+    - ``eval_zero_dev_support_rule_ids``: rules firing on the evaluated split despite
+      ``dev_scope_etymon_count == 0``.
+    """
+    rules = hypothesis.parsed_rules()
+    engine = RuleEngine()
+
+    dev_scope_available = dev_ancestor_forms is not None
+    dev_cleaned_anc: dict[str, tuple[str, ...]] = {}
+    if dev_ancestor_forms is not None:
+        for cid, segs in dev_ancestor_forms.items():
+            cleaned = _clean_phonetic_segments(segs)
+            if cleaned:
+                dev_cleaned_anc[cid] = cleaned
+    dev_concepts = list(dev_cleaned_anc.keys())
+    dev_targets_available = bool(dev_concepts) and (
+        dev_target_daughter_forms is not None
+        and all(
+            cid in dev_target_daughter_forms
+            and bool(_clean_phonetic_segments(dev_target_daughter_forms[cid]))
+            for cid in dev_concepts
+        )
+    )
+
+    current_forms = tuple(
+        LexicalForm(
+            form_id=f"{hypothesis.parent_node_id}:{cid}",
+            variety_id=hypothesis.parent_node_id,
+            concept_id=cid,
+            segments=dev_cleaned_anc[cid],
+        )
+        for cid in dev_concepts
+    )
+
+    etymon_concepts: dict[tuple[str, str], list[str]] = {}
+    etymon_fired_rules: dict[tuple[str, str], set[int]] = {}
+    for cid in dev_concepts:
+        ekey = _etymon_support_key(cid, dev_concept_to_etymon_id)
+        etymon_concepts.setdefault(ekey, []).append(cid)
+        etymon_fired_rules.setdefault(ekey, set())
+
+    fired_etyma_by_rule: list[set[tuple[str, str]]] = [set() for _ in rules]
+    for r_idx, rule in enumerate(rules):
+        if not current_forms:
+            continue
+        report = engine.apply_rule(rule, current_forms)
+        next_forms: list[LexicalForm] = []
+        for form, res in zip(current_forms, report.results, strict=True):
+            if res.status is ApplicationStatus.APPLIED and res.locations:
+                ekey = _etymon_support_key(form.concept_id, dev_concept_to_etymon_id)
+                fired_etyma_by_rule[r_idx].add(ekey)
+                etymon_fired_rules[ekey].add(r_idx)
+            next_forms.append(_update_form_segments(form, res.output_segments))
+        current_forms = tuple(next_forms)
+
+    regular_pred_by_cid = {form.concept_id: form.segments for form in current_forms}
+    etymon_exact: dict[tuple[str, str], bool] = {}
+    if dev_targets_available and dev_target_daughter_forms is not None:
+        for ekey, cids in etymon_concepts.items():
+            etymon_exact[ekey] = all(
+                regular_pred_by_cid[cid]
+                == _clean_phonetic_segments(dev_target_daughter_forms[cid])
+                for cid in cids
+            )
+
+    eval_fired_counts = [0] * len(rules)
+    if eval_per_concept_results is not None:
+        for rec in eval_per_concept_results:
+            for trace in rec.get("rule_traces") or ():
+                if (
+                    trace.get("status") == ApplicationStatus.APPLIED.value
+                    and trace.get("locations")
+                ):
+                    step_idx = int(trace["step_index"])
+                    if 0 <= step_idx < len(rules):
+                        eval_fired_counts[step_idx] += 1
+
+    rule_rows: list[dict[str, Any]] = []
+    n_by_rule: list[int] = []
+    x_by_rule: list[int | None] = []
+    eval_zero_dev_support_rule_ids: list[str] = []
+
+    for r_idx, rule in enumerate(rules):
+        scoped_etyma = fired_etyma_by_rule[r_idx]
+        n = len(scoped_etyma)
+        n_by_rule.append(n)
+        if dev_targets_available:
+            x = sum(1 for ekey in scoped_etyma if etymon_exact[ekey])
+            x_by_rule.append(x)
+            hit_rate: float | None = (x / n) if n > 0 else None
+            passes_maj3 = bool(n >= 3 and 2 * x > n)
+            passes_ge2 = bool(x >= 2 and 2 * x > n)
+        else:
+            x = None
+            x_by_rule.append(None)
+            hit_rate = None
+            passes_maj3 = False
+            passes_ge2 = False
+
+        if dev_scope_available and eval_fired_counts[r_idx] > 0 and n == 0:
+            if rule.rule_id not in eval_zero_dev_support_rule_ids:
+                eval_zero_dev_support_rule_ids.append(rule.rule_id)
+
+        rule_rows.append(
+            {
+                "step_index": r_idx,
+                "rule_id": rule.rule_id,
+                "rule_source": rule.source,
+                "dev_scope_etymon_count": n if dev_scope_available else None,
+                "dev_exact_hit_etymon_count": x,
+                "dev_exact_hit_rate": hit_rate,
+                "passes_majority_min3": passes_maj3,
+                "passes_ge2hit": passes_ge2,
+                "eval_fired_concept_count": eval_fired_counts[r_idx],
+            }
+        )
+
+    dev_etymon_count = len(etymon_concepts)
+    if dev_targets_available:
+        dev_exact_etymon_count: int | None = sum(
+            1 for ok in etymon_exact.values() if ok
+        )
+        loo_maj3 = 0
+        loo_ge2 = 0
+        for ekey, is_exact in etymon_exact.items():
+            if not is_exact:
+                continue
+            fired = etymon_fired_rules[ekey]
+            ok_maj3 = True
+            ok_ge2 = True
+            for r_idx in fired:
+                n_loo = n_by_rule[r_idx] - 1
+                x_raw = x_by_rule[r_idx]
+                assert x_raw is not None
+                x_loo = x_raw - 1
+                if not (n_loo >= 3 and 2 * x_loo > n_loo):
+                    ok_maj3 = False
+                if not (x_loo >= 2 and 2 * x_loo > n_loo):
+                    ok_ge2 = False
+            if ok_maj3:
+                loo_maj3 += 1
+            if ok_ge2:
+                loo_ge2 += 1
+        loo_summary: dict[str, Any] = {
+            "dev_etymon_count": dev_etymon_count,
+            "dev_exact_etymon_count": dev_exact_etymon_count,
+            "loo_supported_exact_etymon_count_majority_min3": loo_maj3,
+            "loo_supported_exact_etymon_count_ge2hit": loo_ge2,
+            "loo_supported_exact_etymon_rate_majority_min3": (
+                loo_maj3 / dev_etymon_count if dev_etymon_count else 0.0
+            ),
+            "loo_supported_exact_etymon_rate_ge2hit": (
+                loo_ge2 / dev_etymon_count if dev_etymon_count else 0.0
+            ),
+        }
+    else:
+        dev_exact_etymon_count = None
+        loo_summary = {
+            "dev_etymon_count": dev_etymon_count if dev_scope_available else 0,
+            "dev_exact_etymon_count": None,
+            "loo_supported_exact_etymon_count_majority_min3": None,
+            "loo_supported_exact_etymon_count_ge2hit": None,
+            "loo_supported_exact_etymon_rate_majority_min3": None,
+            "loo_supported_exact_etymon_rate_ge2hit": None,
+        }
+
+    return {
+        "support_version": RULE_SUPPORT_VERSION,
+        "display_only": True,
+        "dev_scope_available": dev_scope_available,
+        "dev_targets_available": dev_targets_available,
+        "dev_etymon_count": dev_etymon_count if dev_scope_available else 0,
+        "dev_exact_etymon_count": dev_exact_etymon_count,
+        "rules": rule_rows,
+        "loo": loo_summary,
+        "eval_zero_dev_support_rule_ids": eval_zero_dev_support_rule_ids,
+    }
 
 
 def build_residual_autopsy(
@@ -915,6 +1692,7 @@ def evaluate_forward_split(
     reference_ancestor_forms: Mapping[str, Sequence[str] | None] | None = None,
     dev_ancestor_forms_for_complexity: Mapping[str, Sequence[str] | None] | None = None,
     dev_concept_to_etymon_id: Mapping[str, str] | None = None,
+    dev_target_daughter_forms: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Execute a forward branch hypothesis on ``concept_ids`` and grade against ``target_daughter_forms``."""
     engine = RuleEngine()
@@ -945,7 +1723,8 @@ def evaluate_forward_split(
         }
 
         raw_anc = ancestor_forms.get(cid)
-        if raw_anc is None or len(raw_anc) == 0:
+        anc_segs = _clean_phonetic_segments(raw_anc)
+        if not anc_segs:
             record: dict[str, Any] = {
                 "concept_id": cid,
                 "etymon_id": etymon_id,
@@ -971,7 +1750,6 @@ def evaluate_forward_split(
             results_by_cid[cid] = record
             continue
 
-        anc_segs = _strip_boundaries(raw_anc)
         source_kind = classify_ancestor_source(
             anc_segs,
             sisters_for_cid,
@@ -1010,9 +1788,7 @@ def evaluate_forward_split(
                 explanation=res.explanation,
             )
             traces.append(stage_trace.as_dict())
-            current_form = current_form.model_copy(
-                update={"segments": res.output_segments}
-            )
+            current_form = _update_form_segments(current_form, res.output_segments)
 
         regular_segments = current_form.segments
         if cid in exceptions_by_cid:
@@ -1095,9 +1871,73 @@ def evaluate_forward_split(
         ),
     )
 
+    is_dev_split = _is_dev_split_name(split_name)
+    if is_dev_split:
+        support_dev_anc: Mapping[str, Sequence[str] | None] | None = (
+            dev_ancestor_forms_for_complexity
+            if dev_ancestor_forms_for_complexity is not None
+            else {cid: ancestor_forms.get(cid) for cid in concept_ids}
+        )
+        support_dev_targets: Mapping[str, Sequence[str]] | None = (
+            dev_target_daughter_forms
+            if dev_target_daughter_forms is not None
+            else target_daughter_forms
+        )
+        support_dev_etym: Mapping[str, str | None] | None = (
+            dev_concept_to_etymon_id
+            if dev_concept_to_etymon_id is not None
+            else concept_to_etymon_id
+        )
+    else:
+        # Held-out split: never fall back to evaluated split targets/ancestors.
+        support_dev_anc = dev_ancestor_forms_for_complexity
+        support_dev_targets = dev_target_daughter_forms
+        eval_concept_set = set(concept_ids)
+        eval_etymon_keys = {
+            _etymon_support_key(cid, concept_to_etymon_id) for cid in concept_ids
+        }
+        dev_cids_present: set[str] = set()
+        if support_dev_anc is not None:
+            dev_cids_present.update(support_dev_anc.keys())
+        if support_dev_targets is not None:
+            dev_cids_present.update(support_dev_targets.keys())
+        overlapping_concepts = sorted(eval_concept_set & dev_cids_present)
+        if overlapping_concepts:
+            raise ValueError(
+                f"Held-out split {split_name!r} overlaps dev concept_ids: "
+                f"{overlapping_concepts}"
+            )
+        raw_dev_etym = (
+            dev_concept_to_etymon_id
+            if dev_concept_to_etymon_id is not None
+            else concept_to_etymon_id
+        )
+        support_dev_etym = (
+            {cid: raw_dev_etym.get(cid) for cid in dev_cids_present}
+            if (raw_dev_etym is not None and dev_cids_present)
+            else None
+        )
+        dev_etymon_keys = {
+            _etymon_support_key(cid, support_dev_etym) for cid in dev_cids_present
+        }
+        overlapping_etyma = sorted(eval_etymon_keys & dev_etymon_keys)
+        if overlapping_etyma:
+            raise ValueError(
+                f"Held-out split {split_name!r} overlaps dev etymon IDs: "
+                f"{[ek[1] for ek in overlapping_etyma]}"
+            )
+
+    rule_support = compute_forward_rule_support(
+        hypothesis,
+        dev_ancestor_forms=support_dev_anc,
+        dev_target_daughter_forms=support_dev_targets,
+        dev_concept_to_etymon_id=support_dev_etym,
+        eval_per_concept_results=per_concept_results,
+    )
+
     evidence_channel = (
         "development_fitting"
-        if "dev" in split_name.lower()
+        if is_dev_split
         else "offline_held_out_scorer_only"
     )
     residual_autopsy = build_residual_autopsy(
@@ -1127,6 +1967,7 @@ def evaluate_forward_split(
         "unattested_predicted_reflex_count": unattested_predicted_reflex_count,
         "ancestor_evaluation": ancestor_evaluation,
         "complexity_report": complexity_report.as_dict(),
+        "rule_support": rule_support,
         "residual_autopsy": residual_autopsy,
         "per_concept": per_concept_results,
     }
@@ -1151,30 +1992,44 @@ def compare_forward_hypotheses(
     newly_broken: list[str] = []
     unchanged_exact: list[str] = []
     unchanged_wrong: list[str] = []
+    underdetermined_repaired: list[str] = []
+    underdetermined_newly_broken: list[str] = []
     per_concept_changes: list[dict[str, Any]] = []
 
     for cid in common_cids:
         b_item = before_by_cid[cid]
         a_item = after_by_cid[cid]
+        is_underdetermined = bool(b_item.get("underdetermined", False)) or bool(
+            a_item.get("underdetermined", False)
+        )
         b_exact = bool(b_item.get("exact", False))
         a_exact = bool(a_item.get("exact", False))
         if not b_exact and a_exact:
-            repaired.append(cid)
             outcome = "repaired"
+            if is_underdetermined:
+                underdetermined_repaired.append(cid)
+            else:
+                repaired.append(cid)
         elif b_exact and not a_exact:
-            newly_broken.append(cid)
             outcome = "newly_broken"
+            if is_underdetermined:
+                underdetermined_newly_broken.append(cid)
+            else:
+                newly_broken.append(cid)
         elif b_exact and a_exact:
-            unchanged_exact.append(cid)
             outcome = "unchanged_exact"
+            if not is_underdetermined:
+                unchanged_exact.append(cid)
         else:
-            unchanged_wrong.append(cid)
             outcome = "unchanged_wrong"
+            if not is_underdetermined:
+                unchanged_wrong.append(cid)
 
         if b_item.get("predicted_segments") != a_item.get("predicted_segments"):
             per_concept_changes.append(
                 {
                     "concept_id": cid,
+                    "underdetermined": is_underdetermined,
                     "outcome": outcome,
                     "before_predicted": b_item.get("predicted_segments"),
                     "after_predicted": a_item.get("predicted_segments"),
@@ -1192,7 +2047,7 @@ def compare_forward_hypotheses(
         else None
     )
 
-    return {
+    comparison: dict[str, Any] = {
         "before_hypothesis_id": before_eval.get("hypothesis_id"),
         "after_hypothesis_id": after_eval.get("hypothesis_id"),
         "split_name": after_eval.get("split_name"),
@@ -1200,6 +2055,8 @@ def compare_forward_hypotheses(
         "newly_broken_concept_ids": newly_broken,
         "unchanged_exact_concept_ids": unchanged_exact,
         "unchanged_wrong_concept_ids": unchanged_wrong,
+        "underdetermined_repaired_concept_ids": underdetermined_repaired,
+        "underdetermined_newly_broken_concept_ids": underdetermined_newly_broken,
         "delta_validated_exact_count": int(a_val.get("exact_count", 0))
         - int(b_val.get("exact_count", 0)),
         "delta_validated_exact_rate": float(a_val.get("exact_rate", 0.0))
@@ -1207,6 +2064,16 @@ def compare_forward_hypotheses(
         "delta_validated_mean_ned": delta_ned,
         "per_concept_changes": per_concept_changes,
     }
+    before_support = before_eval.get("rule_support")
+    after_support = after_eval.get("rule_support")
+    if isinstance(before_support, Mapping) or isinstance(after_support, Mapping):
+        comparison["before_rule_support_loo"] = (
+            before_support.get("loo") if isinstance(before_support, Mapping) else None
+        )
+        comparison["after_rule_support_loo"] = (
+            after_support.get("loo") if isinstance(after_support, Mapping) else None
+        )
+    return comparison
 
 
 def evaluate_rule_order_permutations(
@@ -1298,12 +2165,14 @@ __all__ = [
     "ForwardComplexityReport",
     "ForwardLexicalException",
     "ForwardRuleStageTrace",
+    "RULE_SUPPORT_VERSION",
     "build_etymon_cluster_split",
     "build_residual_autopsy",
     "check_forward_cascade_invertibility",
     "classify_ancestor_source",
     "compare_forward_hypotheses",
     "compute_corpus_contrast_equivalence",
+    "compute_forward_rule_support",
     "evaluate_forward_split",
     "evaluate_rule_order_permutations",
     "mask_target_daughter_in_payload",

@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+import math
+from typing import Any, Literal
+import unicodedata
 
-from pydantic import Field, field_serializer, model_validator
+from pydantic import (
+    Field,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from cognate_reconstruction.schemas.evidence import FormAnalysis
 
 from cognate_reconstruction.schemas.common import (
@@ -147,13 +155,46 @@ class LexicalForm(WorkbenchModel):
     analysis: FormAnalysis | None = None
     morphological_boundary_tokens: frozenset[str] = MORPHOLOGICAL_BOUNDARY_TOKENS
     provenance: FormProvenance = Field(default_factory=FormProvenance)
+    beam_rank: int | None = Field(
+        default=None,
+        ge=1,
+        description="1-indexed rank within a reconstructed child beam (None for observed leaves).",
+    )
+    beam_log_score: float | None = Field(
+        default=None,
+        description="Internal log-mass score from a reconstructed child beam (None for observed leaves).",
+    )
+    prior_probability: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Normalized beam probability from a reconstructed child beam (None for observed leaves).",
+    )
+
+    @field_validator("segments", mode="after")
+    @classmethod
+    def _normalize_segments_nfc(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(unicodedata.normalize("NFC", segment) for segment in value)
 
     @field_serializer("morphological_boundary_tokens", when_used="json")
     def serialize_boundary_tokens(self, value: frozenset[str]) -> list[str]:
         return sorted_token_set(value)
 
+    @model_serializer(mode="wrap")
+    def _omit_absent_beam_metadata(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in ("beam_rank", "beam_log_score", "prior_probability"):
+                if data.get(key) is None:
+                    data.pop(key, None)
+        return data
+
     @model_validator(mode="after")
     def validate_boundaries(self) -> LexicalForm:
+        if self.beam_log_score is not None and not math.isfinite(self.beam_log_score):
+            raise ValueError("beam_log_score must be finite")
+        if self.prior_probability is not None and not math.isfinite(self.prior_probability):
+            raise ValueError("prior_probability must be finite")
         if self.analysis is not None:
             self.analysis.validate_segments(len(self.segments))
         if not self.morphological_boundary_tokens:

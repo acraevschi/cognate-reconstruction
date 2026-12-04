@@ -48,25 +48,33 @@ class MorphologyProvider:
         prompt = messages[1].content
         node = json.loads(prompt[prompt.index('{'):])['node_id']
         calls = [m for m in messages if m.role is MessageRole.TOOL]
-        if not calls:
+        surveys = [json.loads(m.content)['result'] for m in calls if m.name == 'summarize_correspondences' and json.loads(m.content).get('ok')]
+        for msg in calls:
+            outcome = json.loads(msg.content)
+            if not outcome['ok']:
+                raise AssertionError(outcome)
+        if not surveys:
             name = 'summarize_correspondences'
-            args = {'reading':'local', 'min_support':1, 'limit':200, 'include_outgroup':False,
-                    'unit_orders':self.orders}
+            args = {'reading':'local', 'min_support':1, 'limit':50, 'include_outgroup':False,
+                    'exclude_singleton_boundaries':False, 'unit_orders':self.orders}
+        elif surveys[-1].get('next_offset') is not None:
+            name = 'summarize_correspondences'
+            args = {'reading':'local', 'min_support':1, 'offset':surveys[-1]['next_offset'], 'limit':50,
+                    'include_outgroup':False, 'exclude_singleton_boundaries':False, 'unit_orders':self.orders}
         else:
-            for msg in calls:
-                outcome = json.loads(msg.content)
-                if not outcome['ok']:
-                    raise AssertionError(outcome)
-            survey = json.loads(next(m.content for m in calls if m.name == 'summarize_correspondences'))['result']
+            all_sets = [item for s in surveys for item in s['sets']]
+            node_ids = surveys[0]['node_ids']
             commitments = []
             # Values are chosen from observed pieces, not from target forms.
-            for item in survey['sets']:
+            for item in all_sets:
+                if all(s in (None, "+", "-") for s in item['segments']):
+                    continue
                 concept = item['example_concept_ids'][0]
                 core, second, boundary, extra_boundary, extra = self.selected[concept]
-                keep = item['scope_id'] in {core, second, boundary}
+                keep = item['scope_id'] in {core, second}
                 if self.mode == 'missing' and item['scope_id'] == second:
                     keep = False
-                if self.mode == 'extra' and item['scope_id'] in {extra, extra_boundary}:
+                if self.mode == 'extra' and item['scope_id'] == extra:
                     keep = True
                 value = next((s for s in item['segments'] if s is not None), None) if keep else None
                 if self.mode == 'wrong' and item['scope_id'] == core:
@@ -80,7 +88,7 @@ class MorphologyProvider:
                 name = 'test_proto_assembly'
             else:
                 name = 'commit_reconstruction'
-                args = {'node_id':node, 'inventory':{'child_node_ids':survey['node_ids'], **args},
+                args = {'node_id':node, 'inventory':{'child_node_ids':node_ids, **args},
                         'anomalies':[], 'summary':'Scripted morphology control, '+self.mode}
         return LLMMessage(role=MessageRole.ASSISTANT, tool_calls=(LLMToolCall(call_id=node+':'+name, name=name, arguments=args),))
 

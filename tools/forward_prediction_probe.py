@@ -62,7 +62,7 @@ from cognate_reconstruction.traversal.beam import beam_to_lexicon, make_leaf_bea
 
 SUITE_PATH = Path("benchmarks/diagnostic/forward-prediction-v1.json")
 R05_SUITE_PATH = Path("benchmarks/diagnostic/two-level-propagation-v1.json")
-DEFAULT_OUTPUT_PATH = Path("docs/research/forward_prediction_feasibility_results.json")
+DEFAULT_OUTPUT_PATH = Path("runs/diagnostics/forward_prediction_feasibility_results.json")
 
 
 def _sha256_file(path: Path) -> str:
@@ -312,7 +312,7 @@ def _verify_masked_three_child_context(
         ("get_alignments", {"node_ids": ["a", "b", "c"], "concept_ids": all_concept_ids, "detail": "summary"}),
         ("search_forms", {"scope": "available_tree", "limit": 200}),
         ("list_available_nodes", {}),
-        ("summarize_correspondences", {"reading": "local", "min_support": 1, "limit": 100, "offset": 0}),
+        ("summarize_correspondences", {"reading": "local", "min_support": 1, "limit": 50, "offset": 0}),
     ):
         res = _exec_tool(registry, agent_ctx, f"masked-3child-{tool_name}", tool_name, args)
         exchanges.append({"tool": tool_name, "result": res})
@@ -746,20 +746,23 @@ def run_study() -> dict[str, Any]:
 
     dev_anc_q = {cid: inferred_r_q[cid] for cid in dev_cids}
     dev_etymon_map = {cid: concept_etymon_map[cid] for cid in dev_cids}
+    dev_gold_a = {cid: gold_a_forms[cid] for cid in dev_cids}
 
     for hyp, anc_source, anc_label in hypotheses_spec:
+        hyp_dev_anc = {cid: anc_source.get(cid) for cid in dev_cids}
         dev_eval = evaluate_forward_split(
             hyp,
             split_name="development_in_sample",
             concept_ids=dev_cids,
             concept_to_etymon_id=concept_etymon_map,
-            ancestor_forms={cid: anc_source.get(cid) for cid in dev_cids},
-            target_daughter_forms={cid: gold_a_forms[cid] for cid in dev_cids},
+            ancestor_forms=hyp_dev_anc,
+            target_daughter_forms=dev_gold_a,
             underdetermined_concept_ids=(),
             sister_forms_by_concept=sister_forms_by_concept,
             reference_ancestor_forms={cid: gold_r_forms[cid] for cid in dev_cids},
-            dev_ancestor_forms_for_complexity=dev_anc_q,
+            dev_ancestor_forms_for_complexity=hyp_dev_anc,
             dev_concept_to_etymon_id=dev_etymon_map,
+            dev_target_daughter_forms=dev_gold_a,
         )
         test_eval = evaluate_forward_split(
             hyp,
@@ -771,8 +774,9 @@ def run_study() -> dict[str, Any]:
             underdetermined_concept_ids=underdetermined_test_cids,
             sister_forms_by_concept=sister_forms_by_concept,
             reference_ancestor_forms={cid: gold_r_forms[cid] for cid in test_cids},
-            dev_ancestor_forms_for_complexity=dev_anc_q,
+            dev_ancestor_forms_for_complexity=hyp_dev_anc,
             dev_concept_to_etymon_id=dev_etymon_map,
+            dev_target_daughter_forms=dev_gold_a,
         )
         dev_evaluations[hyp.hypothesis_id] = dev_eval
         test_evaluations[hyp.hypothesis_id] = test_eval
@@ -819,6 +823,9 @@ def run_study() -> dict[str, Any]:
         target_daughter_forms={cid: gold_a_forms[cid] for cid in test_cids},
         underdetermined_concept_ids=underdetermined_test_cids,
         sister_forms_by_concept=sister_forms_by_concept,
+        dev_ancestor_forms_for_complexity=dev_anc_q,
+        dev_concept_to_etymon_id=dev_etymon_map,
+        dev_target_daughter_forms=dev_gold_a,
     )
 
     # 7. DiaSim-inspired before/after cascade comparisons:
@@ -857,6 +864,9 @@ def run_study() -> dict[str, Any]:
         target_daughter_forms={cid: gold_a_forms[cid] for cid in test_cids},
         underdetermined_concept_ids=underdetermined_test_cids,
         sister_forms_by_concept=sister_forms_by_concept,
+        dev_ancestor_forms_for_complexity={cid: sister_b_forms[cid] for cid in dev_cids},
+        dev_concept_to_etymon_id=dev_etymon_map,
+        dev_target_daughter_forms=dev_gold_a,
     )
     direct_b_edit_diff_test = compare_forward_hypotheses(
         test_evaluations["h7_direct_sister_b_cascade"],

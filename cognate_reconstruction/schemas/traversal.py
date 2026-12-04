@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from cognate_reconstruction.schemas.alignment import CorrespondenceMap
 from cognate_reconstruction.schemas.beam import NodeBeamState
@@ -16,11 +19,15 @@ from cognate_reconstruction.schemas.rules import AnomalyReport, RuleApplicationR
 
 
 class EvidenceKind(StrEnum):
+    """Whether an available node's lexicon is 'observed' (leaf variety) or 'reconstructed' (completed internal node)."""
+
     OBSERVED = "observed"
     RECONSTRUCTED = "reconstructed"
 
 
 class EvidenceRelation(StrEnum):
+    """Relation of an available node to the current node: 'active_child' (direct child), 'descendant' (deeper inside current node's clade), or 'outgroup' (outside current node's clade)."""
+
     ACTIVE_CHILD = "active_child"
     DESCENDANT = "descendant"
     OUTGROUP = "outgroup"
@@ -40,11 +47,35 @@ class NodeEvidence(WorkbenchModel):
         return self
 
 
+@dataclass(frozen=True)
+class TopologyTreeNode:
+    """Lightweight immutable tree node carrying assigned node IDs for hop-distance ranking."""
+
+    node_id: str
+    children: tuple[TopologyTreeNode, ...] = ()
+
+
+def build_topology_tree(
+    root: Any,
+    node_ids: Mapping[int, str],
+) -> TopologyTreeNode:
+    """Build an immutable TopologyTreeNode hierarchy using assigned node IDs."""
+    return TopologyTreeNode(
+        node_id=node_ids[id(root)],
+        children=tuple(
+            build_topology_tree(child, node_ids)
+            for child in getattr(root, "children", ())
+        ),
+    )
+
+
 class NodeReconstructionContext(WorkbenchModel):
     parent_node_id: NonEmptyStr
     active_child_ids: tuple[NonEmptyStr, ...]
     available_nodes: tuple[NodeEvidence, ...]
     concepts: tuple[ConceptMetadata, ...] = ()
+    fallback_tainted_descendants: tuple[NonEmptyStr, ...] = ()
+    tree: Any = Field(default=None, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def validate_context(self) -> NodeReconstructionContext:
@@ -158,6 +189,16 @@ class ReconstructionDiagnostics(WorkbenchModel):
     applied — and only this one says no reconstruction was ever proposed. It
     exists so a run with two dead nodes cannot read as a run with seven
     reconstructions.
+    """
+    fallback_tainted: bool = False
+    """True when this node failed directly or sits above a fallback-tainted descendant.
+
+    Omitted from serialized JSON when False to preserve legacy digests.
+    """
+    fallback_tainted_descendants: tuple[NonEmptyStr, ...] = ()
+    """Sorted descendant node IDs whose direct failure fallback tainted this ancestor's inputs.
+
+    Omitted from serialized JSON when empty to preserve legacy digests.
     """
     # Convergence. Every counter above measures the *rules*; these measure
     # whether the children ended up agreeing on a parent, which is the only
@@ -329,6 +370,16 @@ class ReconstructionDiagnostics(WorkbenchModel):
     discipline, better evidence — it now sees the merger *as* a merger rather
     than inferring it from a mapping.
     """
+
+    @model_serializer(mode="wrap")
+    def _omit_default_fallback_taint(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            if not data.get("fallback_tainted"):
+                data.pop("fallback_tainted", None)
+            if not data.get("fallback_tainted_descendants"):
+                data.pop("fallback_tainted_descendants", None)
+        return data
 
 
 class NodeFailureRecord(WorkbenchModel):

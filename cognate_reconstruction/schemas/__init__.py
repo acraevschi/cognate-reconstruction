@@ -4,6 +4,8 @@ from cognate_reconstruction.schemas.anchors import AnchorFile
 from cognate_reconstruction.schemas.alignment import (
     AlignmentMember,
     AlignmentResult,
+    ContextAssociationPair,
+    ContextAssociationQuery,
     CorrespondenceDetail,
     CorrespondenceExample,
     CorrespondenceInventory,
@@ -13,6 +15,7 @@ from cognate_reconstruction.schemas.alignment import (
     CorrespondenceSet,
     CorrespondenceSummary,
     MultipleAlignmentMap,
+    NeighborTupleCount,
 )
 from cognate_reconstruction.schemas.beam import (
     CandidateDerivation,
@@ -55,9 +58,21 @@ from cognate_reconstruction.schemas.inventory import (
     ResidueDisposition,
     ResiduePolicy,
     SegmentRestoration,
+    SpanDisposition,
     derive_set_id,
 )
 from cognate_reconstruction.schemas.metrics import MetricDistribution
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PHONEME_CLASS_MODES,
+    PhonemeClassDefinition,
+    PhonemeClassFileSpec,
+    PhonemeClassMode,
+    PhonemeClassRegistry,
+    PhonemeClassReviewHook,
+    PhonemeEntrySpec,
+    load_phoneme_classes_file,
+    serialize_proposed_phoneme_classes,
+)
 from cognate_reconstruction.schemas.lexicon import (
     CognateMembership,
     CognateMembershipInterpretation,
@@ -72,6 +87,7 @@ from cognate_reconstruction.schemas.rules import (
     AnomalyReport,
     AnomalyType,
     ApplicationStatus,
+    ContextExpression,
     FormRuleResult,
     ParsedSoundRule,
     AnchorPolicy,

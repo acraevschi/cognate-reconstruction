@@ -68,7 +68,7 @@ def test_equal_reflexes_in_two_units_do_not_share_a_commitment():
     inventory, _ = node_inventory(ctx, segmentation_overlay_id=None, alignment_overlay_id=None)
     equal = [item for item in inventory.sets if item.segments == ("p", "f")]
     assert len(equal) == 2 and len({item.set_id for item in equal}) == 2
-    spec = spec_for(ctx, lambda item: "t" if item.scope_id == "root" else "k" if item.scope_id == "affix" else "+")
+    spec = spec_for(ctx, lambda item: "t" if item.scope_id == "root" else "k")
     step, committed = assemble_node(ctx, spec, node_id="P", segmentation_overlay_id=None)
     assert step.output_beam.distributions[0].candidates[0].segments == ("t", "+", "k")
     assert {c.unit_id for c in step.assembly_reports[0].columns} == {"root", "boundary", "affix"}
@@ -153,15 +153,27 @@ def test_equal_surfaces_retain_incompatible_analyses_and_all_derivations():
     assert all(c.derivations[0].branch_analyses for c in identity.output_beam.distributions[0].candidates)
 
 
-def test_changed_rules_keep_derivation_but_mark_unit_analysis_unresolved():
+def test_changed_rules_preserve_intact_unit_analysis_and_mark_boundary_spanning_unresolved():
+    # Stage 2: sound rules that keep pieces intact remap FormAnalysis cleanly.
     a = make_leaf_beam(lex("A", form("A", ("p", "a"), (("root", (0, 1)),))), beam_width=5)
     b = make_leaf_beam(lex("B", form("B", ("f", "a"), (("root", (0, 1)),))), beam_width=5)
     rule = ReconstructionRule(rule=parse_rule("p > t"), source_child_ids=("A",), confidence=.9)
     step = RuleBasedReconstructor(beam_width=5).reconstruct("P", (a, b), rules=(rule,))
     changed = next(c for c in step.output_beam.distributions[0].candidates if c.segments == ("t", "a"))
-    assert changed.analysis.claim == "unresolved_rules"
-    assert changed.analysis.pieces[0].cognate_set_id is None
+    assert changed.analysis.claim == "source"
+    assert changed.analysis.pieces[0].cognate_set_id == "root"
+    assert changed.analysis.pieces[0].segment_indices == (0, 1)
     assert changed.analysis.pieces[0].sources
+
+    # Multi-piece boundary-spanning rewrites fall back cleanly to `unresolved_rules`.
+    a_poly = make_leaf_beam(lex("A", form("A", ("p", "a"), (("root", (0,)), ("suffix", (1,))))), beam_width=5)
+    b_poly = make_leaf_beam(lex("B", form("B", ("f", "a"), (("root", (0,)), ("suffix", (1,))))), beam_width=5)
+    spanning_rule = ReconstructionRule(rule=parse_rule("p a > t"), source_child_ids=("A",), confidence=.9)
+    step_span = RuleBasedReconstructor(beam_width=5).reconstruct("P", (a_poly, b_poly), rules=(spanning_rule,))
+    merged = next(c for c in step_span.output_beam.distributions[0].candidates if c.segments == ("t",))
+    assert merged.analysis.claim == "unresolved_rules"
+    assert merged.analysis.pieces[0].cognate_set_id is None
+    assert merged.analysis.pieces[0].sources
 
 
 def test_evaluation_reads_independent_complete_units_and_preserves_unknown_scope():
@@ -194,12 +206,25 @@ def test_parent_receives_the_approved_pieces_after_two_levels():
 
 
 def test_bound_work_rejects_without_discarding_a_candidate_analysis():
-    a = lex("A", *(form("A", ("p",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
-    b = lex("B", *(form("B", ("f",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
-    with pytest.raises(ValueError, match="requires 9.*limit 4.*no analysis was discarded"):
-        evidence_map((a, b), LingPyAligner(), max_tuples=4)
+    # Forms sharing a common unit ("root") remain in one co-occurrence component
+    # and expand to 3 x 3 = 9 candidate-analysis tuples. Under Stage 1 best-first
+    # truncation, max_tuples=4 retains the top 4 tuples deterministically with
+    # recorded retained_tuple_mass < 1.0 instead of crashing.
+    a = lex("A", *(form("A", ("p", "a"), (("root", (0,)), (f"extraA{i}", (1,))), suffix=str(i)) for i in range(3)))
+    b = lex("B", *(form("B", ("f", "a"), (("root", (0,)), (f"extraB{i}", (1,))), suffix=str(i)) for i in range(3)))
+    trunc_reading, trunc_work = evidence_map((a, b), LingPyAligner(), max_tuples=4)
+    assert trunc_work.candidate_tuples == len(trunc_reading.alignments) == 4
+    assert trunc_work.truncated_tuple_concepts == ("word",)
+    assert 0.0 < trunc_work.retained_tuple_mass < 1.0
     reading, work = evidence_map((a, b), LingPyAligner())
     assert work.candidate_tuples == len(reading.alignments) == 9
+    assert work.truncated_tuple_concepts == ()
+    assert work.retained_tuple_mass == 1.0
+    # Disjoint single-unit etymon readings partition into 3 separate components (1+1+1 = 3 tuples, not 9).
+    da = lex("A", *(form("A", ("p",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
+    db = lex("B", *(form("B", ("f",), ((f"unit{i}", (0,)),), suffix=str(i)) for i in range(3)))
+    d_reading, d_work = evidence_map((da, db), LingPyAligner(), max_tuples=4)
+    assert d_work.candidate_tuples == len(d_reading.alignments) == 3
 
 
 def test_old_checkpoint_names_the_semantic_incompatibility():
@@ -222,7 +247,7 @@ def test_boundary_and_analysis_overlays_invalidate_sets_and_previews():
     assert not stale.ok and stale.error.code == "unknown-correspondence-set"
     assert "Re-run summarize_correspondences" in stale.error.remediation
     survey = call(ctx, "summarize_correspondences", "survey", segmentation_overlay_id=overlay,
-                  min_support=1, include_outgroup=False)
+                  min_support=1, exclude_singleton_boundaries=False, include_outgroup=False)
     assert survey.ok, survey.error
     current = spec.model_copy(update={"commitments": tuple(CorrespondenceCommitment(
         set_id=s["set_id"], reflexes=tuple(s["segments"]), proto_segment=s["segments"][0],
@@ -249,7 +274,7 @@ def test_realignment_is_exact_to_unit_and_analysis_and_join_remains_usable():
 
 def test_disposition_targets_an_exact_alternative_column():
     a = lex("A", form("A", ("p",), (("root", (0,)),), suffix="1"),
-                  form("A", ("p",), (("other", (0,)),), suffix="2"))
+                  form("A", ("p", "a"), (("root", (0,)), ("extra", (1,))), suffix="2"))
     ctx = context(a, lex("B", form("B", ("f",), (("root", (0,)),))))
     from cognate_reconstruction.schemas.inventory import ResidueDisposition
     blank = ProtoInventorySpec(child_node_ids=ctx.child_ids, commitments=(), residue_policy=ResiduePolicy.RETAIN_FROM_WITNESS,
@@ -258,7 +283,7 @@ def test_disposition_targets_an_exact_alternative_column():
     ambiguous = preview(ctx, blank)
     assert not ambiguous.ok and "ambiguous" in ambiguous.error.message
     reading, _ = evidence_map(ctx.child_lexicons, ctx.aligner)
-    target = next(a.evidence_columns[0].column_id for a in reading.alignments if a.evidence_columns[0].unit_id == "root")
+    target = next(a.evidence_columns[0].column_id for a in reading.alignments if len(a.evidence_columns) == 1)
     exact = blank.model_copy(update={"residue_dispositions": tuple(d.model_copy(update={"evidence_column_id": target}) for d in blank.residue_dispositions)})
     assert preview(ctx, exact, cid="exact").ok
     step, _ = assemble_node(ctx, exact, node_id="P", segmentation_overlay_id=None)
@@ -313,8 +338,14 @@ def test_boundary_edit_preserves_analysis_order_status_and_notes():
     assert updated.analysis.order_status == "model_claim"
     assert updated.analysis.notes == analysis.notes
     assert updated.analysis.claim == analysis.claim
-    assert updated.analysis.pieces[0].segment_indices == (0, 1, 2)
+    # Stage 1 remap_analysis emits an explicit kind="boundary" piece at (1,) instead of absorbing '+' into 'root'.
+    assert [(p.kind, p.segment_indices) for p in updated.analysis.pieces] == [
+        ("cognate", (0,)),
+        ("boundary", (1,)),
+        ("cognate", (2,)),
+    ]
     assert updated.analysis.pieces[0].sources == analysis.pieces[0].sources
+    assert updated.analysis.pieces[2].sources == analysis.pieces[0].sources
 
 
 @pytest.mark.parametrize("analysis_ids", [("A-analysis",), ("A-analysis", "B-analysis", "extra")])

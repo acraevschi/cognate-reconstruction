@@ -14,11 +14,13 @@ from collections.abc import Sequence
 from cognate_reconstruction.ingestion.historical import (
     materialize_historical_bindings,
 )
-from cognate_reconstruction.ingestion.service import ingest_payload
+from cognate_reconstruction.ingestion.service import (
+    assert_targets_are_hidden,
+    ingest_payload,
+)
 from cognate_reconstruction.schemas.historical import (
     HistoricalBindingFile,
     HistoricalFormBinding,
-    HistoricalFormRole,
 )
 from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon
@@ -146,35 +148,4 @@ def prepare_payload(
     return payload
 
 
-def assert_targets_are_hidden(payload: WorkbenchPayload) -> None:
-    """Refuse a payload whose gold variety is still readable as evidence.
-
-    The one failure that silently turns a benchmark into a lookup table: if the
-    variety supplying the answer key is still a lexicon, the model can search
-    it, and every number the run produces is meaningless. Checked here rather
-    than trusted to the caller, and checked for *every* binding rather than the
-    first, because a second target added to an existing definition is exactly
-    when this gets forgotten.
-    """
-    present = {lexicon.variety_id for lexicon in payload.lexicons}
-    leaked = sorted(
-        binding.source_variety_id
-        for binding in payload.historical_form_bindings
-        if binding.role is HistoricalFormRole.TARGET
-        and binding.source_variety_id in present
-    )
-    if leaked:
-        raise ValueError(
-            "held-out target source varieties are still present in the "
-            f"lexicons and would be visible to the model: {leaked}"
-        )
-    node_targets = {
-        binding.node_id
-        for binding in payload.historical_form_bindings
-        if binding.role is HistoricalFormRole.TARGET
-    }
-    if bound_leaves := sorted(node_targets & present):
-        raise ValueError(
-            "target node IDs collide with lexicon variety IDs, so the gold "
-            f"node is also an observed leaf: {bound_leaves}"
-        )
+__all__ = ["assert_targets_are_hidden", "prepare_payload"]

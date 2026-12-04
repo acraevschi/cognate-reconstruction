@@ -1,7 +1,7 @@
 """Offline unit tests for B03 survey filtering and watermark read-only compaction (`$0`, 0 live calls).
 
 Covers:
-  1. Exact `stored-hypothesis` tool-schema SHA-256 invariance (`628f0f32…`) alongside
+  1. Exact `stored-hypothesis` tool-schema SHA-256 invariance (`947d7bb1…`) alongside
      `stored-hypothesis-v2` registration of `SummarizeCorrespondencesV2Args`.
   2. `SummarizeCorrespondencesV2Args` & `min_attested_children` filtering across both
      `reading="recurrence"` (`csp-*`) and `reading="local"` (`csu-*`) on synthetic
@@ -73,8 +73,12 @@ ROOT = Path(__file__).resolve().parents[2]
 BURMISH_PAYLOAD_PATH = (
     ROOT / "runs/experiments/b02-burmish-gemini-benchmark/inputs/burmish.payload.json"
 )
+# Canonical 13-tool schema SHA-256 after collapsing stored-hypothesis-v2 into stored-hypothesis.
 PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256 = (
-    "628f0f32eca43a872c7fb72c90e67b1ba3e00b9a1f9b4057e1cf702175584a72"
+    "5803626df825a4e5c00882796ab31b0696b756d29f2b1b768a225ca7eaa5b0bf"
+)
+PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256 = (
+    "e173a9abca74813cb22cd95f20f9e9a02ec333177bfe5bf3272f5412af59ab90"
 )
 
 
@@ -262,25 +266,40 @@ def _build_synthetic_four_daughter_payload(concept_count: int = 18) -> Workbench
 
 
 def test_stored_hypothesis_v1_preserves_pinned_tool_schema_digest() -> None:
-    """`stored-hypothesis` v1 tool schemas must remain bit-for-bit identical to `628f0f32…`."""
+    """`stored-hypothesis` (and its `stored-hypothesis-v2` alias) preserve pinned tool schema digest."""
     assert (
         _tool_schema_sha256("stored-hypothesis")
         == PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256
     )
+    assert (
+        _tool_schema_sha256("stored-hypothesis-v2")
+        == PINNED_STORED_HYPOTHESIS_TOOL_SCHEMA_SHA256
+    )
+    assert (
+        _tool_schema_sha256("full-payload")
+        == PINNED_FULL_PAYLOAD_TOOL_SCHEMA_SHA256
+    )
 
-    v1_reg = default_tool_registry(inventory_protocol="stored-hypothesis")
-    v1_defs = {d.name: d for d in v1_reg.definitions()}
+    sh_reg = default_tool_registry(inventory_protocol="stored-hypothesis")
+    sh_defs = {d.name: d for d in sh_reg.definitions()}
     assert (
         "min_attested_children"
-        not in v1_defs["summarize_correspondences"].parameters["properties"]
+        in sh_defs["summarize_correspondences"].parameters["properties"]
     )
-    assert "min_attested_children" not in v1_defs["summarize_correspondences"].description
+    assert (
+        "base_hypothesis_id"
+        in sh_defs["test_proto_assembly"].parameters["properties"]
+    )
 
     full_reg = default_tool_registry(inventory_protocol="full-payload")
     full_defs = {d.name: d for d in full_reg.definitions()}
     assert (
         "min_attested_children"
-        not in full_defs["summarize_correspondences"].parameters["properties"]
+        in full_defs["summarize_correspondences"].parameters["properties"]
+    )
+    assert (
+        "base_hypothesis_id"
+        not in full_defs["test_proto_assembly"].parameters["properties"]
     )
 
     with pytest.raises(ValueError, match="unknown inventory protocol"):
@@ -353,13 +372,18 @@ def test_min_attested_children_synthetic_recurrence_local_and_bounds_error() -> 
 
     for reading in ("recurrence", "local"):
         base = summarize_correspondences(
-            SummarizeCorrespondencesArgs(reading=reading, min_support=1, limit=200),
+            SummarizeCorrespondencesArgs(reading=reading, min_support=1, limit=40),
             ctx,
             f"base-{reading}",
         )
+        assert base.next_offset is None  # synthetic concept_count=10 fits within limit=40
         v2_att1 = summarize_correspondences(
             SummarizeCorrespondencesV2Args(
-                reading=reading, min_support=1, min_attested_children=1, limit=200
+                reading=reading,
+                min_support=1,
+                min_attested_children=1,
+                exclude_singleton_boundaries=False,
+                limit=40,
             ),
             ctx,
             f"v2-att1-{reading}",
@@ -376,14 +400,14 @@ def test_min_attested_children_synthetic_recurrence_local_and_bounds_error() -> 
 
         v2_att2_sup2 = summarize_correspondences(
             SummarizeCorrespondencesV2Args(
-                reading=reading, min_support=2, min_attested_children=2, limit=200
+                reading=reading, min_support=2, min_attested_children=2, limit=40
             ),
             ctx,
             f"v2-att2-sup2-{reading}",
         )
         v2_att2_sup1 = summarize_correspondences(
             SummarizeCorrespondencesV2Args(
-                reading=reading, min_support=1, min_attested_children=2, limit=200
+                reading=reading, min_support=1, min_attested_children=2, limit=40
             ),
             ctx,
             f"v2-att2-sup1-{reading}",
@@ -409,7 +433,7 @@ def test_min_attested_children_synthetic_recurrence_local_and_bounds_error() -> 
         # `min_attested_children=3` drops 2-daughter rows and keeps 3+ daughter rows:
         v2_att3 = summarize_correspondences(
             SummarizeCorrespondencesV2Args(
-                reading=reading, min_support=1, min_attested_children=3, limit=200
+                reading=reading, min_support=1, min_attested_children=3, limit=40
             ),
             ctx,
             f"v2-att3-{reading}",
@@ -477,16 +501,28 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
     )
 
     # 1) Default `min_support=2` (`min_attested_children=1` vs `2`):
-    rec_sup2_att1 = summarize_correspondences(
+    rec_sup2_att1_raw = summarize_correspondences(
+        SummarizeCorrespondencesV2Args(
+            reading="recurrence",
+            min_support=2,
+            min_attested_children=1,
+            exclude_singleton_boundaries=False,
+            include_outgroup=False,
+            limit=40,
+        ),
+        ctx,
+        "maruic-sup2-att1-raw",
+    )
+    rec_sup2_att1_default = summarize_correspondences(
         SummarizeCorrespondencesV2Args(
             reading="recurrence",
             min_support=2,
             min_attested_children=1,
             include_outgroup=False,
-            limit=200,
+            limit=40,
         ),
         ctx,
-        "maruic-sup2-att1",
+        "maruic-sup2-att1-default",
     )
     rec_sup2_att2 = summarize_correspondences(
         SummarizeCorrespondencesV2Args(
@@ -494,19 +530,24 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
             min_support=2,
             min_attested_children=2,
             include_outgroup=False,
-            limit=200,
+            limit=40,
         ),
         ctx,
         "maruic-sup2-att2",
     )
-    assert rec_sup2_att1.total_set_count == 320
-    assert rec_sup2_att1.matched_set_count == 113
-    # Excludes all 67 1-daughter compound/affix patterns (`113 -> 46`)!
-    assert rec_sup2_att2.matched_set_count == 46
-    assert rec_sup2_att1.matched_set_count - rec_sup2_att2.matched_set_count == 67
-    assert rec_sup2_att2.suppressed_below_min_support == 150
+    # Under Wave 1 P0 co-occurrence components + Stage 1 Branch 2b boundary-only
+    # column exclusion, maruic has 254 recurrence patterns (92 matched at min_support=2).
+    assert rec_sup2_att1_raw.total_set_count == 254
+    assert rec_sup2_att1_raw.matched_set_count == 92
+    assert rec_sup2_att1_raw.split_cognate_concept_count == 11
+    # Boundary-only patterns are already structural/excluded in units-v2 (`92 -> 92`):
+    assert rec_sup2_att1_default.matched_set_count == 92
+    # `min_attested_children=2` excludes all 53 remaining 1-daughter compound/affix patterns (`92 -> 39`)!
+    assert rec_sup2_att2.matched_set_count == 39
+    assert rec_sup2_att1_raw.matched_set_count - rec_sup2_att2.matched_set_count == 53
+    assert rec_sup2_att2.suppressed_below_min_support == 114
 
-    # 2) `reading="recurrence", min_support=1, min_attested_children=2` across all pages:
+    # 2) `reading="recurrence", min_support=1, min_attested_children=2` across all pages (`limit=40`):
     all_att2_sup1 = []
     offset = 0
     while True:
@@ -516,7 +557,7 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
                 min_support=1,
                 min_attested_children=2,
                 include_outgroup=False,
-                limit=200,
+                limit=40,
                 offset=offset,
             ),
             ctx,
@@ -527,7 +568,7 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
             break
         offset = page.next_offset
 
-    assert len(all_att2_sup1) == 196  # 46 (support>=2) + 150 (support==1)
+    assert len(all_att2_sup1) == 153  # 39 (support>=2) + 114 (support==1)
     assert all(
         sum(1 for seg in item.segments if seg is not None) >= 2
         for item in all_att2_sup1
@@ -539,7 +580,7 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
         if item.support == 1
         and any(seg is not None and "\u0331" in seg for seg in item.segments)
     ]
-    assert len(creaky_singletons) == 24
+    assert len(creaky_singletons) == 21
 
     # 3) `reading="local", min_support=1, min_attested_children=2` also filters `csu-*` sets cleanly:
     loc_att1 = summarize_correspondences(
@@ -547,8 +588,9 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
             reading="local",
             min_support=1,
             min_attested_children=1,
+            exclude_singleton_boundaries=False,
             include_outgroup=False,
-            limit=200,
+            limit=40,
         ),
         ctx,
         "maruic-loc-att1",
@@ -559,7 +601,7 @@ def test_burmish_maruic_min_attested_children_excludes_compound_singletons_and_s
             min_support=1,
             min_attested_children=2,
             include_outgroup=False,
-            limit=200,
+            limit=40,
         ),
         ctx,
         "maruic-loc-att2",
@@ -680,7 +722,15 @@ def test_watermark_read_only_compaction_keeps_newest_two_skips_tiny_allows_recal
     assert WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL == 2
     assert MIN_READ_ONLY_COMPACTION_SAVINGS_BYTES == 1024
     assert WATERMARK_COMPACTABLE_READ_ONLY_TOOLS == frozenset(
-        {"summarize_correspondences", "get_alignments", "search_forms"}
+        {
+            "summarize_correspondences",
+            "get_alignments",
+            "search_forms",
+            "polarize",
+            "get_node_reconstruction",
+            "list_concepts",
+            "list_available_nodes",
+        }
     )
 
     payload = _build_synthetic_four_daughter_payload(concept_count=18)
@@ -856,7 +906,11 @@ def test_watermark_read_only_compaction_keeps_newest_two_skips_tiny_allows_recal
                     LLMToolCall(
                         call_id="prev-2",
                         name="test_proto_assembly",
-                        arguments={"choices": prev2_choices, "residue_policy": "drop"},
+                        arguments={
+                            "choices": prev2_choices,
+                            "residue_policy": "drop",
+                            "allow_high_drop_residue": True,
+                        },
                     ),
                 )
             elif turn == 5:

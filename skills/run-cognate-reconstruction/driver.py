@@ -597,7 +597,11 @@ def main() -> int:
     run.add_argument("--max-total-cost-usd", type=float)
     run.add_argument("--provider-config")
     run.add_argument("--agent-instructions")
-    run.add_argument("--inventory-protocol", choices=("full-payload", "stored-hypothesis"), default="stored-hypothesis")
+    run.add_argument(
+        "--inventory-protocol",
+        choices=("full-payload", "stored-hypothesis", "stored-hypothesis-v2"),
+        default="stored-hypothesis",
+    )
     run.add_argument("--no-autostart", action="store_true")
     run.add_argument("--quiet", action="store_true")
     run.set_defaults(func=cmd_run)

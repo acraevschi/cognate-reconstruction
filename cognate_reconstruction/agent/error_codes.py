@@ -108,6 +108,8 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "cascade-unknown": ToolErrorCategory.PROTOCOL,
         # Committed rule order, DSL, or scope differs from the tested cascade.
         "cascade-signature-mismatch": ToolErrorCategory.PROTOCOL,
+        # Cascade preview was scoped to a concept subset and cannot back a whole-node commit.
+        "cascade-scope-incomplete": ToolErrorCategory.PROTOCOL,
         # The commit names a node other than the one being reconstructed.
         "node-mismatch": ToolErrorCategory.PROTOCOL,
         # This node already has a committed reconstruction.
@@ -142,7 +144,16 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "unknown-correspondence-set": ToolErrorCategory.PROTOCOL,
         "invalid-shared-claim": ToolErrorCategory.PROTOCOL,
         "invalid-correspondence-filter": ToolErrorCategory.PROTOCOL,
+        "invalid-form-search": ToolErrorCategory.PROTOCOL,
         "invalid-hypothesis-patch": ToolErrorCategory.PROTOCOL,
+        "unknown-peripheral-span": ToolErrorCategory.PROTOCOL,
+        "unknown-disposition": ToolErrorCategory.PROTOCOL,
+        "unknown-restoration": ToolErrorCategory.PROTOCOL,
+        "conflicting-disposition": ToolErrorCategory.PROTOCOL,
+        "excessive-unaccounted-residue-drop": ToolErrorCategory.PROTOCOL,
+        "phoneme-classes-disabled": ToolErrorCategory.PROTOCOL,
+        "phoneme-class-locked": ToolErrorCategory.PROTOCOL,
+        "invalid-phoneme-class": ToolErrorCategory.PROTOCOL,
         # A commitment's `reflexes` differ from the cited set's own. Split
         # from the support code below on 2026-08-24: they are different
         # mistakes with different fixes — one is a mis-spelled gap, the

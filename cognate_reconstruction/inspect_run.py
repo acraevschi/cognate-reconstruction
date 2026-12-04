@@ -193,9 +193,16 @@ class CrossNodeObservation:
     detail: str
 
 
+def _format_context_slots(slots: tuple[tuple[str, ...], ...]) -> str:
+    return " ".join(
+        slot[0] if len(slot) == 1 else "{" + ", ".join(slot) + "}"
+        for slot in slots
+    )
+
+
 def _environment_text(environment) -> str:
-    left = " ".join(environment.left.tokens) if environment.left else ""
-    right = " ".join(environment.right.tokens) if environment.right else ""
+    left = _format_context_slots(environment.left.slots) if environment.left else ""
+    right = _format_context_slots(environment.right.slots) if environment.right else ""
     if environment.word_initial:
         left = f"# {left}".strip()
     if environment.word_final:
@@ -1265,8 +1272,21 @@ def build_report(
     form_limit: int | None = DEFAULT_FORM_LIMIT,
 ) -> RunReport:
     trajectories = artifacts.trajectories
-    active_ids = ((artifacts.result or {}).get("lifecycle_summary") or artifacts.result or {}).get("active_trajectory_ids")
-    current = tuple({t.node_id: t for t in trajectories if active_ids is None or t.trajectory_id in active_ids}.values())
+    result_obj = artifacts.result or {}
+    lifecycle = result_obj.get("lifecycle_summary")
+    active_ids = (
+        lifecycle.get("active_trajectory_ids")
+        if isinstance(lifecycle, Mapping) and "active_trajectory_ids" in lifecycle
+        else result_obj.get("active_trajectory_ids")
+    )
+    active_id_set = set(active_ids) if active_ids is not None else None
+    current = tuple(
+        {
+            t.node_id: t
+            for t in trajectories
+            if active_id_set is None or t.trajectory_id in active_id_set
+        }.values()
+    )
     events = _event_counts(artifacts.events)
     fallbacks = _failure_fallback_node_ids(artifacts.result)
     evaluations = _target_evaluations(artifacts.result)
@@ -1285,13 +1305,14 @@ def build_report(
         for trajectory in current
     )
     fallback_nodes = tuple(
-        sorted(fallbacks & {trajectory.node_id for trajectory in trajectories})
+        sorted(fallbacks & {trajectory.node_id for trajectory in current})
         or sorted(fallbacks)
     )
-    run_ids = sorted({trajectory.run_id for trajectory in trajectories})
-    models = sorted({trajectory.model_id or "unknown" for trajectory in trajectories})
+    summary_source = current or trajectories
+    run_ids = sorted({trajectory.run_id for trajectory in summary_source})
+    models = sorted({trajectory.model_id or "unknown" for trajectory in summary_source})
     configurations = sorted(
-        {trajectory.configuration_sha256 for trajectory in trajectories}
+        {trajectory.configuration_sha256 for trajectory in summary_source}
     )
     header = (
         ("run id", ", ".join(run_ids) or "unknown"),
@@ -1320,12 +1341,35 @@ def build_report(
             ),
         )
     completed = [item for item in current if item.completed]
-    total_calls = sum(item.metrics.tool_call_count for item in trajectories)
-    total_failed = sum(item.metrics.failed_tool_call_count for item in trajectories)
-    total_protocol = sum(item.metrics.protocol_failures for item in trajectories)
+    total_calls = sum(item.metrics.tool_call_count for item in current)
+    total_failed = sum(item.metrics.failed_tool_call_count for item in current)
+    total_protocol = sum(item.metrics.protocol_failures for item in current)
     codes: Counter[str] = Counter()
-    for trajectory in trajectories:
+    for trajectory in current:
         codes.update(trajectory.metrics.tool_failures_by_code)
+    has_inventory = any(
+        isinstance(item.committed_reconstruction, CommittedProtoInventory)
+        or (
+            item.reconstruction_step is not None
+            and item.reconstruction_step.diagnostics.committed_set_count is not None
+        )
+        for item in (completed or current)
+    )
+    has_rules = any(
+        item.committed_reconstruction is not None
+        and not isinstance(item.committed_reconstruction, CommittedProtoInventory)
+        and (
+            item.reconstruction_step is None
+            or item.reconstruction_step.diagnostics.committed_set_count is None
+        )
+        for item in (completed or current)
+    )
+    if has_inventory and has_rules:
+        committed_label = "committed sets / rules"
+    elif has_inventory:
+        committed_label = "committed sets"
+    else:
+        committed_label = "committed rules"
     family = (
         (
             "nodes",
@@ -1340,8 +1384,8 @@ def build_report(
         ),
         (
             "high quality",
-            f"{sum(item.high_quality for item in trajectories)} of "
-            f"{len(trajectories)} (workflow filter, not a linguistic grade)",
+            f"{sum(item.high_quality for item in current)} of "
+            f"{len(current)} (workflow filter, not a linguistic grade)",
         ),
         (
             "tool calls",
@@ -1355,12 +1399,12 @@ def build_report(
             or "none",
         ),
         (
-            "committed rules",
+            committed_label,
             str(sum(item.metrics.committed_rule_count for item in completed)),
         ),
         (
             "duration",
-            f"{sum(item.metrics.duration_seconds for item in trajectories):.1f}s "
+            f"{sum(item.metrics.duration_seconds for item in current):.1f}s "
             "of model-loop time",
         ),
     )

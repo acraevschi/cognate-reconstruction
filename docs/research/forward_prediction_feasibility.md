@@ -8,7 +8,7 @@
   - Evaluator: [`cognate_reconstruction/evaluation/forward.py`](../../cognate_reconstruction/evaluation/forward.py)
   - Diagnostic fixture: [`benchmarks/diagnostic/forward-prediction-v1.json`](../../benchmarks/diagnostic/forward-prediction-v1.json) (`sha256: c2e500ea82400cff5c491d7592ebc00ea23a61b3d867be661a1c55590b10926e`)
   - Cross-check fixture (R05): [`benchmarks/diagnostic/two-level-propagation-v1.json`](../../benchmarks/diagnostic/two-level-propagation-v1.json) (`sha256: 49089bef878c1c6f8129f9668f5a8cb7e859f30c8d6343d5d28d540e1bd3fa09`)
-  - Study driver & results JSON: [`tools/forward_prediction_probe.py`](../../tools/forward_prediction_probe.py), [`docs/research/forward_prediction_feasibility_results.json`](forward_prediction_feasibility_results.json)
+  - Study driver & results JSON: [`tools/forward_prediction_probe.py`](../../tools/forward_prediction_probe.py) (writes raw JSON to ignored `runs/diagnostics/forward_prediction_feasibility_results.json`)
   - Focused regression suite: [`tests/workbench/test_forward_prediction.py`](../../tests/workbench/test_forward_prediction.py)
 - **Live model calls / API spend:** **0** live calls, **US\$0.00** paid spend (offline deterministic prototype and scripted hypothesis controls; model-facing tool-schema digest `628f0f32…` is preserved unchanged).
 
@@ -18,7 +18,7 @@
 
 ### 1.1 What Uncertainty R06 Addresses After R03–R05
 
-Across R01–R05, the project repaired native token-conditioned serialization and provenance export ([`post_review_contract_repairs.md`](post_review_contract_repairs.md)), verified single-node comparative judgment on both cloud (`gemini-3.8-flash`, `18/18` on Stage B and `19/19` on Stage C) and dense-27B local (`qwen3.8-27b-splash`, `19/19` on Stage C; [`model_capability_diagnostic.md`](model_capability_diagnostic.md), [`focused_interface_study.md`](focused_interface_study.md)), and resolved the two-level single-winner tie-collapse bottleneck via opt-in `tied_confidence_threshold = 0.5` ([`propagation_robustness_study.md`](propagation_robustness_study.md)).
+Across R01–R05, the project repaired native token-conditioned serialization and provenance export, verified single-node comparative judgment on both cloud (`gemini-3.8-flash`, `18/18` on Stage B and `19/19` on Stage C) and dense-27B local (`qwen3.8-27b-splash`, `19/19` on Stage C; [`model_diagnostics_r01_r04.md`](model_diagnostics_r01_r04.md)), and resolved the two-level single-winner tie-collapse bottleneck via opt-in `tied_confidence_threshold = 0.5` ([`propagation_robustness_study.md`](propagation_robustness_study.md)).
 
 However, three evaluation and identifiability limits remain unresolved by bottom-up proto-form comparison alone:
 
@@ -104,7 +104,7 @@ The family `(a, b, c)r;` ([`benchmarks/diagnostic/forward-prediction-v1.json`](.
 
 ## 4. Prototype Results and Hypothesis Comparison
 
-All 14 hypothesis/control arms were executed deterministically via [`tools/forward_prediction_probe.py`](../../tools/forward_prediction_probe.py) (`conda run -n llm_reconstruction python -m tools.forward_prediction_probe`), producing [`docs/research/forward_prediction_feasibility_results.json`](forward_prediction_feasibility_results.json).
+All 14 hypothesis/control arms were executed deterministically via [`tools/forward_prediction_probe.py`](../../tools/forward_prediction_probe.py) (`conda run -n llm_reconstruction python -m tools.forward_prediction_probe`), writing raw JSON output to `runs/diagnostics/forward_prediction_feasibility_results.json`.
 
 ### 4.1 Primary Inferred-Ancestor and Direct-Sister Baseline Results (`r06-forward-v1`)
 
@@ -169,7 +169,7 @@ Executing branch `x -> a`'s forward cascade (`p > f / # _`, `i > i k / m _ #`, `
 
 ### 6.1 Independent Leakage and Identifiability Audit
 
-An independent read-only `research` subagent (`45d47c51-2421-4048-a9d3-f9221f788787`) audited [`benchmarks/diagnostic/forward-prediction-v1.json`](../../benchmarks/diagnostic/forward-prediction-v1.json), [`cognate_reconstruction/evaluation/forward.py`](../../cognate_reconstruction/evaluation/forward.py), [`tools/forward_prediction_probe.py`](../../tools/forward_prediction_probe.py), [`tests/workbench/test_forward_prediction.py`](../../tests/workbench/test_forward_prediction.py), and [`docs/research/forward_prediction_feasibility_results.json`](forward_prediction_feasibility_results.json):
+An independent read-only `research` subagent (`45d47c51-2421-4048-a9d3-f9221f788787`) audited [`benchmarks/diagnostic/forward-prediction-v1.json`](../../benchmarks/diagnostic/forward-prediction-v1.json), [`cognate_reconstruction/evaluation/forward.py`](../../cognate_reconstruction/evaluation/forward.py), [`tools/forward_prediction_probe.py`](../../tools/forward_prediction_probe.py), [`tests/workbench/test_forward_prediction.py`](../../tests/workbench/test_forward_prediction.py), and the generated probe JSON output:
 - Verified zero leakage of withheld target-daughter forms (`a:t01`..`a:u01`), `historical_form_bindings`, and `SyntheticAnswerKey` rules across both `sister_only_ancestor_inference` and `masked_three_child_context` payloads and tool exchanges (`ok = True`).
 - Verified that `build_etymon_cluster_split` keeps shared-root concepts `t07` and `t08` (`forward_prediction_v1:etym_t07`) in the same partition and raises `ValueError` when a split separates them.
 - Verified separation of `inferred_ancestor`, `direct_sister_baseline`, `given_ancestor_control` (`privileged_operator_control = True`, `deployable_baseline = False`), and `in_sample_circular_unmasked_check`.
@@ -190,3 +190,9 @@ An independent read-only `research` subagent (`45d47c51-2421-4048-a9d3-f9221f788
 3. **What would change this decision:**
    - **To authorize a live forward-prediction experiment:** A concrete real-language or semi-synthetic benchmark slice where ancestral symbol notation is disputed/underidentified across sources (so direct proto-form exactness is uninformative) *and* multiple independent etyma per correspondence pattern allow an etymon-disjoint dev/test split where a model-proposed forward cascade beats `direct_sister_baseline` (`h7, h8`) and `overfit_dev_lookup` (`h4, h4b`) on genuinely withheld daughter forms.
    - **What does not justify expansion:** In-sample round-trip fit on visible daughters (`in_sample_circular_unmasked_check`) or agreement with an arbitrary synthetic label (`*q` vs `*ɢ`) does not support expanding the live agent protocol.
+
+---
+
+## 7. Part 1 Stage 2 Update (2026-11-27)
+
+[`cognate_reconstruction/evaluation/forward.py`](../../cognate_reconstruction/evaluation/forward.py) adds two report-only extensions while keeping all legacy `corpus_bcubed_f1` and `r06-forward-v1` readings unchanged: (1) `compute_corpus_contrast_equivalence` now computes additive 2-pass correspondence-weighted `relabel_invariant_corpus_bcubed_precision` / `_recall` / `_f1`, `relabel_invariant_is_bijective`, and `relabel_invariant_correspondence_map` (aligning a second pass against empirical first-pass correspondences so systematically relabelled proto-symbols do not misalign under unit-cost edit distance); and (2) `compute_beam_best_corpus_contrast_equivalence` evaluates beam-best `R06` contrast equivalence across retained candidate beams.

@@ -4,24 +4,26 @@ An experimental workbench for LLM-assisted historical language reconstruction.
 The model proposes linguistic hypotheses; deterministic tools expose evidence,
 validate commitments, assemble candidate proto-forms, and preserve an audit trail.
 
-**Status, 2026-10-05:** both rule cascades and proto-inventories are implemented.
-Tasks 01–04 delivered diagnosis, evaluation and evidence repairs; task05 delivered
-offline instruction/protocol changes but its local smoke failed. Substantive live
-commit usability and reliable historical reconstruction remain unverified.
-Task06 provider recovery is delivered offline with completed-node resume and
-explicit interruption accounting. Review the final interface/manifest and verify
-substantive live usability before comparative work.
+**Status, 2026-12-04:** post-review diagnostics (`R01`–`R07`), Part 1 Audit
+Stabilization (Stages 1 & 2), and post-Part-1 live real-family validation
+(`B10b` on `gemini/gemini-3.8-flash`: `10/10` nodes committed without fallback,
+`0/1,803` positive `log_score`s, `0` invalid proto-symbol defects — Polynesian
+`7/7` at `30/46` top / `34/46` beam exact and `R06` `0.7828`, Burmish `3/3`
+with `2/54` full-symbol beam exact, `11/54` top / `17/54` beam
+`suprasegmental-stripped-v1`, and `R06` `0.5841` / 2-pass `0.5987`) are
+complete. See [current state](docs/current_state.md) for current metrics,
+digests, and active limitations.
 
 ## Start here
 
-- [Current state](docs/current_state.md): what exists, the last results, known
-  limitations, and which older decisions have been superseded.
-- [Research plan](docs/research_plan.md): implementation order and decision points.
-- Session handoff (`docs/session_handoff.md`, local and untracked): live task
-  status, decisions, unfinished work and amendments carried into the next agent
-  session. Absent from other checkouts.
-- [Experiment policy](docs/experiment_policy.md): local-first testing, budgets,
-  provenance, and interpretation of results. Read before any live run.
+- [Current state](docs/current_state.md): implemented architecture, latest
+  benchmark and audit results, known limitations, and superseded decisions.
+- [Research plan](docs/research_plan.md): completed phases, next priorities, and
+  explicit scope boundaries.
+- Session handoff (`docs/session_handoff.md`, local and untracked): live session
+  status and handoff notes when present; absent from fresh checkouts.
+- [Experiment policy](docs/experiment_policy.md): testing order, model guidance,
+  budgets, provenance, and honest reporting rules. Read before any live run.
 
 ## How it works
 
@@ -52,36 +54,40 @@ explicit identity fallback, which must be distinguished from a model commitment.
 | [Running inference](docs/running_inference.md) | CLI, inputs, tools, providers, checkpoints, reports |
 | [Benchmarks](docs/benchmarks.md) | Dataset definitions, metrics, recorded experiments |
 | [Analysis tools](docs/analysis_tools.md) | Offline probes, answer-key-assisted measurements, baselines |
-| [Evidence contract](docs/research/evidence_contract.md) | units-v2 counts/bindings and units-v1 inherited pieces |
-| [Evidence migration](docs/research/evidence_migration.md) | Current typed tools, trajectory 5.0 and checkpoint 3.0 compatibility |
-| [Protocol revision](docs/research/protocol_revision.md) | Task05 corrected guidance, commit readiness and immutable preview handles |
-| [Provider recovery](docs/research/provider_recovery.md) | Task06 bounded retries, safe resume and incomplete-outcome accounting |
+| [Research index](docs/research/README.md) | Index of tracked contracts, diagnostics, and benchmark syntheses |
+| [Evidence contract](docs/research/evidence_contract.md) | `units-v2` counts, exact bindings, and provenance propagation |
+| [Evaluation contract](docs/research/evaluation_contract.md) | `task02-v1` binding validity, denominators, and diagnostic views |
+| [Protocol revision](docs/research/protocol_revision.md) | `stored-hypothesis` commit readiness and immutable preview handles |
+| [Provider recovery](docs/research/provider_recovery.md) | Bounded retries, `operational-retry-v1` resume, incomplete accounting |
+| [Real-family benchmarks](docs/research/real_family_benchmarks.md) | Full-tree Burmish & Polynesian progression (`B01`–`B10b`) |
 | [Report, reject, or score](docs/report_reject_or_score.md) | Separate mechanical validity, workflow quality, and linguistic judgment |
-| [Operator skill](skills/run-cognate-reconstruction/SKILL.md) | Operational recipes; use the experiment policy for current budgets and model preferences |
-| [Runtime model prompt](cognate_reconstruction/agent/system_prompt.md) | Corrected model instructions; measured and tested in task05 |
-| [Inventory design history](docs/proto_inventory_design.md) | Original design and dated experiment notebook; not the active task queue |
-| [Shared-innovation proposal](docs/shared_innovation_note.md) | Deferred report design, not an implemented feature |
-| [Previous README](docs/history/README-before-2026-09-15.md) | Preserved technical and decision history before this documentation reset |
-| [Migration](MIGRATION.md) | Boundary with the predecessor corpus-generation project |
+| [Operator skill](skills/run-cognate-reconstruction/SKILL.md) | Operational recipes for smokes, triage, and offline audit probes |
+| [Runtime system prompt](cognate_reconstruction/agent/prompts/system_prompt.md) | Packaged core model instructions |
+| [Stored-hypothesis addendum](cognate_reconstruction/agent/prompts/stored_hypothesis.md) | Incremental `base_hypothesis_id` patching, conditioning, and class workflow |
+| [Inventory design archive](docs/proto_inventory_design.md) | Frozen 2026-08 design and experiment notebook; not the active queue |
+| [Shared-innovation proposal](docs/history/shared_innovation_note.md) | Deferred historical report design, not an implemented feature |
+| [Predecessor migration note](docs/history/migration_from_llm_cognate_reflexes.md) | Boundary with the predecessor corpus-generation repository |
 
 ## Repository map
 
 ```text
 cognate_reconstruction/
+  cli.py, inspect_run.py, visualize_run.py   CLI entrypoints, text/JSON inspection, HTML viewer
   schemas/       strict serialized contracts
   ingestion/     JSON/CLDF, provenance, tree preparation
-  alignment/     LingPy alignment, correspondences, environments
+  tree/          minimal Newick tree model and native n-ary traversal
+  alignment/     LingPy alignment, correspondences, units-v2, environments
   rules/         literal DSL parser, execution, contrast diagnostics
   traversal/     tree walk, beams, inventory assembly, checkpoints
-  agent/         provider adapters, tools, model loop, trajectories
-  evaluation/    exact and graded target comparisons
+  agent/         provider adapters, typed tools, orchestrator, trajectories
+  evaluation/    exact/graded scoring, R06 forward prediction, R07 critic
   benchmarks/    benchmark builder and repeated-run aggregation
   synthesis/     synthetic families and answer-key scoring
 benchmarks/      published and synthetic definitions
-examples/        fixtures, trees, sampler configurations
-skills/         operator instructions and driver
+examples/        fixtures, trees, sampling and price-table configurations
+skills/          operator instructions and driver
 tests/workbench/ supported product tests
-tools/          offline research probes
+tools/           offline research, ceiling, and audit probes
 ```
 
 `runs/` and local corpus checkouts under `data/` are ignored. Never commit keys,
@@ -101,10 +107,8 @@ For a new environment, see `environment.yml` and `make install`. Do not rebuild 
 working environment just to inspect it. Historical test totals are provenance,
 not quotas: add tests for failure modes, not to make the count rise.
 
-Before running an LLM, follow [experiment policy](docs/experiment_policy.md).
-Prefer a loaded Gemma 4 26B or Qwen3.6 35B MoE-class model. Discover the actual
-served identifier; do not assume a historical run directory names a loaded model.
-Paid Gemini Flash is optional and sparing, never a routine test dependency.
+Before running any local or hosted LLM, follow [experiment policy](docs/experiment_policy.md)
+for model selection, budgets, sampling provenance, and serial execution rules.
 
 ## Development invariants
 

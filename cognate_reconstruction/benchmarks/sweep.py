@@ -312,9 +312,10 @@ def aggregate(
     oracle: dict | None = None,
 ) -> dict:
     """Fold the seeds into one object, always with spread beside every mean."""
+    linguistic_seeds = [seed for seed in seeds if seed.linguistic_exclusion_reason is None]
     scored = [
         evaluation
-        for seed in seeds if seed.linguistic_exclusion_reason is None
+        for seed in linguistic_seeds
         for evaluation in seed.target_evaluations
         # A fallback node's beam is the harness's identity commit, so scoring
         # it measures the fallback. Excluded here and counted separately.
@@ -322,7 +323,7 @@ def aggregate(
     ]
     fallback_scored = [
         evaluation
-        for seed in seeds if seed.linguistic_exclusion_reason is None
+        for seed in linguistic_seeds
         for evaluation in seed.target_evaluations
         if evaluation.failure_fallback
     ]
@@ -343,7 +344,7 @@ def aggregate(
     error_codes: Counter[str] = Counter()
     for seed in seeds:
         error_codes.update(seed.error_codes)
-    planned_targets = [t for seed in seeds if seed.evaluation_report and seed.linguistic_exclusion_reason is None
+    planned_targets = [t for seed in linguistic_seeds if seed.evaluation_report
                        for t in seed.evaluation_report.targets]
     validated_targets = [t for t in planned_targets
                          if t.evaluation.target_validity is TargetValidity.VALIDATED]
@@ -389,7 +390,7 @@ def aggregate(
             [seed.protocol_failures for seed in seeds]
         ),
         "committed_rules": _distribution(
-            [seed.committed_rules for seed in seeds]
+            [seed.committed_rules for seed in linguistic_seeds]
         ),
         # How a node reached its coverage, not only how much it reached. A seed
         # that scored well by discarding distinctions is visible across seeds
@@ -397,14 +398,14 @@ def aggregate(
         "contrast_reducing_rules_per_node": _distribution(
             [
                 float(count)
-                for seed in seeds
+                for seed in linguistic_seeds
                 for count in seed.contrast_reducing_rules
             ]
         ),
         "held_out_convergence_rate_per_node": _distribution(
             [
                 rate
-                for seed in seeds
+                for seed in linguistic_seeds
                 for rate in seed.held_out_convergence_rates
             ]
         ),
@@ -413,17 +414,17 @@ def aggregate(
         # claim was retrieved and what the tool returned.
         "directionality_claims_without_outgroup": sorted(
             node_id
-            for seed in seeds
+            for seed in linguistic_seeds
             for node_id in seed.directionality_claims_without_outgroup
         ),
         "directionality_claims_without_outgroup_below_the_root": sorted(
             node_id
-            for seed in seeds
+            for seed in linguistic_seeds
             for node_id in seed.direction_claims_below_the_root
         ),
         "directionality_claims_without_polarize": sorted(
             node_id
-            for seed in seeds
+            for seed in linguistic_seeds
             for node_id in seed.directionality_claims_without_polarize
         ),
         "gold_targets": {

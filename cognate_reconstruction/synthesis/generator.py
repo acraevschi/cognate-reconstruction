@@ -92,6 +92,13 @@ def _form(
     )
 
 
+def _format_slots(slots: tuple[tuple[str, ...], ...]) -> str:
+    return " ".join(
+        slot[0] if len(slot) == 1 else "{" + ", ".join(slot) + "}"
+        for slot in slots
+    )
+
+
 def _invert(rule_text: str) -> str | None:
     """The obvious child-to-parent spelling of a forward rule, or None.
 
@@ -107,9 +114,9 @@ def _invert(rule_text: str) -> str | None:
     parsed = parse_rule(rule_text)
     if not parsed.replacement.tokens:
         return None
-    left = " ".join(parsed.environment.left.tokens) if parsed.environment.left else ""
+    left = _format_slots(parsed.environment.left.slots) if parsed.environment.left else ""
     right = (
-        " ".join(parsed.environment.right.tokens)
+        _format_slots(parsed.environment.right.slots)
         if parsed.environment.right
         else ""
     )
@@ -195,9 +202,19 @@ def _perturb(
 
     for _ in range(noise.irregular_forms):
         node_id = rng.choice(node_ids)
-        index = rng.randrange(len(leaf_forms[node_id]))
+        eligible_indices = [
+            idx
+            for idx, item in enumerate(leaf_forms[node_id])
+            if any(seg not in {"+", "-"} for seg in item.segments)
+        ]
+        if not eligible_indices:
+            continue
+        index = rng.choice(eligible_indices)
         form = leaf_forms[node_id][index]
-        position = rng.randrange(len(form.segments))
+        mutable_positions = [
+            pos for pos, seg in enumerate(form.segments) if seg not in {"+", "-"}
+        ]
+        position = rng.choice(mutable_positions)
         replacement = rng.choice(
             [seg for seg in inventory if seg != form.segments[position]]
             or inventory
@@ -228,9 +245,16 @@ def _perturb(
         form = leaf_forms[borrower][index]
         donor_index = index_of(donor, form.concept_id)
         donor_form = leaf_forms[donor][donor_index]
-        leaf_forms[borrower][index] = form.model_copy(
-            update={"segments": donor_form.segments}
-        )
+        loan_cog_id = f"loan:{definition.name}:{borrower}:{form.concept_id}"
+        loan_update: dict[str, object] = {
+            "segments": donor_form.segments,
+            "cognate_set_id": loan_cog_id,
+        }
+        if form.cognate_memberships:
+            loan_update["cognate_memberships"] = ()
+        if form.analysis is not None:
+            loan_update["analysis"] = None
+        leaf_forms[borrower][index] = form.model_copy(update=loan_update)
         records.append(
             SyntheticNoiseRecord(
                 kind="loan",
@@ -251,12 +275,20 @@ def _perturb(
         first, second = rng.sample(range(len(leaf_forms[node_id])), 2)
         left = leaf_forms[node_id][first]
         right = leaf_forms[node_id][second]
-        leaf_forms[node_id][first] = left.model_copy(
-            update={"segments": right.segments}
-        )
-        leaf_forms[node_id][second] = right.model_copy(
-            update={"segments": left.segments}
-        )
+        left_update: dict[str, object] = {
+            "segments": right.segments,
+            "cognate_set_id": right.cognate_set_id,
+            "cognate_memberships": right.cognate_memberships,
+            "analysis": right.analysis,
+        }
+        right_update: dict[str, object] = {
+            "segments": left.segments,
+            "cognate_set_id": left.cognate_set_id,
+            "cognate_memberships": left.cognate_memberships,
+            "analysis": left.analysis,
+        }
+        leaf_forms[node_id][first] = left.model_copy(update=left_update)
+        leaf_forms[node_id][second] = right.model_copy(update=right_update)
         records.append(
             SyntheticNoiseRecord(
                 kind="semantic_mismatch",

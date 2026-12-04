@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -40,14 +41,24 @@ try:
 except ModuleNotFoundError:
     from tools import _bootstrap  # noqa: F401
 
-from cognate_reconstruction.agent.instructions import load_agent_instructions
-from cognate_reconstruction.agent.orchestrator import AgentOrchestrator
+from cognate_reconstruction.agent.context import ALLOWED_REPORT_EXTENSIONS, AgentContext
+from cognate_reconstruction.agent.instructions import (
+    load_agent_instructions,
+    normalize_inventory_protocol,
+)
+from cognate_reconstruction.agent.orchestrator import (
+    AgentOrchestrator,
+    validate_unknown_cost_reserve_usd,
+)
 from cognate_reconstruction.agent.providers.pricing import (
     load_price_table,
     price_for,
     priced_uncached_cost,
 )
-from cognate_reconstruction.agent.reconstructor import AgenticNodeReconstructor
+from cognate_reconstruction.agent.reconstructor import (
+    AgenticNodeReconstructor,
+    _apply_overlay,
+)
 from cognate_reconstruction.agent.schemas import (
     LLMMessage,
     LLMToolCall,
@@ -65,15 +76,26 @@ from cognate_reconstruction.benchmarks.ledger import RunResources, batch_totals,
 from cognate_reconstruction.evaluation.forward import compute_corpus_contrast_equivalence
 from cognate_reconstruction.evaluation.run import (
     evaluate_run,
+    evaluate_run_diagnostics,
     load_result_or_summary,
     step_from_artifact,
 )
+from cognate_reconstruction.evaluation.usability import tool_exchanges
 from cognate_reconstruction.ingestion import ingest_payload
 from cognate_reconstruction.inspect_run import inspect_run
+from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.historical import HistoricalFormRole
 from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
-from cognate_reconstruction.schemas.inventory import CommittedProtoInventory
+from cognate_reconstruction.schemas.inventory import (
+    AlignmentOverride,
+    CommittedProtoInventory,
+    tolerant_legacy_deserialization,
+)
 from cognate_reconstruction.schemas.lexicon import LexicalForm
+from cognate_reconstruction.schemas.phoneme_classes import (
+    PHONEME_CLASS_MODES,
+    load_phoneme_classes_file,
+)
 from cognate_reconstruction.schemas.rules import AnchorPolicy
 from cognate_reconstruction.schemas.traversal import ReconstructionStep
 from cognate_reconstruction.synthesis.diagnostics import build_explicit_case, load_explicit_case
@@ -82,7 +104,8 @@ from cognate_reconstruction.traversal import (
     ProtoInventoryAssembler,
     RuleBasedReconstructor,
 )
-from cognate_reconstruction.traversal.beam import beam_to_lexicon, make_leaf_beam
+from cognate_reconstruction.traversal.assembly_provenance import identify_peripheral_spans
+from cognate_reconstruction.traversal.beam import BeamPolicy, beam_to_lexicon, make_leaf_beam
 from cognate_reconstruction.tree import assign_node_ids, parse_newick, postorder_groups
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,11 +120,15 @@ LOCAL_ONLY = (
     "tests/fixtures/failure_audit/",
 )
 
-SUPPORTED_STAGES = ("B02", "B04")
+SUPPORTED_STAGES = ("B02", "B04", "B06", "B07", "B08", "B09")
+B07_DEFAULT_REPORT_EXTENSIONS: tuple[str, ...] = (
+    "assembly_provenance",
+    "context_association",
+)
 SUPPORTED_FAMILIES = ("burmish", "polynesian")
 SUPPORTED_PROTOCOLS = ("stored-hypothesis", "stored-hypothesis-v2")
 B02_DEFAULT_PROTOCOL = "stored-hypothesis"
-B04_DEFAULT_PROTOCOL = "stored-hypothesis-v2"
+B04_DEFAULT_PROTOCOL = "stored-hypothesis"
 
 ARM_NAME = "burmish-gemini"
 POLYNESIAN_ARM_NAME = "polynesian-gemini"
@@ -116,6 +143,32 @@ MAX_OUTPUT_TOKENS = 32_768
 B04_MAX_OUTPUT_TOKENS = 49_152
 CONTEXT_LIMIT_TOKENS = 1_048_576
 TIED_CONFIDENCE_THRESHOLD = 0.5
+DEFAULT_LIVE_BEAM_POLICY = BeamPolicy(
+    tied_confidence_threshold=TIED_CONFIDENCE_THRESHOLD,
+)
+B08_DEFAULT_BEAM_POLICY = BeamPolicy(
+    normalize_column_outcomes=True,
+    soft_unequal_alternatives=True,
+    expand_single_unit_residue_ties=True,
+    tied_confidence_threshold=None,
+)
+B09_DEFAULT_BEAM_POLICY = BeamPolicy(
+    normalize_column_outcomes=True,
+    soft_unequal_alternatives=True,
+    expand_single_unit_residue_ties=True,
+    tied_confidence_threshold=None,
+    survey_child_beam_top_k=3,
+    max_group_deviations=1,
+    peripheral_residue_policy="cladistic_tie",
+)
+B09_DEFAULT_PHONEME_CLASS_MODE = "model"
+P3_CLADISTIC_TIE_BEAM_POLICY = BeamPolicy(
+    normalize_column_outcomes=True,
+    soft_unequal_alternatives=True,
+    expand_single_unit_residue_ties=True,
+    tied_confidence_threshold=None,
+    peripheral_residue_policy="cladistic_tie",
+)
 COMPACTION_WATERMARK_TOKENS = 256_000
 LOCAL_QWEN_WATERMARK_TOKENS = 96_000
 MAX_TURNS = 36
@@ -174,6 +227,54 @@ POLYNESIAN_STAGE2_CUMULATIVE_CAPS = {
     "max_tool_calls": MAX_TOOL_CALLS,
     "max_run_seconds": 3600.0,
     "max_total_cost_usd": 6.00,
+}
+
+B06_POLYNESIAN_STAGE1_CAPS = {
+    "stop_after_node": POLYNESIAN_GATE_NODE_ID,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 1500.0,
+    "max_total_cost_usd": 2.50,
+}
+
+B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS = {
+    "stop_after_node": None,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 3750.0,
+    "max_total_cost_usd": 8.50,
+}
+
+B09_BURMISH_STAGE1_CAPS = {
+    "stop_after_node": BURMISH_GATE_NODE_ID,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 1500.0,
+    "max_total_cost_usd": 1.75,
+}
+
+B09_BURMISH_STAGE2_CUMULATIVE_CAPS = {
+    "stop_after_node": None,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 3600.0,
+    "max_total_cost_usd": 4.50,
+}
+
+B09_POLYNESIAN_STAGE1_CAPS = {
+    "stop_after_node": POLYNESIAN_GATE_NODE_ID,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 1500.0,
+    "max_total_cost_usd": 1.75,
+}
+
+B09_POLYNESIAN_STAGE2_CUMULATIVE_CAPS = {
+    "stop_after_node": None,
+    "max_turns": MAX_TURNS,
+    "max_tool_calls": MAX_TOOL_CALLS,
+    "max_run_seconds": 3750.0,
+    "max_total_cost_usd": 6.50,
 }
 
 HARD_COST_CEILING_USD = 10.00
@@ -272,35 +373,35 @@ DETERMINISTIC_CEILINGS_TONES_INTACT: dict[str, Any] = {
         "evaluated_concepts": 54,
         "selection_bar_exact": 0,
         "oracle_context_free": {
-            "top_exact": 7,
-            "top_exact_rate": 0.12963,
+            "top_exact": 6,
+            "top_exact_rate": 0.111111,
             "beam_exact": 15,
             "beam_exact_rate": 0.277778,
-            "mean_top_ned": 0.489644,
-            "mean_beam_ned": 0.295811,
-            "mean_top_bcubed_f1": 0.90954,
-            "rules_written": 236,
+            "mean_top_ned": 0.440667,
+            "mean_beam_ned": 0.291902,
+            "mean_top_bcubed_f1": 0.917117,
+            "rules_written": 233,
         },
         "oracle_contextual": {
-            "top_exact": 16,
-            "top_exact_rate": 0.296296,
-            "beam_exact": 26,
-            "beam_exact_rate": 0.481481,
-            "mean_top_ned": 0.292615,
-            "mean_beam_ned": 0.178395,
-            "mean_top_bcubed_f1": 0.960443,
-            "rules_written": 621,
+            "top_exact": 23,
+            "top_exact_rate": 0.425926,
+            "beam_exact": 32,
+            "beam_exact_rate": 0.592593,
+            "mean_top_ned": 0.233113,
+            "mean_beam_ned": 0.137654,
+            "mean_top_bcubed_f1": 0.967266,
+            "rules_written": 493,
             "fallback_branches": 1,
         },
         "oracle_assembly": {
-            "top_exact": 42,
-            "top_exact_rate": 0.777778,
-            "beam_exact": 42,
-            "beam_exact_rate": 0.777778,
-            "mean_top_ned": 0.07037,
-            "mean_beam_ned": 0.07037,
-            "mean_top_bcubed_f1": 0.988598,
-            "commitments_written": 529,
+            "top_exact": 49,
+            "top_exact_rate": 0.907407,
+            "beam_exact": 49,
+            "beam_exact_rate": 0.907407,
+            "mean_top_ned": 0.040432,
+            "mean_beam_ned": 0.040432,
+            "mean_top_bcubed_f1": 0.992593,
+            "commitments_written": 527,
             "mean_unaccounted_column_rate": 0.0,
         },
         "assembly_ceiling": {
@@ -315,36 +416,36 @@ DETERMINISTIC_CEILINGS_TONES_INTACT: dict[str, Any] = {
         "evaluated_concepts": 37,
         "selection_bar_exact": 0,
         "oracle_context_free": {
-            "top_exact": 11,
-            "top_exact_rate": 0.297297,
-            "beam_exact": 15,
-            "beam_exact_rate": 0.405405,
-            "mean_top_ned": 0.370967,
-            "mean_beam_ned": 0.199721,
-            "mean_top_bcubed_f1": 0.951593,
-            "rules_written": 194,
-        },
-        "oracle_contextual": {
             "top_exact": 10,
             "top_exact_rate": 0.27027,
-            "beam_exact": 17,
-            "beam_exact_rate": 0.459459,
-            "mean_top_ned": 0.312484,
-            "mean_beam_ned": 0.196761,
-            "mean_top_bcubed_f1": 0.955025,
-            "rules_written": 380,
-            "fallback_branches": 1,
+            "beam_exact": 16,
+            "beam_exact_rate": 0.432432,
+            "mean_top_ned": 0.324592,
+            "mean_beam_ned": 0.208462,
+            "mean_top_bcubed_f1": 0.966076,
+            "rules_written": 179,
+        },
+        "oracle_contextual": {
+            "top_exact": 13,
+            "top_exact_rate": 0.351351,
+            "beam_exact": 19,
+            "beam_exact_rate": 0.513514,
+            "mean_top_ned": 0.276737,
+            "mean_beam_ned": 0.143962,
+            "mean_top_bcubed_f1": 0.968754,
+            "rules_written": 341,
+            "fallback_branches": 0,
         },
         "oracle_assembly": {
-            "top_exact": 25,
-            "top_exact_rate": 0.675676,
-            "beam_exact": 25,
-            "beam_exact_rate": 0.675676,
-            "mean_top_ned": 0.090015,
-            "mean_beam_ned": 0.090015,
-            "mean_top_bcubed_f1": 0.974465,
-            "commitments_written": 335,
-            "mean_unaccounted_column_rate": 0.17058,
+            "top_exact": 27,
+            "top_exact_rate": 0.72973,
+            "beam_exact": 27,
+            "beam_exact_rate": 0.72973,
+            "mean_top_ned": 0.077917,
+            "mean_beam_ned": 0.077917,
+            "mean_top_bcubed_f1": 0.976605,
+            "commitments_written": 323,
+            "mean_unaccounted_column_rate": 0.167485,
         },
         "assembly_ceiling": {
             "flat_reachable": 4,
@@ -639,6 +740,25 @@ class BenchmarkProfile:
     expected_stage2_cached_range: tuple[float, float]
     tones_required: bool
     manifest_filename: str
+    report_extensions: tuple[str, ...] = ()
+    beam_policy: BeamPolicy = DEFAULT_LIVE_BEAM_POLICY
+    phoneme_class_mode: str = "off"
+    phoneme_classes_file: str | None = None
+
+
+def _normalize_report_extensions(raw: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(raw, (str, bytes)):
+        raise ValueError(
+            "report_extensions must be a sequence of extension names, not a bare string"
+        )
+    normalized = tuple(sorted(set(raw)))
+    unknown = sorted(set(normalized) - ALLOWED_REPORT_EXTENSIONS)
+    if unknown:
+        raise ValueError(
+            f"Unsupported report extension(s): {unknown}; "
+            f"allowed: {sorted(ALLOWED_REPORT_EXTENSIONS)}"
+        )
+    return normalized
 
 
 def _hash_text(text: str) -> str:
@@ -728,10 +848,14 @@ def resolve_benchmark_profile(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
     definition: str | Path | None = None,
     ignore_frozen_manifest: bool = False,
 ) -> BenchmarkProfile:
-    """Resolve stage (`B02`/`B04`), family (`burmish`/`polynesian`), protocol, and caps."""
+    """Resolve stage (`B02`/`B04`/`B06`/`B07`/`B08`/`B09`), family (`burmish`/`polynesian`), protocol, and caps."""
     manifest = (
         None
         if ignore_frozen_manifest
@@ -742,6 +866,14 @@ def resolve_benchmark_profile(
         resolved_stage = stage.upper()
     elif isinstance(manifest, Mapping) and str(manifest.get("stage", "")).upper() in SUPPORTED_STAGES:
         resolved_stage = str(manifest["stage"]).upper()
+    elif experiment_dir.name.lower().startswith("b09"):
+        resolved_stage = "B09"
+    elif experiment_dir.name.lower().startswith("b08"):
+        resolved_stage = "B08"
+    elif experiment_dir.name.lower().startswith("b07"):
+        resolved_stage = "B07"
+    elif experiment_dir.name.lower().startswith("b06"):
+        resolved_stage = "B06"
     elif experiment_dir.name.lower().startswith("b04-"):
         resolved_stage = "B04"
     else:
@@ -772,12 +904,13 @@ def resolve_benchmark_profile(
         resolved_protocol = protocol
     elif isinstance(manifest, Mapping) and manifest.get("native_profile") in SUPPORTED_PROTOCOLS:
         resolved_protocol = str(manifest["native_profile"])
-    elif resolved_stage == "B04":
+    elif resolved_stage in {"B04", "B06", "B07", "B08", "B09"}:
         resolved_protocol = B04_DEFAULT_PROTOCOL
     else:
         resolved_protocol = B02_DEFAULT_PROTOCOL
     if resolved_protocol not in SUPPORTED_PROTOCOLS:
         raise ValueError(f"Unsupported protocol {protocol!r}; expected one of {SUPPORTED_PROTOCOLS}")
+    resolved_protocol = normalize_inventory_protocol(resolved_protocol)
 
     arm_name = POLYNESIAN_ARM_NAME if resolved_family == "polynesian" else ARM_NAME
     manifest_arm = (
@@ -789,34 +922,158 @@ def resolve_benchmark_profile(
         resolved_max_output = int(max_output_tokens)
     elif isinstance(manifest_arm, Mapping) and isinstance(manifest_arm.get("max_output_tokens"), int):
         resolved_max_output = int(manifest_arm["max_output_tokens"])
-    elif resolved_stage == "B04":
+    elif resolved_stage in {"B04", "B06", "B07", "B08", "B09"}:
         resolved_max_output = B04_MAX_OUTPUT_TOKENS
     else:
         resolved_max_output = MAX_OUTPUT_TOKENS
     if resolved_max_output <= 0:
         raise ValueError(f"max_output_tokens must be positive, got {resolved_max_output}")
 
+    manifest_upgrades = (
+        manifest.get("runtime_upgrades")
+        if isinstance(manifest, Mapping) and isinstance(manifest.get("runtime_upgrades"), Mapping)
+        else None
+    )
+    manifest_extensions = (
+        manifest_upgrades.get("report_extensions")
+        if isinstance(manifest_upgrades, Mapping)
+        else None
+    )
+    if report_extensions is not None:
+        resolved_report_extensions = _normalize_report_extensions(report_extensions)
+    elif isinstance(manifest_extensions, (list, tuple)):
+        resolved_report_extensions = _normalize_report_extensions(manifest_extensions)
+    elif resolved_stage in {"B07", "B08", "B09"}:
+        resolved_report_extensions = B07_DEFAULT_REPORT_EXTENSIONS
+    else:
+        resolved_report_extensions = ()
+
+    manifest_beam_policy = (
+        manifest_upgrades.get("beam_policy")
+        if isinstance(manifest_upgrades, Mapping)
+        else None
+    )
+    if beam_policy is not None:
+        if not isinstance(beam_policy, BeamPolicy):
+            raise ValueError("beam_policy must be a BeamPolicy instance")
+        resolved_beam_policy = beam_policy
+    elif isinstance(manifest_beam_policy, Mapping):
+        resolved_beam_policy = BeamPolicy(
+            normalize_column_outcomes=bool(
+                manifest_beam_policy.get("normalize_column_outcomes", False)
+            ),
+            soft_unequal_alternatives=bool(
+                manifest_beam_policy.get("soft_unequal_alternatives", False)
+            ),
+            expand_single_unit_residue_ties=bool(
+                manifest_beam_policy.get("expand_single_unit_residue_ties", False)
+            ),
+            tied_confidence_threshold=manifest_beam_policy.get(
+                "tied_confidence_threshold", None
+            ),
+            survey_child_beam_top_k=manifest_beam_policy.get(
+                "survey_child_beam_top_k", None
+            ),
+            max_group_deviations=manifest_beam_policy.get(
+                "max_group_deviations", None
+            ),
+            peripheral_residue_policy=manifest_beam_policy.get(
+                "peripheral_residue_policy", "witness_default"
+            ),
+        )
+    elif resolved_stage == "B09":
+        resolved_beam_policy = B09_DEFAULT_BEAM_POLICY
+    elif resolved_stage == "B08":
+        resolved_beam_policy = B08_DEFAULT_BEAM_POLICY
+    else:
+        resolved_beam_policy = DEFAULT_LIVE_BEAM_POLICY
+
+    manifest_pclass_mode = (
+        manifest_upgrades.get("phoneme_class_mode")
+        if isinstance(manifest_upgrades, Mapping)
+        else None
+    )
+    if phoneme_class_mode is not None:
+        resolved_phoneme_class_mode = str(phoneme_class_mode)
+    elif isinstance(manifest_pclass_mode, str) and manifest_pclass_mode:
+        resolved_phoneme_class_mode = manifest_pclass_mode
+    elif resolved_stage == "B09":
+        resolved_phoneme_class_mode = B09_DEFAULT_PHONEME_CLASS_MODE
+    else:
+        resolved_phoneme_class_mode = "off"
+    if resolved_phoneme_class_mode not in PHONEME_CLASS_MODES:
+        raise ValueError(
+            f"Unsupported phoneme_class_mode {resolved_phoneme_class_mode!r}; "
+            f"expected one of {PHONEME_CLASS_MODES}"
+        )
+
+    manifest_pclass_file = (
+        manifest_upgrades.get("phoneme_classes_file")
+        if isinstance(manifest_upgrades, Mapping)
+        else None
+    )
+    if phoneme_classes_file is not None:
+        resolved_phoneme_classes_file: str | None = str(phoneme_classes_file)
+    elif (
+        resolved_phoneme_class_mode == "file"
+        and isinstance(manifest_pclass_file, str)
+        and manifest_pclass_file
+    ):
+        resolved_phoneme_classes_file = manifest_pclass_file
+    else:
+        resolved_phoneme_classes_file = None
+
+    if resolved_phoneme_class_mode == "file" and not resolved_phoneme_classes_file:
+        raise ValueError(
+            "--phoneme-classes-file PATH is required when phoneme_class_mode='file'"
+        )
+    if resolved_phoneme_class_mode != "file" and resolved_phoneme_classes_file is not None:
+        raise ValueError(
+            "--phoneme-classes-file is only valid with phoneme_class_mode='file'"
+        )
+
+    default_run_prefix = (
+        "b06b"
+        if resolved_stage == "B06" and experiment_dir.name.lower().startswith("b06b-")
+        else resolved_stage.lower()
+    )
     run_id = (
         str(manifest_arm["run_id"])
         if isinstance(manifest_arm, Mapping) and isinstance(manifest_arm.get("run_id"), str)
-        else f"{resolved_stage.lower()}-{resolved_family}-gemini"
+        else f"{default_run_prefix}-{resolved_family}-gemini"
     )
     if resolved_family == "polynesian":
         gate_node_id = POLYNESIAN_GATE_NODE_ID
         payload_filename = "polynesian.payload.json"
         default_definition = POLYNESIAN_DEFINITION
         max_total_turns = POLYNESIAN_MAX_TOTAL_TURNS
-        stage1_caps = dict(POLYNESIAN_STAGE1_CAPS)
-        stage2_caps = dict(POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
-        expected_s1_range = (0.35, 0.90)
-        expected_s2_range = (1.50, 3.50)
+        if resolved_stage == "B09":
+            stage1_caps = dict(B09_POLYNESIAN_STAGE1_CAPS)
+            stage2_caps = dict(B09_POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
+            expected_s1_range = (0.35, 0.90)
+            expected_s2_range = (3.50, 5.50)
+        elif resolved_stage in {"B06", "B07", "B08"}:
+            stage1_caps = dict(B06_POLYNESIAN_STAGE1_CAPS)
+            stage2_caps = dict(B06_POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
+            expected_s1_range = (0.35, 0.90)
+            expected_s2_range = (3.50, 5.50)
+        else:
+            stage1_caps = dict(POLYNESIAN_STAGE1_CAPS)
+            stage2_caps = dict(POLYNESIAN_STAGE2_CUMULATIVE_CAPS)
+            expected_s1_range = (0.35, 0.90)
+            expected_s2_range = (1.50, 3.50)
         tones_required = False
     else:
         gate_node_id = BURMISH_GATE_NODE_ID
         payload_filename = "burmish.payload.json"
         default_definition = BURMISH_DEFINITION
         max_total_turns = MAX_TOTAL_TURNS
-        if resolved_stage == "B04":
+        if resolved_stage == "B09":
+            stage1_caps = dict(B09_BURMISH_STAGE1_CAPS)
+            stage2_caps = dict(B09_BURMISH_STAGE2_CUMULATIVE_CAPS)
+            expected_s1_range = (0.60, 1.50)
+            expected_s2_range = (2.00, 4.00)
+        elif resolved_stage in {"B04", "B06", "B07", "B08"}:
             stage1_caps = dict(B04_BURMISH_STAGE1_CAPS)
             stage2_caps = dict(B04_BURMISH_STAGE2_CUMULATIVE_CAPS)
             expected_s1_range = (0.60, 1.50)
@@ -845,6 +1102,10 @@ def resolve_benchmark_profile(
         expected_stage2_cached_range=expected_s2_range,
         tones_required=tones_required,
         manifest_filename=f"manifest.{resolved_stage.lower()}-{resolved_family}.json",
+        report_extensions=resolved_report_extensions,
+        beam_policy=resolved_beam_policy,
+        phoneme_class_mode=resolved_phoneme_class_mode,
+        phoneme_classes_file=resolved_phoneme_classes_file,
     )
 
 
@@ -933,7 +1194,13 @@ def source_manifest() -> dict[str, Any]:
     }
 
 
-def behavioural_digests(protocol: str, instructions_path: Path | None = None) -> dict[str, str]:
+def behavioural_digests(
+    protocol: str,
+    instructions_path: Path | None = None,
+    *,
+    phoneme_class_mode: str = "off",
+    phoneme_classes_file: str | None = None,
+) -> dict[str, str]:
     from types import SimpleNamespace
     from cognate_reconstruction import cli
 
@@ -941,6 +1208,8 @@ def behavioural_digests(protocol: str, instructions_path: Path | None = None) ->
         inventory_protocol=protocol,
         agent_instructions=str(instructions_path) if instructions_path else None,
         anchors=None,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     return cli._behavioural_input_digests(args)
 
@@ -952,6 +1221,10 @@ def first_node_prompt(
     node_id: str,
     *,
     tied_confidence_threshold: float | None = TIED_CONFIDENCE_THRESHOLD,
+    beam_policy: BeamPolicy | None = None,
+    report_extensions: Sequence[str] = (),
+    phoneme_class_mode: str = "off",
+    phoneme_classes_file: str | None = None,
 ) -> dict[str, Any]:
     """Digest of the exact first request a session at `node_id` receives (`$0` scripted peek)."""
     captured: dict[str, dict[str, Any]] = {}
@@ -992,6 +1265,11 @@ def first_node_prompt(
                 ),
             )
 
+    phoneme_classes_spec = (
+        load_phoneme_classes_file(Path(phoneme_classes_file).expanduser())
+        if phoneme_class_mode == "file" and phoneme_classes_file
+        else None
+    )
     service = ReconstructionService(
         AgenticNodeReconstructor(
             AgentOrchestrator(
@@ -1003,6 +1281,10 @@ def first_node_prompt(
                 compaction_watermark_tokens=COMPACTION_WATERMARK_TOKENS,
             ),
             tied_confidence_threshold=tied_confidence_threshold,
+            beam_policy=beam_policy,
+            report_extensions=tuple(report_extensions),
+            phoneme_class_mode=phoneme_class_mode,
+            phoneme_classes_spec=phoneme_classes_spec,
         )
     )
     try:
@@ -1050,8 +1332,55 @@ def _common_semantic_infer_flags(
     payload_path: Path | None = None,
     inventory_protocol: str = B02_DEFAULT_PROTOCOL,
     payload_filename: str = "burmish.payload.json",
+    report_extensions: Sequence[str] = (),
+    beam_policy: BeamPolicy = DEFAULT_LIVE_BEAM_POLICY,
+    phoneme_class_mode: str = "off",
+    phoneme_classes_file: str | None = None,
 ) -> list[str]:
     resolved_payload = payload_path or (inputs_dir / payload_filename)
+    normalized_extensions = _normalize_report_extensions(report_extensions)
+    extension_flags = [
+        flag
+        for ext in normalized_extensions
+        for flag in ("--report-extension", ext)
+    ]
+    p3_flags: list[str] = []
+    if beam_policy.normalize_column_outcomes:
+        p3_flags.append("--normalize-column-outcomes")
+    if beam_policy.soft_unequal_alternatives:
+        p3_flags.append("--soft-unequal-alternatives")
+    if beam_policy.expand_single_unit_residue_ties:
+        p3_flags.append("--expand-single-unit-residue-ties")
+    p3_flags.extend(
+        [
+            "--survey-child-beam-top-k",
+            (
+                str(beam_policy.survey_child_beam_top_k)
+                if beam_policy.survey_child_beam_top_k is not None
+                else "none"
+            ),
+            "--max-group-deviations",
+            (
+                str(beam_policy.max_group_deviations)
+                if beam_policy.max_group_deviations is not None
+                else "none"
+            ),
+        ]
+    )
+    if beam_policy.peripheral_residue_policy != "witness_default":
+        p3_flags.extend(
+            ["--peripheral-residue-policy", beam_policy.peripheral_residue_policy]
+        )
+    threshold_flags = (
+        ["--tied-confidence-threshold", str(beam_policy.tied_confidence_threshold)]
+        if beam_policy.tied_confidence_threshold is not None
+        else []
+    )
+    pclass_flags: list[str] = []
+    if phoneme_class_mode != "off":
+        pclass_flags.extend(["--phoneme-class-mode", phoneme_class_mode])
+        if phoneme_classes_file:
+            pclass_flags.extend(["--phoneme-classes-file", phoneme_classes_file])
     return [
         "--input",
         str(resolved_payload),
@@ -1067,8 +1396,7 @@ def _common_semantic_infer_flags(
         str(inputs_dir / "provider-config.json"),
         "--inventory-protocol",
         inventory_protocol,
-        "--tied-confidence-threshold",
-        str(TIED_CONFIDENCE_THRESHOLD),
+        *threshold_flags,
         "--compaction-watermark-tokens",
         str(COMPACTION_WATERMARK_TOKENS),
         "--max-turns",
@@ -1085,6 +1413,9 @@ def _common_semantic_infer_flags(
         str(TIMEOUT_SECONDS),
         "--reasoning-history",
         "auto",
+        *p3_flags,
+        *pclass_flags,
+        *extension_flags,
     ]
 
 
@@ -1099,6 +1430,10 @@ def stage1_argv(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1107,6 +1442,10 @@ def stage1_argv(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
+        beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     inputs_dir = experiment_dir / "inputs"
     target_run = (
@@ -1122,6 +1461,10 @@ def stage1_argv(
             payload_path=payload_path,
             inventory_protocol=profile.protocol,
             payload_filename=profile.payload_filename,
+            report_extensions=profile.report_extensions,
+            beam_policy=profile.beam_policy,
+            phoneme_class_mode=profile.phoneme_class_mode,
+            phoneme_classes_file=profile.phoneme_classes_file,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -1155,6 +1498,10 @@ def stage2_resume_argv(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1163,6 +1510,10 @@ def stage2_resume_argv(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
+        beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     inputs_dir = experiment_dir / "inputs"
     target_run = (
@@ -1178,6 +1529,10 @@ def stage2_resume_argv(
             payload_path=payload_path,
             inventory_protocol=profile.protocol,
             payload_filename=profile.payload_filename,
+            report_extensions=profile.report_extensions,
+            beam_policy=profile.beam_policy,
+            phoneme_class_mode=profile.phoneme_class_mode,
+            phoneme_classes_file=profile.phoneme_classes_file,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -1277,6 +1632,10 @@ def freeze(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
     price_table_source: Path = GEMINI_PRICE_TABLE,
     include_banked_critic_baselines: bool = True,
 ) -> dict[str, Any]:
@@ -1288,6 +1647,10 @@ def freeze(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
+        beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
         definition=definition,
         ignore_frozen_manifest=True,
     )
@@ -1364,6 +1727,10 @@ def freeze(
         family=profile.family,
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
+        report_extensions=profile.report_extensions,
+        beam_policy=profile.beam_policy,
+        phoneme_class_mode=profile.phoneme_class_mode,
+        phoneme_classes_file=profile.phoneme_classes_file,
     )
     s2_argv = stage2_resume_argv(
         experiment_dir,
@@ -1372,6 +1739,10 @@ def freeze(
         family=profile.family,
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
+        report_extensions=profile.report_extensions,
+        beam_policy=profile.beam_policy,
+        phoneme_class_mode=profile.phoneme_class_mode,
+        phoneme_classes_file=profile.phoneme_classes_file,
     )
 
     try:
@@ -1384,13 +1755,59 @@ def freeze(
         if (profile.stage == "B02" and profile.family == "burmish")
         else ["--stage", profile.stage, "--family", profile.family]
     )
+    ext_clause = (
+        f", report_extensions={list(profile.report_extensions)}"
+        if profile.report_extensions
+        else ""
+    )
+    p3_flag_names = [
+        flag
+        for enabled, flag in (
+            (profile.beam_policy.normalize_column_outcomes, "--normalize-column-outcomes"),
+            (profile.beam_policy.soft_unequal_alternatives, "--soft-unequal-alternatives"),
+            (
+                profile.beam_policy.expand_single_unit_residue_ties,
+                "--expand-single-unit-residue-ties",
+            ),
+        )
+        if enabled
+    ]
+    if profile.beam_policy.survey_child_beam_top_k is not None:
+        p3_flag_names.append(
+            f"--survey-child-beam-top-k {profile.beam_policy.survey_child_beam_top_k}"
+        )
+    if profile.beam_policy.max_group_deviations is not None:
+        p3_flag_names.append(
+            f"--max-group-deviations {profile.beam_policy.max_group_deviations}"
+        )
+    if profile.beam_policy.peripheral_residue_policy != "witness_default":
+        p3_flag_names.append(
+            f"--peripheral-residue-policy {profile.beam_policy.peripheral_residue_policy}"
+        )
+    has_p3_flags = bool(p3_flag_names)
+    has_custom_beam_policy = (
+        profile.stage in {"B08", "B09"}
+        or has_p3_flags
+        or profile.beam_policy.tied_confidence_threshold != TIED_CONFIDENCE_THRESHOLD
+    )
+    p3_clause = f", beam_policy=[{', '.join(p3_flag_names)}]" if p3_flag_names else ""
+    pclass_clause = (
+        f", phoneme_class_mode={profile.phoneme_class_mode}"
+        if profile.phoneme_class_mode != "off"
+        else ""
+    )
+    threshold_clause = (
+        f"--tied-confidence-threshold {profile.beam_policy.tied_confidence_threshold}, "
+        if profile.beam_policy.tied_confidence_threshold is not None
+        else "tied_confidence_threshold=None, "
+    )
     if profile.family == "polynesian":
         question = (
             f"On real CLDF Polynesian ({', '.join(internal_nodes)}; 46 root concepts, "
             f"10 daughters), how does {HARNESS_MODEL} ({REASONING_EFFORT} thinking, "
             f"max_tokens={profile.max_output_tokens}, protocol={profile.protocol}, "
-            f"--tied-confidence-threshold {TIED_CONFIDENCE_THRESHOLD}, "
-            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}) perform on "
+            f"{threshold_clause}"
+            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{p3_clause}{pclass_clause}{ext_clause}) perform on "
             "symbol-exact/NED metrics and R06 corpus-wide phonological contrast preservation?"
         )
         downstream_note = (
@@ -1404,8 +1821,8 @@ def freeze(
             "37 Old Burmese proxy concepts, morpheme-sliced cog:* units, and 4 contrastive "
             f"tone categories kept 100% intact), how does {HARNESS_MODEL} "
             f"({REASONING_EFFORT} thinking, max_tokens={profile.max_output_tokens}, "
-            f"--tied-confidence-threshold {TIED_CONFIDENCE_THRESHOLD}, "
-            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}) perform against pre-R01 banked Gemini "
+            f"{threshold_clause}"
+            f"--compaction-watermark-tokens {COMPACTION_WATERMARK_TOKENS}{p3_clause}{pclass_clause}{ext_clause}) perform against pre-R01 banked Gemini "
             "sweeps and deterministic ceilings on both symbol-exact/NED metrics and R06 "
             "corpus-wide phonological+tonal contrast preservation?"
         )
@@ -1460,21 +1877,48 @@ def freeze(
         "model_visible": {
             "instructions_sha256": _hash_text(instructions),
             "packaged_instructions_sha256": _hash_text(packaged_base_instructions),
-            **behavioural_digests(profile.protocol, None),
+            **behavioural_digests(
+                profile.protocol,
+                None,
+                phoneme_class_mode=profile.phoneme_class_mode,
+                phoneme_classes_file=profile.phoneme_classes_file,
+            ),
             f"first_request_{profile.gate_node_id}": first_node_prompt(
                 payload,
                 instructions,
                 profile.protocol,
                 profile.gate_node_id,
-                tied_confidence_threshold=TIED_CONFIDENCE_THRESHOLD,
+                tied_confidence_threshold=profile.beam_policy.tied_confidence_threshold,
+                beam_policy=profile.beam_policy,
+                report_extensions=profile.report_extensions,
+                phoneme_class_mode=profile.phoneme_class_mode,
+                phoneme_classes_file=profile.phoneme_classes_file,
             ),
             "downstream_requests": downstream_note,
         },
         "native_profile": profile.protocol,
         "runtime_upgrades": {
-            "tied_confidence_threshold": TIED_CONFIDENCE_THRESHOLD,
+            "tied_confidence_threshold": profile.beam_policy.tied_confidence_threshold,
             "compaction_watermark_tokens": COMPACTION_WATERMARK_TOKENS,
             "local_qwen_reserved_watermark_tokens": LOCAL_QWEN_WATERMARK_TOKENS,
+            "report_extensions": list(profile.report_extensions),
+            **(
+                {"beam_policy": profile.beam_policy.settings_dict()}
+                if has_custom_beam_policy
+                else {}
+            ),
+            **(
+                {
+                    "phoneme_class_mode": profile.phoneme_class_mode,
+                    **(
+                        {"phoneme_classes_file": profile.phoneme_classes_file}
+                        if profile.phoneme_classes_file
+                        else {}
+                    ),
+                }
+                if (profile.stage == "B09" or profile.phoneme_class_mode != "off")
+                else {}
+            ),
         },
         "trials": 1,
         "replication": (
@@ -1501,8 +1945,26 @@ def freeze(
                 "temperature": TEMPERATURE,
                 "timeout": TIMEOUT_SECONDS,
                 "max_output_tokens": profile.max_output_tokens,
-                "tied_confidence_threshold": TIED_CONFIDENCE_THRESHOLD,
+                "tied_confidence_threshold": profile.beam_policy.tied_confidence_threshold,
                 "compaction_watermark_tokens": COMPACTION_WATERMARK_TOKENS,
+                "report_extensions": list(profile.report_extensions),
+                **(
+                    {"beam_policy": profile.beam_policy.settings_dict()}
+                    if has_custom_beam_policy
+                    else {}
+                ),
+                **(
+                    {
+                        "phoneme_class_mode": profile.phoneme_class_mode,
+                        **(
+                            {"phoneme_classes_file": profile.phoneme_classes_file}
+                            if profile.phoneme_classes_file
+                            else {}
+                        ),
+                    }
+                    if (profile.stage == "B09" or profile.phoneme_class_mode != "off")
+                    else {}
+                ),
                 "shared_run_dir": str(target_run),
                 "run_id": profile.run_id,
                 f"stage1_{profile.gate_node_id}_gate": {
@@ -1768,6 +2230,10 @@ def run_stage1(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
 ) -> dict[str, Any]:
     """Launch Stage 1 (`--stop-after-node <gate_node_id>`) into a clean shared `run_dir`."""
     experiment_dir = experiment_dir.resolve()
@@ -1777,6 +2243,10 @@ def run_stage1(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
+        beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     target_run = (
         run_dir or default_run_dir(experiment_dir, stage=profile.stage, family=profile.family)
@@ -1806,6 +2276,10 @@ def run_stage1(
         family=profile.family,
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
+        report_extensions=profile.report_extensions,
+        beam_policy=profile.beam_policy,
+        phoneme_class_mode=profile.phoneme_class_mode,
+        phoneme_classes_file=profile.phoneme_classes_file,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -1980,6 +2454,12 @@ def gate_stage1(
     return gate_payload
 
 
+def _has_cli_flag(args: Sequence[str], flag: str) -> bool:
+    """Return True if *flag* is present in *args* (`--flag val` or `--flag=val`)."""
+    prefix = f"{flag}="
+    return any(arg == flag or arg.startswith(prefix) for arg in args)
+
+
 def run_stage2_resume(
     experiment_dir: Path = DEFAULT_EXPERIMENT_DIR,
     *,
@@ -1992,8 +2472,30 @@ def run_stage2_resume(
     family: str | None = None,
     protocol: str | None = None,
     max_output_tokens: int | None = None,
+    report_extensions: Sequence[str] | None = None,
+    beam_policy: BeamPolicy | None = None,
+    phoneme_class_mode: str | None = None,
+    phoneme_classes_file: str | None = None,
+    unknown_cost_reserve_usd: float | None = None,
+    resume_max_turns: int | None = None,
+    resume_max_tool_calls: int | None = None,
 ) -> dict[str, Any]:
     """Resume the Stage 1 checkpoint directory through the remaining family nodes."""
+    from cognate_reconstruction.cli import _validate_resume_loop_limit
+
+    unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
+        unknown_cost_reserve_usd, name="--unknown-cost-reserve-usd"
+    )
+    resume_max_turns = _validate_resume_loop_limit(
+        resume_max_turns,
+        flag_name="--resume-max-turns",
+        limit_label="per-node turn limit",
+    )
+    resume_max_tool_calls = _validate_resume_loop_limit(
+        resume_max_tool_calls,
+        flag_name="--resume-max-tool-calls",
+        limit_label="per-node tool-call limit",
+    )
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
         experiment_dir,
@@ -2001,6 +2503,10 @@ def run_stage2_resume(
         family=family,
         protocol=protocol,
         max_output_tokens=max_output_tokens,
+        report_extensions=report_extensions,
+        beam_policy=beam_policy,
+        phoneme_class_mode=phoneme_class_mode,
+        phoneme_classes_file=phoneme_classes_file,
     )
     target_run = (
         run_dir or default_run_dir(experiment_dir, stage=profile.stage, family=profile.family)
@@ -2036,29 +2542,47 @@ def run_stage2_resume(
             return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
 
     prior_resources = read_run_resources(target_run)
-    if not prior_resources.cost_known:
-        reason = (
-            f"stage1_cost_unknown: {prior_resources.unknown_cost_requests} request(s) of unknown cost"
-        )
-        return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
     stage2_cap_usd = float(profile.stage2_caps["max_total_cost_usd"])
-    if prior_resources.known_cost_usd >= stage2_cap_usd:
+    effective_prior_cost = prior_resources.known_cost_usd
+    if not prior_resources.cost_known:
+        if unknown_cost_reserve_usd is None:
+            reason = (
+                f"stage1_cost_unknown: {prior_resources.unknown_cost_requests} request(s) of unknown cost"
+            )
+            return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
+        effective_prior_cost += prior_resources.unknown_cost_requests * unknown_cost_reserve_usd
+    if effective_prior_cost >= stage2_cap_usd:
         reason = (
-            f"stage2_cap_exhausted: prior spend ${prior_resources.known_cost_usd:.4f} "
+            f"stage2_cap_exhausted: prior spend ${effective_prior_cost:.4f} "
+            f"(reported ${prior_resources.known_cost_usd:.4f}, "
+            f"unknown_cost_requests={prior_resources.unknown_cost_requests}) "
             f">= ${stage2_cap_usd:.2f}"
         )
         return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
+
+    forwarded_extra_args = list(extra_infer_args)
+    for flag, value in (
+        ("--unknown-cost-reserve-usd", unknown_cost_reserve_usd),
+        ("--resume-max-turns", resume_max_turns),
+        ("--resume-max-tool-calls", resume_max_tool_calls),
+    ):
+        if value is not None and not _has_cli_flag(forwarded_extra_args, flag):
+            forwarded_extra_args.extend([flag, str(value)])
 
     argv = stage2_resume_argv(
         experiment_dir,
         run_dir=target_run,
         payload_path=payload_path,
         python_executable=sys.executable,
-        extra_args=extra_infer_args,
+        extra_args=forwarded_extra_args,
         stage=profile.stage,
         family=profile.family,
         protocol=profile.protocol,
         max_output_tokens=profile.max_output_tokens,
+        report_extensions=profile.report_extensions,
+        beam_policy=profile.beam_policy,
+        phoneme_class_mode=profile.phoneme_class_mode,
+        phoneme_classes_file=profile.phoneme_classes_file,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -2147,6 +2671,459 @@ def compute_r06_contrast_by_target(eval_report) -> dict[str, dict[str, Any]]:
     return out
 
 
+def join_assembly_provenance_with_targets(
+    critic_report: Mapping[str, Any],
+    eval_report,
+) -> dict[str, Any]:
+    """Join gold-free critic `assembly_provenance` against `eval_report` target hits/misses.
+
+    Reports observational P1 locus precision/recall on misses vs hits per target node
+    without ever passing gold into the critic.
+    """
+    diagnostics = critic_report.get("diagnostics")
+    prov_by_node = (
+        diagnostics.get("assembly_provenance")
+        if isinstance(diagnostics, Mapping)
+        else None
+    )
+    if not isinstance(prov_by_node, Mapping):
+        return {"targets": {}}
+
+    category_keys = (
+        "provenance_flagged_any",
+        "structural_locus_any",
+        "single_clade_passthrough",
+        "peripheral_single_witness",
+        "multi_witness_uncommitted_mix",
+        "uncommitted_multi_witness_core",
+    )
+
+    targets_out: dict[str, Any] = {}
+    skipped_targets: dict[str, str] = {}
+    for target in eval_report.targets:
+        node_id = target.node_id
+        node_prov = prov_by_node.get(node_id)
+        if not isinstance(node_prov, Mapping):
+            continue
+        if target.output_kind != "committed":
+            skipped_targets[node_id] = f"output_kind={target.output_kind}"
+            continue
+        if node_prov.get("columns_stripped", False):
+            skipped_targets[node_id] = "columns_stripped"
+            continue
+        evaluated_ids = {c.concept_id for c in target.evaluation.concepts}
+        misses = {c.concept_id for c in target.evaluation.concepts if not c.top_exact_match}
+        hits = evaluated_ids - misses
+        concept_ids_map = node_prov.get("concept_ids")
+        if not isinstance(concept_ids_map, Mapping):
+            concept_ids_map = {}
+
+        categories: dict[str, Any] = {}
+        for cat in category_keys:
+            flagged = {
+                str(cid) for cid in (concept_ids_map.get(cat) or ())
+            } & evaluated_ids
+            on_misses = sorted(flagged & misses)
+            on_hits = sorted(flagged & hits)
+            flagged_n = len(flagged)
+            miss_n = len(misses)
+            hit_n = len(hits)
+            categories[cat] = {
+                "flagged_evaluated_count": flagged_n,
+                "flagged_on_misses": len(on_misses),
+                "miss_count": miss_n,
+                "miss_recall": (len(on_misses) / miss_n if miss_n else None),
+                "flagged_on_hits": len(on_hits),
+                "hit_count": hit_n,
+                "hit_flag_rate": (len(on_hits) / hit_n if hit_n else None),
+                "miss_precision": (len(on_misses) / flagged_n if flagged_n else None),
+                "flagged_miss_concept_ids": on_misses,
+                "flagged_hit_concept_ids": on_hits,
+            }
+
+        targets_out[node_id] = {
+            "node_id": node_id,
+            "target_validity": (
+                target.evaluation.target_validity.value
+                if target.evaluation.target_validity
+                else None
+            ),
+            "evaluated_concepts": len(evaluated_ids),
+            "top_exact_matches": len(hits),
+            "top_miss_count": len(misses),
+            "categories": categories,
+        }
+
+    return {"targets": targets_out, "skipped_targets": skipped_targets}
+
+
+def _replay_node_overlays(
+    node_id: str,
+    child_beams: tuple[Any, ...],
+    trajectory: Any | None,
+    *,
+    seg_overlay_id: str | None,
+    aln_overlay_id: str | None,
+    aligner: LingPyAligner,
+    survey_child_beam_top_k: int | None = None,
+) -> tuple[tuple[Any, ...], tuple[AlignmentOverride, ...], dict[str, Any]]:
+    """Replay ``segment_morphemes`` and ``realign`` tool overlays from a node trajectory."""
+    if (seg_overlay_id is None and aln_overlay_id is None) or trajectory is None:
+        return (
+            child_beams,
+            (),
+            {
+                "segmentation_overlay_id": seg_overlay_id,
+                "alignment_overlay_id": aln_overlay_id,
+                "segmentation_replayed": False,
+                "alignment_replayed": False,
+            },
+        )
+    exchanges = tool_exchanges(trajectory)
+    ctx = AgentContext(
+        node_id=node_id,
+        child_lexicons=tuple(beam_to_lexicon(b) for b in child_beams),
+        child_beams=child_beams,
+        aligner=aligner,
+        survey_child_beam_top_k=survey_child_beam_top_k,
+    )
+    overlay_reg = default_tool_registry(inventory_protocol="full-payload")
+    for ex in exchanges:
+        if not ex.get("ok"):
+            continue
+        ex_name = ex.get("name")
+        if ex_name not in ("segment_morphemes", "realign"):
+            continue
+        try:
+            overlay_reg.execute(
+                LLMToolCall(
+                    call_id=str(ex.get("call_id") or "replay-overlay"),
+                    name=str(ex_name),
+                    arguments=dict(ex.get("arguments") or {}),
+                ),
+                ctx,
+            )
+        except Exception:
+            pass
+
+    scored_children = child_beams
+    seg_replayed = False
+    if seg_overlay_id is not None and seg_overlay_id in ctx.overlays:
+        scored_children = tuple(
+            _apply_overlay(beam, ctx, seg_overlay_id) for beam in child_beams
+        )
+        seg_replayed = True
+
+    overrides: tuple[AlignmentOverride, ...] = ()
+    aln_replayed = False
+    if aln_overlay_id is not None:
+        if aln_overlay_id in ctx.alignment_overlays:
+            overrides = ctx.alignment_overrides(aln_overlay_id)
+            aln_replayed = True
+        else:
+            # Fallback when upstream counterfactual beam shifts invalidated live joins_set_id:
+            # recover the AlignmentOverride objects directly from the accepted realign exchange.
+            matched_realign = None
+            for ex in exchanges:
+                if not ex.get("ok") or ex.get("name") != "realign":
+                    continue
+                res = ex.get("result") or {}
+                if (
+                    res.get("alignment_overlay_id") == aln_overlay_id
+                    or res.get("overlay_id") == aln_overlay_id
+                ):
+                    matched_realign = ex
+                    break
+            if matched_realign is not None:
+                raw_ovs = (matched_realign.get("arguments") or {}).get("overrides") or ()
+                recovered: list[AlignmentOverride] = []
+                for raw_ov in raw_ovs:
+                    if isinstance(raw_ov, Mapping):
+                        try:
+                            recovered.append(AlignmentOverride.model_validate(raw_ov))
+                        except Exception:
+                            pass
+                if recovered:
+                    overrides = tuple(recovered)
+                    aln_replayed = True
+
+    return (
+        scored_children,
+        overrides,
+        {
+            "segmentation_overlay_id": seg_overlay_id,
+            "alignment_overlay_id": aln_overlay_id,
+            "segmentation_replayed": seg_replayed,
+            "alignment_replayed": aln_replayed,
+            "override_count": len(overrides),
+        },
+    )
+
+
+def _legacy_peripheral_span_id(
+    concept_id: str,
+    position: str,
+    witness_child_id: str,
+    column_indices: Sequence[int],
+    evidence_column_ids: Sequence[str | None],
+) -> str:
+    """Recompute the pre-Wave-1B coordinate-hashed ``pspan-*`` identifier for legacy runs."""
+    col_keys = [
+        ev_id if ev_id is not None else f"col:{k}"
+        for k, ev_id in zip(column_indices, evidence_column_ids, strict=True)
+    ]
+    digest = hashlib.sha256(
+        json.dumps(
+            [concept_id, position, witness_child_id, col_keys],
+            ensure_ascii=True,
+        ).encode()
+    ).hexdigest()[:12]
+    return f"pspan-{digest}"
+
+
+def _alignment_reflexes_by_column(
+    aln: Any,
+    child_ids: Sequence[str],
+) -> tuple[tuple[str | None, ...], ...]:
+    """Return column-major reflexes aligned to ``child_ids`` order for an ``AlignmentResult``."""
+    members = getattr(aln, "members", ()) or ()
+    if not members:
+        return ()
+    width = len(members[0].aligned_segments)
+    by_var = {m.variety_id: m.aligned_segments for m in members}
+    return tuple(
+        tuple(by_var[cid][col_i] if cid in by_var else None for cid in child_ids)
+        for col_i in range(width)
+    )
+
+
+def _spans_index_from_reading(
+    reading: Any,
+    child_ids: Sequence[str],
+) -> tuple[
+    dict[str, set[str]],
+    dict[tuple[str, str, str, tuple[str, ...]], str],
+    dict[str, tuple[str, str, str, tuple[str, ...]]],
+]:
+    """Build span-ID lookup tables for semantic and legacy coordinate ``pspan-*`` IDs."""
+    span_ids_by_concept: dict[str, set[str]] = {}
+    sig_to_semantic_id: dict[tuple[str, str, str, tuple[str, ...]], str] = {}
+    any_id_to_sig: dict[str, tuple[str, str, str, tuple[str, ...]]] = {}
+    if reading is None:
+        return span_ids_by_concept, sig_to_semantic_id, any_id_to_sig
+    for aln in reading.alignments:
+        reflexes_by_col = _alignment_reflexes_by_column(aln, child_ids)
+        width = len(reflexes_by_col)
+        ev_col_ids = tuple(
+            ecol.column_id for ecol in aln.evidence_columns
+        ) if len(aln.evidence_columns) == width else None
+        unit_ids = tuple(
+            ecol.scope_id for ecol in aln.evidence_columns
+        ) if len(aln.evidence_columns) == width else None
+        spans = identify_peripheral_spans(
+            aln.concept_id,
+            child_ids,
+            reflexes_by_col,
+            evidence_column_ids=ev_col_ids,
+            unit_ids=unit_ids,
+            resolved_by_column=None,
+        )
+        for sp in spans:
+            material = tuple(
+                s for s in sp.segments if s not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            )
+            sig = (sp.concept_id, sp.position, sp.witness_child_id, material)
+            span_ids_by_concept.setdefault(sp.concept_id, set()).add(
+                sp.peripheral_span_id
+            )
+            sig_to_semantic_id.setdefault(sig, sp.peripheral_span_id)
+            any_id_to_sig[sp.peripheral_span_id] = sig
+            leg_id = _legacy_peripheral_span_id(
+                sp.concept_id,
+                sp.position,
+                sp.witness_child_id,
+                sp.column_indices,
+                sp.evidence_column_ids,
+            )
+            any_id_to_sig[leg_id] = sig
+    return span_ids_by_concept, sig_to_semantic_id, any_id_to_sig
+
+
+def _rebind_residue_dispositions(
+    dispositions: Sequence[Any],
+    *,
+    reading: Any,
+    live_reading: Any | None,
+    committed_bindings: Sequence[Any],
+    child_ids: Sequence[str] = (),
+) -> tuple[tuple[Any, ...], dict[str, str]]:
+    """Rebind ``ResidueDisposition`` column coordinates onto ``reading``."""
+    if not dispositions:
+        return (), {}
+    old_col_meta: dict[str, tuple[str, str | None, tuple[str | None, ...], int]] = {}
+    for b in committed_bindings:
+        cid = getattr(b, "concept_id", None)
+        col_id = getattr(b, "column_id", None)
+        if cid and col_id:
+            old_col_meta[col_id] = (
+                cid,
+                getattr(b, "scope_id", None),
+                tuple(getattr(b, "reflexes", ())),
+                int(getattr(b, "column_index", 0)),
+            )
+    if live_reading is not None:
+        for aln in live_reading.alignments:
+            order = child_ids or tuple(m.variety_id for m in aln.members)
+            reflexes_by_col = _alignment_reflexes_by_column(aln, order)
+            for col_i, ecol in enumerate(aln.evidence_columns):
+                reflexes = reflexes_by_col[col_i] if col_i < len(reflexes_by_col) else ()
+                old_col_meta.setdefault(
+                    ecol.column_id,
+                    (aln.concept_id, ecol.scope_id, reflexes, col_i),
+                )
+
+    new_cols_by_concept: dict[
+        str, list[tuple[int, str, str | None, tuple[str | None, ...]]]
+    ] = {}
+    for aln in reading.alignments:
+        order = child_ids or tuple(m.variety_id for m in aln.members)
+        reflexes_by_col = _alignment_reflexes_by_column(aln, order)
+        entries = new_cols_by_concept.setdefault(aln.concept_id, [])
+        for col_i, ecol in enumerate(aln.evidence_columns):
+            reflexes = reflexes_by_col[col_i] if col_i < len(reflexes_by_col) else ()
+            entries.append((col_i, ecol.column_id, ecol.scope_id, reflexes))
+
+    rebound: list[Any] = []
+    rebound_map: dict[str, str] = {}
+    seen_keys: set[tuple[str, int, str | None]] = set()
+    for disp in dispositions:
+        candidates = new_cols_by_concept.get(disp.concept_id, [])
+        if not candidates:
+            continue
+        if disp.evidence_column_id is not None:
+            exact_same = [
+                c for c in candidates if c[1] == disp.evidence_column_id
+            ]
+            if exact_same:
+                col_i, col_id, _, _ = exact_same[0]
+                key = (disp.concept_id, col_i, col_id)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    rebound.append(
+                        disp.model_copy(
+                            update={"column_index": col_i, "evidence_column_id": col_id}
+                        )
+                    )
+                continue
+            meta = old_col_meta.get(disp.evidence_column_id)
+            if meta is not None:
+                _cid, old_scope, old_refs, old_idx = meta
+                matched = [
+                    c
+                    for c in candidates
+                    if c[2] == old_scope and c[3] == old_refs
+                ] or [c for c in candidates if c[3] == old_refs]
+                if matched:
+                    best = min(matched, key=lambda c: abs(c[0] - old_idx))
+                    col_i, col_id, _, _ = best
+                    key = (disp.concept_id, col_i, col_id)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        rebound_map[disp.evidence_column_id] = col_id
+                        rebound.append(
+                            disp.model_copy(
+                                update={
+                                    "column_index": col_i,
+                                    "evidence_column_id": col_id,
+                                }
+                            )
+                        )
+                continue
+        else:
+            max_idx = max(c[0] for c in candidates)
+            if 0 <= disp.column_index <= max_idx:
+                key = (disp.concept_id, disp.column_index, None)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    rebound.append(disp)
+    return tuple(rebound), rebound_map
+
+
+def _rebind_span_dispositions(
+    dispositions: Sequence[Any],
+    *,
+    reading: Any,
+    live_reading: Any | None,
+    live_step: Any | None,
+    child_ids: Sequence[str],
+) -> tuple[tuple[Any, ...], dict[str, str]]:
+    """Rebind ``SpanDisposition`` ``pspan-*`` IDs (including legacy coordinate hashes) onto ``reading``."""
+    if not dispositions:
+        return (), {}
+    new_ids_by_concept, new_sig_to_id, new_any_to_sig = _spans_index_from_reading(
+        reading, child_ids
+    )
+    old_id_to_sig: dict[str, tuple[str, str, str, tuple[str, ...]]] = dict(
+        new_any_to_sig
+    )
+    if live_reading is not None:
+        _, _, live_any_to_sig = _spans_index_from_reading(live_reading, child_ids)
+        old_id_to_sig.update(live_any_to_sig)
+    if live_step is not None:
+        for rep in getattr(live_step, "assembly_reports", ()) or ():
+            if not rep.columns:
+                continue
+            reflexes_by_col = tuple(col.reflexes for col in rep.columns)
+            ev_col_ids = tuple(col.evidence_column_id for col in rep.columns)
+            unit_ids = tuple(col.unit_id for col in rep.columns)
+            spans = identify_peripheral_spans(
+                rep.concept_id,
+                child_ids,
+                reflexes_by_col,
+                evidence_column_ids=ev_col_ids,
+                unit_ids=unit_ids,
+                resolved_by_column=None,
+            )
+            for sp in spans:
+                material = tuple(
+                    s for s in sp.segments if s not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                sig = (sp.concept_id, sp.position, sp.witness_child_id, material)
+                old_id_to_sig.setdefault(sp.peripheral_span_id, sig)
+                leg_id = _legacy_peripheral_span_id(
+                    sp.concept_id,
+                    sp.position,
+                    sp.witness_child_id,
+                    sp.column_indices,
+                    sp.evidence_column_ids,
+                )
+                old_id_to_sig.setdefault(leg_id, sig)
+
+    rebound: list[Any] = []
+    rebound_map: dict[str, str] = {}
+    seen_keys: set[tuple[str, str]] = set()
+    for disp in dispositions:
+        valid_ids = new_ids_by_concept.get(disp.concept_id, set())
+        if disp.peripheral_span_id in valid_ids:
+            key = (disp.concept_id, disp.peripheral_span_id)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                rebound.append(disp)
+            continue
+        sig = old_id_to_sig.get(disp.peripheral_span_id)
+        if sig is not None:
+            new_id = new_sig_to_id.get(sig)
+            if new_id is not None:
+                key = (disp.concept_id, new_id)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    rebound_map[disp.peripheral_span_id] = new_id
+                    rebound.append(
+                        disp.model_copy(update={"peripheral_span_id": new_id})
+                    )
+    return tuple(rebound), rebound_map
+
+
 def counterfactual_assembly_replay(
     run_dir: Path,
     payload: WorkbenchPayload,
@@ -2156,7 +3133,7 @@ def counterfactual_assembly_replay(
     anchor_match_factor: float | None = None,
     anchors_by_node: Mapping[str, Sequence[LexicalForm]] | None = None,
 ) -> dict[str, Any]:
-    """$0 offline replay of saved node commits under `tied_confidence_threshold=None` vs `0.5`."""
+    """$0 offline replay of saved node commits under `threshold=None`, `0.5`, and opt-in P3 `BeamPolicy`."""
     dataset = ingest_payload(payload)
     root = parse_newick(dataset.tree.newick)
     ids = assign_node_ids(root)
@@ -2186,28 +3163,33 @@ def counterfactual_assembly_replay(
         else (cfg.get("anchor_match_factor") if isinstance(cfg, dict) and cfg.get("anchor_match_factor") is not None else 100.0)
     )
 
-    checkpoint = (
-        CheckpointStore(run_dir / "checkpoint.json").load()
-        if (run_dir / "checkpoint.json").exists()
-        else None
-    )
-    live_steps: dict[str, ReconstructionStep] = {}
-    for raw_step in ((result_raw or {}).get("snapshot") or {}).get("steps", ()):
-        step = step_from_artifact(raw_step)
-        live_steps[step.parent_node_id] = step
-    if checkpoint is not None:
-        for node_id, step in checkpoint.steps_by_node.items():
-            live_steps.setdefault(node_id, step)
+    with tolerant_legacy_deserialization():
+        checkpoint = (
+            CheckpointStore(run_dir / "checkpoint.json").load()
+            if (run_dir / "checkpoint.json").exists()
+            else None
+        )
+        live_steps: dict[str, ReconstructionStep] = {}
+        for raw_step in ((result_raw or {}).get("snapshot") or {}).get("steps", ()):
+            step = step_from_artifact(raw_step)
+            live_steps[step.parent_node_id] = step
+        if checkpoint is not None:
+            for node_id, step in checkpoint.steps_by_node.items():
+                live_steps.setdefault(node_id, step)
 
-    trajectories = (
-        list(TrajectoryDatasetBuilder.read_jsonl(run_dir / "trajectories.jsonl"))
-        if (run_dir / "trajectories.jsonl").exists()
-        else []
-    )
-    latest_committed = {
-        t.node_id: t.committed_reconstruction
+        trajectories = (
+            list(TrajectoryDatasetBuilder.read_jsonl(run_dir / "trajectories.jsonl"))
+            if (run_dir / "trajectories.jsonl").exists()
+            else []
+        )
+    latest_completed_trajs = {
+        t.node_id: t
         for t in trajectories
         if t.completed and t.committed_reconstruction is not None
+    }
+    latest_committed = {
+        nid: t.committed_reconstruction
+        for nid, t in latest_completed_trajs.items()
     }
 
     aligner = LingPyAligner()
@@ -2222,15 +3204,31 @@ def counterfactual_assembly_replay(
         for analysis in source_analyses(form)
         for piece in analysis.pieces
     }
+    replay_policies: tuple[tuple[str, BeamPolicy], ...] = (
+        ("single_winner_none", BeamPolicy(tied_confidence_threshold=None)),
+        ("tied_beam_0_5", BeamPolicy(tied_confidence_threshold=0.5)),
+        (
+            "p3_norm_soft_res",
+            BeamPolicy(
+                normalize_column_outcomes=True,
+                soft_unequal_alternatives=True,
+                expand_single_unit_residue_ties=True,
+                tied_confidence_threshold=None,
+            ),
+        ),
+        ("p3_cladistic_tie", P3_CLADISTIC_TIE_BEAM_POLICY),
+        ("b09_cladistic_tie", B09_DEFAULT_BEAM_POLICY),
+    )
+    policy_by_label = dict(replay_policies)
     regimes: dict[str, dict[str, ReconstructionStep]] = {}
     rebound_by_regime: dict[str, dict[str, dict[str, Any]]] = {}
-    for label, threshold in (("single_winner_none", None), ("tied_beam_0_5", 0.5)):
+    for label, policy in replay_policies:
         asm = ProtoInventoryAssembler(
             beam_width=beam_width,
             anchor_policy=resolved_anchor_policy,
             anchor_match_factor=resolved_anchor_factor,
             aligner=aligner,
-            tied_confidence_threshold=threshold,
+            beam_policy=policy,
         )
         rule_rec = RuleBasedReconstructor(
             beam_width=beam_width,
@@ -2249,41 +3247,98 @@ def counterfactual_assembly_replay(
             child_beams = tuple(beams[cid] for cid in child_ids)
             node_anchors = tuple(active_anchors.get(node_id, ()))
             committed = latest_committed.get(node_id)
+            node_traj = latest_completed_trajs.get(node_id)
             if isinstance(committed, CommittedProtoInventory):
                 replay_inventory = committed
+                seg_overlay_id = committed.request.segmentation_overlay_id
+                aln_overlay_id = committed.request.alignment_overlay_id
+                scored_children, overrides, overlay_info = _replay_node_overlays(
+                    node_id,
+                    child_beams,
+                    node_traj,
+                    seg_overlay_id=seg_overlay_id,
+                    aln_overlay_id=aln_overlay_id,
+                    aligner=aligner,
+                    survey_child_beam_top_k=policy.survey_child_beam_top_k,
+                )
                 if committed.evidence_contract_version == "units-v2":
                     reading, _ = evidence_map(
-                        tuple(beam_to_lexicon(b) for b in child_beams),
+                        tuple(beam_to_lexicon(b) for b in scored_children),
                         aligner,
                         unit_orders=committed.request.unit_orders,
-                        overlay_ids=(
-                            committed.request.segmentation_overlay_id,
-                            committed.request.alignment_overlay_id,
-                        ),
+                        overrides=overrides,
+                        overlay_ids=(seg_overlay_id, aln_overlay_id),
+                        survey_child_beam_top_k=policy.survey_child_beam_top_k,
                     )
-                    if reading.evidence_revision != committed.evidence_revision:
-                        new_bindings = column_bindings(reading, child_ids)
-                        live_child_beams = tuple(
-                            live_steps[cid].output_beam if cid in live_steps else leaf_beams[cid]
-                            for cid in child_ids
-                            if cid in live_steps or cid in leaf_beams
+                    live_reading = None
+                    live_scopes: set[str | None] = set()
+                    live_child_beams = tuple(
+                        live_steps[cid].output_beam if cid in live_steps else leaf_beams[cid]
+                        for cid in child_ids
+                        if cid in live_steps or cid in leaf_beams
+                    )
+                    fresh_bindings = column_bindings(reading, child_ids)
+                    bindings_shifted = {
+                        b.column_id: tuple(b.reflexes) for b in fresh_bindings
+                    } != {
+                        b.column_id: tuple(b.reflexes)
+                        for b in committed.column_bindings
+                    }
+                    needs_rebind = (
+                        reading.evidence_revision != committed.evidence_revision
+                        or bindings_shifted
+                    )
+                    has_span_disps = bool(committed.request.span_dispositions)
+                    has_res_disps = bool(committed.request.residue_dispositions)
+                    if (needs_rebind or has_span_disps or has_res_disps) and len(
+                        live_child_beams
+                    ) == len(child_ids):
+                        live_scored, live_overrides, _ = _replay_node_overlays(
+                            node_id,
+                            live_child_beams,
+                            node_traj,
+                            seg_overlay_id=seg_overlay_id,
+                            aln_overlay_id=aln_overlay_id,
+                            aligner=aligner,
+                            survey_child_beam_top_k=policy.survey_child_beam_top_k,
                         )
-                        live_scopes: set[str | None] = set()
-                        if len(live_child_beams) == len(child_ids):
-                            live_reading, _ = evidence_map(
-                                tuple(beam_to_lexicon(b) for b in live_child_beams),
-                                aligner,
-                                unit_orders=committed.request.unit_orders,
-                                overlay_ids=(
-                                    committed.request.segmentation_overlay_id,
-                                    committed.request.alignment_overlay_id,
-                                ),
-                            )
-                            live_scopes.update(
-                                col.scope_id
-                                for aln in live_reading.alignments
-                                for col in aln.evidence_columns
-                            )
+                        live_reading, _ = evidence_map(
+                            tuple(beam_to_lexicon(b) for b in live_scored),
+                            aligner,
+                            unit_orders=committed.request.unit_orders,
+                            overrides=live_overrides,
+                            overlay_ids=(seg_overlay_id, aln_overlay_id),
+                            survey_child_beam_top_k=policy.survey_child_beam_top_k,
+                        )
+                        live_scopes.update(
+                            col.scope_id
+                            for aln in live_reading.alignments
+                            for col in aln.evidence_columns
+                        )
+                    rebound_res_disps, rebound_res_map = _rebind_residue_dispositions(
+                        committed.request.residue_dispositions,
+                        reading=reading,
+                        live_reading=live_reading,
+                        committed_bindings=committed.column_bindings,
+                        child_ids=child_ids,
+                    )
+                    rebound_span_disps, rebound_span_map = _rebind_span_dispositions(
+                        committed.request.span_dispositions,
+                        reading=reading,
+                        live_reading=live_reading,
+                        live_step=live_steps.get(node_id),
+                        child_ids=child_ids,
+                    )
+                    if needs_rebind:
+                        new_bindings = column_bindings(reading, child_ids)
+                        scored_scopes = {
+                            piece.unit_id
+                            for beam in scored_children
+                            for dist in beam.distributions
+                            for cand in dist.candidates
+                            if cand.analysis is not None
+                            for piece in cand.analysis.pieces
+                        }
                         all_scopes = (
                             {
                                 col.scope_id
@@ -2292,23 +3347,39 @@ def counterfactual_assembly_replay(
                             }
                             | {getattr(b, "scope_id", None) for b in committed.column_bindings}
                             | live_scopes
+                            | scored_scopes
                             | {u for uo in committed.request.unit_orders for u in uo.unit_ids}
                             | source_unit_scopes
                             | {"whole:unknown", None}
                         )
+                        old_to_new_scope: dict[str | None, str | None] = {
+                            sc: sc for sc in all_scopes
+                        }
+                        for sc in list(all_scopes):
+                            if isinstance(sc, str) and sc.startswith("boundary:cog:"):
+                                rest = sc[len("boundary:cog:") :]
+                                if ":cog:" in rest:
+                                    left_cog, right_cog = rest.split(":cog:", 1)
+                                    left_legacy = left_cog.split("#", 1)[0]
+                                    right_legacy = right_cog.split("#", 1)[0]
+                                    for btok in ("+", "-"):
+                                        old_to_new_scope.setdefault(
+                                            f"boundary:{left_legacy}:{right_legacy}:{btok}",
+                                            sc,
+                                        )
                         old_to_new_set_id: dict[str, str] = {}
                         for comm in committed.request.commitments:
-                            for sc in all_scopes:
+                            for old_sc, new_sc in old_to_new_scope.items():
                                 candidate_old = unit_set_id(
                                     comm.reflexes,
-                                    sc,
+                                    old_sc,
                                     tuple(child_ids),
                                     committed.evidence_revision,
                                 )
                                 if candidate_old == comm.set_id:
                                     old_to_new_set_id[comm.set_id] = unit_set_id(
                                         comm.reflexes,
-                                        sc,
+                                        new_sc,
                                         tuple(child_ids),
                                         reading.evidence_revision,
                                     )
@@ -2318,10 +3389,7 @@ def counterfactual_assembly_replay(
                                 update={
                                     "set_id": old_to_new_set_id[comm.set_id],
                                     "merges_with_set_id": (
-                                        old_to_new_set_id.get(
-                                            comm.merges_with_set_id,
-                                            comm.merges_with_set_id,
-                                        )
+                                        old_to_new_set_id.get(comm.merges_with_set_id)
                                         if comm.merges_with_set_id is not None
                                         else None
                                     ),
@@ -2333,30 +3401,47 @@ def counterfactual_assembly_replay(
                         rebound_shared_claims = tuple(
                             claim.model_copy(
                                 update={
-                                    "member_set_ids": tuple(
-                                        old_to_new_set_id.get(sid, sid)
-                                        for sid in claim.member_set_ids
-                                    )
+                                    "member_set_ids": mapped_members,
+                                    "exclude_set_ids": tuple(
+                                        old_to_new_set_id[sid]
+                                        for sid in claim.exclude_set_ids
+                                        if sid in old_to_new_set_id
+                                    ),
                                 }
                             )
                             for claim in committed.approved_shared_claims
+                            if (
+                                mapped_members := tuple(
+                                    old_to_new_set_id[sid]
+                                    for sid in (claim.member_set_ids or ())
+                                    if sid in old_to_new_set_id
+                                )
+                            )
                         )
-                        replay_inventory = CommittedProtoInventory.model_validate_json(
-                            committed.model_copy(
-                                update={
-                                    "evidence_revision": reading.evidence_revision,
-                                    "column_bindings": new_bindings,
-                                    "approved_shared_claims": rebound_shared_claims,
-                                    "request": committed.request.model_copy(
-                                        update={"commitments": rebound_commitments}
-                                    ),
-                                }
-                            ).model_dump_json()
-                        )
+                        with tolerant_legacy_deserialization():
+                            replay_inventory = CommittedProtoInventory.model_validate_json(
+                                committed.model_copy(
+                                    update={
+                                        "evidence_revision": reading.evidence_revision,
+                                        "column_bindings": new_bindings,
+                                        "approved_shared_claims": rebound_shared_claims,
+                                        "request": committed.request.model_copy(
+                                            update={
+                                                "commitments": rebound_commitments,
+                                                "residue_dispositions": rebound_res_disps,
+                                                "span_dispositions": rebound_span_disps,
+                                            }
+                                        ),
+                                    }
+                                ).model_dump_json()
+                            )
                         rebound_nodes[node_id] = {
                             "original_evidence_revision": committed.evidence_revision,
                             "rebound_evidence_revision": reading.evidence_revision,
+                            "overlay_replay": overlay_info,
                             "rebound_set_id_map": dict(old_to_new_set_id),
+                            "rebound_residue_disposition_map": dict(rebound_res_map),
+                            "rebound_span_disposition_map": dict(rebound_span_map),
                             "rebound_merges_with_pairs": [
                                 {
                                     "set_id": c.set_id,
@@ -2366,23 +3451,76 @@ def counterfactual_assembly_replay(
                                 if c.merges_with_set_id is not None
                             ],
                         }
+                    elif (
+                        rebound_res_disps != committed.request.residue_dispositions
+                        or rebound_span_disps != committed.request.span_dispositions
+                    ):
+                        with tolerant_legacy_deserialization():
+                            replay_inventory = CommittedProtoInventory.model_validate_json(
+                                committed.model_copy(
+                                    update={
+                                        "request": committed.request.model_copy(
+                                            update={
+                                                "residue_dispositions": rebound_res_disps,
+                                                "span_dispositions": rebound_span_disps,
+                                            }
+                                        ),
+                                    }
+                                ).model_dump_json()
+                            )
+                        rebound_nodes[node_id] = {
+                            "original_evidence_revision": committed.evidence_revision,
+                            "rebound_evidence_revision": reading.evidence_revision,
+                            "overlay_replay": overlay_info,
+                            "rebound_set_id_map": {},
+                            "rebound_residue_disposition_map": dict(rebound_res_map),
+                            "rebound_span_disposition_map": dict(rebound_span_map),
+                            "rebound_merges_with_pairs": [],
+                        }
                 step = asm.reconstruct(
                     node_id,
-                    child_beams,
+                    scored_children,
                     inventory=replay_inventory,
                     anomalies=replay_inventory.request.anomalies,
                     anchors=node_anchors,
+                    overrides=overrides,
                 )
+                if step.input_beams != child_beams:
+                    step = step.model_copy(update={"input_beams": child_beams})
             elif committed is not None:
-                step = rule_rec.reconstruct(
+                rule_seg_overlay_id = getattr(
+                    getattr(committed, "request", None),
+                    "segmentation_overlay_id",
+                    None,
+                )
+                scored_children, _, _ = _replay_node_overlays(
                     node_id,
                     child_beams,
+                    node_traj,
+                    seg_overlay_id=rule_seg_overlay_id,
+                    aln_overlay_id=None,
+                    aligner=aligner,
+                    survey_child_beam_top_k=policy.survey_child_beam_top_k,
+                )
+                step = rule_rec.reconstruct(
+                    node_id,
+                    scored_children,
                     rules=committed.parsed_rules,
                     anomalies=committed.request.anomalies,
                     anchors=node_anchors,
                 )
+                if step.input_beams != child_beams:
+                    step = step.model_copy(update={"input_beams": child_beams})
             elif node_id in live_steps:
                 step = rule_rec.reconstruct(node_id, child_beams, anchors=node_anchors)
+                if live_steps[node_id].diagnostics.failure_fallback:
+                    step = step.model_copy(
+                        update={
+                            "diagnostics": step.diagnostics.model_copy(
+                                update={"failure_fallback": True}
+                            )
+                        }
+                    )
             else:
                 continue
             steps_out[node_id] = step
@@ -2390,23 +3528,45 @@ def counterfactual_assembly_replay(
         regimes[label] = steps_out
         rebound_by_regime[label] = rebound_nodes
 
+    latest_trajs_by_node = {t.node_id: t for t in trajectories}
+    live_node_failures = list((result_raw or {}).get("node_failures") or ())
     regime_summaries: dict[str, Any] = {}
     for label, steps_map in regimes.items():
-        synthetic_result = {
+        synthetic_result: dict[str, Any] = {
             "snapshot": {
                 "steps": [
                     s.model_dump(mode="json", exclude_computed_fields=True)
                     for s in steps_map.values()
                 ]
-            }
+            },
+            "node_failures": live_node_failures,
         }
-        rep = evaluate_run(payload, synthetic_result, trajectories=())
+        replay_trajectories = tuple(
+            (
+                traj.model_copy(update={"reconstruction_step": steps_map[nid]})
+                if (
+                    traj.completed
+                    and traj.committed_reconstruction is not None
+                    and nid in steps_map
+                )
+                else traj.model_copy(update={"reconstruction_step": None})
+            )
+            for nid, traj in latest_trajs_by_node.items()
+            if nid in steps_map or not traj.completed
+        )
+        rep = evaluate_run(payload, synthetic_result, trajectories=replay_trajectories)
         r06 = compute_r06_contrast_by_target(rep)
+        diag_rep = evaluate_run_diagnostics(
+            payload, synthetic_result, trajectories=replay_trajectories, report=rep
+        )
         regime_summaries[label] = {
+            "beam_policy": policy_by_label[label].settings_dict(),
             "nodes_replayed": sorted(steps_map),
             "rebound_nodes": rebound_by_regime[label],
             "validated_target_summary": rep.validated_target_summary.model_dump(mode="json"),
             "raw_target_summary": rep.raw_target_summary.model_dump(mode="json"),
+            "tie_diagnostics": diag_rep["tie_diagnostics"],
+            "segment_only_diagnostics": diag_rep["segment_only_diagnostics"],
             "targets": {
                 t.node_id: {
                     "top_exact_matches": t.evaluation.top_exact_matches,
@@ -2420,7 +3580,19 @@ def counterfactual_assembly_replay(
                         and t.evaluation.graded.top_normalized_edit_distance
                         else None
                     ),
+                    "mean_beam_ned": (
+                        t.evaluation.graded.beam_best_normalized_edit_distance.mean
+                        if t.evaluation.graded
+                        and t.evaluation.graded.beam_best_normalized_edit_distance
+                        else None
+                    ),
                     "r06_contrast": r06.get(t.node_id),
+                    "tie_diagnostics": diag_rep["tie_diagnostics"]["by_target"].get(
+                        t.node_id
+                    ),
+                    "segment_only": diag_rep["segment_only_diagnostics"][
+                        "by_target"
+                    ].get(t.node_id),
                 }
                 for t in rep.targets
             },
@@ -2434,6 +3606,8 @@ def counterfactual_assembly_replay(
     for nid in sorted(set(regimes["single_winner_none"]) & set(regimes["tied_beam_0_5"])):
         s_none = regimes["single_winner_none"][nid]
         s_tied = regimes["tied_beam_0_5"][nid]
+        s_p3 = regimes.get("p3_norm_soft_res", {}).get(nid)
+        s_b09 = regimes.get("b09_cladistic_tie", {}).get(nid)
         dist_none = {d.concept_id: d for d in s_none.output_beam.distributions}
         dist_tied = {d.concept_id: d for d in s_tied.output_beam.distributions}
         common = sorted(set(dist_none) & set(dist_tied))
@@ -2448,6 +3622,23 @@ def counterfactual_assembly_replay(
             if [c.segments for c in dist_none[cid].candidates]
             != [c.segments for c in dist_tied[cid].candidates]
         ]
+        p3_top_changed: list[str] = []
+        p3_beam_changed: list[str] = []
+        if s_p3 is not None:
+            dist_p3 = {d.concept_id: d for d in s_p3.output_beam.distributions}
+            common_p3 = sorted(set(dist_none) & set(dist_p3))
+            p3_top_changed = [
+                cid
+                for cid in common_p3
+                if dist_none[cid].candidates[0].segments
+                != dist_p3[cid].candidates[0].segments
+            ]
+            p3_beam_changed = [
+                cid
+                for cid in common_p3
+                if [c.segments for c in dist_none[cid].candidates]
+                != [c.segments for c in dist_p3[cid].candidates]
+            ]
         committed_obj = latest_committed.get(nid)
         low_conf_count = (
             sum(1 for c in committed_obj.request.commitments if c.confidence <= 0.5)
@@ -2460,11 +3651,27 @@ def counterfactual_assembly_replay(
             if nid in live_steps
             else None
         )
+        live_matches_p3 = (
+            live_steps[nid].output_beam.model_dump(mode="json")
+            == s_p3.output_beam.model_dump(mode="json")
+            if s_p3 is not None and nid in live_steps
+            else None
+        )
+        live_matches_b09 = (
+            live_steps[nid].output_beam.model_dump(mode="json")
+            == s_b09.output_beam.model_dump(mode="json")
+            if s_b09 is not None and nid in live_steps
+            else None
+        )
         node_deltas[nid] = {
             "low_confidence_le_0_5_commitments": low_conf_count,
             "top_candidate_changed_concepts": top_changed,
             "beam_candidates_changed_concepts": beam_changed,
+            "p3_top_candidate_changed_concepts": p3_top_changed,
+            "p3_beam_candidates_changed_concepts": p3_beam_changed,
             "live_beam_matches_tied_0_5_replay": live_matches_tied,
+            "live_beam_matches_p3_replay": live_matches_p3,
+            "live_beam_matches_b09_cladistic_tie_replay": live_matches_b09,
         }
 
     return {
@@ -2481,8 +3688,9 @@ def evaluate_benchmark_run(
     payload: WorkbenchPayload | None = None,
     stage: str | None = None,
     family: str | None = None,
+    write_artifacts: bool = True,
 ) -> dict[str, Any]:
-    """Full `$0` post-run evaluation: critic, `task02-v1`, `R06` contrast, replay & ledger."""
+    """Full `$0` post-run evaluation: critic, `task02-v1`, `ties-v1`, `task01-v1` segment-only, `R06` contrast, P1 join, replay & ledger."""
     from cognate_reconstruction.evaluation.critic import audit_run_directory
 
     experiment_dir = experiment_dir.resolve()
@@ -2510,12 +3718,19 @@ def evaluate_benchmark_run(
     )
 
     task02_report = evaluate_run(payload, result_raw, trajectories)
+    run_diagnostics = evaluate_run_diagnostics(
+        payload, result_raw, trajectories, report=task02_report
+    )
     r06_contrast = compute_r06_contrast_by_target(task02_report)
     critic_report = audit_run_directory(target_run, payload=payload)
-    replay_report = counterfactual_assembly_replay(target_run, payload)
-    write_batch_ledger(
-        experiment_dir, run_dir=target_run, stage=profile.stage, family=profile.family
+    provenance_target_join = join_assembly_provenance_with_targets(
+        critic_report, task02_report
     )
+    replay_report = counterfactual_assembly_replay(target_run, payload)
+    if write_artifacts:
+        write_batch_ledger(
+            experiment_dir, run_dir=target_run, stage=profile.stage, family=profile.family
+        )
     resources = read_run_resources(target_run)
     cost_breakdown = compute_cached_adjusted_cost_usd(
         resources, experiment_dir / "inputs" / "price-table.json"
@@ -2554,6 +3769,26 @@ def evaluate_benchmark_run(
         task02_report.run_status == "finished"
         and len(task02_report.completed_node_ids) == expected_count
     )
+    raw_beam_policy = run_summary.get("beam_policy")
+    if isinstance(raw_beam_policy, Mapping):
+        resolved_beam_policy: dict[str, Any] | None = dict(raw_beam_policy)
+    elif run_summary:
+        resolved_beam_policy = BeamPolicy(
+            normalize_column_outcomes=bool(run_summary.get("normalize_column_outcomes", False)),
+            soft_unequal_alternatives=bool(run_summary.get("soft_unequal_alternatives", False)),
+            expand_single_unit_residue_ties=bool(
+                run_summary.get("expand_single_unit_residue_ties", False)
+            ),
+            tied_confidence_threshold=run_summary.get("tied_confidence_threshold"),
+            survey_child_beam_top_k=run_summary.get("survey_child_beam_top_k"),
+            max_group_deviations=run_summary.get("max_group_deviations"),
+            peripheral_residue_policy=run_summary.get(
+                "peripheral_residue_policy", "witness_default"
+            ),
+        ).settings_dict()
+    else:
+        resolved_beam_policy = None
+
     family_label = "Polynesian" if profile.family == "polynesian" else "Burmish"
     report: dict[str, Any] = {
         "evaluation_version": f"{profile.stage.lower()}-real-family-eval-v1",
@@ -2574,19 +3809,26 @@ def evaluate_benchmark_run(
             "compaction_watermark_tokens": run_summary.get("compaction_watermark_tokens"),
             "compaction": run_summary.get("compaction"),
             "effective_run_caps": run_summary.get("effective_run_caps"),
+            "report_extensions": run_summary.get("report_extensions"),
+            "beam_policy": resolved_beam_policy,
+            "phoneme_class_mode": run_summary.get("phoneme_class_mode", "off"),
         },
         "task02_evaluation": task02_report.model_dump(mode="json"),
+        "tie_diagnostics": run_diagnostics["tie_diagnostics"],
+        "segment_only_diagnostics": run_diagnostics["segment_only_diagnostics"],
         "r06_corpus_contrast_equivalence": r06_contrast,
         "critic_audit": critic_report,
+        "assembly_provenance_target_join": provenance_target_join,
         "counterfactual_tied_beam_replay": replay_report,
         "per_node_prompt_cache_profile": per_node_curves,
         "resources": resources.as_dict(),
         "cost_breakdown": cost_breakdown,
         "batch_ledger_path": str(experiment_dir / LEDGER_FILE),
     }
-    (target_run / EVALUATION_FILE).write_text(
-        json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8"
-    )
+    if write_artifacts:
+        (target_run / EVALUATION_FILE).write_text(
+            json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8"
+        )
     return report
 
 
@@ -2594,7 +3836,7 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
     subparser.add_argument(
         "--stage",
         choices=SUPPORTED_STAGES,
-        help="Benchmark stage profile (auto-detected from manifest or b04-* experiment dir when omitted)",
+        help="Benchmark stage profile (auto-detected from manifest or b04-*/b06-*/b07-*/b08-*/b09-* experiment dir when omitted)",
     )
     subparser.add_argument(
         "--family",
@@ -2605,12 +3847,93 @@ def _add_profile_args(subparser: argparse.ArgumentParser, *, include_protocol_an
         subparser.add_argument(
             "--protocol",
             choices=SUPPORTED_PROTOCOLS,
-            help="Inventory protocol override (defaults to stored-hypothesis for B02, stored-hypothesis-v2 for B04)",
+            help="Inventory protocol override (defaults to stored-hypothesis; stored-hypothesis-v2 accepted as an alias)",
         )
         subparser.add_argument(
             "--max-output-tokens",
             type=int,
-            help="Max output tokens override (defaults to 32768 for B02, 49152 for B04)",
+            help="Max output tokens override (defaults to 32768 for B02, 49152 for B04/B06/B07/B08/B09)",
+        )
+        subparser.add_argument(
+            "--report-extension",
+            dest="report_extensions",
+            action="append",
+            choices=sorted(ALLOWED_REPORT_EXTENSIONS),
+            help=(
+                "Opt-in report extension(s) to forward to cli.py infer "
+                "(repeatable; B07/B08/B09 default to assembly_provenance and context_association)"
+            ),
+        )
+        subparser.add_argument(
+            "--normalize-column-outcomes",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Override P3 BeamPolicy normalize_column_outcomes (B08/B09 default to enabled)",
+        )
+        subparser.add_argument(
+            "--soft-unequal-alternatives",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Override P3 BeamPolicy soft_unequal_alternatives (B08/B09 default to enabled)",
+        )
+        subparser.add_argument(
+            "--expand-single-unit-residue-ties",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Override P3 BeamPolicy expand_single_unit_residue_ties (B08/B09 default to enabled)",
+        )
+        subparser.add_argument(
+            "--tied-confidence-threshold",
+            type=float,
+            default=None,
+            help=(
+                "Override BeamPolicy tied_confidence_threshold in [0.0, 1.0) "
+                "(0.0 clears threshold to None; B02-B07 default 0.5, B08/B09 default to None)"
+            ),
+        )
+        subparser.add_argument(
+            "--survey-child-beam-top-k",
+            default=None,
+            help=(
+                "Override BeamPolicy survey_child_beam_top_k (positive integer or "
+                "none/all/0; B02-B08 default to None, B09 defaults to 3)"
+            ),
+        )
+        subparser.add_argument(
+            "--max-group-deviations",
+            default=None,
+            help=(
+                "Override BeamPolicy max_group_deviations (non-negative integer or "
+                "none/unlimited; B02-B08 default to None, B09 defaults to 1)"
+            ),
+        )
+        subparser.add_argument(
+            "--peripheral-residue-policy",
+            choices=("witness_default", "cladistic_tie"),
+            default=None,
+            help=(
+                "Override BeamPolicy peripheral_residue_policy "
+                "('witness_default' or 'cladistic_tie'; B02-B08 default to 'witness_default', "
+                "B09 defaults to 'cladistic_tie')"
+            ),
+        )
+        subparser.add_argument(
+            "--phoneme-class-mode",
+            choices=PHONEME_CLASS_MODES,
+            default=None,
+            help=(
+                "Override phoneme class conditioning mode forwarded to cli.py infer "
+                "('off', 'model', or 'file'; B02-B08 default to 'off', B09 defaults to 'model')"
+            ),
+        )
+        subparser.add_argument(
+            "--phoneme-classes-file",
+            type=str,
+            default=None,
+            help=(
+                "Path to phoneme class spec JSON/YAML forwarded to cli.py infer "
+                "(valid only with --phoneme-class-mode file)"
+            ),
         )
 
 
@@ -2653,6 +3976,33 @@ def _build_parser() -> argparse.ArgumentParser:
     s2.add_argument("--run-dir", type=Path)
     s2.add_argument("--payload", type=Path)
     s2.add_argument("--dry-run", action="store_true")
+    s2.add_argument(
+        "--unknown-cost-reserve-usd",
+        type=float,
+        default=None,
+        help=(
+            "Optional positive worst-case USD reserve per unknown-cost request "
+            "forwarded to cli.py infer --resume."
+        ),
+    )
+    s2.add_argument(
+        "--resume-max-turns",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only override for per-node model turn cap (0 = unlimited) "
+            "forwarded to cli.py infer --resume."
+        ),
+    )
+    s2.add_argument(
+        "--resume-max-tool-calls",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only override for per-node tool-call cap (0 = unlimited) "
+            "forwarded to cli.py infer --resume."
+        ),
+    )
     _add_profile_args(s2, include_protocol_and_tokens=True)
 
     ev = sub.add_parser(
@@ -2662,9 +4012,92 @@ def _build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--experiment-dir", type=Path, default=DEFAULT_EXPERIMENT_DIR)
     ev.add_argument("--run-dir", type=Path)
     ev.add_argument("--definition", type=str)
+    ev.add_argument(
+        "--no-write",
+        action="store_true",
+        help="Compute evaluation read-only without writing batch_ledger.json or evaluation.json",
+    )
     _add_profile_args(ev, include_protocol_and_tokens=False)
 
     return parser
+
+
+def _resolve_cli_beam_policy_override(
+    args: argparse.Namespace,
+    *,
+    ignore_frozen_manifest: bool = False,
+) -> BeamPolicy | None:
+    from cognate_reconstruction.cli import (
+        _parse_max_group_deviations,
+        _parse_survey_child_beam_top_k,
+    )
+
+    norm = getattr(args, "normalize_column_outcomes", None)
+    soft = getattr(args, "soft_unequal_alternatives", None)
+    expand = getattr(args, "expand_single_unit_residue_ties", None)
+    threshold = getattr(args, "tied_confidence_threshold", None)
+    top_k_raw = getattr(args, "survey_child_beam_top_k", None)
+    max_dev_raw = getattr(args, "max_group_deviations", None)
+    peripheral_raw = getattr(args, "peripheral_residue_policy", None)
+    if (
+        norm is None
+        and soft is None
+        and expand is None
+        and threshold is None
+        and top_k_raw is None
+        and max_dev_raw is None
+        and peripheral_raw is None
+    ):
+        return None
+    if threshold is not None and (
+        isinstance(threshold, bool)
+        or not math.isfinite(threshold)
+        or not (0.0 <= threshold < 1.0)
+    ):
+        raise ValueError("--tied-confidence-threshold must be finite and in [0.0, 1.0)")
+    base = resolve_benchmark_profile(
+        args.experiment_dir,
+        stage=args.stage,
+        family=args.family,
+        protocol=args.protocol,
+        max_output_tokens=args.max_output_tokens,
+        report_extensions=args.report_extensions,
+        definition=getattr(args, "definition", None),
+        ignore_frozen_manifest=ignore_frozen_manifest,
+    ).beam_policy
+    resolved_soft = base.soft_unequal_alternatives if soft is None else bool(soft)
+    resolved_expand = (
+        base.expand_single_unit_residue_ties if expand is None else bool(expand)
+    )
+    resolved_top_k = (
+        base.survey_child_beam_top_k
+        if top_k_raw is None
+        else _parse_survey_child_beam_top_k(top_k_raw)
+    )
+    resolved_max_dev = (
+        base.max_group_deviations
+        if max_dev_raw is None
+        else _parse_max_group_deviations(
+            max_dev_raw,
+            soft_unequal_alternatives=resolved_soft,
+            expand_single_unit_residue_ties=resolved_expand,
+        )
+    )
+    return BeamPolicy(
+        normalize_column_outcomes=base.normalize_column_outcomes if norm is None else bool(norm),
+        soft_unequal_alternatives=resolved_soft,
+        expand_single_unit_residue_ties=resolved_expand,
+        tied_confidence_threshold=(
+            base.tied_confidence_threshold if threshold is None else float(threshold)
+        ),
+        survey_child_beam_top_k=resolved_top_k,
+        max_group_deviations=resolved_max_dev,
+        peripheral_residue_policy=(
+            base.peripheral_residue_policy
+            if peripheral_raw is None
+            else peripheral_raw
+        ),
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -2677,6 +4110,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             family=args.family,
             protocol=args.protocol,
             max_output_tokens=args.max_output_tokens,
+            report_extensions=args.report_extensions,
+            beam_policy=_resolve_cli_beam_policy_override(args, ignore_frozen_manifest=True),
+            phoneme_class_mode=args.phoneme_class_mode,
+            phoneme_classes_file=args.phoneme_classes_file,
         )
         print(json.dumps(out, indent=2))
     elif args.command == "run-stage1":
@@ -2689,6 +4126,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             family=args.family,
             protocol=args.protocol,
             max_output_tokens=args.max_output_tokens,
+            report_extensions=args.report_extensions,
+            beam_policy=_resolve_cli_beam_policy_override(args),
+            phoneme_class_mode=args.phoneme_class_mode,
+            phoneme_classes_file=args.phoneme_classes_file,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):
@@ -2721,6 +4162,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             family=args.family,
             protocol=args.protocol,
             max_output_tokens=args.max_output_tokens,
+            report_extensions=args.report_extensions,
+            beam_policy=_resolve_cli_beam_policy_override(args),
+            phoneme_class_mode=args.phoneme_class_mode,
+            phoneme_classes_file=args.phoneme_classes_file,
+            unknown_cost_reserve_usd=args.unknown_cost_reserve_usd,
+            resume_max_turns=args.resume_max_turns,
+            resume_max_tool_calls=args.resume_max_tool_calls,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):
@@ -2739,6 +4187,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             payload=payload,
             stage=args.stage,
             family=args.family,
+            write_artifacts=not args.no_write,
         )
         print(
             json.dumps(

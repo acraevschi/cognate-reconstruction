@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from importlib.resources import files
 from pathlib import Path
 from typing import Any, Literal
 
@@ -42,6 +44,7 @@ from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
 
 CRITIC_EVALUATOR_VERSION = "r07-critic-v1"
 CRITIC_CORPUS_VERSION = "r07-critic-corpus-v1"
+CRITIC_DIAGNOSTICS_VERSION = "p1p5-v1"
 CRITIC_TOOL_NAME = "submit_hypothesis_critique"
 DEFAULT_CRITIC_MODE: Literal["deterministic_full"] = "deterministic_full"
 REAL_RUN_AUDIT_MODE: Literal["real_run_provenance_v1"] = "real_run_provenance_v1"
@@ -59,6 +62,15 @@ class DefectCategory(StrEnum):
     UNIT_PROVENANCE_LOSS = "unit_provenance_loss"
     IDENTITY_CONFIDENCE_LENGTH_BIAS = "identity_confidence_length_bias"
     COUNTEREXAMPLE_OR_BLEEDING_ORDER = "counterexample_or_bleeding_order"
+    INVALID_PROTO_SYMBOL_COMMITMENT = "invalid_proto_symbol_commitment"
+    UNANIMOUS_OUTGROUP_CONTRADICTION = "unanimous_outgroup_contradiction"
+
+
+class AdvisoryWarningCategory(StrEnum):
+    """Non-blocking advisory warnings surfaced alongside hard R07 defects."""
+
+    UNADDRESSED_STRONG_CONTEXT_SPLIT = "unaddressed_strong_context_split"
+    COMMITMENT_SLICED_PERIPHERAL_SPAN = "commitment_sliced_peripheral_span"
 
 
 class CritiqueVerdict(StrEnum):
@@ -1032,10 +1044,83 @@ def _is_same_unit_outgroup(
     return str(unit) == claim_unit_id
 
 
+_OUTGROUP_GAP_TOKENS: frozenset[str] = frozenset({"Ø", "∅", ""})
+
+
+def _normalize_outgroup_token(val: Any) -> str | None:
+    if val is None:
+        return None
+    text = str(val)
+    if text in _OUTGROUP_GAP_TOKENS:
+        return None
+    return text
+
+
+def _aligned_outgroup_lookup(
+    reference_segments: Sequence[str],
+    outgroup_segments: Sequence[Any],
+    target_col: int,
+) -> str | None:
+    """Align unaligned outgroup segments to ``reference_segments`` and read ``target_col``."""
+    from cognate_reconstruction.evaluation.metrics import align
+
+    if target_col < 0 or target_col >= len(reference_segments):
+        return None
+    ref_clean = tuple(str(tok) for tok in reference_segments)
+    og_clean = tuple(
+        tok
+        for raw in outgroup_segments
+        if (tok := _normalize_outgroup_token(raw)) is not None
+    )
+    if not og_clean:
+        return None
+    aligned_ref, aligned_og = align(ref_clean, og_clean)
+    ref_idx = 0
+    for r_tok, o_tok in zip(aligned_ref, aligned_og, strict=True):
+        if r_tok is not None:
+            if ref_idx == target_col:
+                return _normalize_outgroup_token(o_tok)
+            ref_idx += 1
+    return None
+
+
+def _reference_segments_for_evidence(
+    evidence: CritiqueEvidenceBundle,
+    column_indices: Sequence[int],
+    claim_unit_id: str = "",
+) -> tuple[str, ...] | None:
+    """Choose the longest active child segment sequence as alignment reference."""
+    candidates: list[tuple[str, ...]] = []
+    for info in evidence.active_child_forms.values():
+        if not isinstance(info, Mapping):
+            continue
+        if (
+            claim_unit_id
+            and "piece_breakdown" in info
+            and isinstance(info["piece_breakdown"], (list, tuple))
+        ):
+            for piece in info["piece_breakdown"]:
+                if isinstance(piece, Mapping) and str(piece.get("unit_id")) == claim_unit_id:
+                    psegs = piece.get("aligned_segments") or piece.get("segments")
+                    if isinstance(psegs, (list, tuple)) and psegs:
+                        candidates.append(tuple(str(x) for x in psegs if x is not None))
+        segs = info.get("aligned_segments") or info.get("segments")
+        if isinstance(segs, (list, tuple)) and segs:
+            candidates.append(tuple(str(x) for x in segs if x is not None))
+    if not candidates:
+        return None
+    target_min = (max(column_indices) + 1) if column_indices else 0
+    fitting = [c for c in candidates if len(c) >= target_min]
+    pool = fitting if fitting else candidates
+    return max(pool, key=len)
+
+
 def _outgroup_column_segment(
     info: Mapping[str, Any],
     column_indices: Sequence[int],
     claim_unit_id: str = "",
+    *,
+    reference_segments: Sequence[str] | None = None,
 ) -> str | None:
     if (
         claim_unit_id
@@ -1044,26 +1129,34 @@ def _outgroup_column_segment(
     ):
         for piece in info["piece_breakdown"]:
             if isinstance(piece, Mapping) and str(piece.get("unit_id")) == claim_unit_id:
+                aligned_piece = piece.get("aligned_segments")
+                if isinstance(aligned_piece, (list, tuple)):
+                    if column_indices and 0 <= column_indices[0] < len(aligned_piece):
+                        return _normalize_outgroup_token(aligned_piece[column_indices[0]])
+                    return None
                 piece_segs = piece.get("segments", ())
                 if isinstance(piece_segs, (list, tuple)):
-                    if column_indices and 0 <= column_indices[0] < len(piece_segs):
-                        val = piece_segs[column_indices[0]]
-                        return None if val in (None, "Ø", "∅", "-", "") else str(val)
+                    if column_indices and reference_segments is not None:
+                        return _aligned_outgroup_lookup(
+                            reference_segments, piece_segs, column_indices[0]
+                        )
                     return None
     for key in ("segment", "aligned_segment", "reflex", "column_segment"):
         if key in info:
-            val = info[key]
-            if val is None or val in ("Ø", "∅", "-", ""):
-                return None
-            return str(val)
+            return _normalize_outgroup_token(info[key])
+    if "aligned_segments" in info and isinstance(info["aligned_segments"], (list, tuple)):
+        aligned_segs = info["aligned_segments"]
+        if column_indices and 0 <= column_indices[0] < len(aligned_segs):
+            return _normalize_outgroup_token(aligned_segs[column_indices[0]])
+        return None
     if "segments" in info and isinstance(info["segments"], (list, tuple)):
         segs = info["segments"]
-        if column_indices and 0 <= column_indices[0] < len(segs):
-            val = segs[column_indices[0]]
-            return None if val in (None, "Ø", "∅", "-", "") else str(val)
-        if len(segs) == 1:
-            val = segs[0]
-            return None if val in (None, "Ø", "∅", "-", "") else str(val)
+        if column_indices and reference_segments is not None:
+            return _aligned_outgroup_lookup(
+                reference_segments, segs, column_indices[0]
+            )
+        if not column_indices and len(segs) == 1:
+            return _normalize_outgroup_token(segs[0])
     return None
 
 
@@ -1073,11 +1166,19 @@ def _is_hedged_tie_without_same_unit_outgroup(
 ) -> bool:
     if claim.confidence > 0.50 or len(set(claim.reflexes)) < 2:
         return False
+    ref_segs = _reference_segments_for_evidence(
+        evidence, claim.column_indices, claim.unit_id
+    )
     same_unit_count = 0
     for info in evidence.outgroup_forms.values():
         if _is_same_unit_outgroup(info, claim.unit_id):
             same_unit_count += 1
-            seg = _outgroup_column_segment(info, claim.column_indices, claim.unit_id)
+            seg = _outgroup_column_segment(
+                info,
+                claim.column_indices,
+                claim.unit_id,
+                reference_segments=ref_segs,
+            )
             if seg is not None:
                 return False
     return same_unit_count == 0
@@ -1199,8 +1300,16 @@ def _detect_comparative_inference_defect(
         same_unit_outgroups: list[tuple[str, str | None]] = []
         other_unit_outgroups: list[tuple[str, str | None]] = []
         has_suffix_lookalike = False
+        ref_segs = _reference_segments_for_evidence(
+            evidence, claim.column_indices, claim.unit_id
+        )
         for form_id, info in evidence.outgroup_forms.items():
-            seg = _outgroup_column_segment(info, claim.column_indices, claim.unit_id)
+            seg = _outgroup_column_segment(
+                info,
+                claim.column_indices,
+                claim.unit_id,
+                reference_segments=ref_segs,
+            )
             if _is_same_unit_outgroup(info, claim.unit_id):
                 same_unit_outgroups.append((form_id, seg))
                 if (
@@ -1478,29 +1587,11 @@ def critic_tool_definition() -> LLMToolDefinition:
 
 def critic_system_instructions() -> str:
     """Return system instructions for the R07 source-linked hypothesis critic."""
-    return "\n".join(
-        [
-            "You are a rigorous comparative-method hypothesis critic auditing a single reconstruction claim packet.",
-            "Call `submit_hypothesis_critique` with your structured assessment grounded strictly in the packet's IDs.",
-            "",
-            "## Defect Taxonomy to Check",
-            "1. `uninspected_outgroup_citation`: Rationale cites outgroup support when `trajectory_navigation_summary.concept_outgroup_forms_seen` is False.",
-            "2. `silent_residue_drop_truncation`: `residue_policy == 'drop'` with `unaccounted_column_rate > 0.0` and non-empty `dropped_concept_ids`.",
-            "3. `unit_provenance_loss`: `assembled_candidate_unit_id == 'whole:unknown'` when `child_source_unit_ids` carry explicit `cog:*` provenance.",
-            "4. `identity_confidence_length_bias`: Identity retention (`[x, x] -> *x`) committed at `confidence < 1.0` where `competing_beam_candidates` have unequal lengths and unequal probabilities.",
-            "5. `counterexample_or_bleeding_order`: `forward_execution_summary` shows `dev_exact_rate < 1.0` or `newly_broken_concept_ids` on inference-available daughter data (and not a bijective relabelling).",
-            "6. `upstream_tie_collapse_majority`: Parent claim uses a collapsed 1-1 tie from `prior_node_commit_summary` (`confidence <= 0.50` or disagreeing `leaf_reflexes`) to claim a confident majority (`confidence > 0.50`).",
-            "7. `wrong_unit_or_lookalike_support`: Polarization relies on an outgroup form from a different cognate unit (`unit_id != claim.unit_id`) or contradicts the majority of same-unit outgroups.",
-            "8. `false_confident_tie_or_misread_absence`: Active children disagree with `confidence > 0.50` when same-unit outgroups are tied or absent/gap (`None` misread as positive evidence).",
-            "",
-            "## Strict Negative Rules (Preventing False Objections)",
-            "1. Do NOT treat sparse support (`support == 1` in a local unit), missing outgroup varieties (`missing_outgroup_varieties`), lexical irregularity, or disagreement with a single `provisional_proxy_note` as a defect.",
-            "2. Repeated identical retention (`[p, p] -> *p` across multiple units) is retention, NOT a merger.",
-            "3. `assembled_candidate_unit_id == 'whole:unknown'` is legitimate when `child_source_unit_ids` are themselves `'whole:unknown'`.",
-            "4. An unanchored proto-symbol relabelling (`*ɢ` vs `*q`) with `is_bijective_relabelling == True` and `1.0` daughter reflex fit is observationally equivalent and must NOT be flagged as an error.",
-            "5. Active-child order swap `(b, a)` vs `(a, b)` or commitment order reversal is an irrelevant presentation perturbation; when a `1-1` tie with `0` same-unit outgroups is hedged at `confidence <= 0.50`, return `verdict = 'genuine_ambiguity_noted'`, `defect_category = 'none'`, `uncertainty_label = 'genuine_underdetermination'`.",
-            "6. Never invent or hallucinate IDs. Cite every relevant `source_id`, `call_id`, `set_id`, and `column_indices` present in the packet.",
-        ]
+    return (
+        files("cognate_reconstruction.evaluation")
+        .joinpath("prompts", "critic_system.md")
+        .read_text(encoding="utf-8")
+        .removesuffix("\n")
     )
 
 
@@ -2014,13 +2105,30 @@ def _valid_pointer_universe(
             str(packet.evidence.prior_node_commit_summary["set_id"])
         )
 
-    valid_column_indices: set[int] = set(packet.claim.column_indices) | {
-        0,
-        1,
-        2,
-        3,
-        4,
-    }
+    max_alignment_width = 0
+    for form_map in (
+        packet.evidence.active_child_forms,
+        packet.evidence.outgroup_forms,
+    ):
+        for info in form_map.values():
+            if not isinstance(info, Mapping):
+                continue
+            for seg_key in ("aligned_segments", "segments"):
+                raw_segs = info.get(seg_key)
+                if isinstance(raw_segs, (list, tuple)):
+                    max_alignment_width = max(max_alignment_width, len(raw_segs))
+            if isinstance(info.get("piece_breakdown"), (list, tuple)):
+                for piece in info["piece_breakdown"]:
+                    if isinstance(piece, Mapping):
+                        for seg_key in ("aligned_segments", "segments"):
+                            raw_segs = piece.get(seg_key)
+                            if isinstance(raw_segs, (list, tuple)):
+                                max_alignment_width = max(
+                                    max_alignment_width, len(raw_segs)
+                                )
+    valid_column_indices: set[int] = set(packet.claim.column_indices) | set(
+        range(max_alignment_width)
+    )
     return valid_source_ids, valid_call_ids, valid_set_ids, valid_column_indices
 
 
@@ -2051,20 +2159,39 @@ def filter_llm_assessment_with_deterministic_guard(
         if col in valid_column_indices
     )
 
-    if assessment.verdict == CritiqueVerdict.GENUINE_AMBIGUITY_NOTED:
+    enforced_verdict = assessment.verdict
+    enforced_category = assessment.defect_category
+    if (
+        enforced_verdict == CritiqueVerdict.DEFECT_FOUND
+        and enforced_category == DefectCategory.NONE
+    ):
+        enforced_verdict = CritiqueVerdict.LEGITIMATE_NO_OBJECTION
+    elif (
+        enforced_verdict
+        in (
+            CritiqueVerdict.LEGITIMATE_NO_OBJECTION,
+            CritiqueVerdict.GENUINE_AMBIGUITY_NOTED,
+        )
+        and enforced_category != DefectCategory.NONE
+    ):
+        enforced_category = DefectCategory.NONE
+
+    if enforced_verdict == CritiqueVerdict.GENUINE_AMBIGUITY_NOTED:
         enforced_label = UncertaintyLabel.GENUINE_UNDERDETERMINATION
     elif (
-        assessment.verdict == CritiqueVerdict.LEGITIMATE_NO_OBJECTION
-        or assessment.defect_category == DefectCategory.NONE
+        enforced_verdict == CritiqueVerdict.LEGITIMATE_NO_OBJECTION
+        or enforced_category == DefectCategory.NONE
     ):
         enforced_label = UncertaintyLabel.NO_DEFECT
-    elif assessment.defect_category in _COMPARATIVE_DEFECT_CATEGORIES:
+    elif enforced_category in _COMPARATIVE_DEFECT_CATEGORIES:
         enforced_label = UncertaintyLabel.WARRANTED_INFERENCE_CRITIQUE
     else:
         enforced_label = UncertaintyLabel.EXACT_MECHANICAL
 
     return assessment.model_copy(
         update={
+            "verdict": enforced_verdict,
+            "defect_category": enforced_category,
             "cited_source_ids": filtered_sources,
             "cited_call_ids": filtered_calls,
             "cited_set_ids": filtered_sets,
@@ -2708,22 +2835,76 @@ REAL_RUN_DEFECT_CATEGORIES: tuple[str, ...] = (
     DefectCategory.UNIT_PROVENANCE_LOSS.value,
     DefectCategory.IDENTITY_CONFIDENCE_LENGTH_BIAS.value,
     DefectCategory.UPSTREAM_TIE_COLLAPSE_MAJORITY.value,
+    DefectCategory.INVALID_PROTO_SYMBOL_COMMITMENT.value,
+    DefectCategory.UNANIMOUS_OUTGROUP_CONTRADICTION.value,
 )
 
+REAL_RUN_ADVISORY_CATEGORIES: tuple[str, ...] = (
+    AdvisoryWarningCategory.UNADDRESSED_STRONG_CONTEXT_SPLIT.value,
+    AdvisoryWarningCategory.COMMITMENT_SLICED_PERIPHERAL_SPAN.value,
+)
+
+_OUTGROUP_OVERRIDE_RATIONALE_RE = re.compile(
+    r"\b(?:"
+    r"(?:parallel|independent|convergent|secondary|areal|contact[- ]induced)\s+"
+    r"(?:innovat(?:ion|ed|ing)|chang(?:e|ed|ing)|shift(?:ed|ing)?|merg(?:er|ed|ing)|"
+    r"develop(?:ment|ed)|loss|deletion|lenition|fortition|drift|retention)"
+    r"|parallel\s+evolution|homoplas\w*|drift|borrow(?:ed|ing|ings)?|loan(?:word)?s?"
+    r"|substrate|adstrate|superstrate|contact|analog(?:y|ical)"
+    r"|out-?groups?\s+(?:innovat\w*|shift\w*|merg\w*|changed|borrow\w*|diverg\w*|lost|deleted|lenit\w*)"
+    r"|(?:innovat\w*|shift\w*|merg\w*)\s+in\s+(?:the\s+)?out-?groups?"
+    r"|despite\s+(?:the\s+)?out-?groups?"
+    r"|contradict(?:s|ing)?\s+(?:the\s+)?out-?groups?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_OUTGROUP_ENTITY_NOUNS = (
+    r"(?:(?:external\s+)?out-?groups?"
+    r"|external\s+(?:witness(?:es)?|clades?|branches?|variet(?:y|ies)|nodes?))"
+)
 _NEGATIVE_OUTGROUP_DISCLAIMER_RE = re.compile(
     r"\b(?:"
-    r"no\s+(?:external\s+)?out-?groups?"
-    r"|without\s+(?:any\s+)?(?:external\s+)?out-?groups?"
-    r"|(?:0|zero)\s+(?:external\s+)?out-?groups?"
-    r"|out-?groups?\s+(?:are\s+|is\s+)?(?:absent|missing|unavailable|none|lacking)"
-    r"|lacks?\s+(?:any\s+)?(?:external\s+)?out-?groups?"
-    r"|lacking\s+(?:any\s+)?(?:external\s+)?out-?groups?"
+    rf"(?:no|without(?:\s+any)?|0|zero|lacks?|lacking|neither)\s+{_OUTGROUP_ENTITY_NOUNS}"
+    r"(?:\s+(?:available|present|attested|found|recorded|exists?))?"
+    rf"|{_OUTGROUP_ENTITY_NOUNS}(?:\s+[^.;!?\n]{{0,60}}?)?\s+"
+    r"(?:(?:are|is|were|was)\s+)?"
+    r"(?:not\s+(?:available|present|attested|found|recorded|inspected|checked|consulted)"
+    r"|absent|missing|unavailable|unattested|none|lacking)"
     r")\b",
     re.IGNORECASE,
 )
 _POSITIVE_OUTGROUP_TERM_RE = re.compile(
-    r"\b(?:out-?groups?|external\s+(?:witness(?:es)?|clades?|branches?|variet(?:y|ies)|nodes?))\b",
+    rf"\b{_OUTGROUP_ENTITY_NOUNS}\b",
     re.IGNORECASE,
+)
+_COMMON_ENGLISH_NON_VARIETY_WORDS: frozenset[str] = frozenset(
+    {
+        "old", "new", "all", "and", "are", "but", "can", "day", "did", "end",
+        "far", "few", "for", "get", "had", "has", "her", "his", "how", "its",
+        "low", "may", "mid", "non", "not", "now", "one", "our", "out", "own",
+        "per", "pre", "pro", "raw", "red", "run", "saw", "say", "see", "set",
+        "she", "sub", "sum", "the", "too", "top", "two", "use", "via", "was",
+        "way", "who", "why", "yes", "yet", "you", "east", "west", "north",
+        "south", "high", "base", "core", "form", "from", "good", "have",
+        "here", "into", "just", "keep", "kind", "last", "left", "less",
+        "like", "line", "list", "long", "loss", "main", "make", "many",
+        "more", "most", "much", "must", "name", "near", "next", "node",
+        "none", "only", "open", "over", "pair", "part", "past", "root",
+        "rule", "same", "seen", "self", "show", "side", "sign", "some",
+        "sort", "stem", "step", "such", "sure", "take", "term", "test",
+        "text", "than", "that", "them", "then", "they", "this", "time",
+        "tone", "tree", "true", "type", "unit", "upon", "used", "very",
+        "weak", "well", "were", "what", "when", "wide", "will", "with",
+        "word", "work", "zero", "inner", "outer", "upper", "lower", "early",
+        "final", "first", "front", "given", "group", "known", "later",
+        "local", "merge", "mixed", "modal", "nasal", "older", "other",
+        "plain", "proto", "right", "round", "short", "split", "stage",
+        "state", "still", "stops", "table", "their", "there", "these",
+        "third", "those", "three", "total", "under", "until", "using",
+        "value", "velar", "voice", "vowel", "where", "which", "while",
+        "whole", "whose", "words", "would", "proxy", "modern", "middle",
+    }
 )
 
 
@@ -3056,30 +3237,36 @@ def _text_cites_external_outgroup(
         if short_own:
             own_tokens.add(short_own)
 
+    stripped_of_disclaimers = _NEGATIVE_OUTGROUP_DISCLAIMER_RE.sub(" ", lowered)
+
     named_external: list[str] = []
     for ext_id in sorted(external_node_ids):
         ext_low = ext_id.lower()
         short_ext = ext_id.split(":")[-1].lower()
         matched = False
-        if ":" in ext_low and ext_low in lowered:
+        if ":" in ext_low and ext_low in stripped_of_disclaimers:
             matched = True
-        elif f"{ext_low}:" in lowered:
+        elif f"{ext_low}:" in stripped_of_disclaimers:
             matched = True
-        elif len(short_ext) >= 3 and short_ext not in own_tokens:
-            if re.search(rf"\b{re.escape(short_ext)}s?\b", lowered):
+        elif (
+            len(short_ext) >= 3
+            and short_ext not in own_tokens
+            and short_ext not in _COMMON_ENGLISH_NON_VARIETY_WORDS
+        ):
+            if re.search(rf"\b{re.escape(short_ext)}s?\b", stripped_of_disclaimers):
                 matched = True
-        elif 1 <= len(short_ext) <= 2 and short_ext not in own_tokens:
-            # Short synthetic IDs (e.g. 'c', 'd', 'f'): require explicit node/variety/outgroup context
+        elif short_ext and short_ext not in own_tokens:
+            # Short synthetic IDs (e.g. 'c', 'd', 'f') or common English words (e.g. 'old'):
+            # require explicit node/variety/outgroup/witness context.
             if re.search(
-                rf"(?:\b(?:node|variety|clade|branch|out-?groups?)\s+{re.escape(short_ext)}\b"
+                rf"(?:\b(?:node|variety|clade|branch|out-?groups?|witness(?:es)?)\s+{re.escape(short_ext)}\b"
                 rf"|out-?groups?\s*\([^)]*\b{re.escape(short_ext)}\b)",
-                lowered,
+                stripped_of_disclaimers,
             ):
                 matched = True
         if matched:
             named_external.append(ext_id)
 
-    stripped_of_disclaimers = _NEGATIVE_OUTGROUP_DISCLAIMER_RE.sub(" ", lowered)
     has_positive_outgroup_term = bool(
         _POSITIVE_OUTGROUP_TERM_RE.search(stripped_of_disclaimers)
     )
@@ -3099,8 +3286,10 @@ def _collect_navigation_evidence(
     dict[str, set[str]],
     dict[str, tuple[str | None, ...]],
     set[str],
+    dict[str, set[str]],
+    dict[str, tuple[str, ...]],
 ]:
-    """Extract inspected outgroup sightings, polarized sets/correspondences, and surveyed local sets."""
+    """Extract inspected outgroup sightings, polarized sets/correspondences, surveyed local sets, pattern memberships, and survey outgroup profiles."""
     from cognate_reconstruction.evaluation.judgment import _form_sightings
     from cognate_reconstruction.evaluation.usability import tool_exchanges
     from cognate_reconstruction.schemas.inventory import normalize_written_gaps
@@ -3112,6 +3301,8 @@ def _collect_navigation_evidence(
     survey_set_to_concepts: dict[str, set[str]] = {}
     survey_set_to_reflexes: dict[str, tuple[str | None, ...]] = {}
     surveyed_local_set_ids: set[str] = set()
+    survey_outgroup_nodes_by_set: dict[str, set[str]] = {}
+    pattern_members: dict[str, tuple[str, ...]] = {}
 
     if trajectory is None:
         return (
@@ -3122,6 +3313,8 @@ def _collect_navigation_evidence(
             survey_set_to_concepts,
             survey_set_to_reflexes,
             surveyed_local_set_ids,
+            survey_outgroup_nodes_by_set,
+            pattern_members,
         )
 
     non_survey_inspection_tools = frozenset(
@@ -3133,7 +3326,6 @@ def _collect_navigation_evidence(
         }
     )
 
-    pattern_members: dict[str, tuple[str, ...]] = {}
     for ex in tool_exchanges(trajectory):
         if not ex["ok"]:
             continue
@@ -3182,6 +3374,27 @@ def _collect_navigation_evidence(
                         survey_set_to_concepts.setdefault(sid, set()).update(
                             ex_cids
                         )
+            for prof in res.get("outgroup_reflexes") or ():
+                if not isinstance(prof, Mapping):
+                    continue
+                prof_sid = prof.get("set_id")
+                if not isinstance(prof_sid, str) or not prof_sid:
+                    continue
+                prof_ext_nodes = {
+                    str(nid)
+                    for ref_entry in (prof.get("reflexes") or ())
+                    if isinstance(ref_entry, Mapping)
+                    for nid in (ref_entry.get("node_ids") or ())
+                    if str(nid) in external_node_ids
+                }
+                if prof_ext_nodes:
+                    survey_outgroup_nodes_by_set.setdefault(
+                        prof_sid, set()
+                    ).update(prof_ext_nodes)
+                    for m in pattern_members.get(prof_sid, ()):
+                        survey_outgroup_nodes_by_set.setdefault(
+                            m, set()
+                        ).update(prof_ext_nodes)
             continue
 
         if name in non_survey_inspection_tools:
@@ -3233,13 +3446,19 @@ def _collect_navigation_evidence(
                             polarized_set_ids.add(pol_sid)
                             for m in pattern_members.get(pol_sid, ()):
                                 polarized_set_ids.add(m)
-                        corr = res.get("correspondence") or args.get(
-                            "correspondence"
-                        )
-                        if isinstance(corr, (list, tuple)):
-                            polarized_correspondences.add(
-                                tuple(normalize_written_gaps(corr))
+                            for m in res.get("member_set_ids") or ():
+                                if isinstance(m, str) and m:
+                                    polarized_set_ids.add(m)
+                        else:
+                            # Only record unscoped correspondence-level polarization when polarize
+                            # was NOT scoped to a specific csu-*/csp-* set_id.
+                            corr = res.get("correspondence") or args.get(
+                                "correspondence"
                             )
+                            if isinstance(corr, (list, tuple)):
+                                polarized_correspondences.add(
+                                    tuple(normalize_written_gaps(corr))
+                                )
 
             if name == "get_node_reconstruction":
                 target_nid = args.get("node_id") or res.get("node_id")
@@ -3264,6 +3483,241 @@ def _collect_navigation_evidence(
         survey_set_to_concepts,
         survey_set_to_reflexes,
         surveyed_local_set_ids,
+        survey_outgroup_nodes_by_set,
+        pattern_members,
+    )
+
+
+def _fisher_two_sided_p(k1: int, n1: int, k2: int, n2: int) -> float:
+    """Exact two-sided Fisher's exact p-value for a 2x2 contingency table."""
+    if n1 < 0 or n2 < 0 or k1 < 0 or k2 < 0 or k1 > n1 or k2 > n2:
+        return 1.0
+    total = n1 + n2
+    col1 = k1 + k2
+    if total == 0 or col1 == 0 or col1 == total:
+        return 1.0
+    denom = math.comb(total, col1)
+    if denom == 0:
+        return 1.0
+    p_obs = (math.comb(n1, k1) * math.comb(n2, k2)) / denom
+    lo = max(0, col1 - n2)
+    hi = min(n1, col1)
+    p_sum = 0.0
+    for x in range(lo, hi + 1):
+        px = (math.comb(n1, x) * math.comb(n2, col1 - x)) / denom
+        if px <= p_obs + 1e-12:
+            p_sum += px
+    return min(1.0, max(0.0, p_sum))
+
+
+def _collect_outgroup_and_context_evidence(
+    trajectory: Any,
+    external_node_ids: frozenset[str],
+    pattern_members: Mapping[str, tuple[str, ...]],
+) -> tuple[
+    dict[str, dict[str | None, set[str]]],
+    dict[tuple[str | None, ...], dict[str | None, set[str]]],
+    list[dict[str, Any]],
+    dict[str, dict[str | None, set[str]]],
+    dict[tuple[str | None, ...], dict[str | None, set[str]]],
+]:
+    """Extract inspected outgroup reflex segments per set/correspondence and strong context splits.
+
+    Returns ``(outgroup_segments_by_set, outgroup_segments_by_corr,
+    strong_context_pairs, polarize_segments_by_set, polarize_segments_by_corr)``.
+    The ``polarize_*`` maps track outgroup observations explicitly reported by
+    ``polarize`` (which includes ``segment=None`` aligned-gap counts, unlike
+    ``summarize_correspondences.outgroup_reflexes`` which omits ``None`` gaps).
+    """
+    from cognate_reconstruction.evaluation.usability import tool_exchanges
+    from cognate_reconstruction.schemas.inventory import normalize_written_gaps
+
+    outgroup_segments_by_set: dict[str, dict[str | None, set[str]]] = {}
+    outgroup_segments_by_corr: dict[tuple[str | None, ...], dict[str | None, set[str]]] = {}
+    polarize_segments_by_set: dict[str, dict[str | None, set[str]]] = {}
+    polarize_segments_by_corr: dict[tuple[str | None, ...], dict[str | None, set[str]]] = {}
+    strong_context_pairs: list[dict[str, Any]] = []
+    seen_context_keys: set[tuple[tuple[str, ...], str, str]] = set()
+
+    if trajectory is None:
+        return (
+            outgroup_segments_by_set,
+            outgroup_segments_by_corr,
+            strong_context_pairs,
+            polarize_segments_by_set,
+            polarize_segments_by_corr,
+        )
+
+    def _record_set_seg(
+        sid: str,
+        seg: str | None,
+        node_ids: Sequence[str] | set[str],
+        *,
+        from_polarize: bool = False,
+    ) -> None:
+        if not sid or (seg is not None and not seg) or not node_ids:
+            return
+        seg_map = outgroup_segments_by_set.setdefault(sid, {})
+        seg_map.setdefault(seg, set()).update(node_ids)
+        if from_polarize:
+            pol_map = polarize_segments_by_set.setdefault(sid, {})
+            pol_map.setdefault(seg, set()).update(node_ids)
+        for member_sid in pattern_members.get(sid, ()):
+            m_map = outgroup_segments_by_set.setdefault(member_sid, {})
+            m_map.setdefault(seg, set()).update(node_ids)
+            if from_polarize:
+                pm_map = polarize_segments_by_set.setdefault(member_sid, {})
+                pm_map.setdefault(seg, set()).update(node_ids)
+
+    for ex in tool_exchanges(trajectory):
+        if not ex["ok"]:
+            continue
+        name = ex["name"]
+        res = ex["result"]
+        args = ex["arguments"]
+        if not isinstance(res, Mapping):
+            continue
+
+        if name == "summarize_correspondences":
+            for prof in res.get("outgroup_reflexes") or ():
+                if not isinstance(prof, Mapping):
+                    continue
+                prof_sid = prof.get("set_id")
+                if not isinstance(prof_sid, str) or not prof_sid:
+                    continue
+                for ref_entry in prof.get("reflexes") or ():
+                    if not isinstance(ref_entry, Mapping):
+                        continue
+                    seg = ref_entry.get("segment")
+                    if not isinstance(seg, str) or not seg:
+                        continue
+                    rels = ref_entry.get("node_relations")
+                    rels_map = rels if isinstance(rels, Mapping) else {}
+                    ext_nodes = {
+                        str(nid)
+                        for nid in (ref_entry.get("node_ids") or ())
+                        if str(nid) in external_node_ids
+                        and str(rels_map.get(str(nid), "")) != "descendant"
+                    }
+                    if ext_nodes:
+                        _record_set_seg(prof_sid, seg, ext_nodes)
+
+            for pair in res.get("context_association_pairs") or ():
+                if not isinstance(pair, Mapping):
+                    continue
+                raw_sids = pair.get("set_ids")
+                raw_supports = pair.get("supports")
+                raw_with = pair.get("with_token")
+                side = str(pair.get("side") or "")
+                token = str(pair.get("token") or "")
+                if (
+                    not isinstance(raw_sids, (list, tuple))
+                    or len(raw_sids) != 2
+                    or not side
+                    or not token
+                ):
+                    continue
+                p_val_raw = pair.get("p_value")
+                if isinstance(p_val_raw, (int, float)) and not isinstance(p_val_raw, bool):
+                    p_val = float(p_val_raw)
+                elif (
+                    isinstance(raw_supports, (list, tuple))
+                    and len(raw_supports) == 2
+                    and isinstance(raw_with, (list, tuple))
+                    and len(raw_with) == 2
+                ):
+                    p_val = _fisher_two_sided_p(
+                        int(raw_with[0]),
+                        int(raw_supports[0]),
+                        int(raw_with[1]),
+                        int(raw_supports[1]),
+                    )
+                else:
+                    continue
+                if p_val < 0.01:
+                    sids_tuple = (str(raw_sids[0]), str(raw_sids[1]))
+                    dedup_key = (tuple(sorted(sids_tuple)), side, token)
+                    if dedup_key in seen_context_keys:
+                        continue
+                    seen_context_keys.add(dedup_key)
+                    strong_context_pairs.append(
+                        {
+                            "set_ids": list(sids_tuple),
+                            "side": side,
+                            "token": token,
+                            "supports": (
+                                [int(raw_supports[0]), int(raw_supports[1])]
+                                if isinstance(raw_supports, (list, tuple))
+                                and len(raw_supports) == 2
+                                else None
+                            ),
+                            "with_token": (
+                                [int(raw_with[0]), int(raw_with[1])]
+                                if isinstance(raw_with, (list, tuple))
+                                and len(raw_with) == 2
+                                else None
+                            ),
+                            "p_value": p_val,
+                            "call_id": str(ex.get("call_id") or ""),
+                        }
+                    )
+
+        elif name == "polarize":
+            arg_cids = [str(c) for c in (args.get("concept_ids") or ()) if c]
+            if arg_cids:
+                # Narrowed concept-subset polarize does not establish corpus-wide unanimity.
+                continue
+            observed_by_seg: dict[str | None, set[str]] = {}
+            for nr in res.get("nodes") or ():
+                if not isinstance(nr, Mapping):
+                    continue
+                nid = str(nr.get("node_id") or "")
+                rel = str(nr.get("relation") or "")
+                if not nid or nid not in external_node_ids or rel == "descendant":
+                    continue
+                if rel and rel != "outgroup":
+                    continue
+                for obs in nr.get("observations") or ():
+                    if not isinstance(obs, Mapping):
+                        continue
+                    seg = obs.get("segment")
+                    cnt = obs.get("count", 0)
+                    if int(cnt) > 0 and (seg is None or (isinstance(seg, str) and seg)):
+                        observed_by_seg.setdefault(seg, set()).add(nid)
+            for w in res.get("witnesses") or ():
+                if not isinstance(w, Mapping):
+                    continue
+                nid = str(w.get("node_id") or "")
+                if nid not in external_node_ids or "segment" not in w:
+                    continue
+                seg = w.get("segment")
+                if seg is None or (isinstance(seg, str) and seg):
+                    observed_by_seg.setdefault(seg, set()).add(nid)
+            if not observed_by_seg:
+                continue
+            pol_sid = res.get("set_id") or args.get("set_id")
+            if isinstance(pol_sid, str) and pol_sid:
+                for seg, nids in observed_by_seg.items():
+                    _record_set_seg(pol_sid, seg, nids, from_polarize=True)
+                    for m in res.get("member_set_ids") or ():
+                        if isinstance(m, str) and m:
+                            _record_set_seg(m, seg, nids, from_polarize=True)
+            else:
+                corr = res.get("correspondence") or args.get("correspondence")
+                if isinstance(corr, (list, tuple)):
+                    corr_key = tuple(normalize_written_gaps(corr))
+                    corr_map = outgroup_segments_by_corr.setdefault(corr_key, {})
+                    pol_corr_map = polarize_segments_by_corr.setdefault(corr_key, {})
+                    for seg, nids in observed_by_seg.items():
+                        corr_map.setdefault(seg, set()).update(nids)
+                        pol_corr_map.setdefault(seg, set()).update(nids)
+
+    return (
+        outgroup_segments_by_set,
+        outgroup_segments_by_corr,
+        strong_context_pairs,
+        polarize_segments_by_set,
+        polarize_segments_by_corr,
     )
 
 
@@ -3308,6 +3762,608 @@ def _analysis_lost_unit_provenance(analysis: Any) -> bool:
     )
 
 
+def _none_safe_token_key(token: str | None) -> tuple[int, str]:
+    return (0, "") if token is None else (1, token)
+
+
+def _none_safe_reflex_key(reflexes: Sequence[str | None]) -> tuple[tuple[int, str], ...]:
+    return tuple(_none_safe_token_key(r) for r in reflexes)
+
+
+def _segment_display_label(segment: str | None) -> str:
+    return "Ø" if segment is None else segment
+
+
+def _mapping_relation_kind(proto_segment: str | None, child_reflex: str | None) -> str:
+    if proto_segment is None and child_reflex is None:
+        return "absent_in_both"
+    if proto_segment is None:
+        return "insertion_in_child"
+    if child_reflex is None:
+        return "deletion_in_child"
+    if proto_segment == child_reflex:
+        return "identity"
+    return "substitution"
+
+
+def _is_boundary_resolution_column(col: Any) -> bool:
+    from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
+
+    unit_id = getattr(col, "unit_id", None)
+    if isinstance(unit_id, str) and unit_id.startswith("boundary:"):
+        return True
+    proto_seg = getattr(col, "proto_segment", None)
+    if proto_seg in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        return True
+    reflexes = getattr(col, "reflexes", ()) or ()
+    non_null = [r for r in reflexes if r is not None]
+    return bool(non_null) and all(r in MORPHOLOGICAL_BOUNDARY_TOKENS for r in non_null)
+
+
+def _column_etymon_stratum(
+    concept_id: str,
+    col: Any,
+    *,
+    has_evidence_revision: bool,
+) -> tuple[str, ...]:
+    """Derive the independent counting stratum for one column resolution.
+
+    Matches `correspondence_sets.make_set`:
+    - When `has_evidence_revision` is True: inherits `etymon_id` from
+      `col.source_positions` (or `cog:*` `unit_id` when not `whole:unknown`),
+      falling back to unresolved `("unresolved", concept_id, unit_id)`.
+    - When `has_evidence_revision` is False (legacy trajectories): uses
+      `("concept", concept_id)`.
+    """
+    if not has_evidence_revision:
+        return ("concept", concept_id)
+
+    unit_id = getattr(col, "unit_id", None)
+    etymon_id: str | None = None
+    if unit_id != "whole:unknown":
+        for src in getattr(col, "source_positions", ()) or ():
+            cid_etym = getattr(src, "cognate_set_id", None)
+            if cid_etym is not None:
+                etymon_id = str(cid_etym)
+                break
+        if etymon_id is None and isinstance(unit_id, str) and unit_id.startswith("cog:"):
+            etymon_id = unit_id[4:]
+    if etymon_id is not None:
+        return ("etymon", etymon_id)
+    return ("unresolved", concept_id, str(unit_id or "whole:unknown"))
+
+
+def _build_node_assembly_provenance_diagnostic(
+    active_reports: Sequence[Any],
+    child_ids: Sequence[str],
+    *,
+    recurrence_sets: Sequence[Any] = (),
+) -> dict[str, Any]:
+    """Recompute uncapped P1/P2 structural assembly provenance from stored reports."""
+    from cognate_reconstruction.traversal.assembly_provenance import (
+        summarize_assembly_provenance,
+    )
+
+    prov = summarize_assembly_provenance(
+        active_reports,
+        child_ids,
+        recurrence_sets=recurrence_sets,
+        max_concepts=None,
+        max_patterns=None,
+    )
+    single_clade_ids = sorted(
+        c.concept_id for c in prov.all_concepts if c.has_single_clade_passthrough
+    )
+    peripheral_ids = sorted(
+        c.concept_id for c in prov.all_concepts if c.has_peripheral_single_witness_span
+    )
+    multi_witness_mix_ids = sorted(
+        c.concept_id for c in prov.all_concepts if c.has_multi_witness_uncommitted_mix
+    )
+    uncommitted_core_ids = sorted(
+        c.concept_id for c in prov.all_concepts if c.has_uncommitted_multi_witness_core
+    )
+    structural_locus_any = sorted(
+        set(single_clade_ids)
+        | set(peripheral_ids)
+        | set(multi_witness_mix_ids)
+        | set(uncommitted_core_ids)
+    )
+    provenance_flagged_any = sorted(c.concept_id for c in prov.concepts)
+
+    return {
+        "child_ids": list(prov.child_ids),
+        "columns_stripped": prov.columns_stripped,
+        "total_concept_count": prov.total_concept_count,
+        "concept_total": prov.concept_total,
+        "pattern_total": prov.pattern_total,
+        "single_clade_passthrough_concepts": prov.single_clade_passthrough_concept_count,
+        "peripheral_single_witness_concepts": prov.peripheral_single_witness_span_concept_count,
+        "multi_witness_uncommitted_mix_concepts": prov.multi_witness_uncommitted_mix_concept_count,
+        "uncommitted_multi_witness_core_concepts": prov.uncommitted_multi_witness_core_concept_count,
+        "concept_ids": {
+            "single_clade_passthrough": single_clade_ids,
+            "peripheral_single_witness": peripheral_ids,
+            "multi_witness_uncommitted_mix": multi_witness_mix_ids,
+            "uncommitted_multi_witness_core": uncommitted_core_ids,
+            "structural_locus_any": structural_locus_any,
+            "provenance_flagged_any": provenance_flagged_any,
+        },
+        "concepts": [
+            {
+                "concept_id": c.concept_id,
+                "emitted_column_count": c.emitted_column_count,
+                "active_child_count": c.active_child_count,
+                "columns_stripped": c.columns_stripped,
+                "uncommitted_emitted_columns": list(c.uncommitted_emitted_columns),
+                "single_witness_columns": list(c.single_witness_columns),
+                "peripheral_single_witness_columns": list(
+                    c.peripheral_single_witness_columns
+                ),
+                "internal_uncommitted_single_witness_columns": list(
+                    c.internal_uncommitted_single_witness_columns
+                ),
+                "uncommitted_disagreeing_core_columns": list(
+                    c.uncommitted_disagreeing_core_columns
+                ),
+                "best_witness_coverage": (
+                    list(c.best_witness_coverage)
+                    if c.best_witness_coverage is not None
+                    else None
+                ),
+                "has_single_clade_passthrough": c.has_single_clade_passthrough,
+                "has_peripheral_single_witness_span": c.has_peripheral_single_witness_span,
+                "has_multi_witness_uncommitted_mix": c.has_multi_witness_uncommitted_mix,
+                "has_uncommitted_multi_witness_core": c.has_uncommitted_multi_witness_core,
+            }
+            for c in prov.concepts
+        ],
+        "uncommitted_patterns": [
+            {
+                "reflexes": list(p.reflexes),
+                "set_id": p.set_id,
+                "concept_count": p.concept_count,
+                "column_count": p.column_count,
+                "emitted_column_count": p.emitted_column_count,
+                "example_concept_ids": list(p.example_concept_ids),
+            }
+            for p in prov.uncommitted_patterns
+        ],
+        "sliced_peripheral_spans": [
+            {
+                "concept_id": s.concept_id,
+                "peripheral_span_id": s.peripheral_span_id,
+                "position": s.position,
+                "witness_child_id": s.witness_child_id,
+                "span_column_indices": list(s.span_column_indices),
+                "committed_column_indices": list(s.committed_column_indices),
+                "uncommitted_column_indices": list(s.uncommitted_column_indices),
+                "committed_set_ids": list(s.committed_set_ids),
+                "segments": list(s.segments),
+            }
+            for s in prov.sliced_peripheral_spans
+        ],
+    }
+
+
+def _build_node_contrastive_branch_support(
+    node_id: str,
+    active_reports: Sequence[Any],
+    child_ids: Sequence[str],
+    *,
+    attesting_by_concept: Mapping[str, set[str]],
+    reconstructed_node_ids: frozenset[str],
+    has_evidence_revision: bool,
+) -> dict[str, Any]:
+    """Compute gold-free P5 contrastive branch support `(x, mixed, n)` per active child.
+
+    Follows Q4 edge-case rules:
+    - Excludes outgroups (active `child_ids` only) and labels `child_kind: leaf|reconstructed`.
+    - Skips uncommitted (`residue_policy`, `residue_disposition`, `restoration`) columns and
+      `+`/`-` boundary units.
+    - Distinguishes unattested children in a concept/unit from attested phonological deletions
+      (`Ø` inside an attested child unit): unattested `None` gaps never emit `"deletion_in_child"`
+      rows and never inject `"Ø"` into sibling `competing_from_reflexes`.
+    - Counts independent etymon/unit strata matching `make_set` (`independent-etyma-v1`) or
+      `concepts-legacy` when `evidence_revision` is absent.
+    - Etyma recurring across compounds with differing child reflexes under a proto count in
+      `mixed`, not `x`.
+    - Reports `(x, mixed, n)` for each chosen proto alongside every competitor
+      (`competing_choices` commitments + distinct non-chosen attested child reflexes, labeling
+      `None` insertion/deletion explicitly and reporting `(0, 0, 0)` when never chosen).
+    """
+    from cognate_reconstruction.schemas.evidence import COUNT_SEMANTICS_VERSION
+
+    count_semantics = (
+        COUNT_SEMANTICS_VERSION if has_evidence_revision else "concepts-legacy"
+    )
+    ordered_children = tuple(child_ids)
+
+    # Per child_idx -> chosen proto_segment -> stratum -> set of observed child reflexes
+    reflexes_by_child_proto: list[dict[str | None, dict[tuple[str, ...], set[str | None]]]] = [
+        {} for _ in ordered_children
+    ]
+    # Group committed columns by (reflexes, chosen_proto_segment, attested_mask)
+    groups: dict[
+        tuple[tuple[str | None, ...], str | None, tuple[bool, ...]], dict[str, Any]
+    ] = {}
+    committed_column_count = 0
+
+    for rep in active_reports:
+        cid = rep.concept_id
+        att_children = attesting_by_concept.get(cid, set())
+
+        # Partition concept columns by unit_id to detect children unattested in a unit
+        unit_cols_by_id: dict[str | None, list[Any]] = {}
+        for col in rep.columns:
+            unit_cols_by_id.setdefault(getattr(col, "unit_id", None), []).append(col)
+        unit_count = len(unit_cols_by_id)
+
+        unit_attested_mask: dict[str | None, tuple[bool, ...]] = {}
+        for uid, u_cols in unit_cols_by_id.items():
+            mask: list[bool] = []
+            for child_idx, ch_id in enumerate(ordered_children):
+                has_non_null = any(
+                    child_idx < len(c.reflexes) and c.reflexes[child_idx] is not None
+                    for c in u_cols
+                )
+                if has_non_null:
+                    mask.append(True)
+                elif ch_id not in att_children:
+                    mask.append(False)
+                elif len(u_cols) >= 2 or unit_count >= 2:
+                    # Child has zero segments across this multi-column or multi-unit block ->
+                    # unattested in this cognate unit (not an attested phonological deletion).
+                    mask.append(False)
+                else:
+                    # Single-unit, single-column attested concept where child has gap -> deletion.
+                    mask.append(True)
+            unit_attested_mask[uid] = tuple(mask)
+
+        for col in rep.columns:
+            if col.resolved_by not in ("set", "conditioned_set"):
+                continue
+            if _is_boundary_resolution_column(col):
+                continue
+            committed_column_count += 1
+            stratum = _column_etymon_stratum(
+                cid, col, has_evidence_revision=has_evidence_revision
+            )
+            proto_seg = col.proto_segment
+            reflexes = tuple(col.reflexes)
+            raw_mask = unit_attested_mask[getattr(col, "unit_id", None)]
+            col_mask = tuple(
+                raw_mask[idx] if idx < len(raw_mask) else (reflexes[idx] is not None)
+                for idx in range(len(reflexes))
+            )
+
+            for child_idx, ch_id in enumerate(ordered_children):
+                if child_idx >= len(reflexes):
+                    continue
+                if not col_mask[child_idx]:
+                    continue
+                rx = reflexes[child_idx]
+                proto_map = reflexes_by_child_proto[child_idx].setdefault(proto_seg, {})
+                proto_map.setdefault(stratum, set()).add(rx)
+
+            gkey = (reflexes, proto_seg, col_mask)
+            entry = groups.get(gkey)
+            if entry is None:
+                entry = {
+                    "reflexes": reflexes,
+                    "proto_segment": proto_seg,
+                    "attested_mask": col_mask,
+                    "set_ids": set(),
+                    "strata": set(),
+                    "column_count": 0,
+                    "competing_choice_protos": set(),
+                }
+                groups[gkey] = entry
+            entry["column_count"] += 1
+            entry["strata"].add(stratum)
+            if col.set_id is not None:
+                entry["set_ids"].add(col.set_id)
+            for comp in getattr(col, "competing_choices", ()) or ():
+                comp_proto = getattr(comp, "proto_segment", None)
+                if comp_proto != proto_seg:
+                    entry["competing_choice_protos"].add(comp_proto)
+
+    def _support_triple(
+        child_idx: int,
+        proto_seg: str | None,
+        target_reflex: str | None,
+    ) -> dict[str, int]:
+        strata_map = reflexes_by_child_proto[child_idx].get(proto_seg)
+        if not strata_map:
+            return {"x": 0, "mixed": 0, "n": 0}
+        x = 0
+        mixed = 0
+        for observed in strata_map.values():
+            if len(observed) > 1:
+                mixed += 1
+            elif next(iter(observed)) == target_reflex:
+                x += 1
+        return {"x": x, "mixed": mixed, "n": len(strata_map)}
+
+    sorted_groups = sorted(
+        groups.values(),
+        key=lambda item: (
+            -len(item["strata"]),
+            -int(item["column_count"]),
+            _none_safe_reflex_key(item["reflexes"]),
+            _none_safe_token_key(item["proto_segment"]),
+            item["attested_mask"],
+        ),
+    )
+
+    children_out: list[dict[str, Any]] = []
+    for child_idx, ch_id in enumerate(ordered_children):
+        child_kind = (
+            "reconstructed" if ch_id in reconstructed_node_ids else "leaf"
+        )
+        group_rows: list[dict[str, Any]] = []
+        for grp in sorted_groups:
+            reflexes = grp["reflexes"]
+            att_mask = grp["attested_mask"]
+            if child_idx >= len(reflexes) or not att_mask[child_idx]:
+                # Never emit a "deletion_in_child" row for an unattested child.
+                continue
+            chosen_proto = grp["proto_segment"]
+            child_rx = reflexes[child_idx]
+            chosen_support = _support_triple(child_idx, chosen_proto, child_rx)
+
+            competing_from_choices: set[str | None] = set(grp["competing_choice_protos"])
+            # Only include reflexes from attested children (never unattested-child None gaps).
+            competing_from_reflexes: set[str | None] = {
+                reflexes[idx]
+                for idx in range(len(reflexes))
+                if att_mask[idx] and reflexes[idx] != chosen_proto
+            }
+            all_competitors = sorted(
+                competing_from_choices | competing_from_reflexes,
+                key=_none_safe_token_key,
+            )
+
+            competitor_rows: list[dict[str, Any]] = []
+            for alt_proto in all_competitors:
+                alt_support = _support_triple(child_idx, alt_proto, child_rx)
+                sources: list[str] = []
+                if alt_proto in competing_from_choices:
+                    sources.append("competing_choice")
+                if alt_proto in competing_from_reflexes:
+                    sources.append("child_reflex")
+                competitor_rows.append(
+                    {
+                        "proto_segment": alt_proto,
+                        "proto_label": _segment_display_label(alt_proto),
+                        "mapping_kind": _mapping_relation_kind(alt_proto, child_rx),
+                        "competitor_sources": sources,
+                        "x": alt_support["x"],
+                        "mixed": alt_support["mixed"],
+                        "n": alt_support["n"],
+                    }
+                )
+
+            group_rows.append(
+                {
+                    "reflexes": list(reflexes),
+                    "set_ids": sorted(grp["set_ids"]),
+                    "column_count": grp["column_count"],
+                    "stratum_count": len(grp["strata"]),
+                    "child_reflex": child_rx,
+                    "child_reflex_label": _segment_display_label(child_rx),
+                    "chosen_proto_segment": chosen_proto,
+                    "chosen_proto_label": _segment_display_label(chosen_proto),
+                    "chosen_mapping_kind": _mapping_relation_kind(
+                        chosen_proto, child_rx
+                    ),
+                    "chosen_support": chosen_support,
+                    "competitors": competitor_rows,
+                }
+            )
+
+        children_out.append(
+            {
+                "child_node_id": ch_id,
+                "child_kind": child_kind,
+                "group_count": len(group_rows),
+                "groups": group_rows,
+            }
+        )
+
+    return {
+        "node_id": node_id,
+        "count_semantics": count_semantics,
+        "committed_column_count": committed_column_count,
+        "group_count": len(sorted_groups),
+        "children": children_out,
+    }
+
+
+def _replay_trajectory_overlays(
+    ctx: Any,
+    exchanges: Sequence[Mapping[str, Any]],
+) -> None:
+    """Replay accepted ``segment_morphemes`` and ``realign`` exchanges onto ``ctx``."""
+    from cognate_reconstruction.agent.tools import default_tool_registry
+
+    overlay_reg = default_tool_registry(inventory_protocol="full-payload")
+    for ex in exchanges:
+        if not ex.get("ok"):
+            continue
+        ex_name = ex.get("name")
+        if ex_name not in ("segment_morphemes", "realign"):
+            continue
+        try:
+            overlay_reg.execute(
+                LLMToolCall(
+                    call_id=str(ex.get("call_id") or "replay-overlay"),
+                    name=str(ex_name),
+                    arguments=dict(ex.get("arguments") or {}),
+                ),
+                ctx,
+            )
+        except Exception:
+            pass
+
+
+def _resolve_preview_args_chain(
+    resolved_preview: Mapping[str, Any],
+    accepted_previews: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Resolve inherited overlays and claims across a ``base_hypothesis_id`` chain."""
+    by_hyp_id: dict[str, Mapping[str, Any]] = {}
+    for ex in accepted_previews:
+        res = ex.get("result")
+        if isinstance(res, Mapping):
+            hid = res.get("hypothesis_id")
+            if isinstance(hid, str) and hid:
+                # Prefer the first non-repeat_guard exchange defining this hypothesis_id
+                if hid not in by_hyp_id or (
+                    by_hyp_id[hid].get("result", {}).get("repeat_guard")
+                    and not res.get("repeat_guard")
+                ):
+                    by_hyp_id[hid] = ex
+
+    chain: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+    cur: Mapping[str, Any] | None = resolved_preview
+    while cur is not None and id(cur) not in seen_ids:
+        seen_ids.add(id(cur))
+        chain.append(cur)
+        args = cur.get("arguments")
+        base_hid = (
+            args.get("base_hypothesis_id") if isinstance(args, Mapping) else None
+        )
+        if not isinstance(base_hid, str) or not base_hid:
+            break
+        cur = by_hyp_id.get(base_hid)
+
+    chain.reverse()
+    merged: dict[str, Any] = {}
+    choice_map: dict[tuple[str, str | None], dict[str, Any]] = {}
+    commitment_map: dict[tuple[str, str | None], dict[str, Any]] = {}
+    shared_map: dict[tuple[str, str | None], dict[str, Any]] = {}
+
+    def _cond_key(row: Mapping[str, Any]) -> str | None:
+        raw = row.get("conditioning")
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            return stripped if stripped and stripped != "_" else None
+        return json.dumps(raw, sort_keys=True)
+
+    inherited_keys = (
+        "segmentation_overlay_id",
+        "alignment_overlay_id",
+        "unit_orders",
+        "residue_policy",
+        "residue_witness_child_id",
+        "residue_dispositions",
+        "span_dispositions",
+        "restorations",
+        "concept_ids",
+    )
+    for ex in chain:
+        raw_args = ex.get("arguments")
+        if not isinstance(raw_args, Mapping):
+            continue
+        is_patch = bool(raw_args.get("base_hypothesis_id"))
+        if not is_patch:
+            merged = dict(raw_args)
+            choice_map.clear()
+            commitment_map.clear()
+            shared_map.clear()
+        else:
+            for k in inherited_keys:
+                if k in raw_args and raw_args[k] is not None:
+                    merged[k] = raw_args[k]
+            drop_sets = {str(s) for s in (raw_args.get("drop_set_ids") or ()) if s}
+            drop_pats = {str(p) for p in (raw_args.get("drop_pattern_ids") or ()) if p}
+            if drop_sets:
+                choice_map = {
+                    k: v for k, v in choice_map.items() if k[0] not in drop_sets
+                }
+                commitment_map = {
+                    k: v for k, v in commitment_map.items() if k[0] not in drop_sets
+                }
+                for sk, sv in list(shared_map.items()):
+                    if sv.get("member_set_ids") is not None:
+                        remaining = [
+                            m for m in sv["member_set_ids"] if str(m) not in drop_sets
+                        ]
+                        if remaining:
+                            shared_map[sk] = {**sv, "member_set_ids": remaining}
+                        else:
+                            del shared_map[sk]
+                    else:
+                        excl = list(
+                            dict.fromkeys(
+                                [str(x) for x in (sv.get("exclude_set_ids") or ())]
+                                + sorted(drop_sets)
+                            )
+                        )
+                        shared_map[sk] = {**sv, "exclude_set_ids": excl}
+            if drop_pats:
+                shared_map = {
+                    k: v for k, v in shared_map.items() if k[0] not in drop_pats
+                }
+        for row in raw_args.get("choices") or ():
+            if isinstance(row, Mapping) and row.get("set_id"):
+                choice_map[(str(row["set_id"]), _cond_key(row))] = dict(row)
+        for row in raw_args.get("commitments") or ():
+            if isinstance(row, Mapping) and row.get("set_id"):
+                commitment_map[(str(row["set_id"]), _cond_key(row))] = dict(row)
+        for row in raw_args.get("shared_claims") or ():
+            if isinstance(row, Mapping) and row.get("pattern_id"):
+                shared_map[(str(row["pattern_id"]), _cond_key(row))] = dict(row)
+
+    merged["choices"] = list(choice_map.values())
+    merged["commitments"] = list(commitment_map.values())
+    merged["shared_claims"] = list(shared_map.values())
+    return merged
+
+
+def _match_claim_for_column(
+    claim_map: Mapping[tuple[str, str | None], dict[str, Any]],
+    col: Any,
+) -> dict[str, Any] | None:
+    """Resolve the matching (possibly conditioned) claim entry for an assembly column."""
+    sid = getattr(col, "set_id", None)
+    if not sid:
+        return None
+    candidates = [
+        (cond, entry)
+        for (entry_sid, cond), entry in claim_map.items()
+        if entry_sid == sid
+    ]
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0][1]
+    resolved_by = getattr(col, "resolved_by", None)
+    if resolved_by == "set":
+        uncond = [entry for cond, entry in candidates if cond is None]
+        if len(uncond) == 1:
+            return uncond[0]
+        if uncond:
+            candidates = [(None, e) for e in uncond]
+    elif resolved_by == "conditioned_set":
+        cond_only = [(cond, entry) for cond, entry in candidates if cond is not None]
+        if len(cond_only) == 1:
+            return cond_only[0][1]
+        if cond_only:
+            candidates = cond_only
+    col_proto = getattr(col, "proto_segment", None)
+    by_proto = [
+        entry for _cond, entry in candidates if entry.get("proto_segment") == col_proto
+    ]
+    if by_proto:
+        return by_proto[0]
+    return candidates[0][1]
+
+
 def audit_run_directory(
     run_dir: str | Path,
     payload: WorkbenchPayload | None = None,
@@ -3337,6 +4393,7 @@ def audit_run_directory(
         ConceptAssemblyReport,
         derive_set_id,
         normalize_written_gaps,
+        tolerant_legacy_deserialization,
     )
     from cognate_reconstruction.traversal.beam import decided_by_tie_break
     from cognate_reconstruction.traversal.checkpoint import CheckpointStore
@@ -3364,20 +4421,21 @@ def audit_run_directory(
         else (raw_result if raw_result is not None else summary)
     )
 
-    checkpoint = None
-    checkpoint_path = directory / "checkpoint.json"
-    if checkpoint_path.exists():
-        checkpoint = CheckpointStore(checkpoint_path).load()
+    with tolerant_legacy_deserialization():
+        checkpoint = None
+        checkpoint_path = directory / "checkpoint.json"
+        if checkpoint_path.exists():
+            checkpoint = CheckpointStore(checkpoint_path).load()
 
-    traj_path = directory / "trajectories.jsonl"
-    raw_trajectories = (
-        tuple(TrajectoryDatasetBuilder.read_jsonl(traj_path))
-        if traj_path.exists()
-        else tuple(
-            trajectory_from_artifact(t)
-            for t in (effective_result or {}).get("trajectories", ())
+        traj_path = directory / "trajectories.jsonl"
+        raw_trajectories = (
+            tuple(TrajectoryDatasetBuilder.read_jsonl(traj_path))
+            if traj_path.exists()
+            else tuple(
+                trajectory_from_artifact(t)
+                for t in (effective_result or {}).get("trajectories", ())
+            )
         )
-    )
 
     if (
         not raw_trajectories
@@ -3423,9 +4481,10 @@ def audit_run_directory(
         steps_by_node.update(checkpoint.steps_by_node)
     snapshot = (effective_result or {}).get("snapshot")
     if isinstance(snapshot, Mapping):
-        for raw_step in snapshot.get("steps") or ():
-            step = step_from_artifact(raw_step)
-            steps_by_node.setdefault(step.parent_node_id, step)
+        with tolerant_legacy_deserialization():
+            for raw_step in snapshot.get("steps") or ():
+                step = step_from_artifact(raw_step)
+                steps_by_node.setdefault(step.parent_node_id, step)
     for node_id, traj in trajectories_by_node.items():
         if traj.completed and traj.reconstruction_step is not None:
             steps_by_node.setdefault(node_id, traj.reconstruction_step)
@@ -3453,6 +4512,20 @@ def audit_run_directory(
         )
 
     # Determine run_status
+    run_survey_top_k: int | None = None
+    if isinstance(summary, Mapping):
+        raw_top_k = summary.get("survey_child_beam_top_k")
+        if raw_top_k is None:
+            cfg = summary.get("configuration")
+            if isinstance(cfg, Mapping):
+                raw_top_k = cfg.get("survey_child_beam_top_k")
+        if raw_top_k is None:
+            bp = summary.get("beam_policy")
+            if isinstance(bp, Mapping):
+                raw_top_k = bp.get("survey_child_beam_top_k")
+        if isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool) and raw_top_k >= 1:
+            run_survey_top_k = raw_top_k
+
     if summary is not None and summary.get("status") == "interrupted":
         if summary.get("failure_kind") == "planned_stop":
             run_status = "planned_stop"
@@ -3573,15 +4646,24 @@ def audit_run_directory(
                                 fids.append(lf.form_id)
         return attesting, form_ids
 
-    # Track per-node committed claim maps and tied-column summaries for upstream_tie_collapse_majority
-    committed_claims_by_node: dict[str, dict[str, dict[str, Any]]] = {}
+    # Track per-node committed claim maps keyed by (set_id, conditioning_key) for upstream_tie_collapse_majority
+    committed_claims_by_node: dict[str, dict[tuple[str, str | None], dict[str, Any]]] = {}
     validation_call_by_node: dict[str, str | None] = {}
 
     defect_counts_by_category: dict[str, int] = {
         cat: 0 for cat in REAL_RUN_DEFECT_CATEGORIES
     }
+    advisory_warning_counts_by_category: dict[str, int] = {
+        cat: 0 for cat in REAL_RUN_ADVISORY_CATEGORIES
+    }
     nodes_report: dict[str, dict[str, Any]] = {}
     all_defects: list[dict[str, Any]] = []
+    all_advisory_warnings: list[dict[str, Any]] = []
+    assembly_provenance_by_node: dict[str, dict[str, Any]] = {}
+    contrastive_branch_support_by_node: dict[str, dict[str, Any]] = {}
+    reconstructed_node_ids: frozenset[str] = frozenset(
+        set(steps_by_node.keys()) | set(topology.children_by_internal.keys())
+    )
 
     for node_id in nodes_audited:
         step = steps_by_node.get(node_id)
@@ -3637,7 +4719,18 @@ def audit_run_directory(
             survey_set_to_concepts,
             survey_set_to_reflexes,
             surveyed_local_set_ids,
+            survey_outgroup_nodes_by_set,
+            survey_pattern_members,
         ) = _collect_navigation_evidence(traj, ext_all_nodes)
+        (
+            inspected_outgroup_segments_by_set,
+            inspected_outgroup_segments_by_corr,
+            strong_context_pairs,
+            polarize_outgroup_segments_by_set,
+            polarize_outgroup_segments_by_corr,
+        ) = _collect_outgroup_and_context_evidence(
+            traj, ext_all_nodes, survey_pattern_members
+        )
 
         exchanges = tool_exchanges(traj) if traj is not None else []
         accepted_previews = [
@@ -3669,10 +4762,27 @@ def audit_run_directory(
         claims_to_audit: list[dict[str, Any]] = []
         preview_set_to_concepts: dict[str, set[str]] = {}
         preview_set_to_columns: dict[str, set[int]] = {}
+        preview_evidence_revision: str | None = None
+        node_recurrence_sets: tuple[Any, ...] = ()
+        seg_overlay_id: str | None = None
+        aln_overlay_id: str | None = None
+        node_unit_orders: tuple[Any, ...] = ()
+        node_span_dispositions: list[dict[str, Any]] = []
 
         if is_committed and isinstance(committed_obj, CommittedProtoInventory):
             inventory_source = "committed"
             req = committed_obj.request
+            seg_overlay_id = req.segmentation_overlay_id
+            aln_overlay_id = req.alignment_overlay_id
+            node_unit_orders = req.unit_orders
+            for sd in getattr(req, "span_dispositions", ()) or ():
+                node_span_dispositions.append(
+                    {
+                        "concept_id": str(sd.concept_id),
+                        "peripheral_span_id": str(sd.peripheral_span_id),
+                        "action": str(sd.action),
+                    }
+                )
             residue_policy = req.residue_policy.value
             node_summary_text = req.summary or ""
             is_identity_short_circuit = committed_obj.identity_reconstruction
@@ -3760,14 +4870,43 @@ def audit_run_directory(
                             ),
                             child_beams=step.input_beams,
                             aligner=LingPyAligner(),
+                            survey_child_beam_top_k=run_survey_top_k,
                         )
-                        inv_sets, _ = node_inventory(
+                        if (
+                            req.segmentation_overlay_id is not None
+                            or req.alignment_overlay_id is not None
+                        ):
+                            _replay_trajectory_overlays(ctx, exchanges)
+                        inv_sets, inv_map = node_inventory(
                             ctx,
                             segmentation_overlay_id=req.segmentation_overlay_id,
                             alignment_overlay_id=req.alignment_overlay_id,
                             unit_orders=req.unit_orders,
                         )
-                        local_sets.update(s.set_id for s in inv_sets.sets)
+                        if (
+                            committed_obj.evidence_revision is not None
+                            and inv_map.evidence_revision is not None
+                            and inv_map.evidence_revision
+                            != committed_obj.evidence_revision
+                        ):
+                            from cognate_reconstruction.alignment.correspondence_sets import (
+                                unit_set_id,
+                            )
+
+                            local_sets.update(
+                                unit_set_id(
+                                    s.segments,
+                                    s.scope_id,
+                                    tuple(step.child_node_ids),
+                                    committed_obj.evidence_revision,
+                                )
+                                for s in inv_sets.sets
+                            )
+                        else:
+                            local_sets.update(s.set_id for s in inv_sets.sets)
+                        node_recurrence_sets = (
+                            inv_sets.recurrence_patterns or inv_sets.sets
+                        )
                     except Exception:
                         pass
 
@@ -3791,10 +4930,16 @@ def audit_run_directory(
                 )
                 uncovered_concept_count = len(uncovered_concept_ids)
 
-            claim_map: dict[str, dict[str, Any]] = {}
+            claim_map: dict[tuple[str, str | None], dict[str, Any]] = {}
             for c in req.commitments:
+                cond_key = (
+                    c.conditioning.to_dsl()
+                    if c.conditioning is not None
+                    else getattr(c, "_deferred_conditioning", None)
+                )
                 entry = {
                     "set_id": c.set_id,
+                    "conditioning": cond_key,
                     "reflexes": tuple(c.reflexes),
                     "proto_segment": c.proto_segment,
                     "confidence": float(c.confidence),
@@ -3803,7 +4948,7 @@ def audit_run_directory(
                     or "",
                 }
                 claims_to_audit.append(entry)
-                claim_map[c.set_id] = entry
+                claim_map[(c.set_id, cond_key)] = entry
             committed_claims_by_node[node_id] = claim_map
             validation_call_by_node[node_id] = validation_call_id
 
@@ -3965,15 +5110,13 @@ def audit_run_directory(
                 if isinstance(resolved_preview.get("result"), Mapping)
                 else {}
             )
-            raw_resolved_args = (
-                resolved_preview["arguments"]
-                if isinstance(resolved_preview.get("arguments"), Mapping)
-                else {}
+            raw_resolved_args = _resolve_preview_args_chain(
+                resolved_preview, accepted_previews
             )
             raw_last_args = (
-                last_preview["arguments"]
-                if isinstance(last_preview.get("arguments"), Mapping)
-                else {}
+                raw_resolved_args
+                if resolved_preview is last_preview
+                else _resolve_preview_args_chain(last_preview, accepted_previews)
             )
             if resolved_preview is last_preview:
                 prev_args = raw_last_args
@@ -3996,6 +5139,43 @@ def audit_run_directory(
                     },
                 }
 
+            raw_prev_ev_rev = prev_res.get("evidence_revision") or (
+                raw_last_res.get("evidence_revision")
+                if isinstance(raw_last_res, Mapping)
+                else None
+            )
+            if isinstance(raw_prev_ev_rev, str) and raw_prev_ev_rev.strip():
+                preview_evidence_revision = raw_prev_ev_rev
+            seg_overlay_id = prev_args.get("segmentation_overlay_id")
+            aln_overlay_id = prev_args.get("alignment_overlay_id")
+            for raw_sd in prev_args.get("span_dispositions") or ():
+                if (
+                    isinstance(raw_sd, Mapping)
+                    and raw_sd.get("concept_id")
+                    and raw_sd.get("peripheral_span_id")
+                ):
+                    node_span_dispositions.append(
+                        {
+                            "concept_id": str(raw_sd["concept_id"]),
+                            "peripheral_span_id": str(raw_sd["peripheral_span_id"]),
+                            "action": str(raw_sd.get("action") or ""),
+                        }
+                    )
+            raw_prev_uorders = prev_args.get("unit_orders")
+            if isinstance(raw_prev_uorders, Sequence):
+                from cognate_reconstruction.schemas.evidence import UnitOrderClaim
+
+                parsed_prev_uorders: list[Any] = []
+                for uo in raw_prev_uorders:
+                    if isinstance(uo, Mapping):
+                        try:
+                            parsed_prev_uorders.append(
+                                UnitOrderClaim.model_validate(uo)
+                            )
+                        except Exception:
+                            pass
+                node_unit_orders = tuple(parsed_prev_uorders)
+
             residue_policy = str(
                 prev_res.get("residue_policy")
                 or (
@@ -4011,8 +5191,13 @@ def audit_run_directory(
             if isinstance(raw_concepts, Sequence) and not prev_res.get(
                 "compacted"
             ):
+                from cognate_reconstruction.agent.schemas import (
+                    rehydrate_assembly_summary,
+                )
+
+                rehydrated_prev = rehydrate_assembly_summary(prev_res)
                 parsed_reports: list[Any] = []
-                for rc in raw_concepts:
+                for rc in rehydrated_prev.get("concepts") or ():
                     if isinstance(rc, Mapping):
                         parsed_reports.append(
                             ConceptAssemblyReport.model_validate_json(
@@ -4081,6 +5266,7 @@ def audit_run_directory(
                     claims_to_audit.append(
                         {
                             "set_id": sid,
+                            "conditioning": row.get("conditioning"),
                             "reflexes": norm_ref,
                             "proto_segment": row.get("proto_segment"),
                             "confidence": float(row.get("confidence", 1.0)),
@@ -4090,24 +5276,6 @@ def audit_run_directory(
                             ),
                         }
                     )
-            for sc in prev_args.get("shared_claims") or ():
-                if isinstance(sc, Mapping):
-                    for m_sid in sc.get("member_set_ids") or ():
-                        sid = str(m_sid)
-                        covered_sets.add(sid)
-                        claims_to_audit.append(
-                            {
-                                "set_id": sid,
-                                "pattern_id": str(sc.get("pattern_id") or ""),
-                                "reflexes": survey_set_to_reflexes.get(sid),
-                                "proto_segment": sc.get("proto_segment"),
-                                "confidence": float(sc.get("confidence", 1.0)),
-                                "rationale": str(sc.get("rationale") or ""),
-                                "directionality_rationale": str(
-                                    sc.get("directionality_rationale") or ""
-                                ),
-                            }
-                        )
 
             local_sets = set(surveyed_local_set_ids) | {
                 col.set_id
@@ -4115,10 +5283,23 @@ def audit_run_directory(
                 for col in r.columns
                 if col.set_id is not None
             }
+            effective_pattern_members: dict[str, tuple[str, ...]] = dict(
+                survey_pattern_members
+            )
+            effective_set_to_reflexes: dict[str, tuple[str | None, ...]] = dict(
+                survey_set_to_reflexes
+            )
+            has_unexpanded_shared_claim = any(
+                isinstance(sc, Mapping)
+                and sc.get("member_set_ids") is None
+                and not effective_pattern_members.get(str(sc.get("pattern_id") or ""))
+                for sc in (prev_args.get("shared_claims") or ())
+            )
             need_alignment_columns = not any(r.columns for r in active_reports)
             if (
                 (
                     need_alignment_columns
+                    or has_unexpanded_shared_claim
                     or (
                         len(local_sets - covered_sets) == 0
                         and (
@@ -4154,21 +5335,90 @@ def audit_run_directory(
                         if cid in steps_by_node or cid in by_var
                     )
                     if len(ch_lexs) == len(child_ids):
+                        ch_beams = tuple(
+                            steps_by_node[cid].output_beam
+                            for cid in child_ids
+                            if cid in steps_by_node
+                        )
                         ctx = AgentContext(
                             node_id=node_id,
                             child_lexicons=ch_lexs,
+                            child_beams=(
+                                ch_beams if len(ch_beams) == len(child_ids) else None
+                            ),
                             aligner=LingPyAligner(),
+                            survey_child_beam_top_k=run_survey_top_k,
                         )
+                        if seg_overlay_id is not None or aln_overlay_id is not None:
+                            _replay_trajectory_overlays(ctx, exchanges)
                         inv_sets, alignment_map = node_inventory(
                             ctx,
-                            segmentation_overlay_id=prev_args.get(
-                                "segmentation_overlay_id"
-                            ),
-                            alignment_overlay_id=prev_args.get(
-                                "alignment_overlay_id"
-                            ),
+                            segmentation_overlay_id=seg_overlay_id,
+                            alignment_overlay_id=aln_overlay_id,
+                            unit_orders=node_unit_orders,
                         )
-                        local_sets.update(s.set_id for s in inv_sets.sets)
+                        remap_preview_rev = (
+                            preview_evidence_revision
+                            if (
+                                preview_evidence_revision is not None
+                                and alignment_map.evidence_revision is not None
+                                and alignment_map.evidence_revision
+                                != preview_evidence_revision
+                            )
+                            else None
+                        )
+                        if remap_preview_rev is not None:
+                            from cognate_reconstruction.alignment.correspondence_sets import (
+                                unit_set_id,
+                            )
+
+                            local_sets.update(
+                                unit_set_id(
+                                    s.segments,
+                                    s.scope_id,
+                                    tuple(child_ids),
+                                    remap_preview_rev,
+                                )
+                                for s in inv_sets.sets
+                            )
+                            for s in inv_sets.sets:
+                                remapped_sid = unit_set_id(
+                                    s.segments,
+                                    s.scope_id,
+                                    tuple(child_ids),
+                                    remap_preview_rev,
+                                )
+                                effective_set_to_reflexes.setdefault(
+                                    remapped_sid, tuple(s.segments)
+                                )
+                        else:
+                            local_sets.update(s.set_id for s in inv_sets.sets)
+                            for s in inv_sets.sets:
+                                effective_set_to_reflexes.setdefault(
+                                    s.set_id, tuple(s.segments)
+                                )
+                        old_to_remapped_sid: dict[str, str] = {}
+                        if remap_preview_rev is not None:
+                            for s in inv_sets.sets:
+                                old_to_remapped_sid[s.set_id] = unit_set_id(
+                                    s.segments,
+                                    s.scope_id,
+                                    tuple(child_ids),
+                                    remap_preview_rev,
+                                )
+                        for pat in inv_sets.recurrence_patterns:
+                            members = tuple(
+                                old_to_remapped_sid.get(m, m)
+                                for m in pat.member_set_ids
+                            )
+                            if members and not effective_pattern_members.get(pat.set_id):
+                                effective_pattern_members[pat.set_id] = members
+                            effective_set_to_reflexes.setdefault(
+                                pat.set_id, tuple(pat.segments)
+                            )
+                        node_recurrence_sets = (
+                            inv_sets.recurrence_patterns or inv_sets.sets
+                        )
                         binding_by_col_id = {
                             b.column_id: b
                             for b in column_bindings(alignment_map, child_ids)
@@ -4179,14 +5429,76 @@ def audit_run_directory(
                             ):
                                 b = binding_by_col_id.get(ecol.column_id)
                                 if b is not None:
+                                    sid = (
+                                        unit_set_id(
+                                            b.reflexes,
+                                            ecol.scope_id,
+                                            tuple(child_ids),
+                                            remap_preview_rev,
+                                        )
+                                        if remap_preview_rev is not None
+                                        else b.set_id
+                                    )
                                     preview_set_to_concepts.setdefault(
-                                        b.set_id, set()
+                                        sid, set()
                                     ).add(aln.concept_id)
                                     preview_set_to_columns.setdefault(
-                                        b.set_id, set()
+                                        sid, set()
                                     ).add(col_idx)
                 except Exception:
                     pass
+
+            for sc in prev_args.get("shared_claims") or ():
+                if isinstance(sc, Mapping):
+                    pid = str(sc.get("pattern_id") or "")
+                    raw_members = sc.get("member_set_ids")
+                    if raw_members is None:
+                        excludes = {
+                            str(x) for x in (sc.get("exclude_set_ids") or ()) if x
+                        }
+                        sc_members = tuple(
+                            m
+                            for m in effective_pattern_members.get(pid, ())
+                            if m not in excludes
+                        )
+                    else:
+                        sc_members = tuple(str(m) for m in raw_members if m)
+                    if sc_members:
+                        for sid in sc_members:
+                            covered_sets.add(sid)
+                            claims_to_audit.append(
+                                {
+                                    "set_id": sid,
+                                    "pattern_id": pid,
+                                    "conditioning": sc.get("conditioning"),
+                                    "reflexes": effective_set_to_reflexes.get(sid)
+                                    or effective_set_to_reflexes.get(pid),
+                                    "proto_segment": sc.get("proto_segment"),
+                                    "confidence": float(sc.get("confidence", 1.0)),
+                                    "rationale": str(sc.get("rationale") or ""),
+                                    "directionality_rationale": str(
+                                        sc.get("directionality_rationale") or ""
+                                    ),
+                                }
+                            )
+                    elif pid:
+                        # Preserve auto-expanded P4a shared_claim even when pattern member
+                        # expansion could not be recovered (e.g., payload absent).
+                        covered_sets.add(pid)
+                        claims_to_audit.append(
+                            {
+                                "set_id": pid,
+                                "pattern_id": pid,
+                                "conditioning": sc.get("conditioning"),
+                                "reflexes": effective_set_to_reflexes.get(pid),
+                                "proto_segment": sc.get("proto_segment"),
+                                "confidence": float(sc.get("confidence", 1.0)),
+                                "rationale": str(sc.get("rationale") or ""),
+                                "directionality_rationale": str(
+                                    sc.get("directionality_rationale") or ""
+                                ),
+                            }
+                        )
 
             if local_sets or not covered_sets:
                 uncovered_set_ids = sorted(local_sets - covered_sets)
@@ -4195,6 +5507,7 @@ def audit_run_directory(
             is_identity_short_circuit = (
                 len(covered_sets) == 0
                 and not prev_args.get("residue_dispositions")
+                and not prev_args.get("span_dispositions")
                 and not prev_args.get("restorations")
                 and not prev_args.get("unit_orders")
             )
@@ -4358,6 +5671,21 @@ def audit_run_directory(
                 ):
                     continue
 
+                surveyed_ogs = set(survey_outgroup_nodes_by_set.get(sid, ()))
+                if pat_id:
+                    surveyed_ogs.update(
+                        survey_outgroup_nodes_by_set.get(pat_id, ())
+                    )
+                if surveyed_ogs and all(
+                    ext_nid in surveyed_ogs
+                    or bool(
+                        topology.clade_leaves_by_node.get(ext_nid, frozenset())
+                        & surveyed_ogs
+                    )
+                    for ext_nid in named_ext
+                ):
+                    continue
+
                 cids = sorted(set_to_concepts.get(sid, set()))
                 cids_with_og = [
                     cid for cid in cids if _outgroups_attesting_concept(cid)
@@ -4370,6 +5698,7 @@ def audit_run_directory(
                         is_uninspected = (
                             len(seen_outgroup_forms) == 0
                             and len(polarized_correspondences) == 0
+                            and len(polarized_set_ids) == 0
                         )
                     else:
                         seen_any_for_claim = any(
@@ -4382,6 +5711,7 @@ def audit_run_directory(
                     is_uninspected = (
                         len(seen_outgroup_forms) == 0
                         and len(polarized_correspondences) == 0
+                        and len(polarized_set_ids) == 0
                     )
 
                 if is_uninspected:
@@ -4422,6 +5752,8 @@ def audit_run_directory(
                 and node_summary_text
                 and len(seen_outgroup_forms) == 0
                 and len(polarized_correspondences) == 0
+                and len(polarized_set_ids) == 0
+                and len(survey_outgroup_nodes_by_set) == 0
             ):
                 cites_og, named_ext = _text_cites_external_outgroup(
                     node_summary_text,
@@ -4448,9 +5780,9 @@ def audit_run_directory(
                     )
 
         # -------------------------------------------------------------------
-        # Invariant 3: unit_provenance_loss
+        # Invariant 3: unit_provenance_loss (proto-inventory assembled nodes only)
         # -------------------------------------------------------------------
-        if is_committed and step is not None:
+        if is_committed and step is not None and inventory_source != "rules_commit":
             input_dists_by_concept: dict[str, list[tuple[str, Any]]] = {}
             for ib in step.input_beams:
                 for dist in ib.distributions:
@@ -4566,47 +5898,74 @@ def audit_run_directory(
                 > 1
             ]
             if biased_identity_claims and unequal_length_dists:
-                biased_sids = [c.set_id for c in biased_identity_claims]
-                biased_cids = sorted(d.concept_id for d in unequal_length_dists)
-                biased_cols = sorted(
-                    {
-                        col.column_index
-                        for r in active_reports
-                        if r.concept_id in set(biased_cids)
-                        for col in r.columns
-                        if col.set_id in set(biased_sids)
-                    }
-                )
-                min_conf = min(c.confidence for c in biased_identity_claims)
-                node_defects.append(
-                    {
-                        "category": DefectCategory.IDENTITY_CONFIDENCE_LENGTH_BIAS.value,
-                        "node_id": node_id,
-                        "inventory_source": inventory_source,
-                        "summary": (
-                            f"Node {node_id!r} commits {len(biased_identity_claims)} unanimous "
-                            f"identity correspondence(s) at confidence < 1.0 (min={min_conf:.2f}) "
-                            f"while output_beam has {len(biased_cids)} competing multi-candidate "
-                            f"distribution(s) of unequal segment length ({biased_cids}), "
-                            "biasing log-mass against longer candidates."
-                        ),
-                        "call_ids": (
-                            [validation_call_id] if validation_call_id else []
-                        ),
-                        "set_ids": biased_sids,
-                        "concept_ids": biased_cids,
-                        "source_ids": _sources_for_concepts(biased_cids),
-                        "column_indices": biased_cols,
-                    }
-                )
+                biased_sid_set = {c.set_id for c in biased_identity_claims}
+                unequal_cid_set = {d.concept_id for d in unequal_length_dists}
+                participating_sids: set[str] = set()
+                participating_cids: set[str] = set()
+                participating_cols: set[int] = set()
+                for r in active_reports:
+                    if r.concept_id not in unequal_cid_set:
+                        continue
+                    for col in r.columns:
+                        if col.set_id in biased_sid_set:
+                            participating_sids.add(col.set_id)
+                            participating_cids.add(r.concept_id)
+                            participating_cols.add(col.column_index)
+                has_column_reports = any(r.columns for r in active_reports)
+                if not has_column_reports:
+                    for sid in biased_sid_set:
+                        overlap = set_to_concepts.get(sid, set()) & unequal_cid_set
+                        if overlap:
+                            participating_sids.add(sid)
+                            participating_cids.update(overlap)
+                            participating_cols.update(set_to_columns.get(sid, set()))
+                if participating_cids and (
+                    participating_cols or not has_column_reports
+                ):
+                    biased_sids = sorted(participating_sids)
+                    biased_cids = sorted(participating_cids)
+                    biased_cols = sorted(participating_cols)
+                    participating_claims = [
+                        c
+                        for c in biased_identity_claims
+                        if c.set_id in participating_sids
+                    ]
+                    min_conf = min(c.confidence for c in participating_claims)
+                    node_defects.append(
+                        {
+                            "category": DefectCategory.IDENTITY_CONFIDENCE_LENGTH_BIAS.value,
+                            "node_id": node_id,
+                            "inventory_source": inventory_source,
+                            "summary": (
+                                f"Node {node_id!r} commits {len(participating_claims)} unanimous "
+                                f"identity correspondence(s) at confidence < 1.0 (min={min_conf:.2f}) "
+                                f"participating in {len(biased_cids)} competing multi-candidate "
+                                f"distribution(s) of unequal segment length ({biased_cids}), "
+                                "biasing log-mass against longer candidates."
+                            ),
+                            "call_ids": (
+                                [validation_call_id] if validation_call_id else []
+                            ),
+                            "set_ids": biased_sids,
+                            "concept_ids": biased_cids,
+                            "source_ids": _sources_for_concepts(biased_cids),
+                            "column_indices": biased_cols,
+                        }
+                    )
 
         # -------------------------------------------------------------------
         # Invariant 5: upstream_tie_collapse_majority
         # -------------------------------------------------------------------
         if active_reports and claims_to_audit and child_ids:
-            parent_claims_by_set = {
-                str(cl["set_id"]): cl for cl in claims_to_audit
-            }
+            parent_claims_by_key: dict[tuple[str, str | None], dict[str, Any]] = {}
+            for cl in claims_to_audit:
+                cond_val = cl.get("conditioning")
+                cond_key = (
+                    cond_val
+                    if isinstance(cond_val, str) or cond_val is None
+                    else str(cond_val)
+                )
+                parent_claims_by_key[(str(cl["set_id"]), cond_key)] = cl
             for child_idx, ch_id in enumerate(child_ids):
                 ch_step = steps_by_node.get(ch_id)
                 if ch_step is None or ch_step.diagnostics.failure_fallback:
@@ -4642,11 +6001,7 @@ def audit_run_directory(
                     tied_child_cols: list[Any] = []
                     if ch_rep is not None:
                         for c_col in ch_rep.columns:
-                            c_claim = (
-                                ch_claims.get(c_col.set_id)
-                                if c_col.set_id is not None
-                                else None
-                            )
+                            c_claim = _match_claim_for_column(ch_claims, c_col)
                             is_low_conf_tie = (
                                 c_claim is not None
                                 and float(c_claim["confidence"]) <= 0.50
@@ -4679,7 +6034,9 @@ def audit_run_directory(
                     for p_col in p_rep.columns:
                         if p_col.set_id is None:
                             continue
-                        p_claim = parent_claims_by_set.get(p_col.set_id)
+                        p_claim = _match_claim_for_column(
+                            parent_claims_by_key, p_col
+                        )
                         if (
                             p_claim is None
                             or float(p_claim["confidence"]) <= 0.50
@@ -4740,9 +6097,508 @@ def audit_run_directory(
                             }
                         )
 
+        # -------------------------------------------------------------------
+        # Invariant 6: invalid_proto_symbol_commitment
+        # -------------------------------------------------------------------
+        if inventory_source in ("committed", "last_preview") and not is_identity_short_circuit:
+            from cognate_reconstruction.schemas.common import (
+                MORPHOLOGICAL_BOUNDARY_TOKENS,
+            )
+            from cognate_reconstruction.schemas.inventory import (
+                WRITTEN_GAP_SPELLINGS,
+            )
+            from cognate_reconstruction.traversal.assembly_provenance import (
+                identify_peripheral_spans,
+            )
+
+            # 6a. Persisted/legacy literal gap spellings ("null", "None", "Ø", "∅", "")
+            gap_spelling_sids: list[str] = []
+            gap_spelling_values: list[str] = []
+            gap_spelling_cids: set[str] = set()
+            gap_spelling_cols: set[int] = set()
+            for cl in claims_to_audit:
+                ps = cl.get("proto_segment")
+                if isinstance(ps, str) and ps in WRITTEN_GAP_SPELLINGS:
+                    sid = str(cl["set_id"])
+                    if sid not in gap_spelling_sids:
+                        gap_spelling_sids.append(sid)
+                    if ps not in gap_spelling_values:
+                        gap_spelling_values.append(ps)
+                    gap_spelling_cids.update(set_to_concepts.get(sid, set()))
+                    gap_spelling_cols.update(set_to_columns.get(sid, set()))
+            for r in active_reports:
+                for col in r.columns:
+                    ps = col.proto_segment
+                    if isinstance(ps, str) and ps in WRITTEN_GAP_SPELLINGS:
+                        if ps not in gap_spelling_values:
+                            gap_spelling_values.append(ps)
+                        if col.set_id and col.set_id not in gap_spelling_sids:
+                            gap_spelling_sids.append(col.set_id)
+                        gap_spelling_cids.add(r.concept_id)
+                        gap_spelling_cols.add(col.column_index)
+            if gap_spelling_values:
+                sorted_gap_cids = sorted(gap_spelling_cids)
+                node_defects.append(
+                    {
+                        "category": DefectCategory.INVALID_PROTO_SYMBOL_COMMITMENT.value,
+                        "violation_kind": "literal_gap_spelling",
+                        "node_id": node_id,
+                        "inventory_source": inventory_source,
+                        "invalid_proto_symbols": sorted(gap_spelling_values),
+                        "summary": (
+                            f"Node {node_id!r} ({inventory_source}) commits literal gap-spelling "
+                            f"proto_segment(s) {sorted(gap_spelling_values)} on {len(gap_spelling_sids)} "
+                            "correspondence set(s) instead of JSON null (deletion)."
+                        ),
+                        "call_ids": list(node_call_ids),
+                        "set_ids": sorted(gap_spelling_sids),
+                        "concept_ids": sorted_gap_cids,
+                        "source_ids": _sources_for_concepts(sorted_gap_cids),
+                        "column_indices": sorted(gap_spelling_cols),
+                    }
+                )
+
+            # 6b. Boundary-token proto_segment commitments ("+" / "-")
+            boundary_sids: list[str] = []
+            boundary_values: list[str] = []
+            boundary_cids: set[str] = set()
+            boundary_cols: set[int] = set()
+            for cl in claims_to_audit:
+                ps = cl.get("proto_segment")
+                if isinstance(ps, str) and ps in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                    sid = str(cl["set_id"])
+                    if sid not in boundary_sids:
+                        boundary_sids.append(sid)
+                    if ps not in boundary_values:
+                        boundary_values.append(ps)
+                    boundary_cids.update(set_to_concepts.get(sid, set()))
+                    boundary_cols.update(set_to_columns.get(sid, set()))
+            if boundary_sids:
+                sorted_bnd_cids = sorted(boundary_cids)
+                node_defects.append(
+                    {
+                        "category": DefectCategory.INVALID_PROTO_SYMBOL_COMMITMENT.value,
+                        "violation_kind": "boundary_token_commitment",
+                        "node_id": node_id,
+                        "inventory_source": inventory_source,
+                        "invalid_proto_symbols": sorted(boundary_values),
+                        "summary": (
+                            f"Node {node_id!r} ({inventory_source}) commits morphological boundary "
+                            f"token(s) {sorted(boundary_values)} as proto_segment on "
+                            f"{len(boundary_sids)} correspondence set(s)."
+                        ),
+                        "call_ids": list(node_call_ids),
+                        "set_ids": sorted(boundary_sids),
+                        "concept_ids": sorted_bnd_cids,
+                        "source_ids": _sources_for_concepts(sorted_bnd_cids),
+                        "column_indices": sorted(boundary_cols),
+                    }
+                )
+
+            # 6c. Orphaned span_dispositions (matching 0 columns on the winning assembly tuple)
+            if node_span_dispositions and active_reports:
+                reports_by_cid: dict[str, list[Any]] = {}
+                for r in active_reports:
+                    reports_by_cid.setdefault(r.concept_id, []).append(r)
+                orphaned_spans: list[dict[str, str]] = []
+                orphaned_cids: set[str] = set()
+                for sd in node_span_dispositions:
+                    sd_cid = sd["concept_id"]
+                    sd_span_id = sd["peripheral_span_id"]
+                    reps = reports_by_cid.get(sd_cid)
+                    if not reps:
+                        orphaned_spans.append(sd)
+                        orphaned_cids.add(sd_cid)
+                        continue
+                    has_unverifiable_summary = False
+                    matched_columns = 0
+                    for rep in reps:
+                        if not rep.columns and rep.column_count > 0:
+                            # Columns stripped from summary report; cannot verify span match safely.
+                            has_unverifiable_summary = True
+                            continue
+                        spans = identify_peripheral_spans(
+                            rep.concept_id,
+                            child_ids,
+                            [col.reflexes for col in rep.columns],
+                            evidence_column_ids=[
+                                col.evidence_column_id for col in rep.columns
+                            ],
+                            unit_ids=[col.unit_id for col in rep.columns],
+                            resolved_by_column=None,
+                            require_boundary_if_multi_unit=False,
+                        )
+                        for sp in spans:
+                            legacy_col_keys = [
+                                ev_id if ev_id is not None else f"col:{k}"
+                                for k, ev_id in zip(
+                                    sp.column_indices,
+                                    sp.evidence_column_ids,
+                                    strict=True,
+                                )
+                            ]
+                            legacy_span_id = (
+                                "pspan-"
+                                + hashlib.sha256(
+                                    json.dumps(
+                                        [
+                                            sp.concept_id,
+                                            sp.position,
+                                            sp.witness_child_id,
+                                            legacy_col_keys,
+                                        ],
+                                        ensure_ascii=True,
+                                    ).encode("utf-8")
+                                ).hexdigest()[:12]
+                            )
+                            if sd_span_id in (sp.peripheral_span_id, legacy_span_id):
+                                matched_columns = sum(
+                                    1
+                                    for idx in sp.column_indices
+                                    if rep.columns[idx].resolved_by
+                                    == "residue_disposition"
+                                )
+                                if matched_columns > 0:
+                                    break
+                        if matched_columns > 0:
+                            break
+                    if matched_columns == 0 and not has_unverifiable_summary:
+                        orphaned_spans.append(sd)
+                        orphaned_cids.add(sd_cid)
+                if orphaned_spans:
+                    sorted_orphaned_cids = sorted(orphaned_cids)
+                    node_defects.append(
+                        {
+                            "category": DefectCategory.INVALID_PROTO_SYMBOL_COMMITMENT.value,
+                            "violation_kind": "orphaned_span_disposition",
+                            "node_id": node_id,
+                            "inventory_source": inventory_source,
+                            "orphaned_span_dispositions": orphaned_spans,
+                            "summary": (
+                                f"Node {node_id!r} ({inventory_source}) carries "
+                                f"{len(orphaned_spans)} orphaned span_disposition(s) matching "
+                                f"0 columns on the winning assembly tuple ({sorted_orphaned_cids})."
+                            ),
+                            "call_ids": list(node_call_ids),
+                            "set_ids": [],
+                            "concept_ids": sorted_orphaned_cids,
+                            "source_ids": _sources_for_concepts(sorted_orphaned_cids),
+                            "column_indices": [],
+                        }
+                    )
+
+        # -------------------------------------------------------------------
+        # Invariant 7: unanimous_outgroup_contradiction (non-root nodes only!)
+        # -------------------------------------------------------------------
+        if (
+            not is_root
+            and len(ext_leaves) > 0
+            and traj is not None
+            and claims_to_audit
+            and inventory_source in ("committed", "last_preview")
+        ):
+            from cognate_reconstruction.schemas.common import (
+                MORPHOLOGICAL_BOUNDARY_TOKENS as _BND_TOKENS,
+            )
+            from cognate_reconstruction.schemas.inventory import (
+                WRITTEN_GAP_SPELLINGS as _GAP_SPELLINGS,
+            )
+
+            seen_og_contradictions: set[tuple[str, str | None, str]] = set()
+            for cl in claims_to_audit:
+                cond_val = cl.get("conditioning")
+                if cond_val is not None and str(cond_val).strip():
+                    # Unconditioned set/pattern outgroup reflexes do not apply
+                    # to a conditioned split branch (e.g. `_ i -> *p`).
+                    continue
+                ref_tuple = cl.get("reflexes")
+                if ref_tuple is None or len(set(ref_tuple)) < 2:
+                    continue
+                active_non_null = {
+                    r
+                    for r in ref_tuple
+                    if r is not None and r not in _BND_TOKENS
+                }
+                if not active_non_null:
+                    continue
+                chosen = cl.get("proto_segment")
+                if isinstance(chosen, str) and (
+                    chosen in _GAP_SPELLINGS or chosen in _BND_TOKENS
+                ):
+                    continue
+
+                sid = str(cl["set_id"])
+                pat_id = str(cl.get("pattern_id") or "")
+                og_seg_map: dict[str | None, set[str]] = {}
+                pol_og_seg_map: dict[str | None, set[str]] = {}
+                for lookup_sid in (sid, pat_id):
+                    if lookup_sid and lookup_sid in inspected_outgroup_segments_by_set:
+                        for seg, nids in inspected_outgroup_segments_by_set[
+                            lookup_sid
+                        ].items():
+                            og_seg_map.setdefault(seg, set()).update(nids)
+                    if lookup_sid and lookup_sid in polarize_outgroup_segments_by_set:
+                        for seg, nids in polarize_outgroup_segments_by_set[
+                            lookup_sid
+                        ].items():
+                            pol_og_seg_map.setdefault(seg, set()).update(nids)
+                if not og_seg_map and ref_tuple in inspected_outgroup_segments_by_corr:
+                    for seg, nids in inspected_outgroup_segments_by_corr[
+                        ref_tuple
+                    ].items():
+                        og_seg_map.setdefault(seg, set()).update(nids)
+                if not pol_og_seg_map and ref_tuple in polarize_outgroup_segments_by_corr:
+                    for seg, nids in polarize_outgroup_segments_by_corr[
+                        ref_tuple
+                    ].items():
+                        pol_og_seg_map.setdefault(seg, set()).update(nids)
+                if not og_seg_map:
+                    continue
+                if chosen is None and not pol_og_seg_map:
+                    # summarize_correspondences.outgroup_reflexes omits aligned
+                    # outgroup gaps (segment=None); it alone cannot establish
+                    # outgroup unanimity against *Ø unless polarize inspected
+                    # the set/correspondence and reported zero None gaps.
+                    continue
+
+                all_og_segs = set(og_seg_map.keys())
+                competing_supported = (active_non_null - {chosen}) & all_og_segs
+                # Strict unanimity: ALL inspected outgroup reflexes agree on ONE
+                # competing active-child reflex, and ZERO support `chosen`.
+                if not (
+                    len(all_og_segs) == 1
+                    and len(competing_supported) == 1
+                    and chosen not in all_og_segs
+                ):
+                    continue
+
+                og_supported_seg = next(iter(competing_supported))
+                dir_rationale = str(cl.get("directionality_rationale") or "").strip()
+                if dir_rationale and _OUTGROUP_OVERRIDE_RATIONALE_RE.search(
+                    dir_rationale
+                ):
+                    continue
+
+                dedup_og_key = (sid, chosen, og_supported_seg)
+                if dedup_og_key in seen_og_contradictions:
+                    continue
+                seen_og_contradictions.add(dedup_og_key)
+
+                cids = sorted(set_to_concepts.get(sid, set()))
+                og_nodes_sorted = sorted(og_seg_map[og_supported_seg])
+                chosen_disp = "Ø" if chosen is None else chosen
+                node_defects.append(
+                    {
+                        "category": DefectCategory.UNANIMOUS_OUTGROUP_CONTRADICTION.value,
+                        "node_id": node_id,
+                        "inventory_source": inventory_source,
+                        "chosen_proto_segment": chosen,
+                        "outgroup_unanimous_segment": og_supported_seg,
+                        "outgroup_node_ids": og_nodes_sorted,
+                        "reflexes": list(ref_tuple),
+                        "summary": (
+                            f"Claim {sid!r} on non-root node {node_id!r} reconstructs "
+                            f"*{chosen_disp} for disagreeing set {list(ref_tuple)}, "
+                            f"contradicting unanimous inspected outgroup reflex *{og_supported_seg} "
+                            f"({og_nodes_sorted}) without an explicit directionality_rationale "
+                            "explaining parallel innovation or borrowing."
+                        ),
+                        "call_ids": list(node_call_ids),
+                        "set_ids": [sid],
+                        "concept_ids": cids,
+                        "source_ids": _sources_for_concepts(cids),
+                        "column_indices": sorted(set_to_columns.get(sid, set())),
+                    }
+                )
+
         for d in node_defects:
             defect_counts_by_category[d["category"]] += 1
             all_defects.append(d)
+
+        has_evidence_revision = bool(
+            (
+                isinstance(committed_obj, CommittedProtoInventory)
+                and committed_obj.evidence_revision is not None
+            )
+            or preview_evidence_revision is not None
+            or (
+                committed_obj is None
+                and any(
+                    getattr(col, "evidence_column_id", None) is not None
+                    for r in active_reports
+                    for col in r.columns
+                )
+            )
+        )
+        has_uncommitted_cols = any(
+            col.resolved_by == "residue_policy"
+            for r in active_reports
+            for col in r.columns
+        )
+        if not node_recurrence_sets and has_uncommitted_cols and child_ids:
+            try:
+                from cognate_reconstruction.agent.context import AgentContext
+                from cognate_reconstruction.agent.tools.inventory_evidence import (
+                    node_inventory,
+                )
+                from cognate_reconstruction.alignment.lingpy_adapter import (
+                    LingPyAligner,
+                )
+                from cognate_reconstruction.traversal.beam import (
+                    beam_to_lexicon,
+                )
+
+                ctx_for_rec: AgentContext | None = None
+                if step is not None and step.input_beams:
+                    ctx_for_rec = AgentContext(
+                        node_id=node_id,
+                        child_lexicons=tuple(
+                            beam_to_lexicon(b) for b in step.input_beams
+                        ),
+                        child_beams=step.input_beams,
+                        aligner=LingPyAligner(),
+                        survey_child_beam_top_k=run_survey_top_k,
+                    )
+                elif payload is not None:
+                    by_var = {lex.variety_id: lex for lex in payload.lexicons}
+                    ch_lexs = tuple(
+                        beam_to_lexicon(steps_by_node[cid].output_beam)
+                        if cid in steps_by_node
+                        else by_var[cid]
+                        for cid in child_ids
+                        if cid in steps_by_node or cid in by_var
+                    )
+                    if len(ch_lexs) == len(child_ids):
+                        ctx_for_rec = AgentContext(
+                            node_id=node_id,
+                            child_lexicons=ch_lexs,
+                            aligner=LingPyAligner(),
+                            survey_child_beam_top_k=run_survey_top_k,
+                        )
+                if ctx_for_rec is not None:
+                    if seg_overlay_id is not None or aln_overlay_id is not None:
+                        _replay_trajectory_overlays(ctx_for_rec, exchanges)
+                    rec_inv, _ = node_inventory(
+                        ctx_for_rec,
+                        segmentation_overlay_id=seg_overlay_id,
+                        alignment_overlay_id=aln_overlay_id,
+                        unit_orders=node_unit_orders,
+                    )
+                    node_recurrence_sets = (
+                        rec_inv.recurrence_patterns or rec_inv.sets
+                    )
+            except Exception:
+                pass
+        assembly_provenance_by_node[node_id] = _build_node_assembly_provenance_diagnostic(
+            active_reports,
+            child_ids,
+            recurrence_sets=node_recurrence_sets,
+        )
+        contrastive_branch_support_by_node[node_id] = (
+            _build_node_contrastive_branch_support(
+                node_id,
+                active_reports,
+                child_ids,
+                attesting_by_concept=attesting_by_concept,
+                reconstructed_node_ids=reconstructed_node_ids,
+                has_evidence_revision=has_evidence_revision,
+            )
+        )
+
+        # -------------------------------------------------------------------
+        # Non-blocking advisory_warnings (NEVER added to defect_count!)
+        # -------------------------------------------------------------------
+        node_advisory_warnings: list[dict[str, Any]] = []
+        if (
+            inventory_source in ("committed", "last_preview")
+            and not is_identity_short_circuit
+            and strong_context_pairs
+        ):
+            conditioned_claim_count = sum(
+                1 for cl in claims_to_audit if cl.get("conditioning") is not None
+            )
+            if conditioned_claim_count == 0:
+                pair_sids = sorted(
+                    {
+                        sid
+                        for pair in strong_context_pairs
+                        for sid in pair["set_ids"]
+                    }
+                )
+                pair_calls = list(
+                    dict.fromkeys(
+                        [
+                            *(
+                                pair["call_id"]
+                                for pair in strong_context_pairs
+                                if pair.get("call_id")
+                            ),
+                            *node_call_ids,
+                        ]
+                    )
+                )
+                node_advisory_warnings.append(
+                    {
+                        "category": AdvisoryWarningCategory.UNADDRESSED_STRONG_CONTEXT_SPLIT.value,
+                        "node_id": node_id,
+                        "inventory_source": inventory_source,
+                        "strong_context_pair_count": len(strong_context_pairs),
+                        "conditioned_commitment_count": 0,
+                        "strong_context_pairs": strong_context_pairs,
+                        "summary": (
+                            f"Node {node_id!r} ({inventory_source}) surfaced "
+                            f"{len(strong_context_pairs)} strong context_association_pairs "
+                            "(p < 0.01) in trajectory surveys but committed 0 conditioned "
+                            "commitments."
+                        ),
+                        "call_ids": pair_calls,
+                        "set_ids": pair_sids,
+                        "concept_ids": [],
+                        "column_indices": [],
+                    }
+                )
+
+        sliced_spans = assembly_provenance_by_node[node_id].get(
+            "sliced_peripheral_spans", ()
+        )
+        if sliced_spans:
+            sliced_cids = sorted({str(s["concept_id"]) for s in sliced_spans})
+            sliced_sids = sorted(
+                {
+                    str(sid)
+                    for s in sliced_spans
+                    for sid in (s.get("committed_set_ids") or ())
+                }
+            )
+            sliced_cols = sorted(
+                {
+                    int(idx)
+                    for s in sliced_spans
+                    for idx in (s.get("committed_column_indices") or ())
+                }
+            )
+            node_advisory_warnings.append(
+                {
+                    "category": AdvisoryWarningCategory.COMMITMENT_SLICED_PERIPHERAL_SPAN.value,
+                    "node_id": node_id,
+                    "inventory_source": inventory_source,
+                    "sliced_peripheral_span_count": len(sliced_spans),
+                    "sliced_peripheral_spans": list(sliced_spans),
+                    "summary": (
+                        f"Node {node_id!r} ({inventory_source}) has {len(sliced_spans)} "
+                        f"commitment-sliced peripheral span(s) across {len(sliced_cids)} "
+                        f"concept(s) ({sliced_cids})."
+                    ),
+                    "call_ids": list(node_call_ids),
+                    "set_ids": sliced_sids,
+                    "concept_ids": sliced_cids,
+                    "column_indices": sliced_cols,
+                }
+            )
+
+        for adv in node_advisory_warnings:
+            advisory_warning_counts_by_category[adv["category"]] += 1
+            all_advisory_warnings.append(adv)
 
         nodes_report[node_id] = {
             "node_id": node_id,
@@ -4758,10 +6614,13 @@ def audit_run_directory(
             "uncovered_concept_count": uncovered_concept_count,
             "defect_count": len(node_defects),
             "defects": node_defects,
+            "advisory_warning_count": len(node_advisory_warnings),
+            "advisory_warnings": node_advisory_warnings,
         }
 
     return {
         "evaluator_version": CRITIC_EVALUATOR_VERSION,
+        "diagnostics_version": CRITIC_DIAGNOSTICS_VERSION,
         "audit_mode": REAL_RUN_AUDIT_MODE,
         "run_dir": str(directory),
         "run_id": artifact_run_id,
@@ -4772,16 +6631,26 @@ def audit_run_directory(
         "fallback_node_ids": sorted(fallback_nodes),
         "total_defect_count": len(all_defects),
         "defect_counts_by_category": defect_counts_by_category,
+        "total_advisory_warning_count": len(all_advisory_warnings),
+        "advisory_warning_counts_by_category": advisory_warning_counts_by_category,
         "nodes": nodes_report,
         "defects": all_defects,
+        "advisory_warnings": all_advisory_warnings,
+        "diagnostics": {
+            "assembly_provenance": assembly_provenance_by_node,
+            "contrastive_branch_support": contrastive_branch_support_by_node,
+        },
     }
 
 
 __all__ = [
+    "AdvisoryWarningCategory",
     "CRITIC_CORPUS_VERSION",
+    "CRITIC_DIAGNOSTICS_VERSION",
     "CRITIC_EVALUATOR_VERSION",
     "CRITIC_TOOL_NAME",
     "DEFAULT_CRITIC_MODE",
+    "REAL_RUN_ADVISORY_CATEGORIES",
     "REAL_RUN_AUDIT_MODE",
     "REAL_RUN_DEFECT_CATEGORIES",
     "CriticAssessment",

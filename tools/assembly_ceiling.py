@@ -88,12 +88,90 @@ def align_rows(
         return []
     if len(sequences) == 1:
         return [tuple(sequences[0])]
-    multiple = Multiple([list(sequence) for sequence in sequences])
-    multiple.prog_align(model="sca", mode="global")
-    return [
-        tuple(None if token == "-" else str(token) for token in row)
-        for row in multiple.alm_matrix
-    ]
+    # Mirror LingPyAligner's boundary-free SCA alignment: strip `+`/`-` before
+    # `Multiple.prog_align` so LingPy does not split rows into mismatched blocks,
+    # then deterministically re-insert boundary tokens at the seam immediately
+    # before their following phonetic segment when `boundaries == "include"`.
+    phonetic_rows: list[tuple[str, ...]] = []
+    boundaries_by_row: list[dict[int, list[str]]] = []
+    for sequence in sequences:
+        phon: list[str] = []
+        bmap: dict[int, list[str]] = {}
+        for token in sequence:
+            if token in BOUNDARY_TOKENS:
+                bmap.setdefault(len(phon), []).append(token)
+            else:
+                phon.append(token)
+        phonetic_rows.append(tuple(phon))
+        boundaries_by_row.append(bmap)
+
+    non_empty_indices = [idx for idx, row in enumerate(phonetic_rows) if row]
+    if len(non_empty_indices) >= 2:
+        multiple = Multiple([list(phonetic_rows[idx]) for idx in non_empty_indices])
+        multiple.prog_align(model="sca", mode="global")
+        decoded_non_empty: dict[int, tuple[str | None, ...]] = {}
+        for idx, aligned in zip(non_empty_indices, multiple.alm_matrix, strict=True):
+            phon = phonetic_rows[idx]
+            row_out: list[str | None] = []
+            pos = 0
+            for token in aligned:
+                if token == "-":
+                    row_out.append(None)
+                else:
+                    row_out.append(phon[pos])
+                    pos += 1
+            decoded_non_empty[idx] = tuple(row_out)
+        width = len(next(iter(decoded_non_empty.values())))
+        aligned_phonetic = [
+            decoded_non_empty.get(idx, (None,) * width)
+            for idx in range(len(sequences))
+        ]
+    elif len(non_empty_indices) == 1:
+        only_idx = non_empty_indices[0]
+        width = len(phonetic_rows[only_idx])
+        aligned_phonetic = [
+            phonetic_rows[only_idx] if idx == only_idx else (None,) * width
+            for idx in range(len(sequences))
+        ]
+    else:
+        aligned_phonetic = [() for _ in sequences]
+
+    if boundaries != "include" or not any(boundaries_by_row):
+        return aligned_phonetic
+
+    num_rows = len(aligned_phonetic)
+    width = len(aligned_phonetic[0]) if aligned_phonetic else 0
+    seam_tokens: list[dict[int, list[str]]] = [{} for _ in range(num_rows)]
+    for row_idx, (phon_row, bmap) in enumerate(
+        zip(aligned_phonetic, boundaries_by_row, strict=True)
+    ):
+        if not bmap:
+            continue
+        phonetic_cols = [col for col, tok in enumerate(phon_row) if tok is not None]
+        phonetic_len = len(phonetic_cols)
+        for phon_pos, b_list in sorted(bmap.items()):
+            if phon_pos < phonetic_len:
+                seam = phonetic_cols[phon_pos]
+            elif phonetic_len == 0:
+                seam = 0
+            else:
+                seam = width
+            seam_tokens[row_idx].setdefault(seam, []).extend(b_list)
+
+    out_rows: list[list[str | None]] = [[] for _ in range(num_rows)]
+    for seam in range(width + 1):
+        max_b = max(
+            (len(seam_tokens[r].get(seam, ())) for r in range(num_rows)),
+            default=0,
+        )
+        for b_idx in range(max_b):
+            for r in range(num_rows):
+                blist = seam_tokens[r].get(seam, ())
+                out_rows[r].append(blist[b_idx] if b_idx < len(blist) else None)
+        if seam < width:
+            for r in range(num_rows):
+                out_rows[r].append(aligned_phonetic[r][seam])
+    return [tuple(row) for row in out_rows]
 
 
 def column_options(rows: list[tuple[str | None, ...]]) -> list[frozenset[str]]:
@@ -207,7 +285,12 @@ def measure(
     binding = select_binding(payload, root_id, gold_node_id)
     alternatives: dict[str, list[tuple[str, ...]]] = collections.defaultdict(list)
     for form in binding.forms:
-        alternatives[form.concept_id].append(form.segments)
+        target = (
+            strip_boundaries(form.segments)
+            if boundaries == "strip"
+            else form.segments
+        )
+        alternatives[form.concept_id].append(target)
     gold = {
         concept_id: tuple(dict.fromkeys(forms))
         for concept_id, forms in alternatives.items()
@@ -270,7 +353,13 @@ def measure(
             if targets is None:
                 # No gold here to aim at; carry the longest child form upward so
                 # a concept scored only at a higher node is not thrown away.
-                produced[concept_id] = [max(rows, key=len)]
+                carried_rows = (
+                    [strip_boundaries(row) for row in rows]
+                    if boundaries == "strip"
+                    else rows
+                )
+                carried_rows = [row for row in carried_rows if row] or rows
+                produced[concept_id] = [max(carried_rows, key=len)]
                 continue
             produced[concept_id] = [reaches(columns, targets)[1]]
         rows_by_node[parent_id] = produced

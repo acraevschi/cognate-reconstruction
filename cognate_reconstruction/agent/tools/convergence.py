@@ -21,6 +21,7 @@ from collections.abc import Sequence
 
 from cognate_reconstruction.agent.context import AgentContext
 from cognate_reconstruction.agent.schemas import (
+    CascadeFinalForm,
     ChildConvergenceSummary,
     ConceptConvergenceReport,
     TestRuleCascadeResult,
@@ -64,10 +65,14 @@ def summarize_outputs(
     )
 
 
-def cascade_convergence(result: TestRuleCascadeResult) -> ChildConvergenceSummary:
-    """Convergence over the forms a cascade preview already produced."""
+def cascade_convergence_from_forms(
+    final_forms: Sequence[CascadeFinalForm],
+    *,
+    include_concepts: bool = True,
+) -> ChildConvergenceSummary:
+    """Convergence over a sequence of final transformed forms from a cascade."""
     outputs_by_concept: dict[str, dict[str, set[tuple[str, ...]]]] = {}
-    for final in result.final_forms:
+    for final in final_forms:
         outputs_by_concept.setdefault(final.form.concept_id, {}).setdefault(
             final.child_id, set()
         ).add(final.form.segments)
@@ -79,8 +84,13 @@ def cascade_convergence(result: TestRuleCascadeResult) -> ChildConvergenceSummar
             }
             for concept_id, by_child in outputs_by_concept.items()
         },
-        include_concepts=True,
+        include_concepts=include_concepts,
     )
+
+
+def cascade_convergence(result: TestRuleCascadeResult) -> ChildConvergenceSummary:
+    """Convergence over the forms a cascade preview already produced."""
+    return cascade_convergence_from_forms(result.final_forms, include_concepts=True)
 
 
 def commit_convergence(
@@ -129,6 +139,7 @@ def commit_convergence(
 __all__ = [
     "MAX_REPORTED_DIVERGENT_CONCEPTS",
     "cascade_convergence",
+    "cascade_convergence_from_forms",
     "commit_convergence",
     "summarize_outputs",
 ]

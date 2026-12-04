@@ -424,7 +424,7 @@ def load_cldf_dataset(dataset_path: str | Path) -> CLDFLoadResult:
             ),
         }
 
-    parameters: dict[str, dict[str, str | None]] = {}
+    parameters: dict[str, dict[str, Any]] = {}
     try:
         for row in dataset["ParameterTable"]:
             parameter_id = _safe_str(row.get("ID")).strip()
@@ -433,9 +433,12 @@ def load_cldf_dataset(dataset_path: str | Path) -> CLDFLoadResult:
             concepticon_id = (
                 _safe_str(row.get("Concepticon_ID")).strip() or None
             )
+            concepticon_gloss = (
+                _safe_str(row.get("Concepticon_Gloss")).strip() or None
+            )
             gloss = (
                 _safe_str(
-                    row.get("Concepticon_Gloss") or row.get("Name") or parameter_id
+                    concepticon_gloss or row.get("Name") or parameter_id
                 ).strip()
                 or parameter_id
             )
@@ -447,6 +450,7 @@ def load_cldf_dataset(dataset_path: str | Path) -> CLDFLoadResult:
                 ),
                 "concepticon_id": concepticon_id,
                 "gloss": gloss,
+                "has_concepticon_gloss": concepticon_gloss is not None,
             }
     except KeyError:
         pass
@@ -596,6 +600,18 @@ def load_cldf_dataset(dataset_path: str | Path) -> CLDFLoadResult:
                 )
                 segment_indices = ()
             raw_cognate_id = str(item["raw_cognate_id"])
+            source_alignment = tuple(item["alignment"])
+            alignment = tuple(
+                _phoneme_side(token, raw_form_id=raw_form_id)
+                for token in source_alignment
+            )
+            membership_compatibility_rules: list[str] = []
+            if raw_slice and cognate_slice_unit == "morpheme":
+                membership_compatibility_rules.append(
+                    "lexibank-custom-morpheme-slice"
+                )
+            if alignment != source_alignment:
+                membership_compatibility_rules.append(GRAPHEME_PHONEME_RULE_ID)
             memberships.append(
                 CognateMembership(
                     membership_id=membership_id,
@@ -614,7 +630,7 @@ def load_cldf_dataset(dataset_path: str | Path) -> CLDFLoadResult:
                         source_slice_unit=(
                             cognate_slice_unit if raw_slice else None
                         ),
-                        alignment=tuple(item["alignment"]),
+                        alignment=alignment,
                         sources=tuple(item["sources"]),
                         cognate_detection_method=item[
                             "cognate_detection_method"
@@ -624,10 +640,8 @@ def load_cldf_dataset(dataset_path: str | Path) -> CLDFLoadResult:
                         doubt=item["doubt"],
                         comment=item["comment"],
                         source_reference=str(metadata_path),
-                        compatibility_rule_ids=(
-                            ("lexibank-custom-morpheme-slice",)
-                            if raw_slice and cognate_slice_unit == "morpheme"
-                            else ()
+                        compatibility_rule_ids=tuple(
+                            membership_compatibility_rules
                         ),
                     ),
                 )
@@ -705,14 +719,23 @@ def load_cldf_dataset(dataset_path: str | Path) -> CLDFLoadResult:
     used_concepts = {
         form.concept_id for lexicon in lexicons for form in lexicon.forms
     }
-    concepts = tuple(
-        ConceptMetadata(
-            concept_id=str(parameter["concept_id"]),
+    concepts_by_id: dict[str, tuple[bool, ConceptMetadata]] = {}
+    for _, parameter in sorted(parameters.items()):
+        concept_id = str(parameter["concept_id"])
+        if concept_id not in used_concepts:
+            continue
+        has_concepticon_gloss = bool(parameter.get("has_concepticon_gloss"))
+        candidate = ConceptMetadata(
+            concept_id=concept_id,
             gloss=str(parameter["gloss"]),
             concepticon_id=parameter["concepticon_id"],
         )
-        for _, parameter in sorted(parameters.items())
-        if str(parameter["concept_id"]) in used_concepts
+        existing = concepts_by_id.get(concept_id)
+        if existing is None or (has_concepticon_gloss and not existing[0]):
+            concepts_by_id[concept_id] = (has_concepticon_gloss, candidate)
+    concepts = tuple(
+        concepts_by_id[concept_id][1]
+        for concept_id in sorted(concepts_by_id)
     )
     return CLDFLoadResult(
         dataset_id=dataset_id,

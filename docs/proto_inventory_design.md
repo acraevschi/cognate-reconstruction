@@ -1,17 +1,22 @@
 # Reconstructing per correspondence set
 
-> **Historical design and experiment notebook — status clarified 2026-09-15.**
+> **FROZEN HISTORICAL ARCHIVE — original 2026-08 design and experiment notebook.**
 > Read [current state](current_state.md), [research plan](research_plan.md), and
-> [experiment policy](experiment_policy.md) for active work. Stages 1–3 landed;
-> stage 4 was cancelled on 2026-08-30, superseding §11's original approval.
-> The latest experiments are in §7.29. Earlier “not implemented,” “next,” and
-> “untested” statements describe their dated entries, not this checkout.
-> Original falsification thresholds are preserved as history, not current gates.
-> In particular, outside-selection hits show more than literal selection, not
-> proof of historical reasoning; Old Burmese at `burmic` is a provisional proxy.
-> Claims that cascades cannot emit unattested segments are superseded: the DSL
-> permits novel replacement symbols. The September plan corrects runtime wording
-> separately. Old source-prompt files were removed in the September reset.
+> [experiment policy](experiment_policy.md) for current architecture and active
+> work. Stages 1–3 landed; stage 4 was cancelled on 2026-08-30, superseding
+> §11's original approval. Earlier “not implemented,” “next,” and “untested”
+> statements and original falsification thresholds are preserved strictly as
+> historical provenance, not current gates or claims (in particular, cascades
+> can emit novel symbols, and Old Burmese at `burmic` is a provisional proxy).
+>
+> **Major post-September supersessions (see [current state](current_state.md)):**
+> evidence and provenance moved to `units-v2` ([evidence contract](research/evidence_contract.md));
+> interactive commits consolidated on `stored-hypothesis` immutable handles with
+> `base_hypothesis_id` incremental patching and Wave 1/2 upgrades; beam assembly
+> now uses normalized `ln(p) <= 0` log-scores and `cladistic_tie` peripheral-span
+> scoring; and Stage 2 boundary-free LingPy SCA with deterministic seam
+> re-insertion supersedes §12.5 for all new runs (`legacy_boundary_blocks=True`
+> is retained strictly for legacy artifact replay).
 
 > Original design snapshot (implementation followed). Written 2026-08-21 against
 > commit `ce52d87`, suite at **320 passing**

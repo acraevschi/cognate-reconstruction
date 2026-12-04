@@ -63,10 +63,16 @@ def test_two_level_propagation_asymmetry_and_interventions() -> None:
     assert b1["r_underdetermined"]["concepts"]["c011"]["top_exact"] is False
 
     assert b2["origin_metadata"]["privileged_operator_control"] is True
-    assert b2["r_validated"]["top_exact_matches"] == 10
-    assert b2["r_validated"]["cognate_unit_exact_matches"] == 0
-    assert b2["r_decisions"]["primary_correct"] == 0
-    assert b2["r_decisions"]["counts_by_reading"] == {"unit_missing": 8}
+    # Stage 2 strict epistemic separation: `whole:unknown` at x never merges with `cog:*` at y,
+    # so y's explicit cognate unit provenance survives cleanly on 3 concepts while x cannot align with y.
+    assert b2["r_validated"]["top_exact_matches"] == 4
+    assert b2["r_validated"]["cognate_unit_exact_matches"] == 3
+    assert b2["r_decisions"]["primary_correct"] == 3
+    assert b2["r_decisions"]["counts_by_reading"] == {
+        "absent": 3,
+        "other": 4,
+        "unit_missing": 1,
+    }
 
     # Option 2a: retaining tied alternatives in x's beam (c1) rescues r to 8/8 and 10/10
     # and preserves both *k o and *k o t on L2 (c012) at r.
