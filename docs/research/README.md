@@ -20,7 +20,7 @@ reports for the comparative cognate reconstruction workbench.
 | [propagation_robustness_study.md](propagation_robustness_study.md) | Two-level intermediate propagation study (`R05`, `two-level-propagation-v1`): tied-alternative beam retention (`tied_confidence_threshold=0.5`), `FormAnalysis` provenance isolation, and banked checkpoint replays. |
 | [forward_prediction_feasibility.md](forward_prediction_feasibility.md) | Withheld-daughter forward-prediction evaluator and feasibility prototype (`R06`, `r06-forward-v1`, `r06-etymon-split-v1`, plus Stage 2 relabelling-invariant and beam-best `R06`). |
 | [hypothesis_criticism_feasibility.md](hypothesis_criticism_feasibility.md) | Source-linked deterministic and optional LLM hypothesis criticism prototype (`R07`, `r07-critic-v1`, plus Stage 2 tiered `audit_run_directory` hard defects and advisory warnings). |
-| [real_family_benchmarks.md](real_family_benchmarks.md) | End-to-end real-family benchmark progression (`B01`–`B09`) across Burmish and Polynesian, plus post-Stage-2 banked counterfactual replays. |
+| [real_family_benchmarks.md](real_family_benchmarks.md) | End-to-end real-family benchmark progression (`B01`–`B10b`) across Burmish and Polynesian, post-Stage-2 banked counterfactual replays, and `B10b` post-Part-1 live validation. |
 
 ## Diagnostic Outputs & History
 

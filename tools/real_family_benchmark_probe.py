@@ -46,7 +46,10 @@ from cognate_reconstruction.agent.instructions import (
     load_agent_instructions,
     normalize_inventory_protocol,
 )
-from cognate_reconstruction.agent.orchestrator import AgentOrchestrator
+from cognate_reconstruction.agent.orchestrator import (
+    AgentOrchestrator,
+    validate_unknown_cost_reserve_usd,
+)
 from cognate_reconstruction.agent.providers.pricing import (
     load_price_table,
     price_for,
@@ -2451,6 +2454,12 @@ def gate_stage1(
     return gate_payload
 
 
+def _has_cli_flag(args: Sequence[str], flag: str) -> bool:
+    """Return True if *flag* is present in *args* (`--flag val` or `--flag=val`)."""
+    prefix = f"{flag}="
+    return any(arg == flag or arg.startswith(prefix) for arg in args)
+
+
 def run_stage2_resume(
     experiment_dir: Path = DEFAULT_EXPERIMENT_DIR,
     *,
@@ -2468,8 +2477,25 @@ def run_stage2_resume(
     phoneme_class_mode: str | None = None,
     phoneme_classes_file: str | None = None,
     unknown_cost_reserve_usd: float | None = None,
+    resume_max_turns: int | None = None,
+    resume_max_tool_calls: int | None = None,
 ) -> dict[str, Any]:
     """Resume the Stage 1 checkpoint directory through the remaining family nodes."""
+    from cognate_reconstruction.cli import _validate_resume_loop_limit
+
+    unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
+        unknown_cost_reserve_usd, name="--unknown-cost-reserve-usd"
+    )
+    resume_max_turns = _validate_resume_loop_limit(
+        resume_max_turns,
+        flag_name="--resume-max-turns",
+        limit_label="per-node turn limit",
+    )
+    resume_max_tool_calls = _validate_resume_loop_limit(
+        resume_max_tool_calls,
+        flag_name="--resume-max-tool-calls",
+        limit_label="per-node tool-call limit",
+    )
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
         experiment_dir,
@@ -2515,13 +2541,6 @@ def run_stage2_resume(
                 )
             return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
 
-    if unknown_cost_reserve_usd is not None and (
-        isinstance(unknown_cost_reserve_usd, bool)
-        or not math.isfinite(unknown_cost_reserve_usd)
-        or unknown_cost_reserve_usd <= 0
-    ):
-        raise ValueError("--unknown-cost-reserve-usd must be finite and positive")
-
     prior_resources = read_run_resources(target_run)
     stage2_cap_usd = float(profile.stage2_caps["max_total_cost_usd"])
     effective_prior_cost = prior_resources.known_cost_usd
@@ -2542,13 +2561,13 @@ def run_stage2_resume(
         return {"launched": False, "refused": True, "reason": reason, "run_dir": str(target_run)}
 
     forwarded_extra_args = list(extra_infer_args)
-    if (
-        unknown_cost_reserve_usd is not None
-        and "--unknown-cost-reserve-usd" not in forwarded_extra_args
+    for flag, value in (
+        ("--unknown-cost-reserve-usd", unknown_cost_reserve_usd),
+        ("--resume-max-turns", resume_max_turns),
+        ("--resume-max-tool-calls", resume_max_tool_calls),
     ):
-        forwarded_extra_args.extend(
-            ["--unknown-cost-reserve-usd", str(unknown_cost_reserve_usd)]
-        )
+        if value is not None and not _has_cli_flag(forwarded_extra_args, flag):
+            forwarded_extra_args.extend([flag, str(value)])
 
     argv = stage2_resume_argv(
         experiment_dir,
@@ -3966,6 +3985,24 @@ def _build_parser() -> argparse.ArgumentParser:
             "forwarded to cli.py infer --resume."
         ),
     )
+    s2.add_argument(
+        "--resume-max-turns",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only override for per-node model turn cap (0 = unlimited) "
+            "forwarded to cli.py infer --resume."
+        ),
+    )
+    s2.add_argument(
+        "--resume-max-tool-calls",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only override for per-node tool-call cap (0 = unlimited) "
+            "forwarded to cli.py infer --resume."
+        ),
+    )
     _add_profile_args(s2, include_protocol_and_tokens=True)
 
     ev = sub.add_parser(
@@ -4130,6 +4167,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             phoneme_class_mode=args.phoneme_class_mode,
             phoneme_classes_file=args.phoneme_classes_file,
             unknown_cost_reserve_usd=args.unknown_cost_reserve_usd,
+            resume_max_turns=args.resume_max_turns,
+            resume_max_tool_calls=args.resume_max_tool_calls,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):

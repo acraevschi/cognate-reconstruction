@@ -37,6 +37,7 @@ from cognate_reconstruction.agent import (
 )
 from cognate_reconstruction.agent.context import ALLOWED_REPORT_EXTENSIONS
 from cognate_reconstruction.agent.events import AgentEventKind
+from cognate_reconstruction.agent.orchestrator import validate_unknown_cost_reserve_usd
 from cognate_reconstruction.agent.providers.chat_template import (
     analyze_template, locate_lm_studio_template, probe_reasoning_consumption,
 )
@@ -1669,6 +1670,30 @@ def _recover_finalized_steps(path, checkpoint, dataset, beam_width):
     return checkpoint
 
 
+def _validate_resume_loop_limit(
+    value: int | None,
+    *,
+    flag_name: str,
+    limit_label: str,
+) -> int | None:
+    """Validate an optional resume-only per-node limit (`>= 0`; `0` removes the cap)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or value < 0:
+        raise ValueError(f"{flag_name} must be >= 0 (0 removes the {limit_label})")
+    return value
+
+
+def _resolve_resume_loop_limit(
+    base_limit: int,
+    resume_override: int | None,
+) -> int | None:
+    """Apply a validated resume-only per-node override (`0` -> unlimited/`None`)."""
+    if resume_override is None:
+        return base_limit
+    return None if resume_override == 0 else resume_override
+
+
 def _command_infer(args: argparse.Namespace) -> None:
     if args.allow_truncation_backoff and args.truncation_max_tokens_ceiling is None:
         raise ValueError(
@@ -1676,6 +1701,32 @@ def _command_infer(args: argparse.Namespace) -> None:
             "--truncation-max-tokens-ceiling; the harness will not override a "
             "user-supplied provider option without an explicit bound"
         )
+    # Validate resume/recovery flags up front so invalid values fail fast before
+    # provider preflight or checkpoint/journal file creation.
+    unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
+        getattr(args, "unknown_cost_reserve_usd", None),
+        name="--unknown-cost-reserve-usd",
+    )
+    resume_max_turns = getattr(args, "resume_max_turns", None)
+    resume_max_tool_calls = getattr(args, "resume_max_tool_calls", None)
+    if (
+        resume_max_turns is not None or resume_max_tool_calls is not None
+    ) and not args.resume:
+        raise ValueError("--resume-max-turns and --resume-max-tool-calls require --resume")
+    resume_max_turns = _validate_resume_loop_limit(
+        resume_max_turns,
+        flag_name="--resume-max-turns",
+        limit_label="per-node turn limit",
+    )
+    resume_max_tool_calls = _validate_resume_loop_limit(
+        resume_max_tool_calls,
+        flag_name="--resume-max-tool-calls",
+        limit_label="per-node tool-call limit",
+    )
+    effective_max_turns = _resolve_resume_loop_limit(args.max_turns, resume_max_turns)
+    effective_max_tool_calls = _resolve_resume_loop_limit(
+        args.max_tool_calls, resume_max_tool_calls
+    )
     input_path = Path(args.input).expanduser()
     input_text = input_path.read_text(encoding="utf-8")
     payload = WorkbenchPayload.model_validate_json(input_text)
@@ -1820,33 +1871,6 @@ def _command_infer(args: argparse.Namespace) -> None:
             request_journal_path(checkpoint_store.path), run_id=run_id,
             configuration_sha256=configuration_sha256,
         )
-    unknown_cost_reserve_usd = getattr(args, "unknown_cost_reserve_usd", None)
-    if unknown_cost_reserve_usd is not None and (
-        isinstance(unknown_cost_reserve_usd, bool)
-        or not math.isfinite(unknown_cost_reserve_usd)
-        or unknown_cost_reserve_usd <= 0
-    ):
-        raise ValueError("--unknown-cost-reserve-usd must be finite and positive")
-    resume_max_turns = getattr(args, "resume_max_turns", None)
-    resume_max_tool_calls = getattr(args, "resume_max_tool_calls", None)
-    if (resume_max_turns is not None or resume_max_tool_calls is not None) and not args.resume:
-        raise ValueError("--resume-max-turns and --resume-max-tool-calls require --resume")
-    if resume_max_turns is not None and resume_max_turns < 0:
-        raise ValueError("--resume-max-turns must be >= 0 (0 removes the per-node turn limit)")
-    if resume_max_tool_calls is not None and resume_max_tool_calls < 0:
-        raise ValueError(
-            "--resume-max-tool-calls must be >= 0 (0 removes the per-node tool-call limit)"
-        )
-    effective_max_turns: int | None = (
-        args.max_turns
-        if resume_max_turns is None
-        else (None if resume_max_turns == 0 else resume_max_turns)
-    )
-    effective_max_tool_calls: int | None = (
-        args.max_tool_calls
-        if resume_max_tool_calls is None
-        else (None if resume_max_tool_calls == 0 else resume_max_tool_calls)
-    )
     orchestrator = AgentOrchestrator(
         provider,
         instructions=_selected_instructions(args),
@@ -1974,9 +1998,17 @@ def _command_infer(args: argparse.Namespace) -> None:
                 unknown_cost_reserve_usd=unknown_cost_reserve_usd,
             )
         if resume_max_turns is not None or resume_max_tool_calls is not None:
+            turns_label = (
+                "unlimited" if effective_max_turns is None else str(effective_max_turns)
+            )
+            tool_calls_label = (
+                "unlimited"
+                if effective_max_tool_calls is None
+                else str(effective_max_tool_calls)
+            )
             print(
                 "note: resuming with overridden per-node loop limits "
-                f"(max_turns={effective_max_turns}, max_tool_calls={effective_max_tool_calls}) "
+                f"(max_turns={turns_label}, max_tool_calls={tool_calls_label}) "
                 "while keeping the original checkpoint configuration digest.",
                 file=sys.stderr,
             )

@@ -4,12 +4,14 @@ An experimental workbench for LLM-assisted historical language reconstruction.
 The model proposes linguistic hypotheses; deterministic tools expose evidence,
 validate commitments, assemble candidate proto-forms, and preserve an audit trail.
 
-**Status, 2026-11-27:** post-review diagnostics (`R01`–`R07`), full-tree
-real-family benchmarks (`B09` on `gemini/gemini-3.8-flash`: `10/10` nodes
-committed without fallback — Polynesian `7/7` at `36/46` beam exact / `30/46`
-top exact, Burmish `3/3` with `2/54` root full-symbol beam exact and `R06` F1
-`0.5401`), and Part 1 Audit Stabilization (Stages 1 & 2, `1,417` passing tests)
-are complete. See [current state](docs/current_state.md) for current metrics,
+**Status, 2026-12-04:** post-review diagnostics (`R01`–`R07`), Part 1 Audit
+Stabilization (Stages 1 & 2), and post-Part-1 live real-family validation
+(`B10b` on `gemini/gemini-3.8-flash`: `10/10` nodes committed without fallback,
+`0/1,803` positive `log_score`s, `0` invalid proto-symbol defects — Polynesian
+`7/7` at `30/46` top / `34/46` beam exact and `R06` `0.7828`, Burmish `3/3`
+with `2/54` full-symbol beam exact, `11/54` top / `17/54` beam
+`suprasegmental-stripped-v1`, and `R06` `0.5841` / 2-pass `0.5987`) are
+complete. See [current state](docs/current_state.md) for current metrics,
 digests, and active limitations.
 
 ## Start here
@@ -57,7 +59,7 @@ explicit identity fallback, which must be distinguished from a model commitment.
 | [Evaluation contract](docs/research/evaluation_contract.md) | `task02-v1` binding validity, denominators, and diagnostic views |
 | [Protocol revision](docs/research/protocol_revision.md) | `stored-hypothesis` commit readiness and immutable preview handles |
 | [Provider recovery](docs/research/provider_recovery.md) | Bounded retries, `operational-retry-v1` resume, incomplete accounting |
-| [Real-family benchmarks](docs/research/real_family_benchmarks.md) | Full-tree Burmish & Polynesian progression (`B01`–`B09`) |
+| [Real-family benchmarks](docs/research/real_family_benchmarks.md) | Full-tree Burmish & Polynesian progression (`B01`–`B10b`) |
 | [Report, reject, or score](docs/report_reject_or_score.md) | Separate mechanical validity, workflow quality, and linguistic judgment |
 | [Operator skill](skills/run-cognate-reconstruction/SKILL.md) | Operational recipes for smokes, triage, and offline audit probes |
 | [Runtime system prompt](cognate_reconstruction/agent/prompts/system_prompt.md) | Packaged core model instructions |

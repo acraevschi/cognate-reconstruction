@@ -397,11 +397,13 @@ rejected requests and uncertain lost responses.
 
 ```text
 --max-turns / --max-tool-calls                  per node (defaults: 24 / 64)
+--resume-max-turns / --resume-max-tool-calls    resume-only per-node override (0 = unlimited)
 --max-retries / --retry-backoff-seconds         per request retry sequence (defaults: 6 / 10.0)
 --max-retry-seconds / --retry-max-delay-seconds per request retry sequence (defaults: 300.0 / 60.0)
 --timeout                                       per adapter request (default: 300.0)
 --max-total-turns / --max-total-tool-calls      per family/seed, across recorded resumes
 --max-run-seconds / --max-total-cost-usd        per family/seed, across recorded resumes
+--unknown-cost-reserve-usd                      worst-case USD reserve per unknown-cost request
 --stop-after-node NODE                          stop cleanly after checkpointing NODE
 ```
 
@@ -409,9 +411,14 @@ The adapter bounds request timeouts by remaining patience and disables nested SD
 retries. Transport failures with uncertain responses stop without automatic replay.
 Backoff polls cancellation and caps every `0.25` s (in-flight calls still depend on the
 SDK/server honoring timeout). Reserve one max-size response of headroom before paid
-work: missing cost under `--max-total-cost-usd` stops the run, and missing cumulative
-history refuses further calls under cumulative caps. Paused time between processes is
-excluded.
+work: missing cost under `--max-total-cost-usd` stops the run unless an explicit
+positive `--unknown-cost-reserve-usd` is supplied (charging
+`responses_without_cost × reserve` against `--max-total-cost-usd`, e.g. when resuming
+after an HTTP timeout with unknown response state), and missing cumulative history
+refuses further calls under cumulative caps. Paused time between processes is excluded.
+On `--resume`, `--resume-max-turns` and `--resume-max-tool-calls` (`>= 0`, where `0`
+removes the per-node limit and relies on cost/time/stall caps instead) override per-node
+loop limits without changing `configuration_sha256`.
 
 **Stopping after a single internal node (`--stop-after-node NODE`).** For diagnostic
 panels or staged pilots scoring an intermediate node (such as `x` with outgroups
@@ -483,9 +490,13 @@ secrets or partial LLM state. New 3.0 checkpoints declare `compatibility_policy:
 `--retry-backoff-seconds`, `--max-retry-seconds`, `--retry-max-delay-seconds`) and
 protocol give-up thresholds are recorded in `operational_settings` /
 `configuration_components` as advisory — changing them on resume is permitted and logged
-via `resume_settings_changed` events. All model-visible settings (input dataset,
+via `resume_settings_changed` events. Three operational resume overrides also preserve
+`configuration_sha256` and emit `resume_settings_changed`: `--unknown-cost-reserve-usd`
+(per unknown-cost request reserve against `--max-total-cost-usd`) and the resume-only
+`--resume-max-turns` / `--resume-max-tool-calls` (`0` = unlimited per-node cap, requiring
+`--resume`). All other model-visible settings (input dataset,
 normalized tree, evidence/assembly contract, agent instructions, tool schemas, node
-commit notes, anchors, model, sampler, budgets, truncation backoff, beam policy,
+commit notes, anchors, model, sampler, base budgets, truncation backoff, beam policy,
 phoneme-class config, and report extensions) remain strict; a refused resume names each
 component that moved. Unmarked legacy `3.0` (`strict-v1`) checkpoints keep their
 original strict hash and refuse Wave 1/2 flags on resume; `1.0`/`2.0` checkpoints remain

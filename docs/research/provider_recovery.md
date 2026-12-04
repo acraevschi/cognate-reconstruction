@@ -61,18 +61,26 @@ Attempts, failed-request time, and backoff share the same elapsed bound.
 | --- | --- |
 | `--max-retries`, `--retry-backoff-seconds`, `--max-retry-seconds`, `--retry-max-delay-seconds` | One provider request and its retry sequence |
 | `--timeout` | One adapter call; shortened by remaining patience/time |
-| `--max-turns`, `--max-tool-calls` | One node session |
+| `--max-turns`, `--max-tool-calls` | One node session (hashed into `configuration_sha256`) |
+| `--resume-max-turns`, `--resume-max-tool-calls` | Resume-only per-node override (`0` = unlimited, relying on cost/time/stall caps); requires `--resume`, preserves `configuration_sha256` |
 | `--max-total-turns`, `--max-total-tool-calls`, `--max-run-seconds`, `--max-total-cost-usd` | One family/seed, including recorded effort across resumes |
+| `--unknown-cost-reserve-usd` | Opt-in positive worst-case USD reserve charged per unknown-cost request against `--max-total-cost-usd`; preserves `configuration_sha256` |
 | `run-benchmark --infer-arg=...` | Forwarded to each seed; **no experiment-wide cap** |
 
 On `--resume`, cumulative turns, tool calls, active elapsed time, and reported
 cost restore from JSONL, the latest `run_summary.json`, and the request journal
 (taking the larger recorded totals; paused wall time between processes is
 excluded). Missing effort history refuses further requests when cumulative caps
-are configured. Missing cost metadata remains unknown; under
+are configured. Missing cost metadata remains unknown; by default under
 `--max-total-cost-usd`, the run stops after the first unpriced response or lost
-request. Reported cost checks run after receipt—reserve at least one worst-case
-response of headroom and bound multi-seed spend separately.
+request. When a cost-capped checkpoint needs to resume after an unknown-state
+HTTP timeout or abrupt-exit request without discarding completed nodes, passing
+`--unknown-cost-reserve-usd R` charges `responses_without_cost × R` against
+`--max-total-cost-usd` (`reported_cost_usd + responses_without_cost × R <
+max_total_cost_usd`, recorded in `usage_snapshot()`), bounding worst-case spend
+while preserving the conservative default when omitted. Reported cost checks run
+after receipt—reserve at least one worst-case response of headroom and bound
+multi-seed spend separately.
 
 Protocol stalls and loop-limit failures still permit labelled identity fallback
 under the node give-up policy. Provider errors, exhausted retries,
@@ -102,11 +110,22 @@ refuses dangling internal-child or fallback steps.
   (`--max-retries`, `--retry-backoff-seconds`, `--max-retry-seconds`,
   `--retry-max-delay-seconds`) are excluded from the semantic configuration
   digest; their digest and original values remain recorded, and changed values
-  emit `resume_settings_changed`. Instructions, native tool schemas, node commit
-  requirements, inputs, tree, anchors, overlays, phoneme-class configuration,
-  child-beam survey cap, evidence/backend/version, model, sampler, timeout, beam
-  settings, truncation token-override permission/ceiling, and model-visible
-  turn/tool budgets remain strict.
+  emit `resume_settings_changed`. Two live-discovered resume overrides also
+  preserve `configuration_sha256` and emit `resume_settings_changed` (and are
+  forwarded by `tools/real_family_benchmark_probe.py run-stage2-resume`):
+  - **Bounded unknown-cost reserve (`--unknown-cost-reserve-usd`):** Permits
+    bounded `--resume` under `--max-total-cost-usd` after a timeout/unknown-state
+    request by reserving an explicit positive worst-case USD amount per
+    unknown-cost request (`component: "unknown-cost reserve"`).
+  - **Resume-only per-node loop overrides (`--resume-max-turns`,
+    `--resume-max-tool-calls`):** Require `--resume` and accept `>= 0` (`0`
+    removes the per-node cap, relying on cumulative cost/time/stall caps instead;
+    `component: "per-node loop limits"`), letting an interrupted high-complexity
+    node finish on resume without invalidating completed nodes' checkpoints.
+  Instructions, native tool schemas, node commit requirements, inputs, tree,
+  anchors, overlays, phoneme-class configuration, child-beam survey cap,
+  evidence/backend/version, model, sampler, timeout, beam settings, truncation
+  token-override permission/ceiling, and base turn/tool budgets remain strict.
 - **Legacy compatibility:** Earlier `3.0` checkpoints default to `strict-v1`
   (recomputing their original digest with original retry settings and refusing
   changed legacy advisory controls). Historical `1.0`/`2.0` checkpoints and

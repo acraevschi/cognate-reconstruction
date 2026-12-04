@@ -905,6 +905,19 @@ def _sha256_json(value: object) -> str:
     ).hexdigest()
 
 
+def validate_unknown_cost_reserve_usd(
+    value: float | None,
+    *,
+    name: str = "unknown_cost_reserve_usd",
+) -> float | None:
+    """Validate an optional positive finite per-request USD reserve."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive")
+    return float(value)
+
+
 class AgentOrchestrator:
     def __init__(
         self,
@@ -942,8 +955,11 @@ class AgentOrchestrator:
         cancelled_fn: Callable[[], bool] = lambda: False,
         request_journal: RequestJournal | None = None,
     ) -> None:
-        if (max_turns is not None and max_turns < 1) or (
-            max_tool_calls is not None and max_tool_calls < 1
+        if (
+            max_turns is not None and (isinstance(max_turns, bool) or max_turns < 1)
+        ) or (
+            max_tool_calls is not None
+            and (isinstance(max_tool_calls, bool) or max_tool_calls < 1)
         ):
             raise ValueError("agent loop limits must be positive")
         if max_retries < 0 or not math.isfinite(retry_backoff_seconds) or retry_backoff_seconds < 0:
@@ -958,12 +974,9 @@ class AgentOrchestrator:
             raise ValueError("max_run_seconds must be positive")
         if max_total_cost_usd is not None and (not math.isfinite(max_total_cost_usd) or max_total_cost_usd <= 0):
             raise ValueError("max_total_cost_usd must be positive")
-        if unknown_cost_reserve_usd is not None and (
-            isinstance(unknown_cost_reserve_usd, bool)
-            or not math.isfinite(unknown_cost_reserve_usd)
-            or unknown_cost_reserve_usd <= 0
-        ):
-            raise ValueError("unknown_cost_reserve_usd must be finite and positive")
+        unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
+            unknown_cost_reserve_usd
+        )
         if max_repeated_tool_failures < 1 or max_truncated_responses < 1:
             raise ValueError("unproductive-turn thresholds must be positive")
         window = (

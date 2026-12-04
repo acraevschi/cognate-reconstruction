@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Post-Part-1 Live Validation (`B10b`) & Recovery Overrides (2026-12-04)
+
+- **`B10b` live real-family validation (`gemini/gemini-3.8-flash`):** Completed
+  serial full-tree Burmish (`3/3`, `93` turns, `$2.98` cached / `85.7%` hit) and
+  Polynesian (`7/7`, `193` committed / `264` total turns across 2 resumes,
+  `$7.12` cached + 1 timeout / `88.9%` hit) benchmarks on the stabilized
+  codebase with `0/1,803` positive `log_score`s and `0`
+  `invalid_proto_symbol_commitment` hard defects (`10/10` nodes bit-for-bit
+  parity on `$0` replay; `0` conditioned claims / `0` phoneme classes live).
+  Burmish `proto_burmish` (`N=54`) cut root unaccounted columns `65.0% -> 36.1%`,
+  tied-top `12/54 -> 1/54`, and tiered `R07` hard defects `8 -> 3`, lifting top
+  NED `0.6971 -> 0.6362`, `task01-v1` `9/54` top / `12/54` beam,
+  `suprasegmental-stripped-v1` `11/54` (`20.37%`) top / `17/54` (`31.48%`) beam,
+  and `R06` top `0.5841` / 2-pass `0.5987`. Polynesian `proto_polynesian`
+  (`N=46`) held `30/46` (`65.22%`, NED `0.1535`, `suprasegmental-stripped-v1`
+  `0.1400`) top / `34/46` (`73.91%`, NED `0.0832`) beam, lifted `R06` top
+  `0.7828` (beam `0.8645`), cut root unaccounted columns `27.8% -> 16.6%`,
+  eliminated top ties (`4/46 -> 0/46`, expected top-exact `30.0` vs `29.5`), and
+  cut tiered `R07` hard defects `23 -> 11`.
+- **Live-discovered recovery CLI overrides:** Added opt-in
+  `--unknown-cost-reserve-usd` (positive per-request reserve charged against
+  `--max-total-cost-usd` for bounded `--resume` after unknown-state timeouts)
+  and resume-only `--resume-max-turns` / `--resume-max-tool-calls` (`0` =
+  unlimited, relying on cost/time/stall caps). Both preserve checkpoint
+  `configuration_sha256`, fail fast before writing checkpoints, log
+  `RESUME_SETTINGS_CHANGED` events, and are validated/forwarded by
+  `tools/real_family_benchmark_probe.py run-stage2-resume`. Verified at `1,421`
+  passing tests (`--ignore=tests/workbench/test_failure_audit.py`).
+
 ### Part 1 Audit Stabilization — Stages 1 & 2 (2026-11-27)
 
 - **Stage 1 hardening:** Repaired recursive Gemini `anyOf` null schema handling

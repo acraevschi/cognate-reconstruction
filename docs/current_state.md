@@ -1,16 +1,18 @@
 # Current State
 
-**Status (2026-11-27 — Post-Part-1 Audit Stabilization):**
-All foundation and scaling work packages (`Task01`–`Task06`, `R01`–`R07`, `B01`–`B09`, Wave 1
+**Status (2026-12-04 — Post-Part-1 Stabilization & `B10b` Live Validation):**
+All foundation and scaling work packages (`Task01`–`Task06`, `R01`–`R07`, `B01`–`B10b`, Wave 1
 `P4a`/`P0`/`P1`, Wave 2 `P3`/`P2-Slim`/phoneme classes, and Part 1 Audit Stabilization Stage 1
-hardening + Stage 2 methodological reforms) are complete.
+hardening + Stage 2 methodological reforms) are complete and validated live on Burmish and
+Polynesian (`B10b`: `10/10` internal nodes committed without fallback).
 
-- **Test verification:** `1,417 passed / 0 failed / 0 skipped` across the full local + portable
+- **Test verification:** `1,421 passed / 0 failed / 0 skipped` across the full local + portable
   pytest suite (`--ignore=tests/workbench/test_failure_audit.py`).
 - **Historical regression invariance:** `364/364` historical Burmish score records and `11/11`
   legacy Burmish beams and reports reproduce unchanged.
-- **Normalized beam invariant:** `0` candidates with `log_score > 0.0` across all `5,361`
-  replayed `B07`–`B09` beam candidates (`max_log_score = 0.000000`).
+- **Normalized beam invariant:** `0` candidates with `log_score > 0.0` across all `1,803` live
+  `B10b` candidates (`779` Burmish + `1,024` Polynesian) and `5,361` replayed `B07`–`B09`
+  candidates (`max_log_score <= 0.000000`).
 
 ---
 
@@ -45,7 +47,7 @@ rules, and universal non-overlapping-spread verdicts.
 | [research/propagation_robustness_study.md](research/propagation_robustness_study.md) | `R05` two-level propagation, tie retention, and provenance study |
 | [research/forward_prediction_feasibility.md](research/forward_prediction_feasibility.md) | `R06` masked-daughter forward prediction and corpus B-Cubed |
 | [research/hypothesis_criticism_feasibility.md](research/hypothesis_criticism_feasibility.md) | `R07` source-linked deterministic and LLM hypothesis critic study |
-| [research/real_family_benchmarks.md](research/real_family_benchmarks.md) | Consolidated `B01`–`B09` live Burmish/Polynesian benchmarks & replays |
+| [research/real_family_benchmarks.md](research/real_family_benchmarks.md) | Consolidated `B01`–`B10b` live Burmish/Polynesian benchmarks & replays |
 | [history/shared_innovation_note.md](history/shared_innovation_note.md) | Deferred design note on cross-node shared-innovation evidence |
 | [history/migration_from_llm_cognate_reflexes.md](history/migration_from_llm_cognate_reflexes.md) | Historical migration record from `llm_cognate_reflexes` |
 
@@ -125,6 +127,10 @@ rules, and universal non-overlapping-spread verdicts.
   auth/quota/transport/exhaustion errors, and halts traversal rather than walking identity
   fallbacks. `request-journal-v1` provides UTF-8-safe torn-tail journaling for abrupt-loss
   accounting; `--checkpoint` / `--resume` resumes completed nodes with post-overlay integrity.
+  Two operational overrides preserve `configuration_sha256` and emit `resume_settings_changed`:
+  `--unknown-cost-reserve-usd` (explicit worst-case per-request reserve for bounded cost-capped
+  resume after unknown-state timeouts) and resume-only `--resume-max-turns` /
+  `--resume-max-tool-calls` (`0` = unlimited per-node cap, relying on cost/time/stall caps).
 - **Context & cost control:** `--reasoning-history auto` resolves `keep`/`drop` from the model's
   chat template (Gemma 4 → `keep`, Qwen/Gemini → `drop`). Above `--compaction-watermark-tokens`,
   watermark hysteresis + Tier-3 single-call read-only compaction and creation-time slimming
@@ -153,6 +159,7 @@ rules, and universal non-overlapping-spread verdicts.
 | --- | --- | --- |
 | `--inventory-protocol` | `stored-hypothesis` | `stored-hypothesis` (`stored-hypothesis-v2` alias) or `full-payload` |
 | `--beam-width` / `--max-turns` / `--max-tool-calls` | `5` / `24` / `64` | Beam cap and per-node turn/tool caps (`36` turns used in real families) |
+| `--resume-max-turns` / `--resume-max-tool-calls` | `None` | Resume-only per-node overrides (`0` = unlimited; keeps `configuration_sha256`) |
 | `--reasoning-effort` / `--reasoning-history` | `None` / `auto` | Thinking level; `auto` reads chat template (`keep` joins digest) |
 | `--survey-child-beam-top-k` / `--max-group-deviations` | `3` / `auto` | Survey child beam cap (`k=3`); `auto` → `1` under beam expansion |
 | `--tied-confidence-threshold` | `None` | Optional `[0.0, 1.0)` tie-retention threshold (joins digest if set) |
@@ -165,6 +172,7 @@ rules, and universal non-overlapping-spread verdicts.
 | `--compaction-watermark-tokens` | `None` | Prompt-token compaction threshold (`>= 8192`; `256k` Gemini, `80k–96k` Qwen) |
 | `--stop-after-node` / `--checkpoint` / `--resume` | `None` / `None` / `False` | Single-node stage gate and atomic completed-node resume |
 | `--price-table` / `--max-total-cost-usd` / `--max-run-seconds` | `None` | Explicit `price-table-v1` cached/uncached pricing & cumulative seed caps |
+| `--unknown-cost-reserve-usd` | `None` | Opt-in positive worst-case USD reserve per unknown-cost request (keeps digest) |
 | `--max-failed-nodes` / `--fail-fast` | `3` / `False` | Fallback limit (`0` = `--fail-fast`); provider errors always stop |
 
 ### Active Schema & Contract Versions
@@ -195,20 +203,29 @@ rules, and universal non-overlapping-spread verdicts.
 ## 4. Latest Empirical Results
 
 Full chronological benchmark and diagnostic results live in
-[real_family_benchmarks.md](research/real_family_benchmarks.md) (`B01`–`B09`) and
+[real_family_benchmarks.md](research/real_family_benchmarks.md) (`B01`–`B10b`) and
 [model_diagnostics_r01_r04.md](research/model_diagnostics_r01_r04.md) (`R01`–`R04`).
 
-### `B09` Live Full-Tree Benchmarks (`gemini/gemini-3.8-flash`, Wave 1 + Wave 2, Pre-Part-1 Code)
+### `B10b` Live Post-Part-1 Benchmarks vs. `B09` (`gemini/gemini-3.8-flash`)
 
-Both serial staged runs committed `10/10` internal nodes with `0` fallbacks, `0` truncations,
-`0` unknown-cost requests, and `US$6.8635` combined cached spend (`$26.1890` uncached; `0`
-conditioned claims and `0` phoneme classes authored live).
+Both serial staged `B10b` runs committed `10/10` internal nodes without fallback (`0/1,803`
+positive `log_score`s, `0` `invalid_proto_symbol_commitment` hard defects, `0` conditioned claims
+and `0` phoneme classes authored live; `10/10` nodes bit-for-bit parity on `$0` replay).
 
-| Run & Target | Nodes · Turns · Cached Spend | Full-Symbol Top / Beam Exact | Top / Beam NED | `task01-v1` Seg-Only Top / Beam | `R06` Corpus F1 |
+| Run & Target | Nodes · Turns · Cached Spend | Full-Symbol Top / Beam (NED) | `task01-v1` / `supra-v1` (Top / Beam) | `R06` F1 (Legacy / 2-Pass / Beam) | Root Unacc. · Ties · `R07` Hard |
 | --- | --- | --- | --- | --- | --- |
-| `B09` Burmish `proto_burmish` (`N=54`) | `3/3` · `75` · `$3.0183` (`79.5%` cache) | `0/54` / `2/54` (`3.70%`) | `0.6971` / `0.6067` | `8/54` (`14.8%`) / `11/54` (`20.4%`) | `0.5401` |
-| `B09` Burmish `burmic` *(proxy, `N=37`)* | *(same run)* | `1/37` (`2.70%`) / `2/37` (`5.41%`) | — | — | `0.5162` |
-| `B09` Polynesian `proto_polynesian` (`N=46`) | `7/7` · `160` · `$3.8452` (`89.8%` cache) | `30/46` (`65.2%`) / `36/46` (`78.3%`) | `0.1580` / `0.0745` | — | `0.7691` |
+| **`B10b` Burmish** `proto_burmish` (`N=54`) | `3/3` · `93` · `$2.98` (`85.7%` cache) | `0/54` (`0.6362`) / `2/54` (`0.5708`) | `9/54` / `12/54` · **`11/54` / `17/54`** | **`0.5841` / `0.5987`** / `0.5835` | **`36.1%`** · **`1/54`** · **`3`** (`0` inv.) |
+| `B09` Burmish `proto_burmish` (`N=54`) | `3/3` · `75` · `$3.02` (`79.5%` cache) | `0/54` (`0.6971`) / `2/54` (`0.6067`) | `8/54` / `11/54` · `8/54` / `14/54` | `0.5401` / `0.5587` / `0.5237` | `65.0%` · `12/54` · `8` (`4` inv.) |
+| **`B10b` Burmish** `burmic` *(proxy, `N=37`)* | *(same run)* | `1/37` (`0.7033`) / `1/37` (`0.5784`) | `1/37` / `3/37` · `1/37` / `3/37` | `0.4532` / `0.4983` / `0.5375` | — *(vs `B09` `1/37` / `2/37`, `R06 0.5162`)* |
+| **`B10b` Polynesian** `proto_polynesian` (`N=46`) | `7/7` · `193` *(`264` tot., 2 res.)* · `$7.12` *(+1 unk., `88.9%`)* | `30/46` (`0.1535`) / `34/46` (`0.0832`) | *(same)* · top NED **`0.1400`** | **`0.7828` / `0.7820`** / `0.8645` | **`16.6%`** · **`0/46`** (`30.0` exp.) · **`11`** (`0` inv.) |
+| `B09` Polynesian `proto_polynesian` (`N=46`) | `7/7` · `160` · `$3.85` (`89.8%` cache) | `30/46` (`0.1580`) / **`36/46`** (`0.0745`) | *(same)* · top NED `0.1468` | `0.7691` / `0.7745` / **`0.8735`** | `27.8%` · `4/46` (`29.5` exp.) · `23` (`11` inv.) |
+
+*`B10b` operational notes:* `B10b` Polynesian validated both recovery overrides live (`tahitic`
+read timeout resumed under `--unknown-cost-reserve-usd 0.5`; `central_eastern` 36-turn halt and
+`nuclear_polynesian`'s `43`-turn commit completed under `--resume-max-turns 0 --resume-max-tool-calls 0`).
+Tiered `R07` hard defects in `B10b` are purely `unanimous_outgroup_contradiction` (`3` Burmish;
+`7` Polynesian) plus `4` `uninspected_outgroup_citation` (Polynesian `marquesic`), with `4`
+(Burmish) and `7` (Polynesian) non-blocking advisory warnings.
 
 ### Post-Part-1 `$0` Banked Counterfactual Replays (`B07`–`B09`, `0` Positive `log_score`s Across `5,361` Candidates)
 
@@ -216,18 +233,9 @@ conditioned claims and `0` phoneme classes authored live).
 | --- | --- | --- | --- | --- |
 | `B09` Burmish `proto_burmish` (`N=54`) | `0/54` / `2/54` (`3.70%`) | `0.7025` / `0.6131` | `0.5246` *(legacy `0.4931`)* / — | `7/54` (`13.0%`) / `14/54` (`25.9%`) |
 | `B09` Burmish `burmic` *(proxy, `N=37`)* | `1/37` / `2/37` | — | `0.5115` *(legacy `0.4984`)* / — | `2/37` / `3/37` |
-| `B07` Burmish `proto_burmish` (`N=54`) | `0/54` / `0/54` | `0.7164` / — | `0.5134` / — | `4/54` / `13/54` |
-| `B08` Burmish `proto_burmish` (`N=54`) | `0/54` / `1/54` | `0.7243` / — | `0.4772` / — | `7/54` / `14/54` |
+| `B07` / `B08` Burmish `proto_burmish` (`N=54`) | `0/54` / `0/54` · `0/54` / `1/54` | `0.7164` · `0.7243` | `0.5134` · `0.4772` | `4/54` / `13/54` · `7/54` / `14/54` |
 | `B09` Polynesian `proto_polynesian` (`N=46`) | `30/46` (`65.2%`) / `34/46` (`73.9%`) | `0.1627` / `0.1052` | `0.7174` *(legacy `0.7159`)* / `0.8200` | `30/46` (`0.1491`) / `34/46` (`0.0958`) |
-| `B07` Polynesian `proto_polynesian` (`N=46`) | `31/46` / `35/46` | — | — / `0.8633` | — |
-| `B08` Polynesian `proto_polynesian` (`N=46`) | `33/46` / `37/46` | — / `0.0512` | — / `0.8905` | — |
-
-### Tiered `R07` Critic Counts on Banked `B09` Runs (Post-Part-1 `audit-run`)
-
-| Banked `B09` Run | Hard Defects | Non-Blocking Advisory Warnings |
-| --- | --- | --- |
-| `B09` Burmish (`3` nodes) | `8` (`4` `invalid_proto_symbol_commitment` [`*+`, `3` orphaned spans], `4` `unanimous_outgroup_contradiction`) | `4` (`3` `unaddressed_strong_context_split`, `1` `commitment_sliced_peripheral_span`) |
-| `B09` Polynesian (`7` nodes) | `23` (`1` `uninspected_outgroup_citation`, `11` `invalid_proto_symbol_commitment` [`*null`, `*+`, orphaned spans], `11` `unanimous_outgroup_contradiction`, `0` length-bias) | `8` (`6` `unaddressed_strong_context_split`, `2` `commitment_sliced_peripheral_span`) |
+| `B07` / `B08` Polynesian `proto_polynesian` (`N=46`) | `31/46` / `35/46` · `33/46` / `37/46` | — / `0.0512` (`B08`) | — / `0.8633` · **`0.8905`** | — |
 
 ### Oracle Ceilings & Baselines *(Gold-Assisted Diagnostic Bounds — Not Deployable Baselines)*
 
@@ -300,12 +308,13 @@ quoting them.
 
 ## 6. Open Work & Next Steps
 
-1. **Fresh post-Part-1 Stabilization live benchmark (`gemini/gemini-3.8-flash`):** Run a clean
-   staged Burmish + Polynesian benchmark on the stabilized codebase to verify normalized
-   `ln(p) <= 0.0` beam math, boundary-free LingPy alignment, the structural `+`/`-`/`null` guard,
-   and tiered `R07` critic rates live, and to measure whether updated survey/prompt nudges
-   unlock the untapped `P2-Slim` conditioned-law and `--phoneme-class-mode model` headroom (`0`
-   authored live in `B09`).
+1. **Unlock live conditioned laws (`P2-Slim`), phoneme classes, & outgroup hygiene:**
+   `B10b` validated Part 1 stabilization live (`0/1,803` positive `log_score`s, `0` invalid
+   proto-symbols, Burmish `R06` `0.5841` / 2-pass `0.5987`, root unaccounted `36.1%` / `16.6%`),
+   but both families still authored `0` conditioned claims and `0` `phoneme_classes` live and
+   left `3` (Burmish) / `7` (Polynesian) `unanimous_outgroup_contradiction` defects. Next work
+   targets conditioned-law / class ergonomics, calibrated ranking, and un-prefiltered / synthetic
+   benchmarks.
 2. **Optional local dense transfer (`B06a`, `qwen3.8-27b-splash` on Polynesian):** Pending owner
    decision (`$0` API spend, `--compaction-watermark-tokens 80000`, `max_tokens = 32768`,
    starting with an optional `tongic` Stage 1 gate before a full 7-node run).

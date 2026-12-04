@@ -686,3 +686,106 @@ def test_resume_max_turns_zero_removes_per_node_cap_while_enforcing_cost_cap(tmp
     assert len(loop_events) == 1
     assert loop_events[0]["details"]["current_max_turns"] is None
     assert loop_events[0]["details"]["current_max_tool_calls"] is None
+
+
+def test_resume_loop_limit_validation_fails_fast_without_writing_checkpoint(tmp_path, monkeypatch, capsys):
+    from tests.workbench.test_node_failure_fallback import _infer as with_events
+
+    # Resume-only flags without --resume must fail before creating checkpoint/journal files.
+    provider = Fake(cost=0.10)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        with_events(tmp_path, monkeypatch, "--resume-max-turns", "0", provider=provider)
+    assert exc.value.code == 2
+    assert "--resume-max-turns and --resume-max-tool-calls require --resume" in capsys.readouterr().err
+    assert provider.nodes == []
+    assert not (tmp_path / "checkpoint.json").exists()
+    assert not (tmp_path / "checkpoint.requests.jsonl").exists()
+
+    # Negative values are rejected even with --resume.
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        with_events(tmp_path, monkeypatch, "--resume", "--resume-max-turns", "-1", provider=provider)
+    assert exc.value.code == 2
+    assert "--resume-max-turns must be >= 0" in capsys.readouterr().err
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        with_events(tmp_path, monkeypatch, "--resume", "--resume-max-tool-calls", "-2", provider=provider)
+    assert exc.value.code == 2
+    assert "--resume-max-tool-calls must be >= 0" in capsys.readouterr().err
+
+    # Boolean limits are rejected on AgentOrchestrator directly.
+    with pytest.raises(ValueError, match="agent loop limits must be positive"):
+        AgentOrchestrator(Fake(), max_turns=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="agent loop limits must be positive"):
+        AgentOrchestrator(Fake(), max_tool_calls=False)  # type: ignore[arg-type]
+
+
+def test_stage2_resume_forwards_and_validates_recovery_overrides(tmp_path):
+    from tools import real_family_benchmark_probe as probe
+
+    exp_dir = tmp_path / "b09-burmish"
+    probe.freeze(exp_dir, stage="B09", family="burmish")
+    run_dir = probe.default_run_dir(exp_dir, stage="B09", family="burmish")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    CheckpointStore(run_dir / "checkpoint.json").save(
+        FamilyCheckpoint(
+            run_id="b09-burmish-gemini",
+            input_sha256="a" * 64,
+            configuration_sha256="b" * 64,
+            normalized_tree_sha256="c" * 64,
+        )
+    )
+    (run_dir / "run_summary.json").write_text(
+        json.dumps(
+            {
+                "run_id": "b09-burmish-gemini",
+                "configuration_sha256": "b" * 64,
+                "usage": {
+                    "usage_accounting_version": "abrupt-loss-v1",
+                    "reported_cost_usd": 0.5,
+                    "responses_without_cost": 1,
+                    "effort_counts_known": True,
+                    "history_complete": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "trajectories.jsonl").write_text("", encoding="utf-8")
+
+    # Without a reserve, unknown prior cost is refused before building argv.
+    refused = probe.run_stage2_resume(
+        exp_dir, dry_run=True, require_gate=False, stage="B09", family="burmish"
+    )
+    assert refused["refused"] is True
+    assert "stage1_cost_unknown" in refused["reason"]
+
+    # Dry-run forwards explicit recovery flags without duplicating --flag=val in extra_infer_args.
+    dry = probe.run_stage2_resume(
+        exp_dir,
+        dry_run=True,
+        require_gate=False,
+        stage="B09",
+        family="burmish",
+        unknown_cost_reserve_usd=0.5,
+        resume_max_turns=0,
+        resume_max_tool_calls=96,
+        extra_infer_args=("--unknown-cost-reserve-usd=0.5",),
+    )
+    assert dry["dry_run"] is True
+    argv = dry["argv"]
+    assert argv.count("--unknown-cost-reserve-usd") == 0
+    assert "--unknown-cost-reserve-usd=0.5" in argv
+    assert argv[argv.index("--resume-max-turns") + 1] == "0"
+    assert argv[argv.index("--resume-max-tool-calls") + 1] == "96"
+
+    # Invalid values fail fast with matching ValueErrors.
+    with pytest.raises(ValueError, match="--unknown-cost-reserve-usd must be finite and positive"):
+        probe.run_stage2_resume(exp_dir, dry_run=True, require_gate=False, unknown_cost_reserve_usd=0.0)
+    with pytest.raises(ValueError, match="--resume-max-turns must be >= 0"):
+        probe.run_stage2_resume(exp_dir, dry_run=True, require_gate=False, resume_max_turns=-1)
+    with pytest.raises(ValueError, match="--resume-max-tool-calls must be >= 0"):
+        probe.run_stage2_resume(exp_dir, dry_run=True, require_gate=False, resume_max_tool_calls=-1)
+

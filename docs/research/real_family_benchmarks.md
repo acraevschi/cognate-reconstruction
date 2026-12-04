@@ -1,8 +1,9 @@
-# Real-Family Live Benchmarks: Burmish & Polynesian (`B02`–`B09` & Post-Audit Replays)
+# Real-Family Live Benchmarks: Burmish & Polynesian (`B02`–`B10b` & Post-Audit Replays)
 
 This summary consolidates the full live benchmark progression (`B02` through `B09`,
-November 2026) and post-Part-1 Audit Stabilization `$0` offline counterfactual
-verifications across two real CLDF language families:
+November 2026), post-Part-1 Audit Stabilization `$0` offline counterfactual
+verifications, and the post-Part-1 live validation runs (`B10b`, December 2026) across
+two real CLDF language families:
 
 - **Burmish (`benchmarks/burmish.json`):** 7 modern daughter varieties, **3 internal
   nodes** (`maruic -> burmic -> proto_burmish`), **`N = 54`** validated `proto_burmish`
@@ -16,8 +17,9 @@ verifications across two real CLDF language families:
 
 All live runs executed serially under pre-registered two-stage single-checkpoint gates
 (`Stage 1 leaf-parent gate -> $0 audit -> Stage 2 --resume`), verified prefix-cache cost
-caps, and full `request-journal-v1` certification (`history_certified = true`, `0`
-unknown-cost requests).
+caps, and full `request-journal-v1` certification (`history_certified = true`; `0`
+unknown-cost requests across `B02`–`B09` and `B10b` Burmish, and `1` read-timeout request
+on `B10b` Polynesian resumed safely under `--unknown-cost-reserve-usd 0.5`).
 
 ---
 
@@ -41,15 +43,16 @@ Banked `B09` artifacts reside in ignored directories
 
 ---
 
-## 2. Burmish Live Progression (`B02 -> B04 -> B07 -> B08 -> B09`)
+## 2. Burmish Live Progression (`B02 -> B04 -> B07 -> B08 -> B09 -> B10b`)
 
 | Stage (Protocol / Regime) | Nodes | Turns | Cached USD | Cache Hit | Peak Prompt | `proto_burmish` Full (Top / Beam) | `proto_burmish` NED (Top / Beam) | `proto_burmish` Seg-Only (Top / Beam) | `burmic` Proxy Full (Top / Beam) | `R06` F1 (`pb` / `burmic`) | `R07` Defects |
 | --- | :---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: | :---: | ---: |
 | **`B02`** (`v1`, `32k` cap) | `0/3` *(maruic halt)* | `22` | `$1.2368` | `80.92%` | `483,849` | — | — | — | — | — | — |
 | **`B04`** (`B03` `v2`, `48k` cap) | `3/3` | `62` | `$3.8010` | `68.06%` | `336,297` | `0/54` / `0/54` | `0.7681` / `0.7681` | `3/54` / `3/54` | `0/37` / `0/37` | `0.4252` / `0.4164` | `97` |
-| **`B07`** (`B05` + report ext.) | `3/3` | `75` | `$3.0436` | `81.52%` | `257,258` | `0/54` / `0/54` | `0.7544` / `0.7544` | `2/54` / `2/54` | `0/37` / `0/37` | `0.4069` / `0.3801` | **`0`** |
-| **`B08`** (Live `P3` beam) | `3/3` | `76` | **`$2.5897`** | **`84.03%`** | `271,570` | `0/54` / `0/54` | `0.7371` / `0.6613` | `6/54` / `10/54` | `0/37` / `1/37` | `0.4060` / `0.3913` | **`0`** |
-| **`B09`** (**Wave 1 + Wave 2**) | **`3/3`** | `75` | `$3.0183` | `79.45%` | `271,237` | `0/54` / **`2/54` (`3.7%`)** | **`0.6971` / `0.6067`** | **`8/54` / `11/54`** | **`1/37` / `2/37`** | **`0.5401` / `0.5162`** | **`0`** |
+| **`B07`** (`B05` + report ext.) | `3/3` | `75` | `$3.0436` | `81.52%` | `257,258` | `0/54` / `0/54` | `0.7544` / `0.7544` | `2/54` / `2/54` | `0/37` / `0/37` | `0.4069` / `0.3801` | `0` *(pre-tier)* |
+| **`B08`** (Live `P3` beam) | `3/3` | `76` | **`$2.5897`** | `84.03%` | `271,570` | `0/54` / `0/54` | `0.7371` / `0.6613` | `6/54` / `10/54` | `0/37` / `1/37` | `0.4060` / `0.3913` | `0` *(pre-tier)* |
+| **`B09`** (Wave 1 + Wave 2) | `3/3` | `75` | `$3.0183` | `79.45%` | `271,237` | `0/54` / `2/54` (`3.7%`) | `0.6971` / `0.6067` | `8/54` / `11/54` | **`1/37` / `2/37`** | `0.5401` / **`0.5162`** | `8` *(tiered)* |
+| **`B10b`** (**Post-Part-1**) | **`3/3`** | `93` | `$2.9782` | **`85.72%`** | `259,031` | `0/54` / **`2/54` (`3.7%`)** | **`0.6362` / `0.5708`** | **`9/54` / `12/54`** *(supra: **`11/54` / `17/54`**)* | `1/37` / `1/37` | **`0.5841`** *(2-pass **`0.5987`**)* / `0.4532` | **`3`** *(tiered, `0` inv. sym.)* |
 
 *Note: Post-stabilization offline `$0` replay of `B09` under the new
 `suprasegmental_stripped` diagnostic (`suprasegmental-stripped-v1`, stripping Chao bars,
@@ -111,15 +114,16 @@ and `cladistic_tie` added `+0.0358` more while demoting prefix/suffix contaminat
 
 ---
 
-## 3. Polynesian Live Progression (`B04 -> B06b -> B07 -> B08 -> B09`)
+## 3. Polynesian Live Progression (`B04 -> B06b -> B07 -> B08 -> B09 -> B10b`)
 
 | Stage (Protocol / Regime) | Nodes | Turns (Reqs) | Cached USD | Cache Hit | Peak Prompt | `proto_polynesian` Top / Beam Exact (`N=46`) | NED (Top / Beam) | `R06` F1 | Root Unacc. Col % | Periph. Single-Wit. Misses | `R07` Defects |
 | --- | :---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: |
 | **`B04`** (`B03` `v2`) | `3/7` *(tahitic T19 halt)* | `83` (`84`) | `$6.0715` | `66.11%` | `494,693` | — | — | — | — | — | `34` |
-| **`B06b`** (`B05` fixes) | `7/7` | `159` (`159`) | `$4.5230` | `86.69%` | `256,170` | `30/46` (`65.2%`) / `30/46` (`65.2%`) | `0.1673` / `0.1625` | `0.7550` | `40.94%` | `5` | `1` |
-| **`B07`** (Phase B/C + ext.) | `7/7` | `180` (`181`) | `$5.3034` | `87.47%` | `259,213` | **`31/46` (`67.4%`)** / `31/46` (`67.4%`) | **`0.1392`** / `0.1392` | **`0.7903`** | `37.40%` | `11` | **`0`** |
-| **`B08`** (Live `P3`, no `k` cap) | `4/7` *(2× CE 36t halt)* | `177` (`187`) | `$7.8142` | `81.41%` | `585,531` | — | — | — | — | — | **`0`** |
-| **`B09`** (**Wave 1 + Wave 2**) | **`7/7`** | `160` (`160`) | **`$3.8452`** | **`89.79%`** | **`257,479`** | `30/46` (`65.2%`) / **`36/46` (`78.3%`)** | `0.1580` / **`0.0745`** | `0.7691` | **`27.80%`** | **`1`** | `2` |
+| **`B06b`** (`B05` fixes) | `7/7` | `159` (`159`) | `$4.5230` | `86.69%` | `256,170` | `30/46` (`65.2%`) / `30/46` (`65.2%`) | `0.1673` / `0.1625` | `0.7550` | `40.94%` | `5` | `1` *(pre-tier)* |
+| **`B07`** (Phase B/C + ext.) | `7/7` | `180` (`181`) | `$5.3034` | `87.47%` | `259,213` | **`31/46` (`67.4%`)** / `31/46` (`67.4%`) | **`0.1392`** / `0.1392` | **`0.7903`** | `37.40%` | `11` | `0` *(pre-tier)* |
+| **`B08`** (Live `P3`, no `k` cap) | `4/7` *(2× CE 36t halt)* | `177` (`187`) | `$7.8142` | `81.41%` | `585,531` | — | — | — | — | — | `0` *(pre-tier)* |
+| **`B09`** (Wave 1 + Wave 2) | `7/7` | `160` (`160`) | **`$3.8452`** | **`89.79%`** | `257,479` | `30/46` (`65.2%`) / **`36/46` (`78.3%`)** | `0.1580` / **`0.0745`** | `0.7691` | `27.80%` | **`1`** | `23` *(tiered)* |
+| **`B10b`** (**Post-Part-1**) | **`7/7`** | `193` *(`264` total / `265` reqs)* | `$7.1217` *(+1 unk.)* | `88.89%` | **`257,433`** | `30/46` (`65.2%`) / `34/46` (`73.9%`) | `0.1535` / `0.0832` | `0.7828` *(2-pass `0.7820`)* | **`16.59%`** | `2` | **`11`** *(tiered, `0` inv. sym.)* |
 
 ### Key Inflections in Polynesian
 1. **`B04` `tahitic` Budget Halt -> `B05` Consolidation -> `B06b` `-60%` Spend Drop:**
@@ -228,16 +232,69 @@ Offline `$0` counterfactual verification over banked `B07`–`B09` runs establis
 
 ---
 
-## 5. Deterministic Oracle Ceilings & Remaining Linguistic Headroom
+## 5. `B10b` Live Post-Part-1 Validation (`B09` vs `B10b`, 2026-12-03/04)
+
+Fresh serial live benchmarks (`gemini/gemini-3.8-flash`, same `B09` profile on the
+stabilized `fix/part1-audit-stabilization` codebase) completed **`10/10` internal nodes
+without fallback** (`runs/experiments/b10b-burmish-gemini-benchmark/` and
+`runs/experiments/b10b-polynesian-gemini-benchmark/`, bit-for-bit parity on `$0`
+`b09_cladistic_tie` replay with `rebound_nodes == {}`):
+
+| Metric (`B09` Live -> `B10b` Live) | Burmish `proto_burmish` (`N=54`) | Polynesian `proto_polynesian` (`N=46`) |
+| --- | --- | --- |
+| **Nodes committed / turns** | `3/3` · `75 -> 93` turns (`0` retries/trunc.) | `7/7` · `160 -> 193` committed (`264` total / `265` reqs across 2 resumes) |
+| **Cached spend (cache hit)** | `$3.02` (`79.5%`) -> **`$2.98`** (`$2.9782`, **`85.7%`** hit) | `$3.85` (`89.8%`) -> `$7.12` (`$7.1217` + 1 unk. timeout, `88.9%` hit) |
+| **Full-symbol Top (exact / NED)** | `0/54` (`0.6971`) -> `0/54` (**`0.6362`**) | `30/46` (`65.22%`, `0.1580`) -> `30/46` (`65.22%`, **`0.1535`**) |
+| **Full-symbol Beam (exact / NED)** | `2/54` (`0.6067`) -> `2/54` (**`0.5708`**) | `36/46` (`78.26%`, `0.0745`) -> `34/46` (`73.91%`, `0.0832`) |
+| **`task01-v1` full-beam (Top / Beam)** | `8/54` (`0.5924`) / `11/54` (`0.4977`) -> **`9/54` (`16.67%`, `0.5126`) / `12/54` (`22.22%`, `0.4454`)** | Matches full-symbol (`tones_preserved = false`) |
+| **`suprasegmental-stripped-v1` full-beam** | `8/54` (`0.5904`) / `14/54` (`0.4476`) -> **`11/54` (`20.37%`, `0.4663`) / `17/54` (`31.48%`, `0.3777`)** | Top NED `0.1468` -> **`0.1400`** (`30/46` / `34/46`, beam NED `0.0801`) |
+| **`R06` F1 (Top legacy / 2-pass / Beam)** | `0.5401` / `0.5587` / `0.5237` -> **`0.5841` / `0.5987` / `0.5835`** | `0.7691` / `0.7745` / `0.8735` -> **`0.7828` / `0.7820`** / `0.8645` |
+| **Root unaccounted column rate** | `65.0%` (`277/426`) -> **`36.1%`** (`88/244`) | `27.8%` (`67/241`) -> **`16.6%`** (`36/217`) |
+| **Tied-top concepts (exp. top-exact)** | `12/54` (`0.0`) -> **`1/54`** (`0.0`) | `4/46` (`29.5`) -> **`0/46`** (**`30.0`**) |
+| **Positive `log_score` candidates** | `47 / 759` -> **`0 / 779`** (`max = -0.1001`) | `72 / 950` -> **`0 / 1,024`** (`max = 0.0000`) |
+| **Tiered `R07` hard defects (`inv. sym.`)** | `8` (`4`) -> **`3`** (**`0`** `invalid_proto_symbol_commitment`) + `4` adv. | `23` (`11`) -> **`11`** (**`0`** `invalid_proto_symbol_commitment`) + `7` adv. |
+
+Key takeaways from `B10b`:
+- **Burmish broad improvement:** Boundary-free alignment, normalized beam math, and
+  commit-time guards cut `proto_burmish` unaccounted columns nearly in half (`65.0% ->
+  36.1%`), collapsed top-1 ties (`12/54 -> 1/54`), cut tiered `R07` hard defects
+  `8 -> 3` (`0` invalid-symbol defects; `3` `unanimous_outgroup_contradiction` on
+  `maruic`), and lifted every graded root metric (`NED 0.6971 -> 0.6362`, `task01-v1`
+  `8/54 -> 9/54` top and `11/54 -> 12/54` beam, `suprasegmental-stripped-v1` `8/54 ->
+  11/54` top and `14/54 -> 17/54` beam, `R06` 2-pass `0.5587 -> 0.5987`) at slightly
+  lower cached spend (`$2.98` vs `$3.02`). Provisional `burmic` proxy (`N=37`): full-symbol
+  `1/37` (`2.70%`, NED `0.7033`) top / `1/37` (NED `0.5784`) beam, `task01-v1` and
+  `suprasegmental-stripped-v1` `1/37` top / `3/37` beam, `R06` top `0.4532` legacy /
+  `0.4983` 2-pass (beam `0.5375` / `0.5920`).
+- **Polynesian cleaner hygiene & top-1 calibration:** Root unaccounted columns dropped
+  `27.8% -> 16.6%`, tied-top concepts dropped `4/46 -> 0/46` (raising expected top-exact
+  `29.5 -> 30.0`), `R06` top improved `0.7691 -> 0.7828`, `suprasegmental-stripped-v1`
+  top NED improved `0.1468 -> 0.1400`, and tiered `R07` hard defects more than halved
+  (`23 -> 11`, `0` invalid-symbol defects; `4` `uninspected_outgroup_citation` on
+  `marquesic`, `7` `unanimous_outgroup_contradiction` on `nuclear_polynesian`), while
+  live beam exact shifted slightly (`36/46 -> 34/46`, beam NED `0.0745 -> 0.0832`, beam
+  `R06` `0.8735 -> 0.8645`).
+- **Zero conditioned-law / class adoption & live recovery validation:** Both `B10b` runs
+  still authored **`0` `phoneme_classes` and `0` conditioned claims** live. Two initial
+  abandoned `B10` attempts (`b10-burmish` hit a host-sleep read timeout at Turn 10;
+  `b10-polynesian` hit the `36`-turn cap on `tongic`) and `B10b` Polynesian's two
+  mid-run resumes (`tahitic` read timeout resumed with `--unknown-cost-reserve-usd 0.5`;
+  `central_eastern` 36-turn halt and `nuclear_polynesian`'s `43`-turn solve completed
+  under `--resume-max-turns 0 --resume-max-tool-calls 0`) directly validated the two new
+  recovery controls without discarding completed checkpoints.
+
+---
+
+## 6. Deterministic Oracle Ceilings & Remaining Linguistic Headroom
 
 Deterministic gold-assisted ceilings (`beam_width = 5` — architectural bounds, never live
 baselines) frame how much headroom remains on both families:
 
-| Family & Target (`N`) | Daughter Copy / Selection Bar | `oracle_context_free` (Top / Beam) | `oracle_contextual` (Top / Beam) | `oracle_assembly` (Top & Beam) | Best Live `B09` (Top / Beam) |
+| Family & Target (`N`) | Daughter Copy / Selection Bar | `oracle_context_free` (Top / Beam) | `oracle_contextual` (Top / Beam) | `oracle_assembly` (Top & Beam) | Latest Live `B10b` / `B09` (Top / Beam) |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| **Polynesian `proto_polynesian` (`46`)** | `27/46` single daughter (`38/46` closest-daughter selection bar) | `27/46` (`58.7%`) / `40/46` (`87.0%`) | **`32/46` (`69.6%`) / `41/46` (`89.1%`)** *(pre-stab.: `33/46` / `40/46`)* | **`41/46` (`89.1%`)** *(pre-stab. Wave 2: `42/46` [`91.3%`])* | `30/46` (`65.2%`) / **`36/46` (`78.3%`)** *(post-stab. `B08` replay: `33/46` / `37/46`)* |
-| **Burmish `proto_burmish` (`54`, tones intact)** | `0/54` (`0.0%`) | `6/54` (`11.1%`) / `15/54` (`27.8%`) | `23/54` (`42.6%`) / `32/54` (`59.3%`) | **`49/54` (`90.7%`, `NED 0.0404`)** *(pre-stab.: `42/54`)* | `0/54` / **`2/54` (`3.7%`)** *(`14/54` [`25.9%`] `suprasegmental_stripped` beam)* |
-| **Burmish `burmic` proxy (`37`, tones intact)** | `0/37` (`0.0%`) | `10/37` (`27.0%`) / `16/37` (`43.2%`) | `13/37` (`35.1%`) / `19/37` (`51.4%`) | **`27/37` (`73.0%`, `NED 0.0779`)** *(pre-stab.: `25/37`)* | **`1/37` (`2.7%`) / `2/37` (`5.4%`)** *(`3/37` `suprasegmental_stripped` beam)* |
+| **Polynesian `proto_polynesian` (`46`)** | `27/46` single daughter (`38/46` closest-daughter selection bar) | `27/46` (`58.7%`) / `40/46` (`87.0%`) | **`32/46` (`69.6%`) / `41/46` (`89.1%`)** *(pre-stab.: `33/46` / `40/46`)* | **`41/46` (`89.1%`)** *(pre-stab. Wave 2: `42/46` [`91.3%`])* | `B10b`: `30/46` (`65.2%`) / `34/46` (`73.9%`) · `B09`: `30/46` / **`36/46` (`78.3%`)** |
+| **Burmish `proto_burmish` (`54`, tones intact)** | `0/54` (`0.0%`) | `6/54` (`11.1%`) / `15/54` (`27.8%`) | `23/54` (`42.6%`) / `32/54` (`59.3%`) | **`49/54` (`90.7%`, `NED 0.0404`)** *(pre-stab.: `42/54`)* | `B10b`: `0/54` / **`2/54` (`3.7%`)** *(`11/54` top / **`17/54` [`31.5%`] supra beam**)* |
+| **Burmish `burmic` proxy (`37`, tones intact)** | `0/37` (`0.0%`) | `10/37` (`27.0%`) / `16/37` (`43.2%`) | `13/37` (`35.1%`) / `19/37` (`51.4%`) | **`27/37` (`73.0%`, `NED 0.0779`)** *(pre-stab.: `25/37`)* | `B10b`: `1/37` / `1/37` *(`3/37` supra beam)* · `B09`: `1/37` / **`2/37`** |
 
 *Polynesian `41/46` vs `42/46` distinction:* Wave 2's `P2-Slim` initially lifted the
 Polynesian `assembly` oracle from `39/46` to `42/46` (`91.3%`), whereas Part 1
@@ -250,32 +307,28 @@ canonical post-stabilization Polynesian ceilings at **`32/46` (`41/46` beam)** f
 
 ### Core Remaining Linguistic & Systems Headroom
 1. **Zero Live Adoption of Conditioned Laws (`P2-Slim`) & Natural Classes (`phoneme_classes`):**
-   Across all `10` live `B09` nodes (`235` turns), Gemini heavily adopted `P4a`
-   auto-expansion (`100%` of `shared_claims`), `base_hypothesis_id` patching (`9/10`
-   nodes), and `P3` `span_dispositions` (`29` committed), yet authored **`0` conditioned
-   claims (`conditioning != None`), `0` `merges_with_set_id` splits, `0`
-   `phoneme_classes`, and `0` `test_sound_law` / `test_rule_cascade` calls**—leaving the
-   entire Burmish `context_free -> contextual` jump (`6/54 -> 23/54`) untouched live.
-   Closing this friction (surfacing `phoneme_class_mode`, within-pattern natural-class
+   Across all `20` live `B09` + `B10b` nodes (`428` committed turns), Gemini heavily
+   adopted `P4a` auto-expansion, `base_hypothesis_id` patching, and `P3`
+   `span_dispositions`, yet authored **`0` conditioned claims (`conditioning != None`),
+   `0` `merges_with_set_id` splits, `0` `phoneme_classes`, and `0` `test_rule_cascade`
+   calls** (`0` committed `test_sound_law` calls; `1` exploratory call on an interrupted
+   `central_eastern` attempt)—leaving the entire Burmish `context_free -> contextual` jump
+   (`6/54 -> 23/54`) untouched live. Closing this friction (within-pattern natural-class
    screening, `merges_with_set_id` on `SharedCorrespondenceClaim`, and live forward
    verification) is tracked in [capability_gap_analysis.md](capability_gap_analysis.md).
-2. **Burmish Tone-Category vs. Chao-Contour Alignment:** While `B09` preserved `100%` of
-   tone tokens and raised `R06` F1 to `0.5401`, reconstructing surface Chao contours
-   (`*³¹`, `*⁵¹`, `*⁵⁵`) against abstract category numerals (`¹ ² ³ ⁴`) and aligning tones
-   linearly beside segments explains the gap between `0/54` full top-1 and `14/54`
-   (`25.93%`) `suprasegmental_stripped` beam exact.
-3. **Polynesian Top-1 Beam Selection Gap:** `B09` already places `36/46` (`78.26%`) gold
-   forms in the top-5 beam (`NED 0.0745`, only `5` concepts below the `41/46` `assembly`
-   ceiling), with `7/10` remaining beam misses non-oracle-reachable (`*v/*w`, `*r/*l`,
-   suppletive/compound targets). Closing the 6-concept live ranking gap (`30/46 -> 36/46`)
-   points to live parent-to-child forward verification
-   ([forward_prediction_feasibility.md](forward_prediction_feasibility.md)) and replacing
-   uncalibrated scalar confidence with calibrated scoring.
-4. **Fresh Post-Stabilization Live Verification:** All `B09` live numbers predate the
-   2026-11-27 Part 1 Audit Stabilization reforms; fresh live runs under the hardened
-   contract (blocking `*+`/`*null`, enforcing tiered `R07` checks, and pairing real
-   benchmarks with un-prefiltered and synthetic phylogenies) are the next empirical gate
-   (see [codebase_audit_part1.md](codebase_audit_part1.md),
+2. **Burmish Tone-Category vs. Chao-Contour Alignment:** While `B09` and `B10b`
+   preserved `100%` of tone tokens and `B10b` raised `R06` 2-pass F1 to `0.5987`,
+   reconstructing surface Chao contours (`*³¹`, `*⁵¹`, `*⁵⁵`) against abstract category
+   numerals (`¹ ² ³ ⁴`) and aligning tones linearly beside segments explains the gap
+   between `0/54` full top-1 and `17/54` (`31.48%`) `suprasegmental_stripped` beam exact.
+3. **Polynesian Top-1 Beam Selection Gap & Outgroup Contradictions:** `B09` (`36/46`) and
+   `B10b` (`34/46`, `0/46` ties) place most gold forms in the top-5 beam, leaving a
+   `4`–`6`-concept top-1 ranking gap alongside remaining `unanimous_outgroup_contradiction`
+   defects (`3` Burmish, `7` Polynesian). Closing this gap points to live parent-to-child
+   forward verification ([forward_prediction_feasibility.md](forward_prediction_feasibility.md)),
+   replacing uncalibrated scalar confidence with calibrated scoring, and pairing real
+   benchmarks with un-prefiltered and synthetic phylogenies (see
+   [codebase_audit_part1.md](codebase_audit_part1.md),
    [hypothesis_criticism_feasibility.md](hypothesis_criticism_feasibility.md),
    [model_diagnostics_r01_r04.md](model_diagnostics_r01_r04.md), and
    [../benchmarks.md](../benchmarks.md)).
