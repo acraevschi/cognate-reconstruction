@@ -329,12 +329,21 @@ def _concept_id(dataset_id: str, parameter_id: str, concepticon_id: str) -> str:
     return concepticon_id or f"{dataset_id}:{parameter_id}"
 
 
-def load_cldf_dataset(dataset_path: str | Path) -> CLDFLoadResult:
+def load_cldf_dataset(
+    dataset_path: str | Path,
+    *,
+    dataset_id: str | None = None,
+) -> CLDFLoadResult:
     """Load a local Lexibank/CLDF wordlist with tokenized cognate evidence.
 
     Identity is dataset scoped. ``source_glottocode`` records the language
     table value, while ``tree_glottocode`` remains a separate field that a
     later classification adapter may explicitly override.
+
+    When ``dataset_id`` is omitted, the dataset root directory name is used
+    (preserving legacy Lexibank behavior). Supply an explicit non-empty
+    ``dataset_id`` when loading a bundle whose canonical identifier lives in a
+    manifest rather than its directory name.
     """
     requested_path = Path(dataset_path).expanduser().resolve()
     metadata_path = _find_metadata(requested_path)
@@ -343,7 +352,13 @@ def load_cldf_dataset(dataset_path: str | Path) -> CLDFLoadResult:
         if metadata_path.parent.name == "cldf"
         else metadata_path.parent
     )
-    dataset_id = dataset_root.name
+    if dataset_id is None:
+        resolved_dataset_id = dataset_root.name
+    else:
+        if not isinstance(dataset_id, str) or not dataset_id.strip():
+            raise CLDFIngestionError("dataset_id must be a non-empty string")
+        resolved_dataset_id = dataset_id.strip()
+    dataset_id = resolved_dataset_id
     try:
         dataset = Dataset.from_metadata(metadata_path)
     except Exception as error:

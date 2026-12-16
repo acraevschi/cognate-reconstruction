@@ -148,6 +148,13 @@ rules, and universal non-overlapping-spread verdicts.
   (`unaddressed_strong_context_split`, `commitment_sliced_peripheral_span`).
   `tools/oracle_ceiling.py` supports `context_free`, `contextual`, `assembly`, and additive
   `--units-v2` / `--strict-internal` modes.
+- **Native SynthPhylo v1 bundle ingestion:** `cognate_reconstruction.ingestion.synthphylo`
+  (`load_synthphylo_bundle`, `verify_workbench_payload_parity`, CLI `prepare-synthphylo`, and
+  directory input in `infer --input <bundle_dir>`) ingests on-disk SynthPhylo CLDF + v1 sidecars
+  (`generation_manifest.json` with SHA-256 verification, `tree_dataset_scoped.nwk`/`tree.nwk`/
+  `cldf/trees.csv`, `phoneme_classes.json`, `identifiability_oracle.json`, and
+  `truth/proto_lexicons.json` with `GoldEvidenceKind.SYNTHETIC` and `TargetValidity` splits)
+  without any runtime import of `conlang_cognate_generation`.
 
 ---
 

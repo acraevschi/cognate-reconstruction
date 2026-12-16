@@ -91,8 +91,11 @@ from cognate_reconstruction.agent.provider_config import (
     load_provider_options,
 )
 from cognate_reconstruction.ingestion import (
+    DEFAULT_SYNTHPHYLO_REGIME,
+    DEFAULT_SYNTHPHYLO_VIEW,
     ingest_payload,
     load_cldf_dataset,
+    load_synthphylo_bundle,
 )
 from cognate_reconstruction.inspect_run import DEFAULT_FORM_LIMIT, inspect_run
 from cognate_reconstruction.ingestion.historical import (
@@ -356,6 +359,69 @@ def _command_prepare_lexibank(args: argparse.Namespace) -> None:
         f"{len({form.concept_id for item in lexicons for form in item.forms})} concepts, "
         f"{len(payload.historical_form_bindings)} historical node binding(s); "
         f"{tree_message}",
+        file=sys.stderr,
+    )
+
+
+def _command_prepare_synthphylo(args: argparse.Namespace) -> None:
+    loaded = load_synthphylo_bundle(
+        args.bundle,
+        include_targets=not args.blind_only,
+        regime=args.regime,
+        view=args.view,
+        k_max_alternatives=args.k_max_alternatives,
+        verify_dataset_sha256=not args.no_verify_sha256,
+        exclude_flagged_loans=args.exclude_flagged_loans,
+        tree_source=args.tree_source,
+        tree_method=args.tree_method,
+    )
+    _write_json(args.output, loaded.payload.model_dump_json(indent=2))
+    lexicons = loaded.payload.lexicons
+    num_forms = sum(len(item.forms) for item in lexicons)
+    num_concepts = len({form.concept_id for item in lexicons for form in item.forms})
+    if args.summary_json:
+        summary: dict[str, Any] = {
+            "family_id": loaded.family_id,
+            "bundle_root": loaded.bundle_root,
+            "output_path": str(Path(args.output).expanduser()),
+            "regime": args.regime,
+            "view": args.view,
+            "include_targets": not args.blind_only,
+            "tree_source": args.tree_source,
+            "tree_origin": loaded.ingested.tree.origin.value,
+            "num_varieties": len(lexicons),
+            "num_forms": num_forms,
+            "num_concepts": num_concepts,
+            "num_historical_bindings": len(loaded.payload.historical_form_bindings),
+            "validated_target_form_count": loaded.validated_target_form_count,
+            "underdetermined_target_form_count": loaded.underdetermined_target_form_count,
+            "provisional_proxy_target_form_count": loaded.provisional_proxy_target_form_count,
+            "flagged_loan_form_ids": list(loaded.flagged_loan_form_ids),
+            "excluded_loan_form_ids": list(loaded.excluded_loan_form_ids),
+            "phoneme_classes_path": loaded.phoneme_classes_path,
+            "manifest_dataset_sha256": (
+                loaded.manifest.dataset_sha256 if loaded.manifest is not None else None
+            ),
+            "oracle_summary": (
+                loaded.oracle_summary.model_dump(mode="json")
+                if loaded.oracle_summary is not None
+                else None
+            ),
+        }
+        _write_json(
+            args.summary_json,
+            json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=False),
+        )
+    print(
+        f"wrote {args.output} ({loaded.family_id}): {len(lexicons)} varieties, "
+        f"{num_forms} leaf forms, {num_concepts} concepts, "
+        f"{len(loaded.payload.historical_form_bindings)} historical binding(s) "
+        f"(validated={loaded.validated_target_form_count}, "
+        f"underdetermined={loaded.underdetermined_target_form_count}, "
+        f"provisional_proxy={loaded.provisional_proxy_target_form_count}); "
+        f"flagged_loans={len(loaded.flagged_loan_form_ids)} "
+        f"(excluded={len(loaded.excluded_loan_form_ids)}); "
+        f"tree={loaded.ingested.tree.origin.value}",
         file=sys.stderr,
     )
 
@@ -1728,8 +1794,12 @@ def _command_infer(args: argparse.Namespace) -> None:
         args.max_tool_calls, resume_max_tool_calls
     )
     input_path = Path(args.input).expanduser()
-    input_text = input_path.read_text(encoding="utf-8")
-    payload = WorkbenchPayload.model_validate_json(input_text)
+    if input_path.is_dir():
+        payload = load_synthphylo_bundle(input_path).payload
+        input_text = payload.model_dump_json(indent=2)
+    else:
+        input_text = input_path.read_text(encoding="utf-8")
+        payload = WorkbenchPayload.model_validate_json(input_text)
     dataset = ingest_payload(payload)
     anchors_by_node = _load_anchors(args.anchors, dataset)
     checkpoint_store = (
@@ -2757,6 +2827,84 @@ def _parser() -> argparse.ArgumentParser:
         help="Role assigned to targets loaded through --historical-lineages.",
     )
     prepare.set_defaults(handler=_command_prepare_lexibank)
+
+    prepare_sp = subparsers.add_parser(
+        "prepare-synthphylo",
+        help="Convert a local SynthPhylo v1 bundle directory into strict workbench JSON.",
+    )
+    prepare_sp.add_argument(
+        "--bundle",
+        required=True,
+        help=(
+            "Path to a SynthPhylo bundle directory, generation_manifest.json, "
+            "or cldf/Wordlist-metadata.json."
+        ),
+    )
+    prepare_sp.add_argument("--output", required=True)
+    prepare_sp.add_argument(
+        "--regime",
+        default=DEFAULT_SYNTHPHYLO_REGIME,
+        help=(
+            "SynthPhylo evaluation regime used for target validity and oracle "
+            f"ceilings (default: {DEFAULT_SYNTHPHYLO_REGIME})."
+        ),
+    )
+    prepare_sp.add_argument(
+        "--view",
+        default=DEFAULT_SYNTHPHYLO_VIEW,
+        help=(
+            "SynthPhylo representation view used for target validity and oracle "
+            f"ceilings (default: {DEFAULT_SYNTHPHYLO_VIEW})."
+        ),
+    )
+    prepare_sp.add_argument(
+        "--k-max-alternatives",
+        type=int,
+        default=None,
+        help=(
+            "Optional cap on tie alternatives emitted per underdetermined "
+            "proto-form (defaults to identifiability_oracle.json k_max_alternatives or 8)."
+        ),
+    )
+    prepare_sp.add_argument(
+        "--blind-only",
+        action="store_true",
+        default=False,
+        help="Omit truth/proto_lexicons.json historical_form_bindings from the payload.",
+    )
+    prepare_sp.add_argument(
+        "--exclude-flagged-loans",
+        action="store_true",
+        default=False,
+        help="Filter out leaf forms whose CLDF FormTable.Loan flag is true.",
+    )
+    prepare_sp.add_argument(
+        "--no-verify-sha256",
+        action="store_true",
+        default=False,
+        help="Skip CLDF directory SHA-256 verification against generation_manifest.json.",
+    )
+    prepare_sp.add_argument(
+        "--tree-source",
+        choices=("provided", "induced"),
+        default="provided",
+        help=(
+            "Use the bundle's Newick tree ('provided', default) or induce one "
+            "from lexical distances ('induced', requires --blind-only)."
+        ),
+    )
+    prepare_sp.add_argument(
+        "--tree-method",
+        choices=("neighbor", "upgma"),
+        default="neighbor",
+        help="Exploratory lexical-tree induction method when --tree-source=induced.",
+    )
+    prepare_sp.add_argument(
+        "--summary-json",
+        default=None,
+        help="Optional path to write a structured JSON ingestion & oracle summary.",
+    )
+    prepare_sp.set_defaults(handler=_command_prepare_synthphylo)
 
     infer = subparsers.add_parser(
         "infer",

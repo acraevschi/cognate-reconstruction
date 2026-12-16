@@ -1,0 +1,2 @@
+ID,Name,Description,Newick
+T01,SYNTH_GOLDEN_001,Simulated rooted phylogeny with explicit internal node IDs (calendar ky),"((L01:1.500000,L02:1.500000)N01:1.000000,(L03:1.500000,L04:1.500000)N02:1.000000)N00;"

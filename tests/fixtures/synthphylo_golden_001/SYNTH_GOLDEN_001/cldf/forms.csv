@@ -1,0 +1,73 @@
+ID,Language_ID,Parameter_ID,Form,Segments,Comment,Source,Loan
+F_L01_CONCEPT_001_01,L01,CONCEPT_001,tʃi³³ma³³,tʃ i ³³ m a ³³,,,false
+F_L01_CONCEPT_002_01,L01,CONCEPT_002,tʃe³³lo³³,tʃ e ³³ l o ³³,,,false
+F_L01_CONCEPT_003_01,L01,CONCEPT_003,ka³³nu³³,k a ³³ n u ³³,,,false
+F_L01_CONCEPT_004_01,L01,CONCEPT_004,pa⁵⁵,p a ⁵⁵,,,false
+F_L01_CONCEPT_005_01,L01,CONCEPT_005,pa²¹,p a ²¹,,,false
+F_L01_CONCEPT_006_01,L01,CONCEPT_006,pa³³,p a ³³,,,false
+F_L01_CONCEPT_007_01,L01,CONCEPT_007,sa³³ma³³ni,s a ³³ m a ³³ - n i,,,false
+F_L01_CONCEPT_008_01,L01,CONCEPT_008,mo³³la³³,m o ³³ l a ³³,,,false
+F_L01_CONCEPT_009_01,L01,CONCEPT_009,ka³³pa³³ta³³,k a ³³ + p a ³³ t a ³³,,,false
+F_L01_CONCEPT_010_01,L01,CONCEPT_010,rat⁴⁴,r a t ⁴⁴,,,false
+F_L01_CONCEPT_011_01,L01,CONCEPT_011,nap⁴⁴,n a p ⁴⁴,,,false
+F_L01_CONCEPT_012_01,L01,CONCEPT_012,mon³³,m o n ³³,,,false
+F_L01_CONCEPT_013_01,L01,CONCEPT_013,lo³³ma³³,l o ³³ m a ³³,,,false
+F_L01_CONCEPT_014_01,L01,CONCEPT_014,tʃi³³na³³,tʃ i ³³ n a ³³,,,false
+F_L01_CONCEPT_015_01,L01,CONCEPT_015,no³³ra³³,n o ³³ r a ³³,,,false
+F_L01_CONCEPT_016_01,L01,CONCEPT_016,to³³ra³³,t o ³³ r a ³³,,,false
+F_L01_CONCEPT_017_01,L01,CONCEPT_017,ka³³la³³,k a ³³ l a ³³,,,false
+F_L01_CONCEPT_018_01,L01,CONCEPT_018,su³³ma³³,s u ³³ m a ³³,,,false
+F_L02_CONCEPT_001_01,L02,CONCEPT_001,tʃi³³ma³³,tʃ i ³³ m a ³³,,,false
+F_L02_CONCEPT_002_01,L02,CONCEPT_002,tʃe³³lo³³,tʃ e ³³ l o ³³,,,false
+F_L02_CONCEPT_003_01,L02,CONCEPT_003,ka³³nu³³,k a ³³ n u ³³,,,false
+F_L02_CONCEPT_004_01,L02,CONCEPT_004,pa⁵⁵,p a ⁵⁵,,,false
+F_L02_CONCEPT_005_01,L02,CONCEPT_005,pa²¹,p a ²¹,,,false
+F_L02_CONCEPT_006_01,L02,CONCEPT_006,pa³³,p a ³³,,,false
+F_L02_CONCEPT_007_01,L02,CONCEPT_007,sa³³ma³³ni,s a ³³ m a ³³ - n i,,,false
+F_L02_CONCEPT_008_01,L02,CONCEPT_008,mo³³la³³,m o ³³ l a ³³,,,false
+F_L02_CONCEPT_009_01,L02,CONCEPT_009,ka³³pa³³ta³³,k a ³³ + p a ³³ t a ³³,,,false
+F_L02_CONCEPT_010_01,L02,CONCEPT_010,rat⁴⁴,r a t ⁴⁴,,,false
+F_L02_CONCEPT_011_01,L02,CONCEPT_011,nap⁴⁴,n a p ⁴⁴,,,false
+F_L02_CONCEPT_012_01,L02,CONCEPT_012,mon³³,m o n ³³,,,false
+F_L02_CONCEPT_013_01,L02,CONCEPT_013,bu⁵⁵,b u ⁵⁵,,,false
+F_L02_CONCEPT_014_01,L02,CONCEPT_014,tʃi³³na³³,tʃ i ³³ n a ³³,,,false
+F_L02_CONCEPT_015_01,L02,CONCEPT_015,ma³³lu³³,m a ³³ l u ³³,,,false
+F_L02_CONCEPT_016_01,L02,CONCEPT_016,wa³³lu³³,w a ³³ l u ³³,,,false
+F_L02_CONCEPT_017_01,L02,CONCEPT_017,ka³³la³³,k a ³³ l a ³³,,,false
+F_L02_CONCEPT_018_01,L02,CONCEPT_018,su³³ma³³,s u ³³ m a ³³,,,false
+F_L03_CONCEPT_001_01,L03,CONCEPT_001,kima,k i m a,,,false
+F_L03_CONCEPT_002_01,L03,CONCEPT_002,kelo,k e l o,,,false
+F_L03_CONCEPT_003_01,L03,CONCEPT_003,kanu,k a n u,,,false
+F_L03_CONCEPT_004_01,L03,CONCEPT_004,paʔ,p a ʔ,,,false
+F_L03_CONCEPT_005_01,L03,CONCEPT_005,pah,p a h,,,false
+F_L03_CONCEPT_006_01,L03,CONCEPT_006,pa,p a,,,false
+F_L03_CONCEPT_007_01,L03,CONCEPT_007,sama,s a m a,,,false
+F_L03_CONCEPT_008_01,L03,CONCEPT_008,molaru,m o l a - r u,,,false
+F_L03_CONCEPT_009_01,L03,CONCEPT_009,kabada,k a b a d a,,,false
+F_L03_CONCEPT_010_01,L03,CONCEPT_010,rat,r a t,,,false
+F_L03_CONCEPT_011_01,L03,CONCEPT_011,nap,n a p,,,false
+F_L03_CONCEPT_012_01,L03,CONCEPT_012,monma,m o n - m a,,,false
+F_L03_CONCEPT_013_01,L03,CONCEPT_013,buʔ,b u ʔ,,,false
+F_L03_CONCEPT_014_01,L03,CONCEPT_014,sina,s i n a,,,false
+F_L03_CONCEPT_015_01,L03,CONCEPT_015,malu,m a l u,,,false
+F_L03_CONCEPT_016_01,L03,CONCEPT_016,tora,t o r a,,,false
+F_L03_CONCEPT_017_01,L03,CONCEPT_017,kala,k a l a,,,false
+F_L03_CONCEPT_018_01,L03,CONCEPT_018,suma,s u m a,,,false
+F_L04_CONCEPT_001_01,L04,CONCEPT_001,kima,k i m a,,,false
+F_L04_CONCEPT_002_01,L04,CONCEPT_002,kelo,k e l o,,,false
+F_L04_CONCEPT_003_01,L04,CONCEPT_003,kanu,k a n u,,,false
+F_L04_CONCEPT_004_01,L04,CONCEPT_004,paʔ,p a ʔ,,,false
+F_L04_CONCEPT_005_01,L04,CONCEPT_005,pah,p a h,,,false
+F_L04_CONCEPT_006_01,L04,CONCEPT_006,pa,p a,,,false
+F_L04_CONCEPT_007_01,L04,CONCEPT_007,sama,s a m a,,,false
+F_L04_CONCEPT_008_01,L04,CONCEPT_008,molaru,m o l a - r u,,,false
+F_L04_CONCEPT_009_01,L04,CONCEPT_009,kabada,k a b a d a,,,false
+F_L04_CONCEPT_010_01,L04,CONCEPT_010,rat,r a t,,,false
+F_L04_CONCEPT_011_01,L04,CONCEPT_011,nap,n a p,,,false
+F_L04_CONCEPT_012_01,L04,CONCEPT_012,mon,m o n,,,false
+F_L04_CONCEPT_013_01,L04,CONCEPT_013,buʔ,b u ʔ,,,false
+F_L04_CONCEPT_014_01,L04,CONCEPT_014,kina,k i n a,,,false
+F_L04_CONCEPT_015_01,L04,CONCEPT_015,malu,m a l u,,,false
+F_L04_CONCEPT_016_01,L04,CONCEPT_016,walu,w a l u,,,false
+F_L04_CONCEPT_017_01,L04,CONCEPT_017,kala,k a l a,,,false
+F_L04_CONCEPT_018_01,L04,CONCEPT_018,tsuma,ts u m a,,,false

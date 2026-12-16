@@ -130,6 +130,38 @@ and missing `tuled` Glottocodes — changing only `tree_glottocode` while preser
 source value. The heuristic `sidwellvietic` cognate-set merge is not applied. Reproduce
 the preparation workflow on the checked-in fixture with `make smoke-lexibank`.
 
+## SynthPhylo bundle ingestion (`prepare-synthphylo`)
+
+On-disk SynthPhylo v1 synthetic bundles (CLDF wordlist plus `generation_manifest.json`,
+Newick trees, `phoneme_classes.json`, `identifiability_oracle.json`, and
+`truth/proto_lexicons.json`) can be converted directly into a strict `WorkbenchPayload`
+without importing `conlang_cognate_generation`:
+
+```bash
+cognate-reconstruct prepare-synthphylo \
+  --bundle /path/to/SYNTH_FAM_001 \
+  --output runs/synth_fam_001.payload.json \
+  --summary-json runs/synth_fam_001.summary.json
+```
+
+Key behaviors and flags:
+
+- **Canonical identity & integrity:** Uses `family_id` from `generation_manifest.json`
+  for all dataset-scoped IDs (invariant to bundle directory renames) and verifies
+  `cldf/` SHA-256 against `manifest.dataset_sha256` unless `--no-verify-sha256` is passed.
+- **Tree resolution:** Prefers `tree_dataset_scoped.nwk`, falling back to `tree.nwk` or
+  `cldf/trees.csv` (`T01`) with deterministic `{family_id}:` scoping; `--tree-source induced`
+  (with `--tree-method neighbor|upgma`) requires `--blind-only`.
+- **Targets & oracle regimes:** `--regime` (default `blind_observed__subtree_only`) and
+  `--view` (default `raw_tokens`) select per-form `TargetValidity` (`validated_target`,
+  `provisional_proxy`, `underdetermined` with up to `--k-max-alternatives` tie forms) and
+  Level 0/I/II oracle ceilings; `--blind-only` omits `historical_form_bindings`;
+  `--exclude-flagged-loans` filters forms with CLDF `FormTable.Loan = true`.
+- **Direct `infer` directory input:** `cognate-reconstruct infer --input <bundle_dir>`
+  loads a SynthPhylo bundle directory directly while keeping file-based `--input <file.json>`
+  digests unchanged. Pair with `--phoneme-class-mode file --phoneme-classes-file <bundle_dir>/phoneme_classes.json`
+  when evaluating with the bundle's compiled natural classes.
+
 ## Historical source roles
 
 `prepare-lexibank` can remove an attested or reconstructed source variety from leaf
