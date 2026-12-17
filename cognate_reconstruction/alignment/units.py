@@ -18,6 +18,12 @@ from typing import Any
 
 from pydantic import PrivateAttr
 
+from cognate_reconstruction.alignment.short_ids import (
+    format_alignment_id,
+    format_analysis_id,
+    format_column_id,
+    format_revision_tag,
+)
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.evidence import (
     AssemblyWork, EvidenceColumn, EvidencePiece, FormAnalysis, PieceSource,
@@ -729,7 +735,12 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
                         and all(
                             (
                                 item.analysis_ids[idx]
-                                == digest(present[child][0].analysis.model_dump(mode="json"))
+                                in (
+                                    format_analysis_id(
+                                        digest(present[child][0].analysis.model_dump(mode="json"))
+                                    ),
+                                    digest(present[child][0].analysis.model_dump(mode="json")),
+                                )
                             )
                             if child in present
                             else item.analysis_ids[idx] is None
@@ -801,17 +812,17 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
                                                cognate_set_id=piece.cognate_set_id,
                                                membership_id=matched_source.membership_id if matched_source is not None else None,
                                                segment_indices=(position,)))
-            columns.append(EvidenceColumn(column_id="col-" + digest([key, unit, column]),
+            columns.append(EvidenceColumn(column_id=format_column_id(key, len(columns)),
                                           unit_id=unit, scope_id=scope,
                                           etymon_id=next((p.cognate_set_id for _, p in present.values()), None),
                                           kind=next(iter(present.values()))[1].kind, sources=tuple(sources)))
     # A whole-word override on several units cannot silently erase their labels.
     if any(item.unit_id is None for item in overrides) and len(order) > 1:
         raise ValueError("partial evidence requires realign.unit_id; survey/preview names each unit")
-    result = AlignmentResult(alignment_id="unit-" + key, concept_id=forms[0].concept_id,
+    result = AlignmentResult(alignment_id=format_alignment_id(key), concept_id=forms[0].concept_id,
         members=tuple(AlignmentMember(form_id=next((f.form_id for f in forms if f.variety_id == child),
                                                    "missing:" + child), variety_id=child,
-                     concept_id=forms[0].concept_id, analysis_id=next((digest(f.analysis.model_dump(mode="json")) for f in forms if f.variety_id == child), None),
+                     concept_id=forms[0].concept_id, analysis_id=next((format_analysis_id(digest(f.analysis.model_dump(mode="json"))) for f in forms if f.variety_id == child), None),
                      aligned_segments=tuple(flat[child]),
                      beam_rank=rank_by_child.get(child)) for child in child_ids),
         evidence_columns=tuple(columns), method=getattr(aligner, "method", "sca"), mode=getattr(aligner, "mode", "global"))
@@ -821,7 +832,8 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
 
 def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids=(None, None),
                  max_tuples=MAX_UNIT_TUPLES, cache=None, survey_child_beam_top_k: int | None = None,
-                 diagnostics: dict[str, Any] | None = None):
+                 diagnostics: dict[str, Any] | None = None,
+                 canonical_child_ids: Sequence[str] | None = None):
     # Source histories with the same unit claims merge in beams. Apply that
     # same canonicalization before surveying, retaining their merged sources,
     # original leaf/beam form_id provenance, and child-beam rank/prior ordering.
@@ -1090,13 +1102,29 @@ def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids
     work._retained_tuple_mass = retained_tuple_mass
     work._truncated_tuple_concepts = truncated_tuple_concepts
     work._retained_tuple_mass_by_concept = retained_mass_by_concept
-    return (
-        MultipleAlignmentMap(
-            variety_ids=child_ids,
-            alignments=tuple(alignments),
-            pairwise_correspondences=(),
-            detail=CorrespondenceDetail.SUMMARY,
-            evidence_revision=revision,
-        ),
-        work,
+    base_rev_tag = format_revision_tag(
+        segmentation_overlay_id=overlay_ids[0],
+        alignment_overlay_id=overlay_ids[1],
+        unit_orders=unit_orders,
+        has_raw_overrides=bool(overrides),
+        evidence_revision=revision,
     )
+    rev_tag = format_revision_tag(
+        segmentation_overlay_id=overlay_ids[0],
+        alignment_overlay_id=overlay_ids[1],
+        unit_orders=unit_orders,
+        has_raw_overrides=bool(overrides),
+        evidence_revision=revision,
+        scope_columns=child_ids,
+        canonical_columns=canonical_child_ids,
+    )
+    result_map = MultipleAlignmentMap(
+        variety_ids=child_ids,
+        alignments=tuple(alignments),
+        pairwise_correspondences=(),
+        detail=CorrespondenceDetail.SUMMARY,
+        evidence_revision=revision,
+    )
+    object.__setattr__(result_map, "_id_revision_tag", rev_tag)
+    object.__setattr__(result_map, "_id_base_revision_tag", base_rev_tag)
+    return result_map, work

@@ -1067,12 +1067,19 @@ def replay_banked_runs() -> dict[str, Any]:
         from cognate_reconstruction.agent.tools.inventory_evidence import (
             column_bindings as _column_bindings,
             unit_set_id as _unit_set_id,
+            unit_set_id_map as _unit_set_id_map,
         )
 
         reading_x, _ = evidence_map(
             tuple(beam_to_lexicon(b) for b in child_beams_x), aligner
         )
-        if committed_x.evidence_revision != reading_x.evidence_revision:
+        from cognate_reconstruction.alignment.short_ids import (
+            is_legacy_local_set_id as _is_legacy_local_set_id,
+        )
+
+        if committed_x.evidence_revision != reading_x.evidence_revision or any(
+            _is_legacy_local_set_id(c.set_id) for c in committed_x.request.commitments
+        ):
             child_ids_x = ("a", "b")
             curr_scopes = {
                 col.scope_id
@@ -1093,9 +1100,11 @@ def replay_banked_runs() -> dict[str, Any]:
                             legacy_to_curr_scope[
                                 f"boundary:{parts[2]}:{parts[4]}:{btok}"
                             ] = sc
+            new_id_map_x = _unit_set_id_map(reading_x, child_ids_x)
             old_to_new_set: dict[str, str] = {}
             for comm in committed_x.request.commitments:
                 for old_sc, new_sc in legacy_to_curr_scope.items():
+                    new_sid = new_id_map_x.get((comm.reflexes, new_sc))
                     if (
                         _unit_set_id(
                             comm.reflexes,
@@ -1105,12 +1114,19 @@ def replay_banked_runs() -> dict[str, Any]:
                         )
                         == comm.set_id
                     ):
-                        old_to_new_set[comm.set_id] = _unit_set_id(
-                            comm.reflexes,
-                            new_sc,
-                            child_ids_x,
-                            reading_x.evidence_revision,
+                        old_to_new_set[comm.set_id] = (
+                            new_sid
+                            if new_sid is not None
+                            else _unit_set_id(
+                                comm.reflexes,
+                                new_sc,
+                                child_ids_x,
+                                reading_x.evidence_revision,
+                            )
                         )
+                        break
+                    if new_sid is not None and comm.set_id == new_sid:
+                        old_to_new_set[comm.set_id] = new_sid
                         break
             rebound_comms = tuple(
                 comm.model_copy(

@@ -34,6 +34,11 @@ def test_rule_cascade(
     call_id: str,
 ) -> TestRuleCascadeResult:
     arguments = TestRuleCascadeArgs.model_validate(raw_arguments)
+    resolved_seg = context.resolve_overlay_id(arguments.segmentation_overlay_id)
+    if resolved_seg != arguments.segmentation_overlay_id:
+        arguments = arguments.model_copy(
+            update={"segmentation_overlay_id": resolved_seg}
+        )
     active_children = set(context.child_ids)
     parser_classes = context.parser_phoneme_classes()
     parsed = tuple(

@@ -61,7 +61,10 @@ from cognate_reconstruction.schemas.traversal import EvidenceRelation
 from cognate_reconstruction.traversal.assembler import build_plan, resolve_columns
 from cognate_reconstruction.alignment.units import evidence_map
 from cognate_reconstruction.schemas.evidence import ColumnBinding
-from cognate_reconstruction.alignment.correspondence_sets import unit_set_id
+from cognate_reconstruction.alignment.correspondence_sets import (
+    unit_set_id,
+    unit_set_id_map,
+)
 
 MAX_REPORTED_UNKNOWN_SETS = 8
 """Near-miss sets listed in an `unknown-correspondence-set` remediation."""
@@ -83,20 +86,44 @@ def node_alignments(
     """
     lexicons = tuple(context.lexicon(child_id, segmentation_overlay_id)
                      for child_id in context.child_ids)
+    overrides = context.alignment_overrides(alignment_overlay_id)
+    resolved_seg = context.resolve_overlay_id(segmentation_overlay_id)
+    resolved_aln = context.resolve_alignment_overlay_id(alignment_overlay_id)
     try:
         alignment_map, _work = evidence_map(lexicons, context.aligner,
             unit_orders=unit_orders,
-            overrides=context.alignment_overrides(alignment_overlay_id),
-            overlay_ids=(segmentation_overlay_id, alignment_overlay_id),
+            overrides=overrides,
+            overlay_ids=(resolved_seg, resolved_aln),
             cache=context.unit_alignment_cache,
-            survey_child_beam_top_k=context.survey_child_beam_top_k)
+            survey_child_beam_top_k=context.survey_child_beam_top_k,
+            canonical_child_ids=context.child_ids)
     except ValueError as error:
         raise ToolInputError(str(error), code="alignment-failed",
             remediation="Re-survey with unit_orders for conflicting morphology, or realign the named unit; no analysis was inferred or discarded.") from error
     if concept_ids:
+        # Warm full-node canonical U*/P* IDs before concept slicing so
+        # concept-filtered node_alignments / node_inventory stay ID-invariant.
+        if alignment_map.evidence_revision is not None:
+            unit_set_id_map(
+                alignment_map,
+                context.child_ids,
+                segmentation_overlay_id=resolved_seg,
+                alignment_overlay_id=resolved_aln,
+            )
         selected = set(concept_ids)
-        alignment_map = alignment_map.model_copy(update={"alignments": tuple(
+        sliced = alignment_map.model_copy(update={"alignments": tuple(
             a for a in alignment_map.alignments if a.concept_id in selected)})
+        object.__setattr__(
+            sliced,
+            "_canonical_unit_set_ids",
+            dict(alignment_map._canonical_unit_set_ids),
+        )
+        object.__setattr__(
+            sliced,
+            "_canonical_pattern_ids",
+            dict(alignment_map._canonical_pattern_ids),
+        )
+        alignment_map = sliced
     return alignment_map
 
 
@@ -262,12 +289,16 @@ def apply_alignment_overrides(
         ):
             update_fields["evidence_columns"] = ()
         rebuilt.append(alignment.model_copy(update=update_fields))
-    return alignment_map.model_copy(
+    updated_map = alignment_map.model_copy(
         update={
             "alignments": tuple(rebuilt),
             "pairwise_correspondences": (),
         }
     )
+    # Alignment rows changed: invalidate any shallow-copied canonical ID caches.
+    object.__setattr__(updated_map, "_canonical_unit_set_ids", {})
+    object.__setattr__(updated_map, "_canonical_pattern_ids", {})
+    return updated_map
 
 
 def node_inventory(
@@ -289,21 +320,32 @@ def node_inventory(
     inventory = build_correspondence_sets(
         alignment_map,
         node_ids=context.child_ids,
-        segmentation_overlay_id=segmentation_overlay_id,
-        alignment_overlay_id=alignment_overlay_id,
+        segmentation_overlay_id=context.resolve_overlay_id(segmentation_overlay_id),
+        alignment_overlay_id=context.resolve_alignment_overlay_id(alignment_overlay_id),
     )
     return inventory, alignment_map
 
 
 def column_bindings(alignment_map, child_ids):
+    col_tuple = tuple(child_ids)
+    id_map = (
+        unit_set_id_map(alignment_map, col_tuple)
+        if alignment_map.evidence_revision is not None
+        else {}
+    )
     bindings = {}
     for alignment in alignment_map.alignments:
-        rows = _rows_for(alignment, {child: i for i, child in enumerate(child_ids)}, len(child_ids))
+        rows = _rows_for(alignment, {child: i for i, child in enumerate(col_tuple)}, len(col_tuple))
         for index, column in enumerate(alignment.evidence_columns):
             reflexes = tuple(row[index] for row in rows)
-            bindings[column.column_id] = ColumnBinding(column_id=column.column_id,
-                set_id=unit_set_id(reflexes, column.scope_id, tuple(child_ids), alignment_map.evidence_revision),
-                reflexes=reflexes)
+            sid = id_map.get((reflexes, column.scope_id))
+            if sid is None:
+                sid = unit_set_id(reflexes, column.scope_id, col_tuple, alignment_map.evidence_revision)
+            bindings[column.column_id] = ColumnBinding(
+                column_id=column.column_id,
+                set_id=sid,
+                reflexes=reflexes,
+            )
     return tuple(bindings.values())
 
 
@@ -1151,7 +1193,7 @@ def resolve_and_desugar_spec(
 
 
 def resolve_shared_claim_members(claim, inventory) -> tuple[str, ...]:
-    """Resolve and validate the concrete local `csu-*` member IDs for one shared claim.
+    """Resolve and validate the concrete local `U*` member IDs for one shared claim.
 
     - Explicit `member_set_ids`: validates every ID belongs to `claim.pattern_id`
       and returns them in deterministic sorted order.
@@ -1165,13 +1207,13 @@ def resolve_shared_claim_members(claim, inventory) -> tuple[str, ...]:
     if pattern is None:
         if claim.pattern_id in locals_by_id:
             raise ToolInputError(
-                f"shared claim names {claim.pattern_id!r}, which is a local csu-* "
-                "correspondence set rather than an active csp-* recurrence pattern",
+                f"shared claim names {claim.pattern_id!r}, which is a local U* "
+                "correspondence set rather than an active P* recurrence pattern",
                 code="unknown-correspondence-set",
                 remediation=(
-                    "Use choices (or commitments) for local csu-* set IDs, or "
+                    "Use choices (or commitments) for local U* set IDs, or "
                     "re-survey summarize_correspondences(reading='recurrence') under "
-                    "these overlays/unit_orders to select an active csp-* pattern_id."
+                    "these overlays/unit_orders to select an active P* pattern_id."
                 ),
             )
         raise ToolInputError(
@@ -1180,7 +1222,7 @@ def resolve_shared_claim_members(claim, inventory) -> tuple[str, ...]:
             code="unknown-correspondence-set",
             remediation=(
                 "Re-survey summarize_correspondences(reading='recurrence') under these "
-                "overlays/unit_orders and cite an active csp-* pattern_id."
+                "overlays/unit_orders and cite an active P* pattern_id."
             ),
         )
 

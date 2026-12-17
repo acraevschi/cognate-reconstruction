@@ -1,7 +1,7 @@
 """Pure, model-neutral structural assembly provenance summaries.
 
 Computed strictly from unstripped `ConceptAssemblyReport.columns` and `child_ids`
-(with optional recurrence `csp-*` correspondence sets for pattern ID lookup).
+(with optional recurrence `P*` / legacy `csp-*` correspondence sets for pattern ID lookup).
 Shared by both the live assembly preview extension and offline critics/auditors
 so both surfaces read identical deterministic facts without importing `agent/`
 or `evaluation/`.
@@ -16,6 +16,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from cognate_reconstruction.alignment.short_ids import is_pattern_id
 from cognate_reconstruction.schemas.alignment import CorrespondenceSet
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.inventory import (
@@ -913,7 +914,7 @@ def _recurrence_set_id_index(
         key = (segs, _pattern_category(segs, item.scope_id))
         existing = index.get(key)
         if existing is None or (
-            item.set_id.startswith("csp-") and not existing.startswith("csp-")
+            is_pattern_id(item.set_id) and not is_pattern_id(existing)
         ):
             index[key] = item.set_id
     return index

@@ -708,9 +708,11 @@ def test_banked_b06b_and_b04_evaluate_benchmark_run_read_only() -> None:
         assert tsum["conditional_committed_expected_top_exact_rate_under_ties"] > 0.6
     # [LOW-7]: p3 deltas included in node_deltas
     assert "p3_beam_candidates_changed_concepts" in b06b["counterfactual_tied_beam_replay"]["node_deltas"]["proto_polynesian"]
-    # [LOW-2]: critic assembly_provenance resolves csp-* set_id for uncommitted patterns
+    # [LOW-2]: critic assembly_provenance resolves compact P* (or legacy csp-*) set_id for uncommitted patterns
+    from cognate_reconstruction.alignment.short_ids import is_pattern_id
+
     root_patterns = b06b["critic_audit"]["diagnostics"]["assembly_provenance"]["proto_polynesian"]["uncommitted_patterns"]
-    assert root_patterns and any(p["set_id"] and p["set_id"].startswith("csp-") for p in root_patterns)
+    assert root_patterns and any(p["set_id"] and is_pattern_id(p["set_id"]) for p in root_patterns)
 
     # Banked B04 Burmish: superscript tones detected, segment-only headline surfaced, and validated committed_* non-zero!
     b04_burm = evaluate_benchmark_run(

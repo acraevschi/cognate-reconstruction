@@ -1534,7 +1534,7 @@ def critic_tool_definition() -> LLMToolDefinition:
                     "type": "string",
                     "enum": [v.value for v in CritiqueVerdict],
                     "description": (
-                        "Top-level verdict: 'defect_found', 'legitimate_no_objection', "
+                        "Verdict: 'defect_found', 'legitimate_no_objection', "
                         "or 'genuine_ambiguity_noted'."
                     ),
                 },
@@ -3364,9 +3364,9 @@ def _collect_navigation_evidence(
                                 ex_cids
                             )
                 else:
-                    if reading in (None, "local") or sid.startswith(
-                        ("csu-", "cs-")
-                    ):
+                    from cognate_reconstruction.alignment.short_ids import is_local_set_id
+
+                    if reading in (None, "local") or is_local_set_id(sid):
                         surveyed_local_set_ids.add(sid)
                     if norm_segs is not None:
                         survey_set_to_reflexes[sid] = norm_segs
@@ -3451,7 +3451,7 @@ def _collect_navigation_evidence(
                                     polarized_set_ids.add(m)
                         else:
                             # Only record unscoped correspondence-level polarization when polarize
-                            # was NOT scoped to a specific csu-*/csp-* set_id.
+                            # was NOT scoped to a specific U*/P* (or legacy csu-*/csp-*) set_id.
                             corr = res.get("correspondence") or args.get(
                                 "correspondence"
                             )
@@ -4194,15 +4194,71 @@ def _replay_trajectory_overlays(
         ex_name = ex.get("name")
         if ex_name not in ("segment_morphemes", "realign"):
             continue
+        raw_args = dict(ex.get("arguments") or {})
+        call_id = str(ex.get("call_id") or "replay-overlay")
         try:
-            overlay_reg.execute(
+            exec_res = overlay_reg.execute(
                 LLMToolCall(
-                    call_id=str(ex.get("call_id") or "replay-overlay"),
+                    call_id=call_id,
                     name=str(ex_name),
-                    arguments=dict(ex.get("arguments") or {}),
+                    arguments=raw_args,
                 ),
                 ctx,
             )
+            # Legacy trajectories may cite historical csu-*/csp-* joins_set_id values
+            # that no longer match compact U*/P* live set IDs; since the historical
+            # realign exchange already succeeded, replay its accepted overrides with
+            # joins_set_id stripped so the overlay itself is reconstructed faithfully.
+            if (
+                not exec_res.ok
+                and ex_name == "realign"
+                and isinstance(raw_args.get("overrides"), (list, tuple))
+            ):
+                stripped_overrides = []
+                changed = False
+                for ov in raw_args["overrides"]:
+                    if isinstance(ov, Mapping) and ov.get("joins_set_id") is not None:
+                        ov_copy = dict(ov)
+                        ov_copy["joins_set_id"] = None
+                        stripped_overrides.append(ov_copy)
+                        changed = True
+                    else:
+                        stripped_overrides.append(ov)
+                if changed:
+                    retry_args = dict(raw_args)
+                    retry_args["overrides"] = stripped_overrides
+                    exec_res = overlay_reg.execute(
+                        LLMToolCall(
+                            call_id=call_id,
+                            name=str(ex_name),
+                            arguments=retry_args,
+                        ),
+                        ctx,
+                    )
+            if exec_res.ok:
+                recorded_res = ex.get("result")
+                if isinstance(recorded_res, Mapping):
+                    new_res = exec_res.result
+                    if ex_name == "segment_morphemes":
+                        recorded_id = recorded_res.get("segmentation_overlay_id")
+                        new_id = (
+                            new_res.get("segmentation_overlay_id")
+                            if isinstance(new_res, Mapping)
+                            else getattr(new_res, "segmentation_overlay_id", None)
+                        )
+                        if isinstance(recorded_id, str) and isinstance(new_id, str):
+                            ctx.register_overlay_alias(recorded_id, new_id)
+                    elif ex_name == "realign":
+                        recorded_id = recorded_res.get(
+                            "alignment_overlay_id"
+                        ) or recorded_res.get("overlay_id")
+                        new_id = (
+                            new_res.get("alignment_overlay_id")
+                            if isinstance(new_res, Mapping)
+                            else getattr(new_res, "alignment_overlay_id", None)
+                        )
+                        if isinstance(recorded_id, str) and isinstance(new_id, str):
+                            ctx.register_alignment_overlay_alias(recorded_id, new_id)
         except Exception:
             pass
 
@@ -4883,12 +4939,20 @@ def audit_run_directory(
                             alignment_overlay_id=req.alignment_overlay_id,
                             unit_orders=req.unit_orders,
                         )
-                        if (
-                            committed_obj.evidence_revision is not None
-                            and inv_map.evidence_revision is not None
-                            and inv_map.evidence_revision
-                            != committed_obj.evidence_revision
-                        ):
+                        from cognate_reconstruction.alignment.short_ids import (
+                            is_legacy_local_set_id,
+                        )
+
+                        uses_legacy_committed = any(
+                            is_legacy_local_set_id(sid) for sid in covered_sets
+                        ) or any(
+                            is_legacy_local_set_id(sid) for sid in local_sets
+                        )
+                        target_rev = (
+                            committed_obj.evidence_revision
+                            or inv_map.evidence_revision
+                        )
+                        if uses_legacy_committed and target_rev is not None:
                             from cognate_reconstruction.alignment.correspondence_sets import (
                                 unit_set_id,
                             )
@@ -4898,7 +4962,7 @@ def audit_run_directory(
                                     s.segments,
                                     s.scope_id,
                                     tuple(step.child_node_ids),
-                                    committed_obj.evidence_revision,
+                                    target_rev,
                                 )
                                 for s in inv_sets.sets
                             )
@@ -5357,20 +5421,26 @@ def audit_run_directory(
                             alignment_overlay_id=aln_overlay_id,
                             unit_orders=node_unit_orders,
                         )
+                        from cognate_reconstruction.alignment.short_ids import (
+                            is_legacy_local_set_id,
+                        )
+
+                        uses_legacy_ids = any(
+                            is_legacy_local_set_id(sid) for sid in local_sets
+                        ) or any(
+                            is_legacy_local_set_id(sid) for sid in covered_sets
+                        )
                         remap_preview_rev = (
-                            preview_evidence_revision
-                            if (
-                                preview_evidence_revision is not None
-                                and alignment_map.evidence_revision is not None
-                                and alignment_map.evidence_revision
-                                != preview_evidence_revision
-                            )
+                            (preview_evidence_revision or alignment_map.evidence_revision)
+                            if uses_legacy_ids
                             else None
                         )
                         if remap_preview_rev is not None:
                             from cognate_reconstruction.alignment.correspondence_sets import (
+                                is_boundary_only_column,
                                 unit_set_id,
                             )
+                            from cognate_reconstruction.schemas.evidence import digest
 
                             local_sets.update(
                                 unit_set_id(
@@ -5416,6 +5486,27 @@ def audit_run_directory(
                             effective_set_to_reflexes.setdefault(
                                 pat.set_id, tuple(pat.segments)
                             )
+                            if remap_preview_rev is not None:
+                                pat_cat = (
+                                    "boundary"
+                                    if is_boundary_only_column(pat.segments)
+                                    else "material"
+                                )
+                                legacy_pat_id = "csp-" + digest(
+                                    [
+                                        pat.segments,
+                                        pat_cat,
+                                        tuple(child_ids),
+                                        remap_preview_rev,
+                                    ]
+                                )
+                                if members and not effective_pattern_members.get(
+                                    legacy_pat_id
+                                ):
+                                    effective_pattern_members[legacy_pat_id] = members
+                                effective_set_to_reflexes.setdefault(
+                                    legacy_pat_id, tuple(pat.segments)
+                                )
                         node_recurrence_sets = (
                             inv_sets.recurrence_patterns or inv_sets.sets
                         )

@@ -891,6 +891,18 @@ def test_proto_assembly(
     call_id: str,
 ) -> TestProtoAssemblyResult:
     arguments = TestProtoAssemblyArgs.model_validate(raw_arguments)
+    resolved_seg = context.resolve_overlay_id(arguments.segmentation_overlay_id)
+    resolved_aln = context.resolve_alignment_overlay_id(arguments.alignment_overlay_id)
+    if (
+        resolved_seg != arguments.segmentation_overlay_id
+        or resolved_aln != arguments.alignment_overlay_id
+    ):
+        arguments = arguments.model_copy(
+            update={
+                "segmentation_overlay_id": resolved_seg,
+                "alignment_overlay_id": resolved_aln,
+            }
+        )
     _validate_residue_policy(
         context, arguments.residue_policy, arguments.residue_witness_child_id
     )

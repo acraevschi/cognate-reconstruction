@@ -62,7 +62,10 @@ from typing import Any, Literal
 
 import _bootstrap  # noqa: F401  (bind to this checkout; see module)
 
-from cognate_reconstruction.alignment.correspondence_sets import unit_set_id
+from cognate_reconstruction.alignment.correspondence_sets import (
+    unit_set_id,
+    unit_set_id_map,
+)
 from cognate_reconstruction.alignment.environments import (
     WORD_EDGE_TOKEN,
     context_tokens,
@@ -2042,6 +2045,12 @@ def _column_bindings_from_alignment_map(
     """Derive ``ColumnBinding`` entries matching ``inventory_evidence.column_bindings``."""
     index_by_child = {child_id: idx for idx, child_id in enumerate(child_node_ids)}
     width = len(child_node_ids)
+    col_tuple = tuple(child_node_ids)
+    id_map = (
+        unit_set_id_map(alignment_map, col_tuple)
+        if alignment_map.evidence_revision is not None
+        else {}
+    )
     bindings: dict[str, ColumnBinding] = {}
     for alignment in alignment_map.alignments:
         col_count = max(
@@ -2055,14 +2064,17 @@ def _column_bindings_from_alignment_map(
             reflexes = tuple(
                 row[col_idx] if col_idx < len(row) else None for row in rows
             )
-            bindings[col.column_id] = ColumnBinding(
-                column_id=col.column_id,
-                set_id=unit_set_id(
+            sid = id_map.get((reflexes, col.scope_id))
+            if sid is None:
+                sid = unit_set_id(
                     reflexes,
                     col.scope_id,
-                    tuple(child_node_ids),
+                    col_tuple,
                     alignment_map.evidence_revision,
-                ),
+                )
+            bindings[col.column_id] = ColumnBinding(
+                column_id=col.column_id,
+                set_id=sid,
                 reflexes=reflexes,
             )
     return tuple(bindings.values())

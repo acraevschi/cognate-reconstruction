@@ -775,8 +775,11 @@ def _commit_inventory(
             ),
         )
     if spec.alignment_overlay_id is not None:
-        # Raises unknown-overlay for a stale or fabricated ID.
+        # Raises unknown-overlay for a stale or fabricated ID, and resolves legacy aliases.
         context.alignment_overrides(spec.alignment_overlay_id)
+        resolved_aln = context.resolve_alignment_overlay_id(spec.alignment_overlay_id)
+        if resolved_aln != spec.alignment_overlay_id:
+            spec = spec.model_copy(update={"alignment_overlay_id": resolved_aln})
     from cognate_reconstruction.agent.tools.inventory_evidence import (
         expand_shared_claims,
         node_inventory,
@@ -878,13 +881,18 @@ def commit_reconstruction(
             f"commit node {arguments.node_id!r} does not match active node {context.node_id!r}",
             code="node-mismatch",
         )
+    resolved_seg = context.resolve_overlay_id(arguments.segmentation_overlay_id)
     if (
-        arguments.segmentation_overlay_id is not None
-        and arguments.segmentation_overlay_id not in context.overlays
+        resolved_seg is not None
+        and resolved_seg not in context.overlays
     ):
         raise ToolInputError(
             f"unknown segmentation overlay {arguments.segmentation_overlay_id!r}",
             code="unknown-overlay",
+        )
+    if resolved_seg != arguments.segmentation_overlay_id:
+        arguments = arguments.model_copy(
+            update={"segmentation_overlay_id": resolved_seg}
         )
     _validate_anomaly_references(arguments, context)
     if arguments.inventory is not None:
@@ -984,7 +992,10 @@ def commit_reconstruction(
                 code="cascade-unknown",
                 remediation=describe_session_validations(context),
             ) from error
-        if cascade.segmentation_overlay_id != arguments.segmentation_overlay_id:
+        if (
+            context.resolve_overlay_id(cascade.segmentation_overlay_id)
+            != arguments.segmentation_overlay_id
+        ):
             raise ToolInputError(
                 "ordered cascade was not tested on the committed segmentation overlay",
                 code="overlay-mismatch",

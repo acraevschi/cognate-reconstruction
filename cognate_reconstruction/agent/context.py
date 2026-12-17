@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
@@ -14,6 +16,11 @@ from cognate_reconstruction.agent.holdout import (
     split_concepts,
 )
 from cognate_reconstruction.alignment.protocol import AlignmentProvider
+from cognate_reconstruction.alignment.short_ids import (
+    format_aln_overlay_id,
+    format_hypothesis_id,
+    format_seg_overlay_id,
+)
 from cognate_reconstruction.rules.engine import RuleEngine
 from cognate_reconstruction.schemas.phoneme_classes import (
     PHONEME_CLASS_MODES,
@@ -42,6 +49,17 @@ from .schemas import (
 
 ALLOWED_REPORT_EXTENSIONS: frozenset[str] = frozenset(
     {"assembly_provenance", "context_association"}
+)
+_COMPACT_SEG_KEY_RE = re.compile(r"^m([1-9]\d*)$")
+_COMPACT_ALN_KEY_RE = re.compile(r"^a([1-9]\d*)$")
+_COMPACT_HYP_KEY_RE = re.compile(r"^h([1-9]\d*)$")
+_LEGACY_ALIGNMENT_OVERRIDE_FIELD_ORDER: tuple[str, ...] = (
+    "analysis_ids",
+    "unit_id",
+    "concept_id",
+    "rows",
+    "joins_set_id",
+    "rationale",
 )
 
 
@@ -76,6 +94,15 @@ class AgentContext:
     # Session-only immutable serialized hypotheses; never checkpointed or seeded.
     inventory_hypotheses: dict = field(default_factory=dict)
     unit_alignment_cache: dict = field(default_factory=dict)
+    # Compact monotonic ID allocators and legacy SHA-256 alias maps for replay.
+    _overlay_counter: int = 0
+    _overlay_key_to_id: dict[str, str] = field(default_factory=dict)
+    _legacy_overlay_aliases: dict[str, str] = field(default_factory=dict)
+    _alignment_overlay_counter: int = 0
+    _alignment_overlay_key_to_id: dict[str, str] = field(default_factory=dict)
+    _legacy_alignment_overlay_aliases: dict[str, str] = field(default_factory=dict)
+    _hypothesis_counter: int = 0
+    _hypothesis_key_to_id: dict[str, str] = field(default_factory=dict)
     child_beams: tuple[NodeBeamState, ...] = ()
     tied_confidence_threshold: float | None = None
     survey_child_beam_top_k: int | None = None
@@ -182,6 +209,23 @@ class AgentContext:
             (form.concept_id for form in self.all_forms),
             held_out_share=self.held_out_share,
         )
+        # Keep monotonic compact counters above any pre-seeded overlay/hypothesis keys.
+        for key in self.overlays:
+            match = _COMPACT_SEG_KEY_RE.match(str(key))
+            if match:
+                self._overlay_counter = max(self._overlay_counter, int(match.group(1)))
+        for key in self.alignment_overlays:
+            match = _COMPACT_ALN_KEY_RE.match(str(key))
+            if match:
+                self._alignment_overlay_counter = max(
+                    self._alignment_overlay_counter, int(match.group(1))
+                )
+        for key in self.inventory_hypotheses:
+            match = _COMPACT_HYP_KEY_RE.match(str(key))
+            if match:
+                self._hypothesis_counter = max(
+                    self._hypothesis_counter, int(match.group(1))
+                )
 
     @property
     def child_ids(self) -> tuple[str, ...]:
@@ -280,12 +324,49 @@ class AgentContext:
                 code="unknown-node",
             ) from error
 
+    def resolve_overlay_id(self, overlay_id: str | None) -> str | None:
+        """Resolve a compact ``m<n>`` or legacy ``seg-<12hex>`` segmentation overlay ID."""
+        if overlay_id is None:
+            return None
+        if overlay_id in self.overlays:
+            return overlay_id
+        return self._legacy_overlay_aliases.get(overlay_id, overlay_id)
+
+    def resolve_alignment_overlay_id(self, overlay_id: str | None) -> str | None:
+        """Resolve a compact ``a<n>`` or legacy ``aln-<12hex>`` alignment overlay ID."""
+        if overlay_id is None:
+            return None
+        if overlay_id in self.alignment_overlays:
+            return overlay_id
+        return self._legacy_alignment_overlay_aliases.get(overlay_id, overlay_id)
+
+    def register_overlay_alias(self, alias: str, overlay_id: str) -> None:
+        """Bind a historical segmentation overlay ID (e.g. ``seg-<12hex>``) to ``overlay_id``."""
+        if alias and overlay_id and alias != overlay_id:
+            self._legacy_overlay_aliases[alias] = overlay_id
+
+    def register_alignment_overlay_alias(self, alias: str, overlay_id: str) -> None:
+        """Bind a historical alignment overlay ID (e.g. ``aln-<12hex>``) to ``overlay_id``."""
+        if alias and overlay_id and alias != overlay_id:
+            self._legacy_alignment_overlay_aliases[alias] = overlay_id
+
+    def allocate_hypothesis_id(self, handle_key: str) -> str:
+        """Return a deterministic compact ``h<n>`` handle deduplicated by ``handle_key``."""
+        existing = self._hypothesis_key_to_id.get(handle_key)
+        if existing is not None:
+            return existing
+        self._hypothesis_counter += 1
+        handle = format_hypothesis_id(self._hypothesis_counter)
+        self._hypothesis_key_to_id[handle_key] = handle
+        return handle
+
     def forms_for_overlay(self, overlay_id: str | None) -> dict[str, LexicalForm]:
         forms = {form.form_id: form for form in self.all_forms}
         if overlay_id is None:
             return forms
+        resolved = self.resolve_overlay_id(overlay_id)
         try:
-            forms.update(self.overlays[overlay_id])
+            forms.update(self.overlays[resolved])
         except KeyError as error:
             raise ToolInputError(
                 f"unknown segmentation overlay {overlay_id!r}",
@@ -314,14 +395,24 @@ class AgentContext:
         *,
         base_overlay_id: str | None,
     ) -> str:
-        base = dict(self.overlays.get(base_overlay_id, {})) if base_overlay_id else {}
+        resolved_base = self.resolve_overlay_id(base_overlay_id)
+        base = dict(self.overlays.get(resolved_base, {})) if resolved_base else {}
         base.update({form.form_id: form for form in forms})
         material = "\n".join(
             f"{form_id}\t{form.model_dump_json()}"
             for form_id, form in sorted(base.items())
         )
-        overlay_id = f"seg-{hashlib.sha256(material.encode()).hexdigest()[:12]}"
+        material_digest = hashlib.sha256(material.encode()).hexdigest()
+        existing = self._overlay_key_to_id.get(material_digest)
+        if existing is not None:
+            self.overlays[existing] = base
+            return existing
+        self._overlay_counter += 1
+        overlay_id = format_seg_overlay_id(self._overlay_counter)
+        legacy_id = f"seg-{material_digest[:12]}"
         self.overlays[overlay_id] = base
+        self._overlay_key_to_id[material_digest] = overlay_id
+        self._legacy_overlay_aliases[legacy_id] = overlay_id
         return overlay_id
 
     def alignment_overrides(
@@ -331,8 +422,9 @@ class AgentContext:
         """Every override an alignment overlay carries, in concept order."""
         if overlay_id is None:
             return ()
+        resolved = self.resolve_alignment_overlay_id(overlay_id)
         try:
-            overrides = self.alignment_overlays[overlay_id]
+            overrides = self.alignment_overlays[resolved]
         except KeyError as error:
             raise ToolInputError(
                 f"unknown alignment overlay {overlay_id!r}",
@@ -346,24 +438,81 @@ class AgentContext:
         *,
         base_overlay_id: str | None,
     ) -> str:
-        """Record one immutable alignment overlay and return its ID.
+        """Record one immutable alignment overlay and return its compact ``a<n>`` ID.
 
         Cumulative over a base, exactly as `store_overlay` is: a session that
         repairs three concepts in three calls ends with one overlay carrying all
         three, so a commit cites one ID rather than reconciling several.
         """
-        base = (
-            dict(self.alignment_overlays[base_overlay_id])
-            if base_overlay_id is not None
-            else {}
-        )
-        if base_overlay_id is not None and base_overlay_id not in self.alignment_overlays:
+        resolved_base = self.resolve_alignment_overlay_id(base_overlay_id)
+        if resolved_base is not None and resolved_base not in self.alignment_overlays:
             raise ToolInputError(
                 f"unknown alignment overlay {base_overlay_id!r}",
                 code="unknown-overlay",
             )
+        base = (
+            dict(self.alignment_overlays[resolved_base])
+            if resolved_base is not None
+            else {}
+        )
         base.update({(override.concept_id, override.unit_id or ""): override for override in overrides})
-        material = "\n".join(override.model_dump_json() for _, override in sorted(base.items()))
-        overlay_id = f"aln-{hashlib.sha256(material.encode()).hexdigest()[:12]}"
+        ordered_items = sorted(base.items())
+        canonical_material = "\n".join(
+            json.dumps(
+                override.model_dump(mode="json"),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            for _, override in ordered_items
+        )
+        material_digest = hashlib.sha256(canonical_material.encode()).hexdigest()
+        existing = self._alignment_overlay_key_to_id.get(material_digest)
+        if existing is not None:
+            self.alignment_overlays[existing] = base
+            return existing
+        self._alignment_overlay_counter += 1
+        overlay_id = format_aln_overlay_id(self._alignment_overlay_counter)
+        # Register both pre-rationale-first and current field-order legacy SHA-256 aliases
+        # so historical banked trajectories replay seamlessly across schema field reorderings.
+        legacy_pre_reorder_lines: list[str] = []
+        for _, override in ordered_items:
+            dumped = override.model_dump(mode="json")
+            ordered_dict = {
+                k: dumped[k]
+                for k in _LEGACY_ALIGNMENT_OVERRIDE_FIELD_ORDER
+                if k in dumped
+            }
+            for k, v in dumped.items():
+                if k not in ordered_dict:
+                    ordered_dict[k] = v
+            legacy_pre_reorder_lines.append(
+                json.dumps(ordered_dict, separators=(",", ":"), ensure_ascii=False)
+            )
+        legacy_pre_id = (
+            f"aln-{hashlib.sha256(chr(10).join(legacy_pre_reorder_lines).encode()).hexdigest()[:12]}"
+        )
+        current_material = "\n".join(
+            override.model_dump_json() for _, override in ordered_items
+        )
+        legacy_cur_id = f"aln-{hashlib.sha256(current_material.encode()).hexdigest()[:12]}"
         self.alignment_overlays[overlay_id] = base
+        self._alignment_overlay_key_to_id[material_digest] = overlay_id
+        self._legacy_alignment_overlay_aliases[legacy_pre_id] = overlay_id
+        self._legacy_alignment_overlay_aliases[legacy_cur_id] = overlay_id
         return overlay_id
+
+    def discard_alignment_overlay(self, overlay_id: str) -> None:
+        """Roll back a freshly stored alignment overlay after validation refusal."""
+        self.alignment_overlays.pop(overlay_id, None)
+        for key, val in list(self._alignment_overlay_key_to_id.items()):
+            if val == overlay_id:
+                del self._alignment_overlay_key_to_id[key]
+        for alias, val in list(self._legacy_alignment_overlay_aliases.items()):
+            if val == overlay_id:
+                del self._legacy_alignment_overlay_aliases[alias]
+        if (
+            self._alignment_overlay_counter > 0
+            and overlay_id == format_aln_overlay_id(self._alignment_overlay_counter)
+        ):
+            self._alignment_overlay_counter -= 1

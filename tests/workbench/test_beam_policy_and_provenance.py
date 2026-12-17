@@ -33,7 +33,10 @@ from cognate_reconstruction.agent.trajectory import (
     AgentTrajectory,
     TrajectoryDatasetBuilder,
 )
-from cognate_reconstruction.alignment.correspondence_sets import unit_set_id
+from cognate_reconstruction.alignment.correspondence_sets import (
+    unit_set_id,
+    unit_set_id_map,
+)
 from cognate_reconstruction.alignment.lingpy_adapter import LingPyAligner
 from cognate_reconstruction.alignment.units import evidence_map, source_analyses
 from cognate_reconstruction.cli import (
@@ -130,8 +133,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="stored-hypothesis").definitions()
         ]
     )
-    assert sh_ins == "aea25142494115cee2045ad9135b974bfb3f2749b5435fe9c4d140ce043a0dde"
-    assert sh_tools == "719d982f99fcd2b05f994256010160447d12e87136ed26b475a44a767c03a4e2"
+    assert sh_ins == "79b813e15005cacdcfad92a3d7c1633f41ca1417820cd645b78e402199ac3fd0"
+    assert sh_tools == "90cd49a26be0bb1e19a802df037cdf0ca16fd05764f7a85075e1cd2870484c3d"
 
     v2_ins = hashlib.sha256(
         load_agent_instructions(inventory_protocol="stored-hypothesis-v2").encode("utf-8")
@@ -154,8 +157,8 @@ def test_v1_v2_and_r04_digests_and_trajectory_schema_invariance() -> None:
             for d in default_tool_registry(inventory_protocol="full-payload").definitions()
         ]
     )
-    assert full_ins == "fbb3108d0cf1a551391bd9ea4f46b9c83ce1e924141548b15d3ecd6f8566ee7d"
-    assert full_tools == "702b4b9acac3c90167a7df0328d4a9d9cabadb9d017522b12b92c22683333082"
+    assert full_ins == "0911d93640cd77ce774b371c8d4795ace240dfeb7d537515ec68670fb2f8ad83"
+    assert full_tools == "d250ab3ed0cb2b3a278d50a83b020b87f870049dc19a980e0d943cc5dfd2b8de"
     assert full_tools != sh_tools
 
     # ConceptAssemblyReport & ColumnResolution remain unmodified in AgentTrajectory schema.
@@ -1603,6 +1606,7 @@ def _replay_banked_run(
                                     f"boundary:{left_legacy}:{right_legacy}:{btok}",
                                     sc,
                                 )
+                new_id_map = unit_set_id_map(reading, tuple(cids))
                 old_to_new: dict[str, str] = {}
                 for comm in committed.request.commitments:
                     for old_sc, new_sc in old_to_new_scope.items():
@@ -1612,8 +1616,11 @@ def _replay_banked_run(
                             )
                             == comm.set_id
                         ):
-                            old_to_new[comm.set_id] = unit_set_id(
-                                comm.reflexes, new_sc, tuple(cids), reading.evidence_revision
+                            old_to_new[comm.set_id] = new_id_map.get(
+                                (comm.reflexes, new_sc),
+                                unit_set_id(
+                                    comm.reflexes, new_sc, tuple(cids), reading.evidence_revision
+                                ),
                             )
                             break
                 rebound_commitments = tuple(

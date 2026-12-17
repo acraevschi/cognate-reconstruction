@@ -26,7 +26,10 @@ from cognate_reconstruction.agent.trajectory import (
     AgentTrajectory,
     TrajectoryDatasetBuilder,
 )
-from cognate_reconstruction.alignment.correspondence_sets import unit_set_id
+from cognate_reconstruction.alignment.correspondence_sets import (
+    unit_set_id,
+    unit_set_id_map,
+)
 from cognate_reconstruction.alignment.lingpy_adapter import LingPyAligner
 from cognate_reconstruction.alignment.units import evidence_map
 from cognate_reconstruction.evaluation.critic import (
@@ -1542,11 +1545,15 @@ def test_banked_b08_polynesian_tahitic_replay_replays_realign_overlay() -> None:
         | {getattr(b, "scope_id", None) for b in tah_comm.column_bindings}
         | {"whole:unknown", None}
     )
+    new_id_map = unit_set_id_map(reading, child_ids)
     old_to_new: dict[str, str] = {}
     for c in tah_comm.request.commitments:
         for sc in all_scopes:
             if unit_set_id(c.reflexes, sc, child_ids, tah_comm.evidence_revision) == c.set_id:
-                old_to_new[c.set_id] = unit_set_id(c.reflexes, sc, child_ids, reading.evidence_revision)
+                old_to_new[c.set_id] = new_id_map.get(
+                    (c.reflexes, sc),
+                    unit_set_id(c.reflexes, sc, child_ids, reading.evidence_revision),
+                )
                 break
     assert len(old_to_new) == len(tah_comm.request.commitments)
     rebound_comms = tuple(

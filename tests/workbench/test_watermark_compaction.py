@@ -835,6 +835,6 @@ def test_b08_polynesian_checkpoint_resume_compatibility_and_sha256_invariance(
         configuration_sha256=sha,
         components=components,
     )
-    assert sha == "ebe28f8e602726a0653a654a5cc701766c84e6dd8250821c5618e511693e8de2"
+    assert sha == "e2e6717444fb0d6e963c5f8c82383b409e9ef43a87c5ce4f579d81520d0ca35d"
     assert mismatches == ["the agent instructions", "the tool schemas"]
     assert cli._changed_advisory_components(ckpt, components) == []

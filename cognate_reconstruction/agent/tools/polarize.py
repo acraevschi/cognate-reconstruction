@@ -508,6 +508,8 @@ def _polarize_local(arguments, context, outside):
     from cognate_reconstruction.agent.tools.local_witnesses import local_witnesses
 
     overrides = context.alignment_overrides(arguments.alignment_overlay_id)
+    resolved_seg = context.resolve_overlay_id(arguments.segmentation_overlay_id)
+    resolved_aln = context.resolve_alignment_overlay_id(arguments.alignment_overlay_id)
     arg_child_ids = tuple(arguments.child_ids)
     ctx_child_ids = tuple(context.child_ids)
 
@@ -523,17 +525,18 @@ def _polarize_local(arguments, context, outside):
             unit_orders=arguments.unit_orders,
             overrides=reindexed,
             overlay_ids=(
-                arguments.segmentation_overlay_id,
-                arguments.alignment_overlay_id,
+                resolved_seg,
+                resolved_aln,
             ),
             cache=context.unit_alignment_cache,
             survey_child_beam_top_k=context.survey_child_beam_top_k,
+            canonical_child_ids=ctx_child_ids,
         )
         inv_obj = build_correspondence_sets(
             reading_obj,
             node_ids=target_ids,
-            segmentation_overlay_id=arguments.segmentation_overlay_id,
-            alignment_overlay_id=arguments.alignment_overlay_id,
+            segmentation_overlay_id=resolved_seg,
+            alignment_overlay_id=resolved_aln,
         )
         return reading_obj, inv_obj
 

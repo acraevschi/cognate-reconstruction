@@ -10,8 +10,8 @@
    `drop_set_ids`, `drop_pattern_ids`, or updated policy/dispositions/restorations).
    Never revert an earlier `retain_from_witness` inventory back to `drop` by
    accident when submitting new claims. In `shared_claims`, omit `member_set_ids`
-   to auto-expand all current local `csu-*` members of `pattern_id` instead of
-   copy-pasting `csu-*` hashes, and use `exclude_set_ids` (or a local `choice`
+   to auto-expand all current local `U*` members of `pattern_id` instead of
+   copy-pasting `U*` IDs, and use `exclude_set_ids` (or a local `choice`
    patch) to carve out exceptions.
 2. Unchanged commitments, shared claims, overlays, `unit_orders`, and residue
    settings are inherited automatically from `base_hypothesis_id`. Incoming
@@ -81,9 +81,9 @@
    complementary proto-environments, commit the **same** `pattern_id` twice in
    `shared_claims`—once with an explicit conditioning environment and once with
    `conditioning: null` for the elsewhere branch—e.g.
-   `{"pattern_id": "csp-...", "rationale": "...", "directionality_rationale": "...", "proto_segment": "k", "confidence": 0.9, "conditioning": "_ {i, e}"}`
+   `{"pattern_id": "P1", "rationale": "...", "directionality_rationale": "...", "proto_segment": "k", "confidence": 0.9, "conditioning": "_ {i, e}"}`
    plus
-   `{"pattern_id": "csp-...", "rationale": "...", "proto_segment": "tʃ", "confidence": 0.9, "conditioning": null}`.
+   `{"pattern_id": "P1", "rationale": "...", "proto_segment": "tʃ", "confidence": 0.9, "conditioning": null}`.
    Conditioned claims obey the **Strict Elsewhere Condition**: `conditioning: null`
    applies only when no conditioned claim fires on that column (any satisfied
    conditioned claim supersedes the unconditioned elsewhere branch regardless of

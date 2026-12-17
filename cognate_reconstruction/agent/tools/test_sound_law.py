@@ -26,6 +26,11 @@ def test_sound_law(
     call_id: str,
 ) -> TestSoundLawResult:
     arguments = TestSoundLawArgs.model_validate(raw_arguments)
+    resolved_seg = context.resolve_overlay_id(arguments.segmentation_overlay_id)
+    if resolved_seg != arguments.segmentation_overlay_id:
+        arguments = arguments.model_copy(
+            update={"segmentation_overlay_id": resolved_seg}
+        )
     unknown = sorted(set(arguments.source_child_ids) - set(context.child_ids))
     if unknown:
         raise ToolInputError(

@@ -29,6 +29,7 @@ from cognate_reconstruction.evaluation.critic import (
 from cognate_reconstruction.schemas.evidence import UnitOrderClaim
 from cognate_reconstruction.schemas.inventory import (
     AlignmentOverride,
+    CommitProtoInventoryArgs,
     CorrespondenceCommitment,
     ResidueDisposition,
     SegmentRestoration,
@@ -59,10 +60,14 @@ def _gemini_object_properties(schema: dict[str, Any], path: tuple[str, ...]) -> 
     """Walk an unpacked Gemini tool parameter schema to an object's property key order."""
     node: dict[str, Any] = schema
     for step in path:
+        if "properties" not in node and "anyOf" in node:
+            node = next(branch for branch in node["anyOf"] if "properties" in branch)
         if step == "[]":
             node = node["items"]
         else:
             node = node["properties"][step]
+    if "properties" not in node and "anyOf" in node:
+        node = next(branch for branch in node["anyOf"] if "properties" in branch)
     return list(node["properties"].keys())
 
 
@@ -74,10 +79,32 @@ def test_exported_tool_schemas_preserve_rationale_first_order(protocol: str) -> 
     # 1. commit_reconstruction
     commit_schema = defs_by_name["commit_reconstruction"]
     commit_props = list(commit_schema["properties"].keys())
-    commit_tail = ("rules", "inventory", "anomalies") + (
-        ("hypothesis_id",) if protocol == "stored-hypothesis" else ()
+    if protocol == "stored-hypothesis":
+        _assert_ordered_groups(
+            commit_props,
+            ("node_id",),
+            ("summary",),
+            ("hypothesis_id",),
+            ("rules", "inventory", "anomalies"),
+        )
+    else:
+        _assert_ordered_groups(
+            commit_props,
+            ("node_id",),
+            ("summary",),
+            ("rules", "inventory", "anomalies"),
+        )
+
+    # CommitProtoInventoryArgs (persisted subclass of ProtoInventorySpec)
+    commit_inv_props = list(CommitProtoInventoryArgs.model_json_schema()["properties"].keys())
+    _assert_ordered_groups(
+        commit_inv_props,
+        ("node_id",),
+        ("summary",),
+        ("child_node_ids", "unit_orders", "phoneme_classes"),
+        ("shared_claims", "commitments", "restorations"),
+        ("anomalies",),
     )
-    _assert_ordered_groups(commit_props, ("node_id",), ("summary",), commit_tail)
 
     commit_defs = commit_schema["$defs"]
     _assert_ordered_groups(
@@ -138,23 +165,29 @@ def test_exported_tool_schemas_preserve_rationale_first_order(protocol: str) -> 
     # 2. test_proto_assembly
     asm_schema = defs_by_name["test_proto_assembly"]
     asm_props = list(asm_schema["properties"].keys())
-    _assert_ordered_groups(
-        asm_props,
-        ("segmentation_overlay_id", "alignment_overlay_id", "concept_ids"),
-        ("unit_orders", "phoneme_classes"),
-        ("shared_claims", "commitments", "restorations"),
-    )
     if protocol == "stored-hypothesis":
         _assert_ordered_groups(
             asm_props,
             ("base_hypothesis_id",),
-            ("choices", "drop_set_ids", "drop_pattern_ids"),
+            ("segmentation_overlay_id", "alignment_overlay_id", "concept_ids"),
+            ("unit_orders", "phoneme_classes"),
+            ("drop_set_ids", "drop_pattern_ids"),
+            ("shared_claims", "choices", "commitments", "restorations"),
+            ("detail", "allow_high_drop_residue"),
         )
         _assert_ordered_groups(
             list(asm_schema["$defs"]["LocalCorrespondenceChoice"]["properties"].keys()),
             ("set_id",),
             ("rationale", "directionality_rationale"),
             ("proto_segment", "confidence", "conditioning", "merges_with_set_id"),
+        )
+    else:
+        _assert_ordered_groups(
+            asm_props,
+            ("segmentation_overlay_id", "alignment_overlay_id", "concept_ids"),
+            ("unit_orders", "phoneme_classes"),
+            ("shared_claims", "commitments", "restorations"),
+            ("detail", "allow_high_drop_residue"),
         )
 
     # 3. realign
@@ -206,16 +239,41 @@ def test_exported_tool_schemas_preserve_rationale_first_order(protocol: str) -> 
     )
 
 
-def test_gemini_unpacked_tool_schemas_preserve_rationale_first_order() -> None:
-    registry = default_tool_registry(inventory_protocol="stored-hypothesis")
+@pytest.mark.parametrize("protocol", ["stored-hypothesis", "full-payload"])
+def test_gemini_unpacked_tool_schemas_preserve_rationale_first_order(protocol: str) -> None:
+    registry = default_tool_registry(inventory_protocol=protocol)
     defs = {d.name: _prepare_gemini_tool_parameters(d.parameters) for d in registry.definitions()}
 
-    _assert_ordered_groups(
-        _gemini_object_properties(defs["commit_reconstruction"], ()),
-        ("node_id",),
-        ("summary",),
-        ("rules", "inventory", "anomalies", "hypothesis_id"),
-    )
+    if protocol == "stored-hypothesis":
+        _assert_ordered_groups(
+            _gemini_object_properties(defs["commit_reconstruction"], ()),
+            ("node_id",),
+            ("summary",),
+            ("hypothesis_id",),
+            ("rules", "inventory", "anomalies"),
+        )
+        _assert_ordered_groups(
+            _gemini_object_properties(defs["test_proto_assembly"], ()),
+            ("base_hypothesis_id",),
+            ("segmentation_overlay_id", "alignment_overlay_id", "concept_ids"),
+            ("unit_orders", "phoneme_classes"),
+            ("drop_set_ids", "drop_pattern_ids"),
+            ("shared_claims", "choices", "commitments", "restorations"),
+            ("detail", "allow_high_drop_residue"),
+        )
+        _assert_ordered_groups(
+            _gemini_object_properties(defs["test_proto_assembly"], ("choices", "[]")),
+            ("set_id",),
+            ("rationale", "directionality_rationale"),
+            ("proto_segment", "confidence", "conditioning", "merges_with_set_id"),
+        )
+    else:
+        _assert_ordered_groups(
+            _gemini_object_properties(defs["commit_reconstruction"], ()),
+            ("node_id",),
+            ("summary",),
+            ("rules", "inventory", "anomalies"),
+        )
     _assert_ordered_groups(
         _gemini_object_properties(defs["commit_reconstruction"], ("anomalies", "[]")),
         ("form_id", "concept_id"),
@@ -229,8 +287,19 @@ def test_gemini_unpacked_tool_schemas_preserve_rationale_first_order() -> None:
         ("dsl", "direction", "confidence"),
     )
     _assert_ordered_groups(
-        _gemini_object_properties(defs["test_proto_assembly"], ("choices", "[]")),
-        ("set_id",),
+        _gemini_object_properties(defs["commit_reconstruction"], ("inventory",)),
+        ("child_node_ids", "unit_orders", "phoneme_classes"),
+        ("shared_claims", "commitments", "restorations"),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["commit_reconstruction"], ("inventory", "commitments", "[]")),
+        ("set_id", "reflexes", "support"),
+        ("rationale", "directionality_rationale"),
+        ("proto_segment", "confidence", "conditioning", "merges_with_set_id"),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["test_proto_assembly"], ("commitments", "[]")),
+        ("set_id", "reflexes", "support"),
         ("rationale", "directionality_rationale"),
         ("proto_segment", "confidence", "conditioning", "merges_with_set_id"),
     )
@@ -239,6 +308,18 @@ def test_gemini_unpacked_tool_schemas_preserve_rationale_first_order() -> None:
         ("pattern_id", "member_set_ids", "exclude_set_ids"),
         ("rationale", "directionality_rationale"),
         ("proto_segment", "confidence", "conditioning"),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["test_proto_assembly"], ("unit_orders", "[]")),
+        ("concept_id",),
+        ("rationale",),
+        ("unit_ids",),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["test_proto_assembly"], ("phoneme_classes", "[]")),
+        ("class_id", "scope_node_ids"),
+        ("description",),
+        ("features", "members"),
     )
     _assert_ordered_groups(
         _gemini_object_properties(defs["test_proto_assembly"], ("span_dispositions", "[]")),
@@ -259,18 +340,32 @@ def test_gemini_unpacked_tool_schemas_preserve_rationale_first_order() -> None:
         ("proto_segment", "restored_from_node_ids"),
     )
     _assert_ordered_groups(
+        _gemini_object_properties(defs["realign"], ()),
+        ("base_alignment_overlay_id", "segmentation_overlay_id"),
+        ("rationale",),
+        ("unit_orders", "overrides"),
+    )
+    _assert_ordered_groups(
         _gemini_object_properties(defs["realign"], ("overrides", "[]")),
         ("concept_id", "unit_id", "analysis_ids"),
         ("rationale",),
         ("rows", "joins_set_id"),
     )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["segment_morphemes"], ()),
+        ("base_overlay_id",),
+        ("rationale",),
+        ("segmentations",),
+    )
 
 
 def test_critic_tool_and_model_schema_are_evidence_and_reasoning_first() -> None:
     tool_def = critic_tool_definition()
+    gemini_critic = _prepare_gemini_tool_parameters(tool_def.parameters)
     for keys in (
         list(tool_def.parameters["properties"].keys()),
         list(tool_def.parameters["required"]),
+        list(gemini_critic["properties"].keys()),
         list(CriticAssessment.model_json_schema()["properties"].keys()),
     ):
         _assert_ordered_groups(
@@ -477,6 +572,7 @@ def test_prompt_json_examples_follow_rationale_first_order() -> None:
     assert len(examples) == 2
     for raw in examples:
         parsed = json.loads(raw)
+        assert parsed["pattern_id"] == "P1"
         keys = list(parsed.keys())
         assert keys.index("pattern_id") < keys.index("rationale") < keys.index("proto_segment")
         if "directionality_rationale" in keys:
