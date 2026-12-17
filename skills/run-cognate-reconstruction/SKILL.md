@@ -130,7 +130,7 @@ Gemini real-family nodes).
 The canonical default `--inventory-protocol stored-hypothesis` (`stored-hypothesis-v2`
 remains a backwards-compatible alias) supports:
 - Compact `choices` and `shared_claims` (omitting `member_set_ids` auto-expands
-  all current local `csu-*` members; `exclude_set_ids` or local `choices` carve
+  all current local `U*` members; `exclude_set_ids` or local `choices` carve
   exceptions), resolving only harness-owned reflexes/support.
 - Incremental `base_hypothesis_id` patching on `test_proto_assembly` (`choices`,
   `shared_claims`, `drop_set_ids`, `drop_pattern_ids`, `span_dispositions`,

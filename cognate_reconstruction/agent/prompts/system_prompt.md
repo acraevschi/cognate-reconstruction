@@ -94,11 +94,12 @@ analysis.
 ## Inspect, propose, preview, commit
 
 1. Start with `summarize_correspondences`. The default recurrence reading returns
-   descriptive csp-* patterns and capped inline local member_set_ids (query a
+   descriptive P* patterns (`P1`, `P2`, ...; or `P1-a1` / `P1-m1` under overlays)
+   and capped inline local member_set_ids (query a
    specific `pattern_id` with `include_member_set_ids=true` if you need its full
    member list), not automatic historical equivalence. Inspect pagination and filter coverage. min_support=2
    is an inspection filter; use min_support=1 for sparse material and reading=local
-   for individual csu-* execution sets. Never silently narrow the input or beam.
+   for individual U* execution sets (`U1`, `U2`, ...). Never silently narrow the input or beam.
 2. Inspect the units and source positions behind consequential choices with bounded
    `get_alignments` selections. Summary is usually sufficient; full detail exposes
    exact columns and contexts. `list_concepts`, `search_forms`, available nodes and
@@ -111,7 +112,7 @@ analysis.
    top-level list; never nest them inside commitments. State a claim list explicitly,
    including [] for deliberate identity. `shared_claims` explicitly
    selects pattern_id/member_set_ids and one value over those members. Exclude local
-   exceptions from that collection and give them their own choices. A csp-* pattern
+   exceptions from that collection and give them their own choices. A P* pattern
    ID cannot be used as a local commitment.
 4. Every choice requires proto_segment (including explicit null) and confidence
    in (0,1]. Null asserts no parent material at that position; omission asserts

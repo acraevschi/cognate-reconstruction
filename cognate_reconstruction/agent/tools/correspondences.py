@@ -403,6 +403,8 @@ def summarize_correspondences(
     scoped_support_by_id: dict[str, int] = {}
     try:
         overrides = context.alignment_overrides(arguments.alignment_overlay_id)
+        resolved_seg = context.resolve_overlay_id(arguments.segmentation_overlay_id)
+        resolved_aln = context.resolve_alignment_overlay_id(arguments.alignment_overlay_id)
         if arguments.respect_cognate_sets:
             full = tuple(
                 context.evidence_lexicon(node, arguments.segmentation_overlay_id)
@@ -417,18 +419,19 @@ def summarize_correspondences(
                 unit_orders=arguments.unit_orders,
                 overrides=reindexed_overrides,
                 overlay_ids=(
-                    arguments.segmentation_overlay_id,
-                    arguments.alignment_overlay_id,
+                    resolved_seg,
+                    resolved_aln,
                 ),
                 cache=context.unit_alignment_cache,
                 survey_child_beam_top_k=context.survey_child_beam_top_k,
+                canonical_child_ids=context.child_ids,
             )
             if selected_concepts:
                 full_inventory = build_correspondence_sets(
                     full_alignment_map,
                     node_ids=node_ids,
-                    segmentation_overlay_id=arguments.segmentation_overlay_id,
-                    alignment_overlay_id=arguments.alignment_overlay_id,
+                    segmentation_overlay_id=resolved_seg,
+                    alignment_overlay_id=resolved_aln,
                 )
                 alignment_map = full_alignment_map.model_copy(
                     update={
@@ -442,8 +445,8 @@ def summarize_correspondences(
                 scoped_inventory = build_correspondence_sets(
                     alignment_map,
                     node_ids=node_ids,
-                    segmentation_overlay_id=arguments.segmentation_overlay_id,
-                    alignment_overlay_id=arguments.alignment_overlay_id,
+                    segmentation_overlay_id=resolved_seg,
+                    alignment_overlay_id=resolved_aln,
                 )
                 full_sets_by_id = {s.set_id: s for s in full_inventory.sets}
                 full_patterns_by_id = {
@@ -486,8 +489,8 @@ def summarize_correspondences(
                 inventory = build_correspondence_sets(
                     alignment_map,
                     node_ids=node_ids,
-                    segmentation_overlay_id=arguments.segmentation_overlay_id,
-                    alignment_overlay_id=arguments.alignment_overlay_id,
+                    segmentation_overlay_id=resolved_seg,
+                    alignment_overlay_id=resolved_aln,
                 )
             split_infos, split_total = describe_split_cognate_concepts(
                 full,
@@ -551,7 +554,7 @@ def summarize_correspondences(
                 code="unknown-correspondence-set",
                 remediation=(
                     "Re-run summarize_correspondences without pattern_id to list "
-                    "active csp-* recurrence patterns under these exact overlays and unit_orders."
+                    "active P* recurrence patterns under these exact overlays and unit_orders."
                 ),
             )
         filtered = (direct_row,)
@@ -672,7 +675,7 @@ def summarize_correspondences(
             min_support_hint = "min_support=1"
         recurrence_hint = (
             ", or use reading='recurrence', which pools exact local "
-            "csu-* etymon scopes into recurring csp-* patterns"
+            "U* etymon scopes into recurring P* patterns"
             if arguments.reading == "local"
             and alignment_map.evidence_revision is not None
             else ""

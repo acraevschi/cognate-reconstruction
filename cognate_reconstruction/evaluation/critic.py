@@ -3364,9 +3364,9 @@ def _collect_navigation_evidence(
                                 ex_cids
                             )
                 else:
-                    if reading in (None, "local") or sid.startswith(
-                        ("csu-", "cs-")
-                    ):
+                    from cognate_reconstruction.alignment.short_ids import is_local_set_id
+
+                    if reading in (None, "local") or is_local_set_id(sid):
                         surveyed_local_set_ids.add(sid)
                     if norm_segs is not None:
                         survey_set_to_reflexes[sid] = norm_segs
@@ -4892,16 +4892,22 @@ def audit_run_directory(
                             from cognate_reconstruction.alignment.correspondence_sets import (
                                 unit_set_id,
                             )
-
-                            local_sets.update(
-                                unit_set_id(
-                                    s.segments,
-                                    s.scope_id,
-                                    tuple(step.child_node_ids),
-                                    committed_obj.evidence_revision,
-                                )
-                                for s in inv_sets.sets
+                            from cognate_reconstruction.alignment.short_ids import (
+                                is_legacy_local_set_id,
                             )
+
+                            if any(is_legacy_local_set_id(sid) for sid in covered_sets):
+                                local_sets.update(
+                                    unit_set_id(
+                                        s.segments,
+                                        s.scope_id,
+                                        tuple(step.child_node_ids),
+                                        committed_obj.evidence_revision,
+                                    )
+                                    for s in inv_sets.sets
+                                )
+                            else:
+                                local_sets.update(s.set_id for s in inv_sets.sets)
                         else:
                             local_sets.update(s.set_id for s in inv_sets.sets)
                         node_recurrence_sets = (
@@ -5357,10 +5363,20 @@ def audit_run_directory(
                             alignment_overlay_id=aln_overlay_id,
                             unit_orders=node_unit_orders,
                         )
+                        from cognate_reconstruction.alignment.short_ids import (
+                            is_legacy_local_set_id,
+                        )
+
+                        uses_legacy_ids = any(
+                            is_legacy_local_set_id(sid) for sid in local_sets
+                        ) or any(
+                            is_legacy_local_set_id(sid) for sid in covered_sets
+                        )
                         remap_preview_rev = (
                             preview_evidence_revision
                             if (
-                                preview_evidence_revision is not None
+                                uses_legacy_ids
+                                and preview_evidence_revision is not None
                                 and alignment_map.evidence_revision is not None
                                 and alignment_map.evidence_revision
                                 != preview_evidence_revision

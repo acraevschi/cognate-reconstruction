@@ -78,6 +78,8 @@ def get_alignments(
     # it a refused selection would be the one remaining `unclassified` path a
     # model can reach.
     overrides = context.alignment_overrides(arguments.alignment_overlay_id)
+    resolved_seg = context.resolve_overlay_id(arguments.segmentation_overlay_id)
+    resolved_aln = context.resolve_alignment_overlay_id(arguments.alignment_overlay_id)
     try:
         if arguments.respect_cognate_sets and not anchors:
             reindexed_overrides = reindex_alignment_overrides(
@@ -86,9 +88,10 @@ def get_alignments(
             alignment_map, _ = evidence_map(lexicons, context.aligner,
                 unit_orders=arguments.unit_orders,
                 overrides=reindexed_overrides,
-                overlay_ids=(arguments.segmentation_overlay_id, arguments.alignment_overlay_id),
+                overlay_ids=(resolved_seg, resolved_aln),
                 cache=context.unit_alignment_cache,
-                survey_child_beam_top_k=None)
+                survey_child_beam_top_k=None,
+                canonical_child_ids=context.child_ids)
             alignment_map = alignment_map.model_copy(update={"detail": arguments.detail,
                 "pairwise_correspondences": tuple(_pairwise_map(left, right, alignment_map.alignments, arguments.detail)
                                                  for left, right in combinations(alignment_map.variety_ids, 2))

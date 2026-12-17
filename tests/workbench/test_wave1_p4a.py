@@ -274,7 +274,7 @@ def test_expand_shared_claims_auto_expand_canonical_sorting_and_actionable_error
     assert not local_as_pattern.ok
     assert local_as_pattern.error.code == "unknown-correspondence-set"
     assert sorted_pf_members[0] in local_as_pattern.error.message
-    assert "local csu-*" in local_as_pattern.error.message
+    assert "local U*" in local_as_pattern.error.message
 
 
 # ---------------------------------------------------------------------------

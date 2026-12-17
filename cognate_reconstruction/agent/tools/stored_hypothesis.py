@@ -22,6 +22,10 @@ from cognate_reconstruction.agent.tools.inventory_evidence import (
     node_inventory,
     resolve_and_desugar_spec,
 )
+from cognate_reconstruction.alignment.short_ids import (
+    is_local_set_id,
+    is_pattern_id,
+)
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.evidence import digest
 from cognate_reconstruction.schemas.inventory import (
@@ -46,7 +50,7 @@ from cognate_reconstruction.schemas.rules import RuleEnvironment
 
 class LocalCorrespondenceChoice(WorkbenchModel):
     """Explicit linguistic decisions; the local ID supplies only reflexes/counts."""
-    set_id: NonEmptyStr = Field(description="Exact local csu-* ID under the selected evidence/overlays; csp-* requires shared_claims.")
+    set_id: NonEmptyStr = Field(description="Exact local U* ID under the selected evidence/overlays; P* requires shared_claims.")
     proto_segment: NonEmptyStr | None = Field(description="Required value, including explicit null. Never inferred from evidence.")
     confidence: float = Field(gt=0.0, le=1.0, description="Required confidence in (0, 1]; never defaulted.")
     rationale: NonEmptyStr | None = Field(
@@ -138,14 +142,14 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
     drop_set_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
-            "Local csu-* set_ids to remove from base_hypothesis_id commitments "
+            "Local U* set_ids to remove from base_hypothesis_id commitments "
             "and shared_claims before applying new claims."
         ),
     )
     drop_pattern_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
-            "Recurrence csp-* pattern_ids whose shared_claims are removed from "
+            "Recurrence P* pattern_ids whose shared_claims are removed from "
             "base_hypothesis_id before applying new claims."
         ),
     )
@@ -252,20 +256,20 @@ def describe_inventory_input(context):
     """Shape guidance for stored-hypothesis, including incremental hypothesis patching."""
     return (
         "test_proto_assembly takes a top-level flat choices list: each item names one exact local "
-        "csu-* token-correspondence row, not a whole concept/form. Supply set_id, explicit "
+        "U* token-correspondence row, not a whole concept/form. Supply set_id, explicit "
         "proto_segment (value or null), confidence, and the required explanations. Do not nest "
         "choices inside commitments or group them by concept. Full commitments instead require "
         "one exact reflex per active child (including nulls), harness support and the same "
-        "linguistic decisions. Shared claims cover csp-* pattern members: omit member_set_ids "
-        "to auto-expand all current csu-* members of pattern_id (optionally passing "
+        "linguistic decisions. Shared claims cover P* pattern members: omit member_set_ids "
+        "to auto-expand all current U* members of pattern_id (optionally passing "
         "exclude_set_ids), or supply an explicit member_set_ids subset. "
         "Use the current local survey IDs under the same orders/overlays; inventing IDs or support "
         "does not select evidence. To abstain, explicitly supply choices=[] or commitments=[] "
         "with the intended residue policy. No missing values, IDs or explanations are inferred."
         " To revise or extend an earlier same-session preview incrementally "
         "without re-emitting unchanged claims, pass base_hypothesis_id with "
-        "delta choices, shared_claims, drop_set_ids (local csu-* IDs), "
-        "drop_pattern_ids (recurrence csp-* IDs), or policy/scope overrides "
+        "delta choices, shared_claims, drop_set_ids (local U* IDs), "
+        "drop_pattern_ids (recurrence P* IDs), or policy/scope overrides "
         "under the same evidence_revision. Under residue_policy='drop', "
         "leaving >5% unaccounted columns or erasing concepts marks "
         "commit_ready=false unless allow_high_drop_residue=true is explicitly set."
@@ -688,7 +692,7 @@ def _finalize_stored_assembly_result(
     ]
     if allow_high_drop_residue:
         handle_material.append(True)
-    handle = "hyp-" + digest(handle_material)
+    handle = context.allocate_hypothesis_id(digest(handle_material))
     existing = context.inventory_hypotheses.get(handle)
     if existing is None or (snapshot.commit_ready and not existing.commit_ready):
         context.inventory_hypotheses[handle] = snapshot
@@ -1096,7 +1100,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
                     code="unknown-correspondence-set",
                     remediation=(
                         "Survey under these exact overlays/orders. Use local "
-                        "csu-* IDs for choices; csp-* patterns belong in "
+                        "U* IDs for choices; P* patterns belong in "
                         "shared_claims."
                     ),
                 )
@@ -1312,8 +1316,8 @@ def test_stored_assembly(raw_arguments, context, call_id):
                 "choice names an unknown or nonlocal correspondence set",
                 code="unknown-correspondence-set",
                 remediation=(
-                    "Survey under these exact overlays/orders. Use local csu-* "
-                    "IDs for choices; csp-* patterns belong in shared_claims."
+                    "Survey under these exact overlays/orders. Use local U* "
+                    "IDs for choices; P* patterns belong in shared_claims."
                 ),
             )
         incoming_local.append(
@@ -1375,9 +1379,9 @@ def test_stored_assembly(raw_arguments, context, call_id):
             pid for pid in args.drop_pattern_ids if pid not in existing_pattern_ids
         ]
         if missing_patterns:
-            wrong_prefix = [pid for pid in missing_patterns if pid.startswith("csu-")]
+            wrong_prefix = [pid for pid in missing_patterns if is_local_set_id(pid)]
             hint = (
-                " Local csu-* IDs belong in drop_set_ids, not drop_pattern_ids."
+                " Local U* IDs belong in drop_set_ids, not drop_pattern_ids."
                 if wrong_prefix
                 else ""
             )
@@ -1385,7 +1389,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
                 f"unknown or unreferenced pattern ID(s) in drop_pattern_ids: {missing_patterns}",
                 code="invalid-hypothesis-patch",
                 remediation=(
-                    f"Use exact csp-* pattern_ids currently present on base_hypothesis_id.{hint} "
+                    f"Use exact P* pattern_ids currently present on base_hypothesis_id.{hint} "
                     + (
                         f"Valid pattern_ids: {sorted(existing_pattern_ids)}"
                         if existing_pattern_ids
@@ -1410,9 +1414,9 @@ def test_stored_assembly(raw_arguments, context, call_id):
             sid for sid in args.drop_set_ids if sid not in existing_set_ids
         ]
         if missing_sets:
-            wrong_prefix = [sid for sid in missing_sets if sid.startswith("csp-")]
+            wrong_prefix = [sid for sid in missing_sets if is_pattern_id(sid)]
             hint = (
-                " Recurrence csp-* pattern IDs belong in drop_pattern_ids, not drop_set_ids."
+                " Recurrence P* pattern IDs belong in drop_pattern_ids, not drop_set_ids."
                 if wrong_prefix
                 else ""
             )
@@ -1420,7 +1424,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
                 f"unknown or unreferenced set ID(s) in drop_set_ids: {missing_sets}",
                 code="invalid-hypothesis-patch",
                 remediation=(
-                    f"Use exact local csu-* set_ids currently present on base_hypothesis_id.{hint} "
+                    f"Use exact local U* set_ids currently present on base_hypothesis_id.{hint} "
                     + (
                         f"Valid set_ids count: {len(existing_set_ids)} (sample: {sorted(existing_set_ids)[:8]})."
                         if existing_set_ids

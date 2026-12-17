@@ -138,8 +138,8 @@ def instruction_block(case: Mapping, protocol: str) -> str:
         "historical claim, and nothing here asks you to discover a reconstruction.",
         "",
         "1. Find the IDs with `summarize_correspondences`: reading=recurrence, min_support=1",
-        "   for csp-* patterns and their member_set_ids; reading=local, min_support=1 for",
-        "   csu-* local sets and their scope_id.",
+        "   for P* patterns and their member_set_ids; reading=local, min_support=1 for",
+        "   U* local sets and their scope_id.",
         "2. Preview with `test_proto_assembly` exactly this hypothesis and nothing else:",
         f"   - residue_policy `{spec['residue_policy']}`, residue_witness_child_id `{spec['residue_witness_child_id']}`;",
     ]

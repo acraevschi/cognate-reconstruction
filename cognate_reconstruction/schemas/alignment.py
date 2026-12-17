@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import Field, model_serializer, model_validator
+from pydantic import Field, PrivateAttr, model_serializer, model_validator
 
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.evidence import EvidenceColumn
@@ -183,6 +183,9 @@ class MultipleAlignmentMap(WorkbenchModel):
     alignments: tuple[AlignmentResult, ...]
     pairwise_correspondences: tuple[CorrespondenceMap, ...]
     detail: CorrespondenceDetail = CorrespondenceDetail.FULL
+    _id_revision_tag: str = PrivateAttr(default="")
+    _canonical_unit_set_ids: dict[tuple[tuple[str, ...], str], dict[tuple[tuple[str | None, ...], str | None], str]] = PrivateAttr(default_factory=dict)
+    _canonical_pattern_ids: dict[tuple[tuple[str, ...], str], dict[tuple[tuple[str | None, ...], str], str]] = PrivateAttr(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_varieties(self) -> MultipleAlignmentMap:

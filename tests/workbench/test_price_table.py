@@ -241,7 +241,7 @@ def test_table_joins_the_configuration_digest_only_when_used(tmp_path, monkeypat
         _, r04_sha, _, _ = cli._provider_and_configuration(
             cli._parser().parse_args([*r04_argv, "--no-preflight"])
         )
-        assert r04_sha == "2f5ca89ab9826370db10d408c216440327da892dfba0a38e2cb32f7d31fb7920"
+        assert r04_sha == "dbf5e7039d6ad25c25927bf659194d0922e00ccd13a35a91a9e50349413aeb09"
 
     b02_manifest = REPO / "runs/experiments/b02-burmish-gemini-benchmark/manifest.b02-burmish.json"
     if b02_manifest.exists():
@@ -251,7 +251,7 @@ def test_table_joins_the_configuration_digest_only_when_used(tmp_path, monkeypat
         _, b02_sha, _, _ = cli._provider_and_configuration(
             cli._parser().parse_args([*b02_argv, "--no-preflight"])
         )
-        assert b02_sha == "6fe3424da73641de80d95b1dc3e3e0b53dfdc316cc6062b3c27731b90bea3edd"
+        assert b02_sha == "ffed5aa0a5a995098661db2e62b021697d25ae1f5ed3f53baab85df893ef434a"
 
 
 def test_b04_driver_profiles_48k_headroom_polynesian_and_cached_ledger_breakdown(tmp_path):

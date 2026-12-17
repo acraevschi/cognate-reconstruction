@@ -727,8 +727,8 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
     reading: Literal["local", "recurrence"] = Field(
         default="recurrence",
         description=(
-            "Default descriptive csp-* recurrence; local gives executable "
-            "csu-* scopes. Shared choices require explicit pattern/member selection."
+            "Default descriptive P* recurrence; local gives executable "
+            "U* scopes. Shared choices require explicit pattern/member selection."
         ),
     )
 
@@ -847,7 +847,7 @@ class SummarizeCorrespondencesArgs(WorkbenchModel):
     pattern_id: NonEmptyStr | None = Field(
         default=None,
         description=(
-            "Optional exact csp-* recurrence pattern ID (or csu-* local set ID) "
+            "Optional exact P* recurrence pattern ID (or U* local set ID) "
             "to retrieve directly; expands full member_set_ids unless "
             "include_member_set_ids=false is explicitly passed."
         ),
@@ -1109,7 +1109,7 @@ class SurveyCorrespondenceSet(CorrespondenceSet):
         default=None,
         ge=0,
         description=(
-            "Total number of local csu-* member sets belonging to this "
+            "Total number of local U* member sets belonging to this "
             "recurrence pattern before inline truncation."
         ),
     )
@@ -1117,7 +1117,7 @@ class SurveyCorrespondenceSet(CorrespondenceSet):
         default=False,
         description=(
             "True when inline member_set_ids was capped; re-call "
-            "summarize_correspondences with pattern_id=<csp-*> (or "
+            "summarize_correspondences with pattern_id=<P*> (or "
             "include_member_set_ids=true) to inspect the full member list."
         ),
     )
@@ -1424,7 +1424,7 @@ class PolarizeArgs(WorkbenchModel):
     set_id: NonEmptyStr | None = Field(
         default=None,
         description=(
-            "Local csu-* set ID or descriptive csp-* recurrence pattern ID "
+            "Local U* set ID or descriptive P* recurrence pattern ID "
             "under these overlays and unit_orders; omit for a labelled tuple "
             "aggregate. Local set lookup applies when respect_cognate_sets=true "
             "and len(child_ids)>=2 with child_ids and correspondence matching "
@@ -2168,9 +2168,9 @@ class TestProtoAssemblyArgs(WorkbenchModel):
     shared_claims: tuple[SharedCorrespondenceClaim, ...] = Field(
         default=(),
         description=(
-            "Descriptive recurrence csp-* pattern claims assigning one "
+            "Descriptive recurrence P* pattern claims assigning one "
             "proto_segment, confidence, and rationale across pattern members. "
-            "Omit member_set_ids to auto-expand all current local csu-* members "
+            "Omit member_set_ids to auto-expand all current local U* members "
             "of pattern_id (optionally carving exceptions via exclude_set_ids), "
             "or supply an explicit member_set_ids subset; expanded members must "
             "not overlap choices or commitments under the same conditioning."
@@ -2395,8 +2395,8 @@ class ConditionedClaimDiagnostic(WorkbenchModel):
 
     target_id: NonEmptyStr = Field(
         description=(
-            "Target correspondence pattern ID (`csp-*`) when originated from `shared_claims`, "
-            "or local correspondence set ID (`csu-*`) for standalone `commitments`."
+            "Target correspondence pattern ID (`P*`) when originated from `shared_claims`, "
+            "or local correspondence set ID (`U*`) for standalone `commitments`."
         )
     )
     conditioning: NonEmptyStr = Field(

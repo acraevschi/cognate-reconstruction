@@ -23,6 +23,12 @@ from cognate_reconstruction.alignment.environments import (
     context_tokens,
     observed_readings,
 )
+from cognate_reconstruction.alignment.short_ids import (
+    format_local_set_id,
+    format_pattern_id,
+    format_revision_tag,
+    is_pattern_id,
+)
 from cognate_reconstruction.alignment.units import effective_cognate_set_ids
 from cognate_reconstruction.schemas.alignment import (
     MAX_CORRESPONDENCE_EXAMPLES,
@@ -479,6 +485,8 @@ def build_correspondence_sets(
             columns,
             max_example_concepts,
             include_boundary_columns=keep_boundaries,
+            segmentation_overlay_id=segmentation_overlay_id,
+            alignment_overlay_id=alignment_overlay_id,
         )
 
     supports: dict[tuple[str | None, ...], int] = {}
@@ -524,21 +532,56 @@ def build_correspondence_sets(
 
 
 def unit_set_id(reflexes, scope_id, child_ids, revision):
+    """Legacy SHA-256 local correspondence set ID (``csu-<24hex>``).
+
+    Retained for historical trajectory/checkpoint replay and rebinding; live
+    ``units-v2`` correspondence inventories assign compact deterministic IDs
+    (``U1``, ``U2``, ..., or ``U1-<tag>``) via ``unit_set_id_map`` /
+    ``build_correspondence_sets``.
+    """
     return "csu-" + digest([reflexes, scope_id, child_ids, revision])
 
 
-def _unit_sets(
-    alignment_map,
-    columns,
-    limit,
+def _effective_revision_tag(
+    alignment_map: MultipleAlignmentMap,
+    columns: tuple[str, ...],
     *,
-    include_boundary_columns: bool = False,
-):
-    # Keep local execution scopes and descriptive recurrence separate. A column
-    # ID includes a complete candidate tuple; that is an execution possibility,
-    # not an independent etymon. Source signatures deduplicate its repetitions.
+    segmentation_overlay_id: str | None = None,
+    alignment_overlay_id: str | None = None,
+    revision_tag: str | None = None,
+) -> str:
+    if revision_tag is not None:
+        return revision_tag
+    base_tag = getattr(alignment_map, "_id_revision_tag", "") or ""
+    if not base_tag and (segmentation_overlay_id or alignment_overlay_id):
+        base_tag = format_revision_tag(
+            segmentation_overlay_id=segmentation_overlay_id,
+            alignment_overlay_id=alignment_overlay_id,
+            evidence_revision=alignment_map.evidence_revision,
+        )
+    if tuple(columns) != tuple(alignment_map.variety_ids):
+        scope_part = format_revision_tag(
+            evidence_revision=alignment_map.evidence_revision,
+            scope_columns=columns,
+            canonical_columns=alignment_map.variety_ids,
+        )
+        if scope_part and scope_part not in base_tag:
+            return f"{base_tag}{scope_part}"
+    return base_tag
+
+
+def _record_support(records: dict) -> int:
+    etyma = {e.etymon_id for _, e, _, _, _ in records.values() if e.etymon_id is not None}
+    unresolved = {(c, e.unit_id) for c, e, _, _, _ in records.values() if e.etymon_id is None}
+    return len(etyma) + len(unresolved)
+
+
+def _collect_all_unit_occurrences(
+    alignment_map: MultipleAlignmentMap,
+    columns: tuple[str, ...],
+) -> dict[tuple[tuple[str | None, ...], str | None], dict]:
     col_set = set(columns)
-    occurrences = {}
+    occurrences: dict[tuple[tuple[str | None, ...], str | None], dict] = {}
     for alignment in alignment_map.alignments:
         rows = _column_rows(alignment, columns)
         if rows is None:
@@ -553,8 +596,6 @@ def _unit_sets(
             reflexes = tuple(row[index] for row in rows)
             if all(t is None for t in reflexes):
                 continue
-            if not include_boundary_columns and is_boundary_only_column(reflexes):
-                continue
             left, right = context_tokens(readings, index)
             key = (reflexes, evidence.scope_id)
             bucket = occurrences.setdefault(key, {})
@@ -566,6 +607,160 @@ def _unit_sets(
                 right,
                 is_top1 or (prev[4] if prev is not None else False),
             )
+    return occurrences
+
+
+def _compute_canonical_id_maps(
+    alignment_map: MultipleAlignmentMap,
+    columns: tuple[str, ...],
+    occurrences: dict[tuple[tuple[str | None, ...], str | None], dict],
+    tag: str,
+) -> tuple[
+    dict[tuple[tuple[str | None, ...], str | None], str],
+    dict[tuple[tuple[str | None, ...], str], str],
+]:
+    cache_key = (columns, tag)
+    cached_locals = alignment_map._canonical_unit_set_ids.get(cache_key)
+    cached_patterns = alignment_map._canonical_pattern_ids.get(cache_key)
+    if cached_locals is not None and cached_patterns is not None:
+        return cached_locals, cached_patterns
+
+    def _local_order_key(item_key: tuple[tuple[str | None, ...], str | None]) -> tuple[int, tuple[str, ...], str]:
+        reflexes, scope = item_key
+        return (
+            -_record_support(occurrences[item_key]),
+            tuple("" if seg is None else seg for seg in reflexes),
+            scope or "",
+        )
+
+    material_keys = sorted(
+        (k for k in occurrences if not is_boundary_only_column(k[0])),
+        key=_local_order_key,
+    )
+    boundary_keys = sorted(
+        (k for k in occurrences if is_boundary_only_column(k[0])),
+        key=_local_order_key,
+    )
+    local_id_map: dict[tuple[tuple[str | None, ...], str | None], str] = {}
+    for idx, key in enumerate((*material_keys, *boundary_keys), start=1):
+        local_id_map[key] = format_local_set_id(idx, tag)
+
+    material_pat_records: dict[tuple[tuple[str | None, ...], str], dict] = {}
+    boundary_pat_records: dict[tuple[tuple[str | None, ...], str], dict] = {}
+    for key in material_keys:
+        reflexes, _scope = key
+        records = occurrences[key]
+        category = (
+            "boundary"
+            if all(e.kind == "boundary" for _, e, _, _, _ in records.values())
+            else "material"
+        )
+        material_pat_records.setdefault((reflexes, category), {}).update(records)
+    for key in boundary_keys:
+        reflexes, _scope = key
+        records = occurrences[key]
+        category = (
+            "boundary"
+            if all(e.kind == "boundary" for _, e, _, _, _ in records.values())
+            else "material"
+        )
+        boundary_pat_records.setdefault((reflexes, category), {}).update(records)
+
+    def _pat_order_key(
+        pat_key: tuple[tuple[str | None, ...], str],
+        bucket: dict[tuple[tuple[str | None, ...], str], dict],
+    ) -> tuple[int, tuple[str, ...], str]:
+        reflexes, category = pat_key
+        return (
+            -_record_support(bucket[pat_key]),
+            tuple("" if seg is None else seg for seg in reflexes),
+            category,
+        )
+
+    ordered_material_pats = sorted(
+        material_pat_records, key=lambda pk: _pat_order_key(pk, material_pat_records)
+    )
+    ordered_boundary_pats = sorted(
+        boundary_pat_records, key=lambda pk: _pat_order_key(pk, boundary_pat_records)
+    )
+    pattern_id_map: dict[tuple[tuple[str | None, ...], str], str] = {}
+    for idx, pk in enumerate((*ordered_material_pats, *ordered_boundary_pats), start=1):
+        pattern_id_map[pk] = format_pattern_id(idx, tag)
+
+    object.__setattr__(
+        alignment_map,
+        "_canonical_unit_set_ids",
+        {**alignment_map._canonical_unit_set_ids, cache_key: local_id_map},
+    )
+    object.__setattr__(
+        alignment_map,
+        "_canonical_pattern_ids",
+        {**alignment_map._canonical_pattern_ids, cache_key: pattern_id_map},
+    )
+    return local_id_map, pattern_id_map
+
+
+def unit_set_id_map(
+    alignment_map: MultipleAlignmentMap,
+    columns: Sequence[str],
+    *,
+    segmentation_overlay_id: str | None = None,
+    alignment_overlay_id: str | None = None,
+    revision_tag: str | None = None,
+) -> dict[tuple[tuple[str | None, ...], str | None], str]:
+    """Return canonical ``(reflexes, scope_id) -> compact U* set_id`` map for ``alignment_map``."""
+    col_tuple = tuple(columns)
+    tag = _effective_revision_tag(
+        alignment_map,
+        col_tuple,
+        segmentation_overlay_id=segmentation_overlay_id,
+        alignment_overlay_id=alignment_overlay_id,
+        revision_tag=revision_tag,
+    )
+    cache_key = (col_tuple, tag)
+    cached = alignment_map._canonical_unit_set_ids.get(cache_key)
+    if cached is not None:
+        return cached
+    occurrences = _collect_all_unit_occurrences(alignment_map, col_tuple)
+    local_id_map, _ = _compute_canonical_id_maps(
+        alignment_map, col_tuple, occurrences, tag
+    )
+    return local_id_map
+
+
+def _unit_sets(
+    alignment_map,
+    columns,
+    limit,
+    *,
+    include_boundary_columns: bool = False,
+    segmentation_overlay_id: str | None = None,
+    alignment_overlay_id: str | None = None,
+    revision_tag: str | None = None,
+):
+    # Keep local execution scopes and descriptive recurrence separate. A column
+    # ID includes a complete candidate tuple; that is an execution possibility,
+    # not an independent etymon. Source signatures deduplicate its repetitions.
+    all_occurrences = _collect_all_unit_occurrences(alignment_map, columns)
+    tag = _effective_revision_tag(
+        alignment_map,
+        columns,
+        segmentation_overlay_id=segmentation_overlay_id,
+        alignment_overlay_id=alignment_overlay_id,
+        revision_tag=revision_tag,
+    )
+    local_id_map, pattern_id_map = _compute_canonical_id_maps(
+        alignment_map, columns, all_occurrences, tag
+    )
+    occurrences = (
+        all_occurrences
+        if include_boundary_columns
+        else {
+            key: records
+            for key, records in all_occurrences.items()
+            if not is_boundary_only_column(key[0])
+        }
+    )
 
     def make_set(reflexes, scope, records, set_id, members=()):
         concepts = tuple(dict.fromkeys(c for c, _, _, _, _ in records.values()))
@@ -599,18 +794,29 @@ def _unit_sets(
     sets = []
     aggregates = {}
     for (reflexes, scope), records in occurrences.items():
-        item = make_set(reflexes, scope, records,
-            unit_set_id(reflexes, scope, columns, alignment_map.evidence_revision))
+        sid = local_id_map.get((reflexes, scope))
+        if sid is None:
+            sid = format_local_set_id(len(local_id_map) + 1, tag)
+            local_id_map = {**local_id_map, (reflexes, scope): sid}
+        item = make_set(reflexes, scope, records, sid)
         sets.append(item)
         category = "boundary" if all(e.kind == "boundary" for _, e, _, _, _ in records.values()) else "material"
         entry = aggregates.setdefault((reflexes, category), ({}, []))
         entry[0].update(records)
         entry[1].append(item.set_id)
-    patterns = tuple(make_set(reflexes, None, records,
-        "csp-" + digest([reflexes, category, columns, alignment_map.evidence_revision]),
-        tuple(sorted(members))) for (reflexes, category), (records, members) in aggregates.items())
-    return CorrespondenceInventory(node_ids=columns, alignment_count=len(alignment_map.alignments),
-        sets=tuple(sorted(sets, key=_sort_key)), recurrence_patterns=tuple(sorted(patterns, key=_sort_key)))
+    patterns = []
+    for (reflexes, category), (records, members) in aggregates.items():
+        pid = pattern_id_map.get((reflexes, category))
+        if pid is None:
+            pid = format_pattern_id(len(pattern_id_map) + 1, tag)
+            pattern_id_map = {**pattern_id_map, (reflexes, category): pid}
+        patterns.append(make_set(reflexes, None, records, pid, tuple(sorted(members))))
+    return CorrespondenceInventory(
+        node_ids=columns,
+        alignment_count=len(alignment_map.alignments),
+        sets=tuple(sorted(sets, key=lambda item: (_sort_key(item), item.scope_id or ""))),
+        recurrence_patterns=tuple(sorted(patterns, key=lambda item: (_sort_key(item), item.set_id))),
+    )
 
 
 def _set_contexts(
@@ -786,7 +992,7 @@ def _resolve_context_patterns(
         item.set_id
         and item.scope_id is not None
         and not item.member_set_ids
-        and not item.set_id.startswith("csp-")
+        and not is_pattern_id(item.set_id)
         for item in sets
     )
     if has_local and not recurrence_sets:
@@ -811,7 +1017,7 @@ def _resolve_context_patterns(
         is_pattern = (
             item.scope_id is None
             or bool(item.member_set_ids)
-            or item.set_id.startswith("csp-")
+            or is_pattern_id(item.set_id)
         )
         pattern = item if is_pattern else csu_to_csp.get(item.set_id)
         if (
@@ -844,15 +1050,23 @@ def _collect_pattern_occurrences(
     if alignment_map.evidence_revision is not None:
         csu_to_csp_id: dict[str, str] = {}
         fallback_by_key: dict[tuple[tuple[str | None, ...], str], str] = {}
+        compact_id_lookup = unit_set_id_map(alignment_map, columns)
         for pattern in patterns:
             if pattern.member_set_ids:
                 for member_id in pattern.member_set_ids:
                     csu_to_csp_id[member_id] = pattern.set_id
             else:
-                boundary_id = "csp-" + digest(
+                legacy_boundary_id = "csp-" + digest(
                     [pattern.segments, "boundary", columns, alignment_map.evidence_revision]
                 )
-                cat = "boundary" if pattern.set_id == boundary_id else "material"
+                cat = (
+                    "boundary"
+                    if (
+                        pattern.set_id == legacy_boundary_id
+                        or is_boundary_only_column(pattern.segments)
+                    )
+                    else "material"
+                )
                 fallback_by_key[(pattern.segments, cat)] = pattern.set_id
 
         for alignment in alignment_map.alignments:
@@ -886,10 +1100,13 @@ def _collect_pattern_occurrences(
                 reflexes = tuple(row[col_idx] for row in node_rows)
                 if all(segment is None for segment in reflexes):
                     continue
-                csu_id = unit_set_id(
-                    reflexes, evidence.scope_id, columns, alignment_map.evidence_revision
-                )
-                pattern_id = csu_to_csp_id.get(csu_id)
+                csu_id = compact_id_lookup.get((reflexes, evidence.scope_id))
+                pattern_id = csu_to_csp_id.get(csu_id) if csu_id is not None else None
+                if pattern_id is None:
+                    legacy_csu_id = unit_set_id(
+                        reflexes, evidence.scope_id, columns, alignment_map.evidence_revision
+                    )
+                    pattern_id = csu_to_csp_id.get(legacy_csu_id)
                 if pattern_id is None:
                     cat = "boundary" if evidence.kind == "boundary" else "material"
                     pattern_id = fallback_by_key.get((reflexes, cat))
@@ -1528,4 +1745,6 @@ __all__ = [
     "is_boundary_only_column",
     "normalize_ipa_base_symbol",
     "one_reading_per_node",
+    "unit_set_id",
+    "unit_set_id_map",
 ]

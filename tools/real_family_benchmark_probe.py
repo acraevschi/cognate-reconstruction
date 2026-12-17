@@ -68,7 +68,14 @@ from cognate_reconstruction.agent.service import ReconstructionService
 from cognate_reconstruction.agent.tools import default_tool_registry
 from cognate_reconstruction.agent.tools.inventory_evidence import column_bindings
 from cognate_reconstruction.agent.trajectory import TrajectoryDatasetBuilder
-from cognate_reconstruction.alignment.correspondence_sets import unit_set_id
+from cognate_reconstruction.alignment.correspondence_sets import (
+    unit_set_id,
+    unit_set_id_map,
+)
+from cognate_reconstruction.alignment.short_ids import (
+    format_local_set_id,
+    short_base36,
+)
 from cognate_reconstruction.alignment.lingpy_adapter import LingPyAligner
 from cognate_reconstruction.alignment.units import evidence_map, source_analyses
 from cognate_reconstruction.benchmarks import build_benchmark, definition_path, load_definition
@@ -2808,17 +2815,20 @@ def _replay_node_overlays(
 
     scored_children = child_beams
     seg_replayed = False
-    if seg_overlay_id is not None and seg_overlay_id in ctx.overlays:
-        scored_children = tuple(
-            _apply_overlay(beam, ctx, seg_overlay_id) for beam in child_beams
-        )
-        seg_replayed = True
+    if seg_overlay_id is not None:
+        resolved_seg = ctx.resolve_overlay_id(seg_overlay_id)
+        if resolved_seg in ctx.overlays:
+            scored_children = tuple(
+                _apply_overlay(beam, ctx, resolved_seg) for beam in child_beams
+            )
+            seg_replayed = True
 
     overrides: tuple[AlignmentOverride, ...] = ()
     aln_replayed = False
     if aln_overlay_id is not None:
-        if aln_overlay_id in ctx.alignment_overlays:
-            overrides = ctx.alignment_overrides(aln_overlay_id)
+        resolved_aln = ctx.resolve_alignment_overlay_id(aln_overlay_id)
+        if resolved_aln in ctx.alignment_overlays:
+            overrides = ctx.alignment_overrides(resolved_aln)
             aln_replayed = True
         else:
             # Fallback when upstream counterfactual beam shifts invalidated live joins_set_id:
@@ -3330,6 +3340,16 @@ def counterfactual_assembly_replay(
                         child_ids=child_ids,
                     )
                     if needs_rebind:
+                        rebind_tag = ""
+                        if reading.evidence_revision != committed.evidence_revision:
+                            base_tag = getattr(reading, "_id_revision_tag", "") or ""
+                            rev_suffix = f"r{short_base36(reading.evidence_revision, 4)}"
+                            rebind_tag = (
+                                base_tag
+                                if rev_suffix in base_tag
+                                else f"{base_tag}{rev_suffix}"
+                            )
+                            object.__setattr__(reading, "_id_revision_tag", rebind_tag)
                         new_bindings = column_bindings(reading, child_ids)
                         scored_scopes = {
                             piece.unit_id
@@ -3367,23 +3387,50 @@ def counterfactual_assembly_replay(
                                             f"boundary:{left_legacy}:{right_legacy}:{btok}",
                                             sc,
                                         )
+                        new_id_map = dict(unit_set_id_map(reading, tuple(child_ids)))
+                        next_extra_idx = len(new_id_map) + 1
+                        live_sid_to_scope: dict[str, str | None] = {}
+                        if live_reading is not None:
+                            for (_refs, sc), lsid in unit_set_id_map(
+                                live_reading, tuple(child_ids)
+                            ).items():
+                                live_sid_to_scope[lsid] = sc
                         old_to_new_set_id: dict[str, str] = {}
                         for comm in committed.request.commitments:
-                            for old_sc, new_sc in old_to_new_scope.items():
-                                candidate_old = unit_set_id(
-                                    comm.reflexes,
-                                    old_sc,
-                                    tuple(child_ids),
-                                    committed.evidence_revision,
-                                )
-                                if candidate_old == comm.set_id:
-                                    old_to_new_set_id[comm.set_id] = unit_set_id(
+                            matched_new_sc: str | None = None
+                            found = False
+                            if comm.set_id in live_sid_to_scope:
+                                old_sc = live_sid_to_scope[comm.set_id]
+                                matched_new_sc = old_to_new_scope.get(old_sc, old_sc)
+                                found = True
+                            if not found:
+                                for old_sc, new_sc in old_to_new_scope.items():
+                                    candidate_old = unit_set_id(
                                         comm.reflexes,
-                                        new_sc,
+                                        old_sc,
                                         tuple(child_ids),
-                                        reading.evidence_revision,
+                                        committed.evidence_revision,
                                     )
-                                    break
+                                    if candidate_old == comm.set_id:
+                                        matched_new_sc = new_sc
+                                        found = True
+                                        break
+                            if not found:
+                                for (_refs, new_sc), nsid in new_id_map.items():
+                                    if _refs == comm.reflexes and nsid == comm.set_id:
+                                        matched_new_sc = new_sc
+                                        found = True
+                                        break
+                            if found:
+                                key = (comm.reflexes, matched_new_sc)
+                                new_sid = new_id_map.get(key)
+                                if new_sid is None:
+                                    new_sid = format_local_set_id(
+                                        next_extra_idx, rebind_tag
+                                    )
+                                    next_extra_idx += 1
+                                    new_id_map[key] = new_sid
+                                old_to_new_set_id[comm.set_id] = new_sid
                         rebound_commitments = tuple(
                             comm.model_copy(
                                 update={

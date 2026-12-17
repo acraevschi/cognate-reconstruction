@@ -323,7 +323,7 @@ class CorrespondenceCommitment(WorkbenchModel):
 
     set_id: NonEmptyStr = Field(
         description=(
-            'Exact local csu-* ID under this evidence/orders/overlays. Re-derived; stale or pattern IDs cannot authorize a local commitment.'
+            'Exact local U* ID under this evidence/orders/overlays. Re-derived; stale or pattern IDs cannot authorize a local commitment.'
         ),
     )
     reflexes: tuple[str | None, ...] = Field(
@@ -604,14 +604,14 @@ class SharedCorrespondenceClaim(WorkbenchModel):
     """One model-approved value over a recurrence pattern's local sets.
 
     A descriptive pattern is a retrieval handle, never automatic equivalence.
-    Omit member_set_ids to apply to all current local csu-* members of
+    Omit member_set_ids to apply to all current local U* members of
     pattern_id (optionally carving exceptions via exclude_set_ids or separate
     local choices), or supply an explicit member_set_ids subset. Counts and
     reflexes are re-derived for each member, rather than retranscribed.
     """
     pattern_id: NonEmptyStr = Field(
         description=(
-            "Active recurrence pattern ID (csp-*) from summarize_correspondences(reading='recurrence') "
+            "Active recurrence pattern ID (P*) from summarize_correspondences(reading='recurrence') "
             "under current overlays."
         ),
     )
@@ -619,8 +619,8 @@ class SharedCorrespondenceClaim(WorkbenchModel):
         default=None,
         min_length=1,
         description=(
-            "Optional explicit non-empty sequence of unique local csu-* IDs belonging to pattern_id. "
-            "Omit (or set null) to auto-expand to all current local csu-* members of pattern_id "
+            "Optional explicit non-empty sequence of unique local U* IDs belonging to pattern_id. "
+            "Omit (or set null) to auto-expand to all current local U* members of pattern_id "
             "(minus exclude_set_ids). Cannot be combined with non-empty exclude_set_ids, and expanded "
             "members must not overlap choices or commitments under the same conditioning."
         ),
@@ -628,7 +628,7 @@ class SharedCorrespondenceClaim(WorkbenchModel):
     exclude_set_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
-            "Optional unique local csu-* IDs belonging to pattern_id to exclude when member_set_ids "
+            "Optional unique local U* IDs belonging to pattern_id to exclude when member_set_ids "
             "is omitted or null (for local exceptions). Cannot be combined with explicit member_set_ids, "
             "and must leave at least one member set."
         ),
@@ -742,8 +742,8 @@ class ProtoInventorySpec(WorkbenchModel):
     shared_claims: tuple[SharedCorrespondenceClaim, ...] = Field(
         default=(),
         description=(
-            "Optional shared correspondence claims over active csp-* patterns and "
-            "their member csu-* sets."
+            "Optional shared correspondence claims over active P* patterns and "
+            "their member U* sets."
         ),
     )
     commitments: tuple[CorrespondenceCommitment, ...] = Field(

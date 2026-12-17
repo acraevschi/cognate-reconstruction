@@ -55,6 +55,7 @@ from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.agent.tools.inventory_evidence import node_inventory
 from cognate_reconstruction.schemas.common import WorkbenchModel
 from cognate_reconstruction.schemas.inventory import AlignmentOverride
+from cognate_reconstruction.alignment.short_ids import format_analysis_id
 from cognate_reconstruction.alignment.units import (
     expanded_lexicons,
     filter_lexicon_by_beam_top_k,
@@ -180,6 +181,7 @@ def _check_rows_are_the_childrens_forms(
                 ),
             )
         canonical_by_compat: dict[str, set[str]] = {}
+        canon_by_legacy: dict[str, str] = {}
         matching: set[str] = set()
         for form in canonical_forms:
             if form.analysis is None:
@@ -190,10 +192,12 @@ def _check_rows_are_the_childrens_forms(
                 for piece in form.analysis.pieces
             ):
                 canon_digest = digest(form.analysis.model_dump(mode="json"))
-                matching.add(canon_digest)
+                canon_short = format_analysis_id(canon_digest)
+                matching.add(canon_short)
+                canon_by_legacy[canon_digest] = canon_short
                 canonical_by_compat.setdefault(
                     form.analysis.compatibility_key(), set()
-                ).add(canon_digest)
+                ).add(canon_short)
         supplied = (
             override.analysis_ids[child_index]
             if override.analysis_ids
@@ -202,13 +206,16 @@ def _check_rows_are_the_childrens_forms(
         if supplied is not None:
             if supplied in matching:
                 matching = {supplied}
+            elif supplied in canon_by_legacy:
+                matching = {canon_by_legacy[supplied]}
             else:
-                # Also map raw pre-merge analysis digest to its post-merge
-                # canonical digest when unambiguous.
+                # Also map raw pre-merge analysis ID/digest to its post-merge
+                # canonical ID when unambiguous.
                 raw_mapped: set[str] = set()
                 for form in raw_forms:
                     for analysis in source_analyses(form):
-                        if digest(analysis.model_dump(mode="json")) == supplied:
+                        raw_digest = digest(analysis.model_dump(mode="json"))
+                        if supplied in (format_analysis_id(raw_digest), raw_digest):
                             raw_mapped.update(
                                 canonical_by_compat.get(
                                     analysis.compatibility_key(), ()
@@ -279,7 +286,7 @@ def realign(
         )
     except Exception:
         if overlay_id not in prior_overlay_ids:
-            context.alignment_overlays.pop(overlay_id, None)
+            context.discard_alignment_overlay(overlay_id)
         raise
 
     invalidated = tuple(
@@ -337,7 +344,7 @@ def _verify_joins(
         source_delta[named] = source_gained
         if source_gained > 0:
             continue
-        del context.alignment_overlays[overlay_id]
+        context.discard_alignment_overlay(overlay_id)
         raise ToolInputError(
             f"the realignment of concept {override.concept_id!r} claims to join "
             f"set {named!r}, which gained {source_gained} source column(s) and {gained} independent support",
