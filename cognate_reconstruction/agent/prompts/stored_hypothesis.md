@@ -81,9 +81,9 @@
    complementary proto-environments, commit the **same** `pattern_id` twice in
    `shared_claims`—once with an explicit conditioning environment and once with
    `conditioning: null` for the elsewhere branch—e.g.
-   `{"pattern_id": "csp-...", "conditioning": "_ {i, e}", "proto_segment": "k", "confidence": 0.9, "rationale": "...", "directionality_rationale": "..."}`
+   `{"pattern_id": "csp-...", "rationale": "...", "directionality_rationale": "...", "proto_segment": "k", "confidence": 0.9, "conditioning": "_ {i, e}"}`
    plus
-   `{"pattern_id": "csp-...", "conditioning": null, "proto_segment": "tʃ", "confidence": 0.9, "rationale": "..."}`.
+   `{"pattern_id": "csp-...", "rationale": "...", "proto_segment": "tʃ", "confidence": 0.9, "conditioning": null}`.
    Conditioned claims obey the **Strict Elsewhere Condition**: `conditioning: null`
    applies only when no conditioned claim fires on that column (any satisfied
    conditioned claim supersedes the unconditioned elsewhere branch regardless of

@@ -1879,18 +1879,6 @@ class ContrastReductionReport(WorkbenchModel):
 class TestSoundLawArgs(WorkbenchModel):
     """Parse and test one literal child-to-parent sound rule on active child forms."""
 
-    dsl: NonEmptyStr = Field(
-        description=(
-            "Child-to-parent sound-law DSL: 'target > replacement' or "
-            "'target > replacement / left _ right'. Space-separate multi-token "
-            "sequences; 'Ø'/'∅' is allowed only in replacement (forbidden in "
-            "target); '#' anchors the focus directly at word start ('#_' with "
-            "empty left context) or word end ('_#' with empty right context — "
-            "combining '#' with tokens on the same side of '_' never matches); "
-            "'+'/'-' boundaries are allowed in environment only; identity "
-            "rules (target == replacement) are rejected."
-        ),
-    )
     source_child_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=1,
         description=(
@@ -1910,6 +1898,18 @@ class TestSoundLawArgs(WorkbenchModel):
         description=(
             "Optional segmentation_overlay_id from segment_morphemes under "
             "which forms are read."
+        ),
+    )
+    dsl: NonEmptyStr = Field(
+        description=(
+            "Child-to-parent sound-law DSL: 'target > replacement' or "
+            "'target > replacement / left _ right'. Space-separate multi-token "
+            "sequences; 'Ø'/'∅' is allowed only in replacement (forbidden in "
+            "target); '#' anchors the focus directly at word start ('#_' with "
+            "empty left context) or word end ('_#' with empty right context — "
+            "combining '#' with tokens on the same side of '_' never matches); "
+            "'+'/'-' boundaries are allowed in environment only; identity "
+            "rules (target == replacement) are rejected."
         ),
     )
 
@@ -1951,18 +1951,18 @@ class CascadeRuleSpec(WorkbenchModel):
             "DSL and child scope."
         ),
     )
-    dsl: NonEmptyStr = Field(
-        description=(
-            "One child-to-parent rule in the sound-law DSL ('target > repl' or "
-            "'target > repl / left _ right', e.g. 'f > p / #_'; empty target "
-            "and identity rules are rejected). Rules run in the order given."
-        ),
-    )
     source_child_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=1,
         description=(
             "Distinct active direct child node IDs this rule is applied to "
             "(descendant leaves are not accepted)."
+        ),
+    )
+    dsl: NonEmptyStr = Field(
+        description=(
+            "One child-to-parent rule in the sound-law DSL ('target > repl' or "
+            "'target > repl / left _ right', e.g. 'f > p / #_'; empty target "
+            "and identity rules are rejected). Rules run in the order given."
         ),
     )
 
@@ -1996,15 +1996,6 @@ class CascadeRuleSpec(WorkbenchModel):
 class TestRuleCascadeArgs(WorkbenchModel):
     """Preview an ordered cascade of child-to-parent sound rules on active child forms."""
 
-    rules: tuple[CascadeRuleSpec, ...] = Field(
-        min_length=1,
-        description=(
-            "Non-empty ordered list of CascadeRuleSpec objects (strictly dsl, "
-            "source_child_ids, and optional unique rule_id; confidence, "
-            "rationale, directionality_rationale, and validation_call_id are "
-            "forbidden here)."
-        ),
-    )
     concept_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description="Optional concept IDs to evaluate; empty evaluates all concepts at this node.",
@@ -2023,6 +2014,15 @@ class TestRuleCascadeArgs(WorkbenchModel):
             "counts/IDs, and bounded changed/unchanged form diff samples while "
             "omitting full final_forms; full adds complete per-form rule reports "
             "and full final_forms (prefer bounded concept_ids)."
+        ),
+    )
+    rules: tuple[CascadeRuleSpec, ...] = Field(
+        min_length=1,
+        description=(
+            "Non-empty ordered list of CascadeRuleSpec objects (strictly dsl, "
+            "source_child_ids, and optional unique rule_id; confidence, "
+            "rationale, directionality_rationale, and validation_call_id are "
+            "forbidden here)."
         ),
     )
 
@@ -2156,6 +2156,26 @@ class TestRuleCascadeResult(WorkbenchModel):
 class TestProtoAssemblyArgs(WorkbenchModel):
     """Preview what a proposed inventory assembles, before committing it."""
 
+    segmentation_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional segmentation_overlay_id from segment_morphemes; must "
+            "match the overlay used when surveying set_ids."
+        ),
+    )
+    alignment_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional alignment_overlay_id from realign; must match the "
+            "overlay used when surveying set_ids."
+        ),
+    )
+    concept_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            'Empty reports all concepts. Batches may combine only for identical hypotheses/evidence; changing reporting detail or selection does not change choices.'
+        ),
+    )
     unit_orders: tuple[UnitOrderClaim, ...] = Field(
         default=(),
         description=(
@@ -2164,7 +2184,14 @@ class TestProtoAssemblyArgs(WorkbenchModel):
             "evidence_revision and invalidates prior set_ids."
         ),
     )
-
+    phoneme_classes: tuple[PhonemeClassDefinition, ...] = Field(
+        default=(),
+        description=(
+            "Model-authored phoneme/grapheme class definitions (allowed when "
+            "--phoneme-class-mode=model; referenced as $CLASS_ID in "
+            "conditioning and sound rules)."
+        ),
+    )
     shared_claims: tuple[SharedCorrespondenceClaim, ...] = Field(
         default=(),
         description=(
@@ -2213,34 +2240,6 @@ class TestProtoAssemblyArgs(WorkbenchModel):
         description=(
             "Optional atomic retain/drop dispositions for peripheral single-witness "
             "spans identified by peripheral_span_id."
-        ),
-    )
-    phoneme_classes: tuple[PhonemeClassDefinition, ...] = Field(
-        default=(),
-        description=(
-            "Model-authored phoneme/grapheme class definitions (allowed when "
-            "--phoneme-class-mode=model; referenced as $CLASS_ID in "
-            "conditioning and sound rules)."
-        ),
-    )
-    concept_ids: tuple[NonEmptyStr, ...] = Field(
-        default=(),
-        description=(
-            'Empty reports all concepts. Batches may combine only for identical hypotheses/evidence; changing reporting detail or selection does not change choices.'
-        ),
-    )
-    segmentation_overlay_id: NonEmptyStr | None = Field(
-        default=None,
-        description=(
-            "Optional segmentation_overlay_id from segment_morphemes; must "
-            "match the overlay used when surveying set_ids."
-        ),
-    )
-    alignment_overlay_id: NonEmptyStr | None = Field(
-        default=None,
-        description=(
-            "Optional alignment_overlay_id from realign; must match the "
-            "overlay used when surveying set_ids."
         ),
     )
     detail: AssemblyDetail = Field(
@@ -2838,22 +2837,6 @@ class RealignArgs(WorkbenchModel):
     accept the aligner's output.
     """
 
-    unit_orders: tuple[UnitOrderClaim, ...] = Field(
-        default=(),
-        description=(
-            "Optional explicit morpheme/unit orderings matching the current "
-            "evidence reading."
-        ),
-    )
-
-    overrides: tuple[AlignmentOverride, ...] = Field(
-        min_length=1,
-        description=(
-            "Non-empty list of per-concept (or per-unit) alignment overrides "
-            "with rows in active child_node_ids order; (concept_id, unit_id) "
-            "pairs must be unique."
-        ),
-    )
     base_alignment_overlay_id: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -2872,6 +2855,21 @@ class RealignArgs(WorkbenchModel):
         description=(
             "Required linguistic justification explaining why the aligner's "
             "columns are being overridden."
+        ),
+    )
+    unit_orders: tuple[UnitOrderClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional explicit morpheme/unit orderings matching the current "
+            "evidence reading."
+        ),
+    )
+    overrides: tuple[AlignmentOverride, ...] = Field(
+        min_length=1,
+        description=(
+            "Non-empty list of per-concept (or per-unit) alignment overrides "
+            "with rows in active child_node_ids order; (concept_id, unit_id) "
+            "pairs must be unique."
         ),
     )
 
@@ -2936,17 +2934,6 @@ class RealignResult(WorkbenchModel):
 class MorphemeSegmentation(WorkbenchModel):
     """Boundary-only segmentation edit for one form (add, move, or remove '+'/'-' boundaries while preserving every phonetic token identically in order)."""
 
-    analysis_claim: tuple[PieceAnalysisClaim, ...] | None = Field(
-        default=None,
-        description=(
-            "Optional explicit cognate-unit analysis in surface order covering "
-            "every position 0..len(segments)-1. Null preserves known analysis. "
-            "To unify split cognate annotations on a form (keeping segments "
-            "unchanged), supply BOTH unit_id='cog:<target>' and "
-            "cognate_set_id='<target>'. This is a recorded model claim; "
-            "cognacy is never inferred from spelling."
-        ),
-    )
     form_id: NonEmptyStr = Field(
         description="Exact form_id of the lexical form to re-segment (each form_id may appear at most once per call)."
     )
@@ -2958,24 +2945,35 @@ class MorphemeSegmentation(WorkbenchModel):
             "only '+' or '-' morphological boundaries."
         ),
     )
+    analysis_claim: tuple[PieceAnalysisClaim, ...] | None = Field(
+        default=None,
+        description=(
+            "Optional explicit cognate-unit analysis in surface order covering "
+            "every position 0..len(segments)-1. Null preserves known analysis. "
+            "To unify split cognate annotations on a form (keeping segments "
+            "unchanged), supply BOTH unit_id='cog:<target>' and "
+            "cognate_set_id='<target>'. This is a recorded model claim; "
+            "cognacy is never inferred from spelling."
+        ),
+    )
 
 
 class SegmentMorphemesArgs(WorkbenchModel):
     """Create a temporary boundary-only segmentation overlay over forms at this node."""
 
+    base_overlay_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional prior segmentation_overlay_id to build incrementally upon.",
+    )
+    rationale: NonEmptyStr = Field(
+        description="Required linguistic justification for the proposed morpheme boundary edits."
+    )
     segmentations: tuple[MorphemeSegmentation, ...] = Field(
         min_length=1,
         description=(
             "Non-empty list of MorphemeSegmentation edits (unique form_id per "
             "entry; only '+' and '-' boundaries may be added, moved, or removed)."
         ),
-    )
-    rationale: NonEmptyStr = Field(
-        description="Required linguistic justification for the proposed morpheme boundary edits."
-    )
-    base_overlay_id: NonEmptyStr | None = Field(
-        default=None,
-        description="Optional prior segmentation_overlay_id to build incrementally upon.",
     )
 
 
@@ -3006,6 +3004,25 @@ class CommittedSoundRule(WorkbenchModel):
             "derives one from the exact DSL and child scope."
         ),
     )
+    source_child_ids: tuple[NonEmptyStr, ...] = Field(
+        min_length=1,
+        description=(
+            "Active child node IDs this rule is applied to. Must equal the "
+            "source_child_ids of the test_sound_law call that validated it."
+        ),
+    )
+    rationale: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            'Required on every rule when there is more than one; a single-rule commit may use summary.'
+        ),
+    )
+    directionality_rationale: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            'Required for mechanically detected deletion/merger. State proposed history, available evidence and uncertainty; unavailable outgroups are not a reason to invent evidence. The harness checks presence, not historical truth.'
+        ),
+    )
     dsl: NonEmptyStr = Field(
         description=(
             'Literal child-to-parent DSL tested under this scope/overlay. Equivalent parsed spelling is resolved mechanically.'
@@ -3016,13 +3033,6 @@ class CommittedSoundRule(WorkbenchModel):
         description=(
             "Fixed. Rules are operational child-to-parent transformations; the "
             "harness never inverts a conventional forward historical law."
-        ),
-    )
-    source_child_ids: tuple[NonEmptyStr, ...] = Field(
-        min_length=1,
-        description=(
-            "Active child node IDs this rule is applied to. Must equal the "
-            "source_child_ids of the test_sound_law call that validated it."
         ),
     )
     confidence: float = Field(
@@ -3048,18 +3058,6 @@ class CommittedSoundRule(WorkbenchModel):
         default=(),
         description=(
             'Optional supported form subset; omission uses the resolved validation forms.'
-        ),
-    )
-    rationale: NonEmptyStr | None = Field(
-        default=None,
-        description=(
-            'Required on every rule when there is more than one; a single-rule commit may use summary.'
-        ),
-    )
-    directionality_rationale: NonEmptyStr | None = Field(
-        default=None,
-        description=(
-            'Required for mechanically detected deletion/merger. State proposed history, available evidence and uncertainty; unavailable outgroups are not a reason to invent evidence. The harness checks presence, not historical truth.'
         ),
     )
 
@@ -3104,6 +3102,12 @@ class CommitReconstructionArgs(WorkbenchModel):
             "the prompt payload."
         ),
     )
+    summary: NonEmptyStr = Field(
+        description=(
+            "A concise statement of the reconstruction and the evidence "
+            "supporting it."
+        ),
+    )
     segmentation_overlay_id: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -3133,12 +3137,6 @@ class CommitReconstructionArgs(WorkbenchModel):
         description=(
             "Every unresolved irregularity, each naming a form_id or "
             "concept_id. Use an empty list when none remain."
-        ),
-    )
-    summary: NonEmptyStr = Field(
-        description=(
-            "A concise statement of the reconstruction and the evidence "
-            "supporting it."
         ),
     )
 

@@ -281,16 +281,16 @@ class CriticAssessment(WorkbenchModel):
     evidence_channel: EvidenceChannel = (
         EvidenceChannel.INFERENCE_AVAILABLE_DAUGHTER_FITTING
     )
-    verdict: CritiqueVerdict
-    defect_category: DefectCategory
     cited_source_ids: tuple[str, ...] = ()
     cited_call_ids: tuple[str, ...] = ()
     cited_set_ids: tuple[str, ...] = ()
     cited_column_indices: tuple[int, ...] = ()
     observed_discrepancy: NonEmptyStr
     potential_consequence: NonEmptyStr
-    uncertainty_label: UncertaintyLabel
     discriminating_check_or_falsifier: NonEmptyStr
+    verdict: CritiqueVerdict
+    defect_category: DefectCategory
+    uncertainty_label: UncertaintyLabel
     repaired_examples: tuple[str, ...] = ()
     newly_broken_examples: tuple[str, ...] = ()
     is_fallible_interpretation: bool = False
@@ -1487,22 +1487,6 @@ def critic_tool_definition() -> LLMToolDefinition:
                     "type": "string",
                     "description": "The packet_id (blind code) of the evaluated packet.",
                 },
-                "verdict": {
-                    "type": "string",
-                    "enum": [v.value for v in CritiqueVerdict],
-                    "description": (
-                        "Top-level verdict: 'defect_found', 'legitimate_no_objection', "
-                        "or 'genuine_ambiguity_noted'."
-                    ),
-                },
-                "defect_category": {
-                    "type": "string",
-                    "enum": [c.value for c in DefectCategory],
-                    "description": (
-                        "Specific defect category when verdict == 'defect_found', "
-                        "or 'none' otherwise."
-                    ),
-                },
                 "cited_source_ids": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -1542,6 +1526,26 @@ def critic_tool_definition() -> LLMToolDefinition:
                     "type": "string",
                     "description": "Downstream impact on reconstruction or forward prediction.",
                 },
+                "discriminating_check_or_falsifier": {
+                    "type": "string",
+                    "description": "Specific check, query, or revision test that verifies this assessment.",
+                },
+                "verdict": {
+                    "type": "string",
+                    "enum": [v.value for v in CritiqueVerdict],
+                    "description": (
+                        "Top-level verdict: 'defect_found', 'legitimate_no_objection', "
+                        "or 'genuine_ambiguity_noted'."
+                    ),
+                },
+                "defect_category": {
+                    "type": "string",
+                    "enum": [c.value for c in DefectCategory],
+                    "description": (
+                        "Specific defect category when verdict == 'defect_found', "
+                        "or 'none' otherwise."
+                    ),
+                },
                 "uncertainty_label": {
                     "type": "string",
                     "enum": [u.value for u in UncertaintyLabel],
@@ -1549,10 +1553,6 @@ def critic_tool_definition() -> LLMToolDefinition:
                         "Epistemic status: 'exact_mechanical', 'warranted_inference_critique', "
                         "'genuine_underdetermination', or 'no_defect'."
                     ),
-                },
-                "discriminating_check_or_falsifier": {
-                    "type": "string",
-                    "description": "Specific check, query, or revision test that verifies this assessment.",
                 },
                 "repaired_examples": {
                     "type": "array",
@@ -1567,16 +1567,16 @@ def critic_tool_definition() -> LLMToolDefinition:
             },
             "required": [
                 "packet_id",
-                "verdict",
-                "defect_category",
                 "cited_source_ids",
                 "cited_call_ids",
                 "cited_set_ids",
                 "cited_column_indices",
                 "observed_discrepancy",
                 "potential_consequence",
-                "uncertainty_label",
                 "discriminating_check_or_falsifier",
+                "verdict",
+                "defect_category",
+                "uncertainty_label",
                 "repaired_examples",
                 "newly_broken_examples",
             ],

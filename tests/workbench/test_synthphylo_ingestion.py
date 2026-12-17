@@ -1368,7 +1368,7 @@ def test_canonical_sha256_digests_unchanged_after_synthphylo_ingestion() -> None
     )
     assert (
         digests["the agent instructions"]
-        == "8cb7fd072b66af8cb5be3966b296358c772c7ce64af9a0f077a49b8408086326"
+        == "aea25142494115cee2045ad9135b974bfb3f2749b5435fe9c4d140ce043a0dde"
     )
     assert (
         digests["the node commit requirements"]
@@ -1376,7 +1376,7 @@ def test_canonical_sha256_digests_unchanged_after_synthphylo_ingestion() -> None
     )
     assert (
         digests["the tool schemas"]
-        == "5803626df825a4e5c00882796ab31b0696b756d29f2b1b768a225ca7eaa5b0bf"
+        == "719d982f99fcd2b05f994256010160447d12e87136ed26b475a44a767c03a4e2"
     )
 
     # Full-payload digests remain pinned too.
@@ -1395,11 +1395,11 @@ def test_canonical_sha256_digests_unchanged_after_synthphylo_ingestion() -> None
     fp_digests = cli._behavioural_input_digests(fp_args)
     assert (
         fp_digests["the agent instructions"]
-        == "a97c77f3358fd0b2e3bb96589b5209a1f1f31807328c78380b94e3d4f79f4791"
+        == "fbb3108d0cf1a551391bd9ea4f46b9c83ce1e924141548b15d3ecd6f8566ee7d"
     )
     assert (
         fp_digests["the tool schemas"]
-        == "e173a9abca74813cb22cd95f20f9e9a02ec333177bfe5bf3272f5412af59ab90"
+        == "702b4b9acac3c90167a7df0328d4a9d9cabadb9d017522b12b92c22683333082"
     )
 
 

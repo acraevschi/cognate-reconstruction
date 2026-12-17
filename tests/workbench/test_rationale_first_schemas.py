@@ -1,0 +1,489 @@
+"""Verify rationale-first JSON Schema property ordering across all LLM-produced schemas."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cognate_reconstruction.agent.providers.litellm_provider import (
+    _prepare_gemini_tool_parameters,
+)
+from cognate_reconstruction.agent.schemas import (
+    CommitReconstructionArgs,
+    CommittedSoundRule,
+    RealignArgs,
+    SegmentMorphemesArgs,
+)
+from cognate_reconstruction.agent.tools import default_tool_registry
+from cognate_reconstruction.agent.tools.stored_hypothesis import (
+    LocalCorrespondenceChoice,
+)
+from cognate_reconstruction.evaluation.critic import (
+    CriticAssessment,
+    critic_tool_definition,
+)
+from cognate_reconstruction.schemas.evidence import UnitOrderClaim
+from cognate_reconstruction.schemas.inventory import (
+    AlignmentOverride,
+    CorrespondenceCommitment,
+    ResidueDisposition,
+    SegmentRestoration,
+    SharedCorrespondenceClaim,
+    SpanDisposition,
+)
+from cognate_reconstruction.schemas.phoneme_classes import PhonemeClassDefinition
+from cognate_reconstruction.schemas.rules import AnomalyReport
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _assert_ordered_groups(keys: list[str], *groups: tuple[str, ...]) -> None:
+    """Assert every key in group i appears strictly before every key in group i+1."""
+    positions = {key: idx for idx, key in enumerate(keys)}
+    for group in groups:
+        for key in group:
+            assert key in positions, f"Expected key {key!r} in schema properties {keys}"
+    for earlier, later in zip(groups, groups[1:]):
+        max_earlier = max(positions[k] for k in earlier)
+        min_later = min(positions[k] for k in later)
+        assert max_earlier < min_later, (
+            f"Expected all of {earlier} before all of {later}; got order {keys}"
+        )
+
+
+def _gemini_object_properties(schema: dict[str, Any], path: tuple[str, ...]) -> list[str]:
+    """Walk an unpacked Gemini tool parameter schema to an object's property key order."""
+    node: dict[str, Any] = schema
+    for step in path:
+        if step == "[]":
+            node = node["items"]
+        else:
+            node = node["properties"][step]
+    return list(node["properties"].keys())
+
+
+@pytest.mark.parametrize("protocol", ["stored-hypothesis", "full-payload"])
+def test_exported_tool_schemas_preserve_rationale_first_order(protocol: str) -> None:
+    registry = default_tool_registry(inventory_protocol=protocol)
+    defs_by_name = {d.name: d.parameters for d in registry.definitions()}
+
+    # 1. commit_reconstruction
+    commit_schema = defs_by_name["commit_reconstruction"]
+    commit_props = list(commit_schema["properties"].keys())
+    commit_tail = ("rules", "inventory", "anomalies") + (
+        ("hypothesis_id",) if protocol == "stored-hypothesis" else ()
+    )
+    _assert_ordered_groups(commit_props, ("node_id",), ("summary",), commit_tail)
+
+    commit_defs = commit_schema["$defs"]
+    _assert_ordered_groups(
+        list(commit_defs["AnomalyReport"]["properties"].keys()),
+        ("form_id", "concept_id"),
+        ("explanation",),
+        ("anomaly_type",),
+    )
+    _assert_ordered_groups(
+        list(commit_defs["CommittedSoundRule"]["properties"].keys()),
+        ("rule_id", "source_child_ids"),
+        ("rationale", "directionality_rationale"),
+        ("dsl", "direction", "confidence"),
+    )
+    _assert_ordered_groups(
+        list(commit_defs["CorrespondenceCommitment"]["properties"].keys()),
+        ("set_id", "reflexes", "support"),
+        ("rationale", "directionality_rationale"),
+        ("proto_segment", "confidence", "conditioning", "merges_with_set_id"),
+    )
+    _assert_ordered_groups(
+        list(commit_defs["SharedCorrespondenceClaim"]["properties"].keys()),
+        ("pattern_id", "member_set_ids", "exclude_set_ids"),
+        ("rationale", "directionality_rationale"),
+        ("proto_segment", "confidence", "conditioning"),
+    )
+    _assert_ordered_groups(
+        list(commit_defs["ResidueDisposition"]["properties"].keys()),
+        ("concept_id", "column_index", "evidence_column_id"),
+        ("explanation",),
+        ("proto_segment",),
+    )
+    _assert_ordered_groups(
+        list(commit_defs["SpanDisposition"]["properties"].keys()),
+        ("concept_id", "peripheral_span_id"),
+        ("rationale",),
+        ("action",),
+    )
+    _assert_ordered_groups(
+        list(commit_defs["SegmentRestoration"]["properties"].keys()),
+        ("concept_id", "unit_id", "before_column_index", "before_evidence_column_id"),
+        ("directionality_rationale",),
+        ("proto_segment", "restored_from_node_ids"),
+    )
+    _assert_ordered_groups(
+        list(commit_defs["UnitOrderClaim"]["properties"].keys()),
+        ("concept_id",),
+        ("rationale",),
+        ("unit_ids",),
+    )
+    _assert_ordered_groups(
+        list(commit_defs["PhonemeClassDefinition"]["properties"].keys()),
+        ("class_id", "scope_node_ids"),
+        ("description",),
+        ("features", "members"),
+    )
+
+    # 2. test_proto_assembly
+    asm_schema = defs_by_name["test_proto_assembly"]
+    asm_props = list(asm_schema["properties"].keys())
+    _assert_ordered_groups(
+        asm_props,
+        ("segmentation_overlay_id", "alignment_overlay_id", "concept_ids"),
+        ("unit_orders", "phoneme_classes"),
+        ("shared_claims", "commitments", "restorations"),
+    )
+    if protocol == "stored-hypothesis":
+        _assert_ordered_groups(
+            asm_props,
+            ("base_hypothesis_id",),
+            ("choices", "drop_set_ids", "drop_pattern_ids"),
+        )
+        _assert_ordered_groups(
+            list(asm_schema["$defs"]["LocalCorrespondenceChoice"]["properties"].keys()),
+            ("set_id",),
+            ("rationale", "directionality_rationale"),
+            ("proto_segment", "confidence", "conditioning", "merges_with_set_id"),
+        )
+
+    # 3. realign
+    realign_schema = defs_by_name["realign"]
+    _assert_ordered_groups(
+        list(realign_schema["properties"].keys()),
+        ("base_alignment_overlay_id", "segmentation_overlay_id"),
+        ("rationale",),
+        ("unit_orders", "overrides"),
+    )
+    _assert_ordered_groups(
+        list(realign_schema["$defs"]["AlignmentOverride"]["properties"].keys()),
+        ("concept_id", "unit_id", "analysis_ids"),
+        ("rationale",),
+        ("rows", "joins_set_id"),
+    )
+
+    # 4. segment_morphemes
+    seg_schema = defs_by_name["segment_morphemes"]
+    _assert_ordered_groups(
+        list(seg_schema["properties"].keys()),
+        ("base_overlay_id",),
+        ("rationale",),
+        ("segmentations",),
+    )
+    _assert_ordered_groups(
+        list(seg_schema["$defs"]["MorphemeSegmentation"]["properties"].keys()),
+        ("form_id",),
+        ("segments",),
+        ("analysis_claim",),
+    )
+
+    # 5. test_sound_law & test_rule_cascade
+    _assert_ordered_groups(
+        list(defs_by_name["test_sound_law"]["properties"].keys()),
+        ("source_child_ids", "concept_ids", "segmentation_overlay_id"),
+        ("dsl",),
+    )
+    cascade_schema = defs_by_name["test_rule_cascade"]
+    _assert_ordered_groups(
+        list(cascade_schema["properties"].keys()),
+        ("concept_ids", "segmentation_overlay_id", "detail"),
+        ("rules",),
+    )
+    _assert_ordered_groups(
+        list(cascade_schema["$defs"]["CascadeRuleSpec"]["properties"].keys()),
+        ("rule_id", "source_child_ids"),
+        ("dsl",),
+    )
+
+
+def test_gemini_unpacked_tool_schemas_preserve_rationale_first_order() -> None:
+    registry = default_tool_registry(inventory_protocol="stored-hypothesis")
+    defs = {d.name: _prepare_gemini_tool_parameters(d.parameters) for d in registry.definitions()}
+
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["commit_reconstruction"], ()),
+        ("node_id",),
+        ("summary",),
+        ("rules", "inventory", "anomalies", "hypothesis_id"),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["commit_reconstruction"], ("anomalies", "[]")),
+        ("form_id", "concept_id"),
+        ("explanation",),
+        ("anomaly_type",),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["commit_reconstruction"], ("rules", "[]")),
+        ("rule_id", "source_child_ids"),
+        ("rationale", "directionality_rationale"),
+        ("dsl", "direction", "confidence"),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["test_proto_assembly"], ("choices", "[]")),
+        ("set_id",),
+        ("rationale", "directionality_rationale"),
+        ("proto_segment", "confidence", "conditioning", "merges_with_set_id"),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["test_proto_assembly"], ("shared_claims", "[]")),
+        ("pattern_id", "member_set_ids", "exclude_set_ids"),
+        ("rationale", "directionality_rationale"),
+        ("proto_segment", "confidence", "conditioning"),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["test_proto_assembly"], ("span_dispositions", "[]")),
+        ("concept_id", "peripheral_span_id"),
+        ("rationale",),
+        ("action",),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["test_proto_assembly"], ("residue_dispositions", "[]")),
+        ("concept_id", "column_index", "evidence_column_id"),
+        ("explanation",),
+        ("proto_segment",),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["test_proto_assembly"], ("restorations", "[]")),
+        ("concept_id", "unit_id", "before_column_index", "before_evidence_column_id"),
+        ("directionality_rationale",),
+        ("proto_segment", "restored_from_node_ids"),
+    )
+    _assert_ordered_groups(
+        _gemini_object_properties(defs["realign"], ("overrides", "[]")),
+        ("concept_id", "unit_id", "analysis_ids"),
+        ("rationale",),
+        ("rows", "joins_set_id"),
+    )
+
+
+def test_critic_tool_and_model_schema_are_evidence_and_reasoning_first() -> None:
+    tool_def = critic_tool_definition()
+    for keys in (
+        list(tool_def.parameters["properties"].keys()),
+        list(tool_def.parameters["required"]),
+        list(CriticAssessment.model_json_schema()["properties"].keys()),
+    ):
+        _assert_ordered_groups(
+            keys,
+            ("packet_id",),
+            ("cited_source_ids", "cited_call_ids", "cited_set_ids", "cited_column_indices"),
+            ("observed_discrepancy", "potential_consequence", "discriminating_check_or_falsifier"),
+            ("verdict", "defect_category", "uncertainty_label"),
+        )
+
+
+def test_legacy_decision_first_json_payloads_remain_backward_compatible() -> None:
+    """Saved checkpoints and old-order JSON dicts still parse identically by key name."""
+    anomaly = AnomalyReport.model_validate_json(
+        json.dumps(
+            {
+                "anomaly_type": "unknown_irregularity",
+                "explanation": "Checked daughter forms; irregular vowel.",
+                "concept_id": "fire",
+            }
+        )
+    )
+    assert anomaly.concept_id == "fire"
+    assert anomaly.anomaly_type.value == "unknown_irregularity"
+
+    choice = LocalCorrespondenceChoice.model_validate_json(
+        json.dumps(
+            {
+                "set_id": "csu-abc",
+                "proto_segment": "p",
+                "confidence": 0.9,
+                "rationale": "Regular labial correspondence.",
+                "directionality_rationale": "Outgroup attests p.",
+            }
+        )
+    )
+    assert choice.proto_segment == "p"
+    assert choice.rationale == "Regular labial correspondence."
+
+    commitment = CorrespondenceCommitment.model_validate_json(
+        json.dumps(
+            {
+                "set_id": "csu-abc",
+                "reflexes": ["p", "f"],
+                "proto_segment": "p",
+                "support": 5,
+                "confidence": 0.9,
+                "rationale": "Regular lenition in child B.",
+            }
+        )
+    )
+    assert commitment.proto_segment == "p"
+    assert commitment.support == 5
+
+    shared = SharedCorrespondenceClaim.model_validate_json(
+        json.dumps(
+            {
+                "pattern_id": "csp-abc",
+                "proto_segment": "k",
+                "confidence": 0.9,
+                "rationale": "Palatalization before front vowels.",
+                "conditioning": "_ {i, e}",
+            }
+        )
+    )
+    assert shared.proto_segment == "k"
+    assert shared.conditioning == "_ {e, i}"
+
+    span = SpanDisposition.model_validate_json(
+        json.dumps(
+            {
+                "concept_id": "eye",
+                "peripheral_span_id": "pspan-1",
+                "action": "drop",
+                "rationale": "Single-daughter prefix absent in outgroups.",
+            }
+        )
+    )
+    assert span.action == "drop"
+
+    residue = ResidueDisposition.model_validate_json(
+        json.dumps(
+            {
+                "concept_id": "eye",
+                "column_index": 0,
+                "proto_segment": "m",
+                "explanation": "Retained initial consonant.",
+            }
+        )
+    )
+    assert residue.proto_segment == "m"
+
+    restoration = SegmentRestoration.model_validate_json(
+        json.dumps(
+            {
+                "concept_id": "eye",
+                "before_column_index": 0,
+                "proto_segment": "k",
+                "restored_from_node_ids": ["outgroup_a"],
+                "directionality_rationale": "Lost in all active daughters; attested in outgroup_a.",
+            }
+        )
+    )
+    assert restoration.proto_segment == "k"
+
+    unit_order = UnitOrderClaim.model_validate_json(
+        json.dumps(
+            {
+                "concept_id": "hand",
+                "unit_ids": ["cog:1", "cog:2"],
+                "rationale": "Consistent with daughter order.",
+            }
+        )
+    )
+    assert unit_order.unit_ids == ("cog:1", "cog:2")
+
+    override = AlignmentOverride.model_validate_json(
+        json.dumps(
+            {
+                "concept_id": "hand",
+                "rows": [["p", "a"], ["f", "a"]],
+                "rationale": "Align labial onsets.",
+            }
+        )
+    )
+    assert override.concept_id == "hand"
+
+    realign_args = RealignArgs.model_validate_json(
+        json.dumps(
+            {
+                "overrides": [
+                    {
+                        "concept_id": "hand",
+                        "rows": [["p", "a"], ["f", "a"]],
+                        "rationale": "Align labial onsets.",
+                    }
+                ],
+                "rationale": "Fix misaligned onset.",
+            }
+        )
+    )
+    assert realign_args.rationale == "Fix misaligned onset."
+
+    seg_args = SegmentMorphemesArgs.model_validate_json(
+        json.dumps(
+            {
+                "segmentations": [
+                    {
+                        "analysis_claim": [
+                            {"unit_id": "cog:1", "cognate_set_id": "1", "segment_indices": [0, 1]}
+                        ],
+                        "form_id": "child_a:hand:0",
+                        "segments": ["p", "a"],
+                    }
+                ],
+                "rationale": "Unify cognate annotation.",
+            }
+        )
+    )
+    assert seg_args.segmentations[0].form_id == "child_a:hand:0"
+
+    rule = CommittedSoundRule.model_validate_json(
+        json.dumps(
+            {
+                "dsl": "f > p / #_",
+                "source_child_ids": ["child_b"],
+                "confidence": 0.9,
+                "rationale": "Initial lenition.",
+            }
+        )
+    )
+    assert rule.dsl == "f > p / #_"
+
+    commit_args = CommitReconstructionArgs.model_validate_json(
+        json.dumps(
+            {
+                "node_id": "proto_ab",
+                "rules": [],
+                "anomalies": [],
+                "summary": "Identity baseline.",
+            }
+        )
+    )
+    assert commit_args.summary == "Identity baseline."
+
+    pclass = PhonemeClassDefinition.model_validate_json(
+        json.dumps(
+            {
+                "class_id": "STOP_CODA",
+                "features": ["stop"],
+                "members": ["p", "t", "k"],
+                "description": "Voiceless coda stops.",
+            }
+        )
+    )
+    assert pclass.description == "Voiceless coda stops."
+
+
+def test_prompt_json_examples_follow_rationale_first_order() -> None:
+    stored_md = (
+        ROOT / "cognate_reconstruction/agent/prompts/stored_hypothesis.md"
+    ).read_text(encoding="utf-8")
+    examples = re.findall(r'`(\{"pattern_id":[^`]+\})`', stored_md)
+    assert len(examples) == 2
+    for raw in examples:
+        parsed = json.loads(raw)
+        keys = list(parsed.keys())
+        assert keys.index("pattern_id") < keys.index("rationale") < keys.index("proto_segment")
+        if "directionality_rationale" in keys:
+            assert keys.index("directionality_rationale") < keys.index("proto_segment")
+
+    system_md = (
+        ROOT / "cognate_reconstruction/agent/prompts/system_prompt.md"
+    ).read_text(encoding="utf-8")
+    assert 'SpanDisposition(concept_id,\nperipheral_span_id, rationale=..., action="retain"|"drop")' in system_md
+    assert "Anomalies use form_id or concept_id, explanation, and anomaly_type." in system_md

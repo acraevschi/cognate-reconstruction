@@ -458,16 +458,6 @@ class AnomalyType(StrEnum):
 class AnomalyReport(WorkbenchModel):
     """One irregularity a session could not resolve; must specify at least one of form_id or concept_id."""
 
-    anomaly_type: AnomalyType = Field(
-        description=(
-            'Required field anomaly_type, not \'type\': loanword, morphological_leveling, taboo_deformation or unknown_irregularity. Use unknown_irregularity when cause is unresolved.'
-        ),
-    )
-    explanation: NonEmptyStr = Field(
-        description=(
-            'Required field explanation, not \'issue\': what is irregular and what you inspected. This records reasoning, not a historical grade.'
-        ),
-    )
     form_id: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -478,6 +468,16 @@ class AnomalyReport(WorkbenchModel):
         default=None,
         description=(
             'Give concept_id or form_id (or both) from this node; naming neither is refused.'
+        ),
+    )
+    explanation: NonEmptyStr = Field(
+        description=(
+            'Required field explanation, not \'issue\': what is irregular and what you inspected. This records reasoning, not a historical grade.'
+        ),
+    )
+    anomaly_type: AnomalyType = Field(
+        description=(
+            'Required field anomaly_type, not \'type\': loanword, morphological_leveling, taboo_deformation or unknown_irregularity. Use unknown_irregularity when cause is unresolved.'
         ),
     )
 

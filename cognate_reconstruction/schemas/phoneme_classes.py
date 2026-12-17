@@ -75,6 +75,17 @@ class PhonemeClassDefinition(WorkbenchModel):
             "starting with letter/underscore, without leading '$')."
         ),
     )
+    scope_node_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional node/language IDs scoping this class; empty applies "
+            "across all nodes in the family."
+        ),
+    )
+    description: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional human-readable phonological note.",
+    )
     features: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description=(
@@ -87,17 +98,6 @@ class PhonemeClassDefinition(WorkbenchModel):
         description=(
             "Sorted distinct exact phoneme/grapheme tokens belonging to this class."
         ),
-    )
-    scope_node_ids: tuple[NonEmptyStr, ...] = Field(
-        default=(),
-        description=(
-            "Optional node/language IDs scoping this class; empty applies "
-            "across all nodes in the family."
-        ),
-    )
-    description: NonEmptyStr | None = Field(
-        default=None,
-        description="Optional human-readable phonological note.",
     )
 
     @field_validator("class_id", mode="after")

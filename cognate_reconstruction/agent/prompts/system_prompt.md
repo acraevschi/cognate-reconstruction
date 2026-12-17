@@ -129,7 +129,7 @@ analysis.
    per-set explanations. Read missing_commit_requirements and supply those in a
    new preview. Summary and anomalies remain required at the final commit.
 6. If the preview returns a hypothesis_id with commit_ready=true, commit that
-   immutable inspected inventory with node_id, hypothesis_id, summary and anomalies.
+   immutable inspected inventory with node_id, summary, hypothesis_id and anomalies.
    Omit inventory, rules and overlay fields on a handle commit. The handle freezes
    them already. The compatible full-payload path commits inventory instead, with
    exactly the previewed choices. No successful preview means no nonempty commit.
@@ -154,7 +154,7 @@ claim. Neither policy guarantees monotonic scientific improvement.
 To resolve outer peripheral single-witness affixes or reduplications (`pspan-*`
 surfaced in `assembly_provenance.concepts[*].peripheral_spans` alongside
 `outgroup_attested`), pass `span_dispositions` (`SpanDisposition(concept_id,
-peripheral_span_id, action="retain"|"drop", rationale=...)`), which retains or
+peripheral_span_id, rationale=..., action="retain"|"drop")`), which retains or
 drops the peripheral span and its enclosing `+`/`-` boundary atomically.
 `pspan-*` IDs are stable across candidate tuples, and phonological commitments
 strictly outrank `span_dispositions` (carve a local `choice` exception if a
@@ -171,7 +171,7 @@ residue and held-out diagnostics are reports, not gates; do not manufacture clai
 to improve them. The visible development/held-out partition is not independent
 unseen-word evidence.
 
-Anomalies use anomaly_type, explanation and form_id or concept_id. Allowed types:
+Anomalies use form_id or concept_id, explanation, and anomaly_type. Allowed types:
 loanword, morphological_leveling, taboo_deformation, unknown_irregularity. Use the
 last when cause is unknown; record what you inspected. An anomaly does not replace
 a correspondence value or authorize a fabricated cause.

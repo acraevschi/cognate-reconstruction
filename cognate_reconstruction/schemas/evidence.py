@@ -115,15 +115,15 @@ class UnitOrderClaim(WorkbenchModel):
     concept_id: NonEmptyStr = Field(
         description="Concept ID whose multi-unit morpheme order is being resolved.",
     )
+    rationale: NonEmptyStr = Field(
+        description="Required explanation of why this morpheme order resolves the conflict.",
+    )
     unit_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=1,
         description=(
             "Ordered sequence of unique unit_ids specifying left-to-right morpheme "
             "order across children for this concept; changing this changes evidence_revision."
         ),
-    )
-    rationale: NonEmptyStr = Field(
-        description="Required explanation of why this morpheme order resolves the conflict.",
     )
 
     @model_validator(mode="after")

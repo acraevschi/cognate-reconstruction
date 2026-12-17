@@ -47,8 +47,6 @@ from cognate_reconstruction.schemas.rules import RuleEnvironment
 class LocalCorrespondenceChoice(WorkbenchModel):
     """Explicit linguistic decisions; the local ID supplies only reflexes/counts."""
     set_id: NonEmptyStr = Field(description="Exact local csu-* ID under the selected evidence/overlays; csp-* requires shared_claims.")
-    proto_segment: NonEmptyStr | None = Field(description="Required value, including explicit null. Never inferred from evidence.")
-    confidence: float = Field(gt=0.0, le=1.0, description="Required confidence in (0, 1]; never defaulted.")
     rationale: NonEmptyStr | None = Field(
         default=None,
         description="Required on every choice when multiple expanded sets are committed; explains why this correspondence supports proto_segment.",
@@ -64,6 +62,8 @@ class LocalCorrespondenceChoice(WorkbenchModel):
             "and uncertainty."
         ),
     )
+    proto_segment: NonEmptyStr | None = Field(description="Required value, including explicit null. Never inferred from evidence.")
+    confidence: float = Field(gt=0.0, le=1.0, description="Required confidence in (0, 1]; never defaulted.")
     conditioning: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -116,16 +116,6 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
             "unless adding or replacing local commitments."
         ),
     )
-    choices: tuple[LocalCorrespondenceChoice, ...] = Field(
-        default=(),
-        description=(
-            "Top-level flat list: one local set_id/value/confidence/explanation "
-            "per item, not per concept or whole form. Do not nest choices "
-            "inside commitments. Resolves only reflexes/support. Explicitly "
-            "pass choices=[] for deliberate identity when omitting commitments "
-            "and shared_claims; overlapping claims are rejected."
-        ),
-    )
     base_hypothesis_id: NonEmptyStr | None = Field(
         default=None,
         description=(
@@ -133,6 +123,16 @@ class StoredAssemblyArgs(TestProtoAssemblyArgs):
             "incrementally. Inherits its commitments, shared_claims, "
             "residue_policy, overlays, dispositions, restorations, and "
             "unit_orders unless overridden or dropped."
+        ),
+    )
+    choices: tuple[LocalCorrespondenceChoice, ...] = Field(
+        default=(),
+        description=(
+            "Top-level flat list: one local set_id/explanation/value/confidence "
+            "per item, not per concept or whole form. Do not nest choices "
+            "inside commitments. Resolves only reflexes/support. Explicitly "
+            "pass choices=[] for deliberate identity when omitting commitments "
+            "and shared_claims; overlapping claims are rejected."
         ),
     )
     drop_set_ids: tuple[NonEmptyStr, ...] = Field(
@@ -252,8 +252,8 @@ def describe_inventory_input(context):
     """Shape guidance for stored-hypothesis, including incremental hypothesis patching."""
     return (
         "test_proto_assembly takes a top-level flat choices list: each item names one exact local "
-        "csu-* token-correspondence row, not a whole concept/form. Supply set_id, explicit "
-        "proto_segment (value or null), confidence, and the required explanations. Do not nest "
+        "csu-* token-correspondence row, not a whole concept/form. Supply set_id, the required "
+        "explanations, explicit proto_segment (value or null), and confidence. Do not nest "
         "choices inside commitments or group them by concept. Full commitments instead require "
         "one exact reflex per active child (including nulls), harness support and the same "
         "linguistic decisions. Shared claims cover csp-* pattern members: omit member_set_ids "

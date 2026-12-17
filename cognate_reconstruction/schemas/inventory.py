@@ -332,9 +332,34 @@ class CorrespondenceCommitment(WorkbenchModel):
             'Required: exactly one entry per active child in child_node_ids order, including null gaps. Ø/∅ normalize to null. Full payloads must match the surveyed tuple.'
         ),
     )
+    support: int = Field(
+        ge=1,
+        description=(
+            'Exact harness local count: supplied etyma plus unresolved concept/unit opportunities, under independent-etyma-v1. Refused on mismatch; not a model estimate.'
+        ),
+    )
+    rationale: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            'Required for every expanded local commitment when there is more than one. A single-set full inventory may use the final summary.'
+        ),
+    )
+    directionality_rationale: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            'Required for null against non-null material or distinct reflex tuples sharing a value without complementary conditioning. State proposed history, evidence and uncertainty; repeated identical retention is not a merger. Presence is checked, historical truth is not.'
+        ),
+    )
     proto_segment: NonEmptyStr | None = Field(
         description=(
             'Required proto value or explicit null for no parent material; omission is refused. New output symbols are allowed; expressibility does not establish historical truth.'
+        ),
+    )
+    confidence: float = Field(
+        gt=0.0,
+        le=1.0,
+        description=(
+            'Required explicit confidence in (0,1], with no default; used as a score weight and never inferred.'
         ),
     )
     conditioning: RuleEnvironment | None = Field(
@@ -348,31 +373,6 @@ class CorrespondenceCommitment(WorkbenchModel):
         default=None,
         description=(
             'Explicit complementary split claim. Both commitments need equal proto values and conditioning; overlapping environments are refused.'
-        ),
-    )
-    support: int = Field(
-        ge=1,
-        description=(
-            'Exact harness local count: supplied etyma plus unresolved concept/unit opportunities, under independent-etyma-v1. Refused on mismatch; not a model estimate.'
-        ),
-    )
-    confidence: float = Field(
-        gt=0.0,
-        le=1.0,
-        description=(
-            'Required explicit confidence in (0,1], with no default; used as a score weight and never inferred.'
-        ),
-    )
-    rationale: NonEmptyStr | None = Field(
-        default=None,
-        description=(
-            'Required for every expanded local commitment when there is more than one. A single-set full inventory may use the final summary.'
-        ),
-    )
-    directionality_rationale: NonEmptyStr | None = Field(
-        default=None,
-        description=(
-            'Required for null against non-null material or distinct reflex tuples sharing a value without complementary conditioning. State proposed history, evidence and uncertainty; repeated identical retention is not a merger. Presence is checked, historical truth is not.'
         ),
     )
 
@@ -514,14 +514,14 @@ class ResidueDisposition(WorkbenchModel):
             "multiple candidate analyses share column_index."
         ),
     )
+    explanation: NonEmptyStr = Field(
+        description="Required rationale explaining why this column overrides the node's residue_policy.",
+    )
     proto_segment: NonEmptyStr | None = Field(
         description=(
             "Explicit proto-segment for this column, or null to drop the column "
             "instead of applying residue_policy."
         ),
-    )
-    explanation: NonEmptyStr = Field(
-        description="Required rationale explaining why this column overrides the node's residue_policy.",
     )
 
     @field_validator("proto_segment", mode="before")
@@ -539,11 +539,11 @@ class SpanDisposition(WorkbenchModel):
     peripheral_span_id: NonEmptyStr = Field(
         description="Stable pspan-* identifier surfaced in assembly_provenance.peripheral_single_witness.",
     )
-    action: Literal["retain", "drop"] = Field(
-        description="Whether to retain or drop the entire peripheral single-witness span (including any enclosing '+'/'-' boundary) atomically.",
-    )
     rationale: NonEmptyStr = Field(
         description="Historical/comparative rationale (e.g. outgroup attestation or clade-local innovation).",
+    )
+    action: Literal["retain", "drop"] = Field(
+        description="Whether to retain or drop the entire peripheral single-witness span (including any enclosing '+'/'-' boundary) atomically.",
     )
 
 
@@ -552,13 +552,6 @@ class SegmentRestoration(WorkbenchModel):
 
     concept_id: NonEmptyStr = Field(
         description="Concept ID into whose assembled proto-form this lost segment is restored.",
-    )
-    before_evidence_column_id: NonEmptyStr | None = Field(
-        default=None,
-        description=(
-            "Optional exact evidence_column_id before which to insert; required "
-            "when before_column_index is ambiguous across candidate analyses."
-        ),
     )
     unit_id: NonEmptyStr | None = Field(
         default=None,
@@ -577,6 +570,19 @@ class SegmentRestoration(WorkbenchModel):
             "per (concept_id, before_column_index)."
         ),
     )
+    before_evidence_column_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional exact evidence_column_id before which to insert; required "
+            "when before_column_index is ambiguous across candidate analyses."
+        ),
+    )
+    directionality_rationale: NonEmptyStr = Field(
+        description=(
+            "Required, never optional here: restoring a segment *is* the claim "
+            "that every active branch lost it."
+        ),
+    )
     proto_segment: NonEmptyStr = Field(
         description=(
             "Non-null proto-segment to restore; must be attested in the form/unit "
@@ -590,12 +596,6 @@ class SegmentRestoration(WorkbenchModel):
             "none may be a descendant or unknown node, and at least one cited node "
             "must attest proto_segment in this concept's form/unit. The root has no "
             "out-group, so nothing licenses a restoration there."
-        ),
-    )
-    directionality_rationale: NonEmptyStr = Field(
-        description=(
-            "Required, never optional here: restoring a segment *is* the claim "
-            "that every active branch lost it."
         ),
     )
 
@@ -633,14 +633,6 @@ class SharedCorrespondenceClaim(WorkbenchModel):
             "and must leave at least one member set."
         ),
     )
-    proto_segment: NonEmptyStr | None = Field(
-        description="Required proto value for every named member set, or explicit null to delete them.",
-    )
-    confidence: float = Field(
-        gt=0.0,
-        le=1.0,
-        description="Required explicit confidence in (0, 1] applied to every expanded member commitment.",
-    )
     rationale: NonEmptyStr = Field(
         description="Required explanation of why these member sets reconstruct to proto_segment.",
     )
@@ -652,6 +644,14 @@ class SharedCorrespondenceClaim(WorkbenchModel):
             "across claims; explain proposed innovation and cite outgroup evidence "
             "when external outgroups exist at non-root nodes."
         ),
+    )
+    proto_segment: NonEmptyStr | None = Field(
+        description="Required proto value for every named member set, or explicit null to delete them.",
+    )
+    confidence: float = Field(
+        gt=0.0,
+        le=1.0,
+        description="Required explicit confidence in (0, 1] applied to every expanded member commitment.",
     )
     conditioning: NonEmptyStr | None = Field(
         default=None,
@@ -711,14 +711,6 @@ class SharedCorrespondenceClaim(WorkbenchModel):
 class ProtoInventorySpec(WorkbenchModel):
     """The inventory a `commit_reconstruction` call carries, as the model sends it."""
 
-    unit_orders: tuple[UnitOrderClaim, ...] = Field(
-        default=(),
-        description=(
-            "Optional explicit left-to-right morpheme unit orderings for multi-unit "
-            "concepts; changing unit_orders changes evidence_revision."
-        ),
-    )
-
     child_node_ids: tuple[NonEmptyStr, ...] = Field(
         min_length=2,
         description=(
@@ -739,6 +731,20 @@ class ProtoInventorySpec(WorkbenchModel):
             'Optional exact same-session preview ID; omitted IDs resolve from previews of identical hypotheses/evidence. Nonempty/structural claims require validation.'
         ),
     )
+    unit_orders: tuple[UnitOrderClaim, ...] = Field(
+        default=(),
+        description=(
+            "Optional explicit left-to-right morpheme unit orderings for multi-unit "
+            "concepts; changing unit_orders changes evidence_revision."
+        ),
+    )
+    phoneme_classes: tuple[PhonemeClassDefinition, ...] = Field(
+        default=(),
+        description=(
+            "Optional named phoneme/grapheme class definitions referenced as $CLASS_ID "
+            "in conditioning and sound rules (unique by class_id)."
+        ),
+    )
     shared_claims: tuple[SharedCorrespondenceClaim, ...] = Field(
         default=(),
         description=(
@@ -749,6 +755,13 @@ class ProtoInventorySpec(WorkbenchModel):
     commitments: tuple[CorrespondenceCommitment, ...] = Field(
         description=(
             'Local commitments; order has no meaning. Shared claims, structural decisions and residue policy also form part of the exact hypothesis.'
+        ),
+    )
+    restorations: tuple[SegmentRestoration, ...] = Field(
+        default=(),
+        description=(
+            "Optional segment restorations where every active child lost a segment "
+            "attested by out-groups (at most one per concept position)."
         ),
     )
     residue_policy: ResiduePolicy = Field(
@@ -776,20 +789,6 @@ class ProtoInventorySpec(WorkbenchModel):
             "Optional atomic retain/drop dispositions for peripheral single-witness "
             "spans identified by peripheral_span_id (at most one per concept_id "
             "and peripheral_span_id)."
-        ),
-    )
-    restorations: tuple[SegmentRestoration, ...] = Field(
-        default=(),
-        description=(
-            "Optional segment restorations where every active child lost a segment "
-            "attested by out-groups (at most one per concept position)."
-        ),
-    )
-    phoneme_classes: tuple[PhonemeClassDefinition, ...] = Field(
-        default=(),
-        description=(
-            "Optional named phoneme/grapheme class definitions referenced as $CLASS_ID "
-            "in conditioning and sound rules (unique by class_id)."
         ),
     )
 
@@ -881,9 +880,9 @@ class CommitProtoInventoryArgs(ProtoInventorySpec):
     that only makes sense beside the tool call it came from."""
 
     node_id: NonEmptyStr
+    summary: NonEmptyStr
     segmentation_overlay_id: NonEmptyStr | None = None
     anomalies: tuple[AnomalyReport, ...] = ()
-    summary: NonEmptyStr
 
 
 class CommittedProtoInventory(WorkbenchModel):
@@ -1109,6 +1108,10 @@ class ConceptAssemblyReport(WorkbenchModel):
 class AlignmentOverride(WorkbenchModel):
     """One concept's alignment, re-laid by the model."""
 
+    concept_id: NonEmptyStr = Field(
+        description="Concept ID whose alignment is being overridden.",
+    )
+    unit_id: NonEmptyStr | None = Field(default=None, description="Exact evidence unit to realign; required for partial evidence. Whole-form legacy edits omit this.")
     analysis_ids: tuple[str | None, ...] = Field(
         default=(),
         description=(
@@ -1116,10 +1119,8 @@ class AlignmentOverride(WorkbenchModel):
             "(or empty); must have len(analysis_ids) == len(rows) when provided."
         ),
     )
-    unit_id: NonEmptyStr | None = Field(default=None, description="Exact evidence unit to realign; required for partial evidence. Whole-form legacy edits omit this.")
-
-    concept_id: NonEmptyStr = Field(
-        description="Concept ID whose alignment is being overridden.",
+    rationale: NonEmptyStr = Field(
+        description="Required linguistic rationale explaining why this realignment is proposed.",
     )
     rows: tuple[tuple[str | None, ...], ...] = Field(
         min_length=2,
@@ -1140,9 +1141,6 @@ class AlignmentOverride(WorkbenchModel):
             "(source_gained > 0). Null selects new_set mode, which is legal, "
             "is counted separately, and bypasses that check."
         ),
-    )
-    rationale: NonEmptyStr = Field(
-        description="Required linguistic rationale explaining why this realignment is proposed.",
     )
 
     @model_validator(mode="before")
