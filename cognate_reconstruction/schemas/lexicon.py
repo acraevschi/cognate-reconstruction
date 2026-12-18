@@ -148,6 +148,7 @@ class LexicalForm(WorkbenchModel):
     variety_id: NonEmptyStr
     concept_id: NonEmptyStr
     segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
+    pos: NonEmptyStr | None = None
     # Backward-compatible shorthand for a single unambiguous whole-form
     # membership. It is deliberately null for partial or alternative analyses.
     cognate_set_id: NonEmptyStr | None = None
@@ -184,7 +185,7 @@ class LexicalForm(WorkbenchModel):
     def _omit_absent_beam_metadata(self, handler: Any) -> Any:
         data = handler(self)
         if isinstance(data, dict):
-            for key in ("beam_rank", "beam_log_score", "prior_probability"):
+            for key in ("pos", "beam_rank", "beam_log_score", "prior_probability"):
                 if data.get(key) is None:
                     data.pop(key, None)
         return data

@@ -8,12 +8,14 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from pydantic import Field, field_serializer
 from pycldf import Dataset
 
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     NonEmptyStr,
     WorkbenchModel,
+    sorted_token_set,
 )
 from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
 from cognate_reconstruction.schemas.lexicon import (
@@ -25,6 +27,16 @@ from cognate_reconstruction.schemas.lexicon import (
     FormProvenance,
     LanguageLexicon,
     LexicalForm,
+)
+from cognate_reconstruction.schemas.phoneme_classes import PhonemeClassFileSpec
+from cognate_reconstruction.schemas.wordlist_input import (
+    InitialPromptPriors,
+    InputForm,
+    LexemeParadigm,
+    ParadigmCellForm,
+    PartialStructuredPriors,
+    TaxonSpec,
+    WordlistInput,
 )
 from cognate_reconstruction.ingestion.compatibility import tree_glottocode_for
 
@@ -40,6 +52,13 @@ class CLDFLoadResult(WorkbenchModel):
     metadata_path: NonEmptyStr
     lexicons: tuple[LanguageLexicon, ...]
     concepts: tuple[ConceptMetadata, ...] = ()
+    paradigms: tuple[LexemeParadigm, ...] = ()
+    loan_form_ids: frozenset[NonEmptyStr] = frozenset()
+    trees: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+
+    @field_serializer("loan_form_ids", when_used="json")
+    def serialize_loan_form_ids(self, value: frozenset[str]) -> list[str]:
+        return sorted_token_set(value)
 
     @property
     def num_forms(self) -> int:
@@ -329,21 +348,121 @@ def _concept_id(dataset_id: str, parameter_id: str, concepticon_id: str) -> str:
     return concepticon_id or f"{dataset_id}:{parameter_id}"
 
 
+def _read_paradigms_table(
+    dataset: Dataset,
+    *,
+    dataset_id: str,
+    languages: dict[str, dict[str, Any]],
+    parameters: dict[str, dict[str, Any]],
+    strip_dataset_prefix: bool = False,
+) -> tuple[LexemeParadigm, ...]:
+    """Read optional ``paradigms.csv`` / ``ParadigmTable`` (never reading ``Etymon_ID``)."""
+    table = None
+    for candidate in ("paradigms.csv", "ParadigmTable"):
+        try:
+            table = dataset[candidate]
+            break
+        except KeyError:
+            continue
+    if table is None:
+        return ()
+
+    grouped: dict[tuple[str, str], list[ParadigmCellForm]] = defaultdict(list)
+    citation_by_pair: dict[tuple[str, str], str] = {}
+
+    for row_number, row in enumerate(table, start=2):
+        raw_cell_form_id = _safe_str(row.get("ID")).strip() or f"par-row-{row_number}"
+        source_language_id = _safe_str(row.get("Language_ID")).strip()
+        parameter_id = _safe_str(row.get("Parameter_ID")).strip()
+        cell_id = _safe_str(row.get("Cell_ID")).strip()
+        language = languages.get(source_language_id)
+        if language is None or not parameter_id or not cell_id:
+            continue
+        raw_segments = _tokens(row.get("Segments"))
+        if not raw_segments:
+            continue
+        segments = tuple(
+            _phoneme_side(token, raw_form_id=raw_cell_form_id)
+            for token in raw_segments
+        )
+        parameter = parameters.get(parameter_id)
+        if strip_dataset_prefix:
+            variety_id = source_language_id
+            concept_id = parameter_id
+            cell_form_id = raw_cell_form_id
+        else:
+            variety_id = str(language["variety_id"])
+            concept_id = (
+                str(parameter["concept_id"])
+                if parameter is not None
+                else f"{dataset_id}:{parameter_id}"
+            )
+            cell_form_id = f"{dataset_id}:{raw_cell_form_id}"
+        is_citation = _as_bool(row.get("Is_Citation"))
+        cell = ParadigmCellForm(
+            cell_form_id=cell_form_id,
+            cell_id=cell_id,
+            is_citation=is_citation,
+            segments=segments,
+        )
+        key = (variety_id, concept_id)
+        grouped[key].append(cell)
+        if is_citation and key not in citation_by_pair:
+            citation_by_pair[key] = cell_form_id
+
+    paradigms: list[LexemeParadigm] = []
+    for (variety_id, concept_id), cells in sorted(grouped.items()):
+        paradigms.append(
+            LexemeParadigm(
+                variety_id=variety_id,
+                concept_id=concept_id,
+                citation_form_id=citation_by_pair.get((variety_id, concept_id)),
+                cells=tuple(cells),
+            )
+        )
+    return tuple(paradigms)
+
+
+def _read_tree_table(dataset: Dataset) -> dict[str, str]:
+    """Read optional ``trees.csv`` / ``TreeTable`` rows into ``{tree_id: newick}``."""
+    table = None
+    for candidate in ("trees.csv", "TreeTable"):
+        try:
+            table = dataset[candidate]
+            break
+        except KeyError:
+            continue
+    if table is None:
+        return {}
+    trees: dict[str, str] = {}
+    for idx, row in enumerate(table, start=1):
+        raw_newick = _safe_str(row.get("Newick")).strip()
+        if not raw_newick:
+            continue
+        tree_id = _safe_str(row.get("ID")).strip() or f"T{idx:02d}"
+        trees[tree_id] = raw_newick
+    return trees
+
+
 def load_cldf_dataset(
     dataset_path: str | Path,
     *,
     dataset_id: str | None = None,
+    require_cognates: bool = True,
+    include_paradigms: bool = False,
+    read_loan_metadata: bool = False,
+    read_tree_table: bool = False,
 ) -> CLDFLoadResult:
-    """Load a local Lexibank/CLDF wordlist with tokenized cognate evidence.
+    """Load a local Lexibank/CLDF wordlist with tokenized forms and optional cognates/paradigms/loans/trees.
 
     Identity is dataset scoped. ``source_glottocode`` records the language
     table value, while ``tree_glottocode`` remains a separate field that a
     later classification adapter may explicitly override.
 
-    When ``dataset_id`` is omitted, the dataset root directory name is used
-    (preserving legacy Lexibank behavior). Supply an explicit non-empty
-    ``dataset_id`` when loading a bundle whose canonical identifier lives in a
-    manifest rather than its directory name.
+    When ``require_cognates=True`` (the default), preserves strict backward-compatible
+    behavior requiring pre-supplied cognate annotations and dropping unannotated forms.
+    When ``require_cognates=False``, ingests cognate-free CLDF wordlists cleanly without
+    dropping unannotated forms.
     """
     requested_path = Path(dataset_path).expanduser().resolve()
     metadata_path = _find_metadata(requested_path)
@@ -399,7 +518,7 @@ def load_cldf_dataset(
     `Cognacy` itself stays unread here, as it always has been. It is not a CLDF
     term either, and no form in `hillburmish` carries a value in it.
     """
-    if not has_inline_cognates and not has_cognate_table and not has_partial_cognacy:
+    if require_cognates and not has_inline_cognates and not has_cognate_table and not has_partial_cognacy:
         raise CLDFIngestionError(
             f"{dataset_id!r} has neither FormTable Cognateset_ID values, a "
             f"CognateTable, nor FormTable {PARTIAL_COGNACY_COLUMN} values; "
@@ -466,6 +585,9 @@ def load_cldf_dataset(
                 "concepticon_id": concepticon_id,
                 "gloss": gloss,
                 "has_concepticon_gloss": concepticon_gloss is not None,
+                "pos": (
+                    _safe_str(row.get("POS") or row.get("Part_Of_Speech")).strip() or None
+                ),
             }
     except KeyError:
         pass
@@ -521,7 +643,14 @@ def load_cldf_dataset(
             "supply profile-tokenized segments first"
         )
 
+    has_loan_col = _table_has_column(dataset, "FormTable", "Loan")
+    has_borrowing_col = _table_has_column(dataset, "FormTable", "Borrowing")
+    has_form_pos_col = _table_has_column(dataset, "FormTable", "POS") or _table_has_column(
+        dataset, "FormTable", "Part_Of_Speech"
+    )
+
     forms_by_variety: dict[str, list[LexicalForm]] = defaultdict(list)
+    loan_form_ids: set[str] = set()
     for row_number, row in enumerate(dataset["FormTable"], start=2):
         raw_form_id = _safe_str(row.get("ID")).strip()
         source_language_id = _safe_str(row.get("Language_ID")).strip()
@@ -582,7 +711,7 @@ def load_cldf_dataset(
                     comment=_safe_str(row.get("Comment")).strip() or None,
                 )
             )
-        if not membership_rows:
+        if require_cognates and not membership_rows:
             continue
 
         whole_form_cognate_ids = {
@@ -681,12 +810,30 @@ def load_cldf_dataset(
             else f"{dataset_id}:{parameter_id}"
         )
         variety_id = str(language["variety_id"])
+        scoped_form_id = f"{dataset_id}:{raw_form_id}"
+        if read_loan_metadata:
+            is_loan_row = False
+            if has_loan_col and _as_bool(row.get("Loan")):
+                is_loan_row = True
+            elif has_borrowing_col and _as_bool(row.get("Borrowing")):
+                is_loan_row = True
+            if is_loan_row:
+                loan_form_ids.add(scoped_form_id)
+        form_pos: str | None = None
+        if has_form_pos_col:
+            form_pos = (
+                _safe_str(row.get("POS") or row.get("Part_Of_Speech")).strip() or None
+            )
+        if form_pos is None and parameter is not None:
+            form_pos = parameter.get("pos")
+
         forms_by_variety[variety_id].append(
             LexicalForm(
-                form_id=f"{dataset_id}:{raw_form_id}",
+                form_id=scoped_form_id,
                 variety_id=variety_id,
                 concept_id=concept_id,
                 segments=segments,
+                pos=form_pos,
                 cognate_set_id=cognate_set_id,
                 cognate_memberships=tuple(memberships),
                 provenance=FormProvenance(
@@ -725,10 +872,16 @@ def load_cldf_dataset(
         if forms_by_variety.get(str(language["variety_id"]))
     )
     if not lexicons:
+        if require_cognates:
+            raise CLDFIngestionError(
+                f"{dataset_id!r} has no usable tokenized forms with cognate "
+                "assignments. The harness uses Segments, then Phonemic_Segments, "
+                "and never guesses tokens from raw Form orthography"
+            )
         raise CLDFIngestionError(
-            f"{dataset_id!r} has no usable tokenized forms with cognate "
-            "assignments. The harness uses Segments, then Phonemic_Segments, "
-            "and never guesses tokens from raw Form orthography"
+            f"{dataset_id!r} has no usable tokenized forms. The harness uses "
+            "Segments, then Phonemic_Segments, and never guesses tokens from "
+            "raw Form orthography"
         )
 
     used_concepts = {
@@ -752,9 +905,113 @@ def load_cldf_dataset(
         concepts_by_id[concept_id][1]
         for concept_id in sorted(concepts_by_id)
     )
+
+    loaded_paradigms: tuple[LexemeParadigm, ...] = ()
+    if include_paradigms:
+        loaded_paradigms = _read_paradigms_table(
+            dataset,
+            dataset_id=dataset_id,
+            languages=languages,
+            parameters=parameters,
+            strip_dataset_prefix=False,
+        )
+
+    loaded_trees: dict[str, str] = {}
+    if read_tree_table:
+        loaded_trees = _read_tree_table(dataset)
+
     return CLDFLoadResult(
         dataset_id=dataset_id,
         metadata_path=str(metadata_path),
         lexicons=lexicons,
         concepts=concepts,
+        paradigms=loaded_paradigms,
+        loan_form_ids=frozenset(loan_form_ids),
+        trees=loaded_trees,
+    )
+
+
+def load_cldf_wordlist_input(
+    dataset_path: str | Path,
+    *,
+    dataset_id: str | None = None,
+    include_paradigms: bool = False,
+    strip_dataset_prefix: bool = False,
+    leaf_phoneme_classes: PhonemeClassFileSpec | None = None,
+    partial_priors: PartialStructuredPriors | None = None,
+    prompt_priors: InitialPromptPriors | None = None,
+) -> WordlistInput:
+    """Ingest a cognate-free (or annotated) CLDF wordlist directly into ``WordlistInput``."""
+    loaded = load_cldf_dataset(
+        dataset_path,
+        dataset_id=dataset_id,
+        require_cognates=False,
+        include_paradigms=include_paradigms,
+        read_loan_metadata=False,
+        read_tree_table=False,
+    )
+    prefix = f"{loaded.dataset_id}:"
+
+    def _maybe_strip(value: str) -> str:
+        if strip_dataset_prefix and value.startswith(prefix):
+            return value[len(prefix) :]
+        return value
+
+    taxa = tuple(
+        TaxonSpec(
+            taxon_id=_maybe_strip(lex.variety_id),
+            origin="attested",
+        )
+        for lex in loaded.lexicons
+    )
+    forms = tuple(
+        InputForm(
+            form_id=_maybe_strip(form.form_id),
+            taxon_id=_maybe_strip(form.variety_id),
+            concept_id=_maybe_strip(form.concept_id),
+            segments=form.segments,
+            pos=form.pos,
+            morphological_boundary_tokens=form.morphological_boundary_tokens,
+            origin="attested",
+        )
+        for lex in loaded.lexicons
+        for form in lex.forms
+    )
+    concept_ids = tuple(sorted({f.concept_id for f in forms}))
+    paradigms = (
+        tuple(
+            LexemeParadigm(
+                variety_id=_maybe_strip(p.variety_id),
+                concept_id=_maybe_strip(p.concept_id),
+                citation_form_id=(
+                    _maybe_strip(p.citation_form_id)
+                    if p.citation_form_id is not None
+                    else None
+                ),
+                cells=tuple(
+                    ParadigmCellForm(
+                        cell_form_id=_maybe_strip(c.cell_form_id),
+                        cell_id=c.cell_id,
+                        is_citation=c.is_citation,
+                        segments=c.segments,
+                        morphological_boundary_tokens=c.morphological_boundary_tokens,
+                    )
+                    for c in p.cells
+                ),
+            )
+            for p in loaded.paradigms
+        )
+        if include_paradigms
+        else ()
+    )
+    return WordlistInput(
+        dataset_id=loaded.dataset_id,
+        taxa=taxa,
+        concept_ids=concept_ids,
+        forms=forms,
+        leaf_phoneme_classes=leaf_phoneme_classes,
+        include_paradigms=include_paradigms,
+        paradigms=paradigms,
+        partial_priors=partial_priors,
+        prompt_priors=prompt_priors,
     )

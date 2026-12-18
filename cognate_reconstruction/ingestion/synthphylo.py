@@ -7,6 +7,7 @@ without any runtime dependency on ``conlang_cognate_generation``.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import csv
 import hashlib
 import json
 import math
@@ -25,6 +26,7 @@ from cognate_reconstruction.ingestion.cldf import (
     _safe_str,
     _table_has_column,
     load_cldf_dataset,
+    load_cldf_wordlist_input,
 )
 from cognate_reconstruction.ingestion.service import ingest_payload
 from cognate_reconstruction.ingestion.tree_normalization import normalize_tree, to_newick
@@ -50,13 +52,18 @@ from cognate_reconstruction.schemas.lexicon import (
     LexicalForm,
 )
 from cognate_reconstruction.schemas.phoneme_classes import (
+    PhonemeClassDefinition,
     PhonemeClassFileSpec,
+    PhonemeEntrySpec,
     load_phoneme_classes_file,
 )
+from cognate_reconstruction.schemas.wordlist_input import WordlistInput
 from cognate_reconstruction.tree import TreeNode, assign_node_ids, parse_newick
 
 SYNTHPHYLO_MANIFEST_SCHEMA_VERSION = "synthphylo-manifest-v1"
+SYNTHPHYLO_BLIND_INPUT_SCHEMA_VERSION = "synthphylo-blind-input-v1"
 SYNTHPHYLO_TRUTH_SCHEMA_VERSION = "synthphylo-truth-v1"
+SYNTHPHYLO_TRUTH_SCHEMA_VERSION_V1_1 = "synthphylo-truth-v1.1"
 SYNTHPHYLO_ORACLE_SCHEMA_VERSION = "identifiability-oracle-v1"
 
 DEFAULT_SYNTHPHYLO_REGIME = "blind_observed__subtree_only"
@@ -248,14 +255,22 @@ class SynthPhyloProtoForm(_SynthPhyloSidecarModel):
 
 
 class SynthPhyloProtoLexicons(_SynthPhyloSidecarModel):
-    """Validated reader for ``truth/proto_lexicons.json`` (``synthphylo-truth-v1``)."""
+    """Validated reader for ``truth/proto_lexicons.json`` (``synthphylo-truth-v1`` / ``v1.1``)."""
 
-    schema_version: Literal["synthphylo-truth-v1"]
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"]
     family_id: NonEmptyStr
     dataset_id: NonEmptyStr
     root_node_id: NonEmptyStr
     newick: NonEmptyStr
     proto_forms: tuple[SynthPhyloProtoForm, ...] = ()
+    node_inventories: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    node_marginal_inventories: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    node_tone_realizations: dict[str, dict[str, str]] = Field(default_factory=dict)
+    node_tone_regimes: dict[str, str] = Field(default_factory=dict)
+    node_tone_domains: dict[str, str] = Field(default_factory=dict)
+    node_stress_systems: dict[str, str] = Field(default_factory=dict)
+    node_syllable_grammars: dict[str, dict[str, int]] = Field(default_factory=dict)
+    blind_leaf_id_map: dict[str, str] = Field(default_factory=dict)
     blind_cognateset_map: dict[str, str] = Field(default_factory=dict)
     blind_form_id_map: dict[str, str] = Field(default_factory=dict)
 
@@ -267,6 +282,16 @@ class SynthPhyloProtoLexicons(_SynthPhyloSidecarModel):
                 f"equal family_id ({self.family_id!r})"
             )
         return self
+
+
+class SynthPhyloParadigmComparison(_SynthPhyloSidecarModel):
+    """Oracle citation-only vs. paradigm-assisted proto-form recoverability comparison."""
+
+    citation_only_fiber_size: int = Field(ge=1)
+    with_paradigms_fiber_size: int = Field(ge=1)
+    citation_only_loo_ctmc_posterior: float = Field(ge=0.0, le=1.0)
+    with_paradigms_loo_ctmc_posterior: float = Field(ge=0.0, le=1.0)
+    paradigm_resolves_ambiguity: bool
 
 
 class SynthPhyloOracleViewSummary(_SynthPhyloSidecarModel):
@@ -314,12 +339,15 @@ class SynthPhyloOracleNodeConceptSummary(_SynthPhyloSidecarModel):
     bayes_tie_expectation: float | None = Field(default=None, ge=0.0, le=1.0)
     sankoff_parsimony_exact: bool | None = None
     sankoff_ned: float | None = Field(default=None, ge=0.0, le=1.0)
+    sankoff_predicted_tokens: tuple[NonEmptyStr, ...] = ()
     loo_ctmc_posterior_exact: bool | None = None
     loo_ctmc_ned: float | None = Field(default=None, ge=0.0, le=1.0)
     loo_ctmc_posterior_of_truth: float | None = Field(default=None, ge=0.0, le=1.0)
+    loo_ctmc_map_tokens: tuple[NonEmptyStr, ...] = ()
     bcubed_f1: float | None = Field(default=None, ge=0.0, le=1.0)
     failure_modes: tuple[NonEmptyStr, ...] = ()
     validity_note: NonEmptyStr | None = None
+    paradigm_comparison: SynthPhyloParadigmComparison | None = None
 
 
 class SynthPhyloOracleSummary(_SynthPhyloSidecarModel):
@@ -732,6 +760,14 @@ def _parse_oracle_summary(
                         and l2_match.get("sankoff_ned") is not None
                         else None
                     ),
+                    sankoff_predicted_tokens=tuple(
+                        unicodedata.normalize("NFC", str(t))
+                        for t in (
+                            l2_match.get("sankoff_predicted_tokens", ())
+                            if l2_match is not None
+                            else ()
+                        )
+                    ),
                     loo_ctmc_posterior_exact=(
                         bool(l2_match["loo_ctmc_exact_match"])
                         if l2_match is not None
@@ -750,6 +786,14 @@ def _parse_oracle_summary(
                         and l2_match.get("loo_ctmc_posterior_of_truth") is not None
                         else None
                     ),
+                    loo_ctmc_map_tokens=tuple(
+                        unicodedata.normalize("NFC", str(t))
+                        for t in (
+                            l2_match.get("loo_ctmc_map_tokens", ())
+                            if l2_match is not None
+                            else ()
+                        )
+                    ),
                     bcubed_f1=(
                         float(l2_match["bcubed_f1"])
                         if l2_match is not None
@@ -762,6 +806,13 @@ def _parse_oracle_summary(
                     ),
                     validity_note=(
                         l1_match.get("validity_note") if l1_match is not None else None
+                    ),
+                    paradigm_comparison=(
+                        SynthPhyloParadigmComparison.model_validate(
+                            entry["paradigm_comparison"]
+                        )
+                        if isinstance(entry.get("paradigm_comparison"), Mapping)
+                        else None
                     ),
                 )
             )
@@ -1829,23 +1880,1071 @@ def verify_workbench_payload_parity(
             )
 
 
+# ---------------------------------------------------------------------------
+# Physically Segregated Blind-Input & Held-Out Evaluator Truth Entrypoints
+# ---------------------------------------------------------------------------
+
+_ALLOWED_SOLVER_CLDF_FILES: frozenset[str] = frozenset(
+    {
+        "Wordlist-metadata.json",
+        "languages.csv",
+        "parameters.csv",
+        "forms.csv",
+        "paradigms.csv",
+    }
+)
+_FORBIDDEN_SOLVER_PATH_KEYWORDS: tuple[str, ...] = (
+    "oracle",
+    "truth",
+    "workbench",
+    "generation_manifest",
+    "full_phoneme_classes",
+)
+_FORBIDDEN_SOLVER_EXTENSIONS: frozenset[str] = frozenset(
+    {".nwk", ".newick", ".tre", ".tree"}
+)
+_FORBIDDEN_SOLVER_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("outgroup label (OUT#)", re.compile(r"(?<![A-Za-z0-9])OUT\d+(?![A-Za-z0-9])")),
+    ("internal node label (N#)", re.compile(r"(?<![A-Za-z0-9])N\d+(?![A-Za-z0-9])")),
+    ("superroot label", re.compile(r"(?<![A-Za-z0-9])N_SUPERROOT(?![A-Za-z0-9])")),
+    ("etymon prefix (ETY_)", re.compile(r"ETY_")),
+    ("cognateset prefix (COG_)", re.compile(r"COG_")),
+    ("latent pool prefix (POOL_)", re.compile(r"POOL_")),
+    ("loan provenance tag (_loan)", re.compile(r"_loan", re.IGNORECASE)),
+    ("coinage provenance tag (_coin)", re.compile(r"_coin", re.IGNORECASE)),
+    ("lumping provenance tag (_lump)", re.compile(r"_lump", re.IGNORECASE)),
+)
+_SPECIFIC_PRESET_TOKENS: tuple[str, ...] = (
+    "icelandic_isolate",
+    "tonal_sinosphere",
+    "fusional_paradigmatic",
+    "high_contact_sprachbund",
+    "golden_fixture",
+)
+_ALL_PRESET_TOKENS: tuple[str, ...] = (
+    "open",
+    "standard",
+    *_SPECIFIC_PRESET_TOKENS,
+)
+_BLIND_LEAF_ID_RE = re.compile(r"^L\d+$")
+_BLIND_CONCEPT_ID_RE = re.compile(r"^CONCEPT_\d+$")
+
+
+class BlindSolverManifest(WorkbenchModel):
+    """Strict reader for ``solver_input/blind_manifest.json`` (``synthphylo-blind-input-v1``)."""
+
+    schema_version: Literal["synthphylo-blind-input-v1"]
+    dataset_id: NonEmptyStr
+    taxon_count: int = Field(ge=2)
+    concept_count: int = Field(ge=1)
+    form_count: int = Field(ge=1)
+    include_paradigms: bool = False
+    has_leaf_phoneme_classes: bool = False
+    cldf_sha256: NonEmptyStr
+
+
+class ZeroLeakageAuditReport(WorkbenchModel):
+    """Static zero-leakage verification result over ``solver_input/``."""
+
+    bundle_root: NonEmptyStr
+    solver_input_dir: NonEmptyStr
+    ok: bool
+    errors: tuple[NonEmptyStr, ...] = ()
+    checked_files: tuple[NonEmptyStr, ...] = ()
+    taxon_count: int = Field(default=0, ge=0)
+    concept_count: int = Field(default=0, ge=0)
+    form_count: int = Field(default=0, ge=0)
+    has_leaf_phoneme_classes: bool = False
+    include_paradigms: bool = False
+
+
+class SynthPhyloBranchRule(_SynthPhyloSidecarModel):
+    """Validated reader for ``truth/branch_rules.json`` ``ChronologicalRuleTruth`` (v1 & v1.1)."""
+
+    rule_id: NonEmptyStr
+    branch_id: NonEmptyStr
+    step_order: int = Field(ge=0)
+    time_from_root_ky: float = Field(ge=0.0)
+    rule_family: NonEmptyStr
+    operation: Literal[
+        "substitute",
+        "delete",
+        "epenthesis",
+        "coalesce",
+        "split",
+        "metathesis",
+        "compensatory_lengthening",
+        "vowel_harmony",
+        "tonogenesis_coda",
+        "registrogenesis_onset",
+    ] = "substitute"
+    target_predicate: dict[str, Literal["+", "-", "0"]] = Field(default_factory=dict)
+    feature_delta: dict[str, Literal["+", "-", "0"]] = Field(default_factory=dict)
+    left_context_predicate: dict[str, Literal["+", "-", "0"]] = Field(default_factory=dict)
+    right_context_predicate: dict[str, Literal["+", "-", "0"]] = Field(default_factory=dict)
+    syllable_position: NonEmptyStr = "any"
+    target_symbols: tuple[NonEmptyStr, ...] = ()
+    explicit_mapping: dict[str, str] = Field(default_factory=dict)
+    second_target_predicate: dict[str, Literal["+", "-", "0"]] = Field(default_factory=dict)
+    second_target_symbols: tuple[NonEmptyStr, ...] = ()
+    insert_symbol: NonEmptyStr | None = None
+    insert_side: Literal["before", "after"] = "after"
+    split_outputs: tuple[NonEmptyStr, NonEmptyStr] | None = None
+    harmony_feature: Literal["back", "round", "tense"] | None = None
+    harmony_direction: Literal["progressive", "regressive"] = "progressive"
+    aspirate_devoiced: bool = False
+    allow_nearest_fallback: bool = True
+    respect_compound_boundary: bool = True
+    min_domain_slots_after: int = Field(default=1, ge=1)
+    min_domain_syllables_before: int = Field(default=1, ge=1)
+    max_domain_slots_before: int | None = Field(default=None, ge=1)
+    description: str | None = None
+    dsl_projection: NonEmptyStr
+    referenced_class_ids: tuple[NonEmptyStr, ...] = ()
+    affected_form_count: int = Field(default=0, ge=0)
+    caused_merger: bool = False
+    caused_split: bool = False
+    caused_tonogenesis: bool = False
+    areal_source_branch_id: NonEmptyStr | None = None
+    areal_source_rule_id: NonEmptyStr | None = None
+    linkage_group_id: NonEmptyStr | None = None
+    linkage_origin_branch_id: NonEmptyStr | None = None
+
+
+class SynthPhyloBranchRulesFile(_SynthPhyloSidecarModel):
+    """Validated reader for ``truth/branch_rules.json`` (v1 & v1.1)."""
+
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"]
+    family_id: NonEmptyStr
+    rules: tuple[SynthPhyloBranchRule, ...] = ()
+
+
+class SynthPhyloSimulationEvent(_SynthPhyloSidecarModel):
+    """Validated reader for one chronological event record in ``truth/events.json``."""
+
+    event_id: NonEmptyStr
+    branch_id: NonEmptyStr
+    step_order: int = Field(ge=0)
+    time_from_root_ky: float = Field(ge=0.0)
+    event_kind: NonEmptyStr
+    rule_id: NonEmptyStr | None = None
+    donor_node_id: NonEmptyStr | None = None
+    affected_concept_ids: tuple[NonEmptyStr, ...] = ()
+    affected_form_ids: tuple[NonEmptyStr, ...] = ()
+    details: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
+
+
+class SynthPhyloEventsFile(_SynthPhyloSidecarModel):
+    """Validated reader for ``truth/events.json`` (v1 & v1.1)."""
+
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"]
+    family_id: NonEmptyStr
+    events: tuple[SynthPhyloSimulationEvent, ...] = ()
+
+
+class SynthPhyloDerivationEdge(_SynthPhyloSidecarModel):
+    """Validated reader for one edge in ``truth/derivation_traces.json``."""
+
+    edge_id: NonEmptyStr
+    branch_id: NonEmptyStr
+    event_id: NonEmptyStr
+    tag: NonEmptyStr
+    source_form_id: NonEmptyStr
+    target_form_id: NonEmptyStr
+    source_slot_ids: tuple[NonEmptyStr, ...] = ()
+    target_slot_ids: tuple[NonEmptyStr, ...] = ()
+    source_tone_ids: tuple[NonEmptyStr, ...] = ()
+    target_tone_ids: tuple[NonEmptyStr, ...] = ()
+    note: NonEmptyStr | None = None
+
+
+class SynthPhyloDerivationTracesFile(_SynthPhyloSidecarModel):
+    """Validated reader for ``truth/derivation_traces.json`` (v1 & v1.1)."""
+
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"]
+    family_id: NonEmptyStr
+    edges: tuple[SynthPhyloDerivationEdge, ...] = ()
+
+
+class SynthPhyloParadigmTruthRecord(_SynthPhyloSidecarModel):
+    """Validated reader for one paradigm record in ``truth/paradigms.json``."""
+
+    paradigm_id: NonEmptyStr
+    variety_id: NonEmptyStr
+    concept_id: NonEmptyStr
+    pos: NonEmptyStr
+    class_id: NonEmptyStr = "default"
+    stem_etymon_id: NonEmptyStr
+    citation_cell_id: NonEmptyStr
+    cells: tuple[dict[str, Any], ...] = ()
+
+
+class SynthPhyloParadigmsFile(_SynthPhyloSidecarModel):
+    """Validated reader for ``truth/paradigms.json`` (v1 & v1.1)."""
+
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"]
+    family_id: NonEmptyStr
+    morphology_profile: NonEmptyStr
+    paradigms: tuple[SynthPhyloParadigmTruthRecord, ...] = ()
+
+
+class SynthPhyloCognateTruthRow(_SynthPhyloSidecarModel):
+    """One morpheme-slice truth row from ``truth/cldf_truth/cognates.csv``."""
+
+    row_id: NonEmptyStr
+    form_id: NonEmptyStr
+    raw_form_id: NonEmptyStr
+    cognateset_id: NonEmptyStr
+    raw_etymon_id: NonEmptyStr
+    segment_slice: NonEmptyStr
+    doubt: bool = False
+
+
+class SynthPhyloFormLoanTruthRow(_SynthPhyloSidecarModel):
+    """One leaf form ground-truth row from ``truth/cldf_truth/forms_loans.csv``."""
+
+    form_id: NonEmptyStr
+    raw_form_id: NonEmptyStr
+    language_id: NonEmptyStr
+    raw_language_id: NonEmptyStr
+    parameter_id: NonEmptyStr
+    is_loan: bool = False
+    loan_event_id: NonEmptyStr | None = None
+    segments: tuple[NonEmptyStr, ...] = ()
+
+
+class SynthPhyloParadigmEtymonTruthRow(_SynthPhyloSidecarModel):
+    """One paradigm etymon mapping row from ``truth/cldf_truth/paradigms_etymons.csv``."""
+
+    row_id: NonEmptyStr
+    language_id: NonEmptyStr
+    raw_language_id: NonEmptyStr
+    parameter_id: NonEmptyStr
+    cell_id: NonEmptyStr
+    raw_cell_id: NonEmptyStr
+    is_citation: bool = False
+    etymon_id: NonEmptyStr
+    raw_etymon_id: NonEmptyStr
+
+
+class SynthPhyloCldfTruth(_SynthPhyloSidecarModel):
+    """Parsed tables from ``truth/cldf_truth/``."""
+
+    trees: dict[str, str] = Field(default_factory=dict)
+    cognates: tuple[SynthPhyloCognateTruthRow, ...] = ()
+    forms_loans: tuple[SynthPhyloFormLoanTruthRow, ...] = ()
+    paradigms_etymons: tuple[SynthPhyloParadigmEtymonTruthRow, ...] = ()
+
+
+class SynthPhyloTruthBundle(_SynthPhyloSidecarModel):
+    """Evaluator-only ground-truth container loaded exclusively from ``truth/``."""
+
+    bundle_root: NonEmptyStr
+    truth_dir: NonEmptyStr
+    family_id: NonEmptyStr
+    tree_newick: NonEmptyStr
+    manifest: SynthPhyloManifest | None = None
+    proto_lexicons: SynthPhyloProtoLexicons
+    branch_rules: SynthPhyloBranchRulesFile
+    events: SynthPhyloEventsFile
+    derivation_traces: SynthPhyloDerivationTracesFile
+    paradigms: SynthPhyloParadigmsFile | None = None
+    full_phoneme_classes: PhonemeClassFileSpec | None = None
+    oracle_summary: SynthPhyloOracleSummary | None = None
+    cldf_truth: SynthPhyloCldfTruth = Field(default_factory=SynthPhyloCldfTruth)
+
+    @property
+    def blind_leaf_id_map(self) -> dict[str, str]:
+        return dict(self.proto_lexicons.blind_leaf_id_map)
+
+    @property
+    def raw_to_blind_leaf_id_map(self) -> dict[str, str]:
+        return {raw: blind for blind, raw in self.proto_lexicons.blind_leaf_id_map.items()}
+
+    @property
+    def blind_form_id_map(self) -> dict[str, str]:
+        return dict(self.proto_lexicons.blind_form_id_map)
+
+    @property
+    def raw_to_blind_form_id_map(self) -> dict[str, str]:
+        return {raw: blind for blind, raw in self.proto_lexicons.blind_form_id_map.items()}
+
+    def strip_family_prefix(self, identifier: str) -> str:
+        prefix = f"{self.family_id}:"
+        return identifier[len(prefix) :] if identifier.startswith(prefix) else identifier
+
+    def remap_blind_leaf_id(self, solver_leaf_id: str) -> str:
+        """Map an opaque solver leaf ID (e.g. ``L01`` or ``FAM:L01``) to the true simulator leaf ID."""
+        cleaned = self.strip_family_prefix(solver_leaf_id)
+        return self.proto_lexicons.blind_leaf_id_map.get(cleaned, cleaned)
+
+    def remap_blind_form_id(self, solver_form_id: str) -> str:
+        """Map an opaque solver form ID to the true simulator raw form ID."""
+        cleaned = self.strip_family_prefix(solver_form_id)
+        return self.proto_lexicons.blind_form_id_map.get(cleaned, cleaned)
+
+
+def _resolve_solver_input_dir(bundle_path: str | Path) -> tuple[Path, Path]:
+    requested = Path(bundle_path).expanduser().resolve()
+    if (requested / "solver_input").is_dir():
+        return requested, requested / "solver_input"
+    if requested.name == "solver_input" and requested.is_dir():
+        return requested.parent, requested
+    raise CLDFIngestionError(
+        f"Zero-leakage SynthPhylo bundle missing solver_input/ directory at {requested}"
+    )
+
+
+def verify_zero_leakage_bundle(
+    bundle_path: str | Path,
+    *,
+    raise_on_error: bool = True,
+) -> ZeroLeakageAuditReport:
+    """Statically audit ``<bundle_root>/solver_input/`` against all 5 leakage vectors."""
+    requested = Path(bundle_path).expanduser().resolve()
+    try:
+        root_dir, solver_dir = _resolve_solver_input_dir(requested)
+    except CLDFIngestionError as exc:
+        if raise_on_error:
+            raise
+        return ZeroLeakageAuditReport(
+            bundle_root=str(requested),
+            solver_input_dir=str(requested / "solver_input"),
+            ok=False,
+            errors=(str(exc),),
+        )
+
+    errors: list[str] = []
+    checked_files: list[str] = []
+
+    all_files = sorted(p for p in solver_dir.rglob("*") if p.is_file())
+    for file_path in all_files:
+        rel = file_path.relative_to(solver_dir).as_posix()
+        checked_files.append(rel)
+        rel_lower = rel.lower()
+        if file_path.suffix.lower() in _FORBIDDEN_SOLVER_EXTENSIONS:
+            errors.append(f"Forbidden tree file under solver_input/: {rel}")
+        for kw in _FORBIDDEN_SOLVER_PATH_KEYWORDS:
+            if kw in rel_lower:
+                errors.append(
+                    f"Forbidden truth/oracle/workbench artifact under solver_input/: {rel}"
+                )
+        if rel.startswith("cldf/"):
+            if file_path.name not in _ALLOWED_SOLVER_CLDF_FILES:
+                errors.append(f"Unexpected file under solver_input/cldf/: {rel}")
+        elif rel not in {"blind_manifest.json", "leaf_phoneme_classes.json"}:
+            errors.append(f"Unexpected file under solver_input/: {rel}")
+
+    manifest_path = solver_dir / "blind_manifest.json"
+    manifest: BlindSolverManifest | None = None
+    if not manifest_path.is_file():
+        errors.append("Missing solver_input/blind_manifest.json")
+    else:
+        try:
+            manifest = BlindSolverManifest.model_validate_json(
+                manifest_path.read_text(encoding="utf-8")
+            )
+        except Exception as exc:
+            errors.append(f"Invalid solver_input/blind_manifest.json: {exc}")
+
+    cldf_dir = solver_dir / "cldf"
+    meta_path = cldf_dir / "Wordlist-metadata.json"
+    observed_tokens: set[str] = set()
+    taxon_ids: set[str] = set()
+    concept_ids: set[str] = set()
+    form_count = 0
+
+    if not meta_path.is_file():
+        errors.append("Missing solver_input/cldf/Wordlist-metadata.json")
+    else:
+        try:
+            meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+            title = str(meta_obj.get("dc:title") or "").lower()
+            for preset_tok in _ALL_PRESET_TOKENS:
+                if re.search(rf"\b{re.escape(preset_tok)}\b", title):
+                    errors.append(
+                        f"Wordlist-metadata.json dc:title leaks preset name {preset_tok!r}: {title!r}"
+                    )
+            table_urls = {
+                str(tbl.get("url") or "")
+                for tbl in meta_obj.get("tables", ())
+                if isinstance(tbl, dict)
+            }
+            for forbidden_tbl in (
+                "trees.csv",
+                "cognates.csv",
+                "forms_loans.csv",
+                "paradigms_etymons.csv",
+            ):
+                if forbidden_tbl in table_urls:
+                    errors.append(
+                        f"Wordlist-metadata.json references forbidden table {forbidden_tbl!r}"
+                    )
+        except Exception as exc:
+            errors.append(f"Invalid Wordlist-metadata.json JSON: {exc}")
+
+        try:
+            actual_sha = compute_cldf_directory_sha256(cldf_dir)
+            if manifest is not None and actual_sha != manifest.cldf_sha256:
+                errors.append(
+                    f"solver_input/cldf SHA-256 mismatch: manifest={manifest.cldf_sha256}, actual={actual_sha}"
+                )
+        except Exception as exc:
+            errors.append(f"Could not hash solver_input/cldf: {exc}")
+
+        try:
+            ds = Dataset.from_metadata(meta_path)
+            if not ds.validate():
+                errors.append("solver_input/cldf failed pycldf Dataset.validate()")
+
+            def _physical_csv_header(csv_name: str) -> set[str]:
+                csv_path = cldf_dir / csv_name
+                if not csv_path.is_file():
+                    return set()
+                with csv_path.open("r", encoding="utf-8", newline="") as handle:
+                    header = next(csv.reader(handle), [])
+                return {h.strip() for h in header if h and h.strip()}
+
+            lang_cols = {c.name for c in ds["LanguageTable"].tableSchema.columns}
+            raw_lang_cols = _physical_csv_header("languages.csv")
+            bad_lang_cols = sorted(
+                (lang_cols | raw_lang_cols)
+                & {"Latitude", "Longitude", "ISO639P3code", "Glottocode", "Macroarea"}
+            )
+            if bad_lang_cols:
+                errors.append(
+                    f"solver_input/cldf/languages.csv contains forbidden columns: {bad_lang_cols}"
+                )
+            extra_lang_cols = sorted(raw_lang_cols - lang_cols)
+            if extra_lang_cols:
+                errors.append(
+                    f"solver_input/cldf/languages.csv contains undeclared raw CSV columns: {extra_lang_cols}"
+                )
+            for row in ds["LanguageTable"]:
+                lid = _safe_str(row.get("ID")).strip()
+                taxon_ids.add(lid)
+                if not _BLIND_LEAF_ID_RE.fullmatch(lid):
+                    errors.append(f"Non-opaque LanguageTable ID in solver_input: {lid!r}")
+
+            param_cols = {c.name for c in ds["ParameterTable"].tableSchema.columns}
+            raw_param_cols = _physical_csv_header("parameters.csv")
+            bad_param_cols = sorted(
+                (param_cols | raw_param_cols) & {"Concepticon_ID", "Concepticon_Gloss"}
+            )
+            if bad_param_cols:
+                errors.append(
+                    f"solver_input/cldf/parameters.csv contains forbidden columns: {bad_param_cols}"
+                )
+            extra_param_cols = sorted(raw_param_cols - param_cols)
+            if extra_param_cols:
+                errors.append(
+                    f"solver_input/cldf/parameters.csv contains undeclared raw CSV columns: {extra_param_cols}"
+                )
+            for row in ds["ParameterTable"]:
+                pid = _safe_str(row.get("ID")).strip()
+                pname = _safe_str(row.get("Name")).strip()
+                concept_ids.add(pid)
+                if not _BLIND_CONCEPT_ID_RE.fullmatch(pid):
+                    errors.append(f"Non-opaque ParameterTable ID in solver_input: {pid!r}")
+                if pname != pid:
+                    errors.append(
+                        f"ParameterTable Name leaks gloss for {pid!r}: got Name={pname!r}"
+                    )
+
+            form_cols = {c.name for c in ds["FormTable"].tableSchema.columns}
+            raw_form_cols = _physical_csv_header("forms.csv")
+            bad_form_cols = sorted(
+                (form_cols | raw_form_cols)
+                & {
+                    "Cognateset_ID",
+                    "Loan",
+                    "Borrowing",
+                    "Partial_Cognacy",
+                    "Cognacy",
+                    "Etymon_ID",
+                }
+            )
+            if bad_form_cols:
+                errors.append(
+                    f"solver_input/cldf/forms.csv contains forbidden columns: {bad_form_cols}"
+                )
+            extra_form_cols = sorted(raw_form_cols - form_cols)
+            if extra_form_cols:
+                errors.append(
+                    f"solver_input/cldf/forms.csv contains undeclared raw CSV columns: {extra_form_cols}"
+                )
+            for row in ds["FormTable"]:
+                form_count += 1
+                segs = row.get("Segments") or ()
+                if isinstance(segs, str):
+                    segs = segs.split()
+                for tok in segs:
+                    observed_tokens.add(unicodedata.normalize("NFC", str(tok)))
+
+            par_csv_exists = (cldf_dir / "paradigms.csv").is_file()
+            try:
+                par_table = ds["paradigms.csv"]
+            except KeyError:
+                par_table = None
+            if manifest is not None and not manifest.include_paradigms and (par_csv_exists or par_table is not None):
+                errors.append(
+                    "blind_manifest.json sets include_paradigms=False but paradigms.csv exists under solver_input/cldf/"
+                )
+            if par_table is not None:
+                par_cols = {c.name for c in par_table.tableSchema.columns}
+                raw_par_cols = _physical_csv_header("paradigms.csv")
+                bad_par_cols = sorted(
+                    (par_cols | raw_par_cols)
+                    & {"Etymon_ID", "Cognateset_ID", "Loan", "Borrowing"}
+                )
+                if bad_par_cols:
+                    errors.append(
+                        f"solver_input/cldf/paradigms.csv contains forbidden columns: {bad_par_cols}"
+                    )
+                extra_par_cols = sorted(raw_par_cols - par_cols)
+                if extra_par_cols:
+                    errors.append(
+                        f"solver_input/cldf/paradigms.csv contains undeclared raw CSV columns: {extra_par_cols}"
+                    )
+                for row in par_table:
+                    segs = row.get("Segments") or ()
+                    if isinstance(segs, str):
+                        segs = segs.split()
+                    for tok in segs:
+                        observed_tokens.add(unicodedata.normalize("NFC", str(tok)))
+            elif par_csv_exists:
+                raw_par_cols = _physical_csv_header("paradigms.csv")
+                bad_par_cols = sorted(
+                    raw_par_cols & {"Etymon_ID", "Cognateset_ID", "Loan", "Borrowing"}
+                )
+                if bad_par_cols:
+                    errors.append(
+                        f"solver_input/cldf/paradigms.csv contains forbidden columns: {bad_par_cols}"
+                    )
+                errors.append(
+                    "solver_input/cldf/paradigms.csv exists on disk without Wordlist-metadata.json declaration"
+                )
+            elif manifest is not None and manifest.include_paradigms:
+                errors.append(
+                    "blind_manifest.json sets include_paradigms=True but paradigms.csv is missing"
+                )
+        except Exception as exc:
+            errors.append(f"Could not inspect solver_input/cldf via pycldf: {exc}")
+
+    for file_path in all_files:
+        rel = file_path.relative_to(solver_dir).as_posix()
+        try:
+            text = file_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            errors.append(f"Non-UTF8 binary file under solver_input/: {rel}")
+            continue
+        for label, pattern in _FORBIDDEN_SOLVER_TEXT_PATTERNS:
+            match = pattern.search(text)
+            if match is not None:
+                errors.append(
+                    f"Leaked {label} ({match.group(0)!r}) in solver_input/{rel}"
+                )
+        text_low = text.lower()
+        for preset_tok in _SPECIFIC_PRESET_TOKENS:
+            if preset_tok in text_low:
+                errors.append(
+                    f"Leaked preset name {preset_tok!r} in solver_input/{rel}"
+                )
+
+    leaf_pc_path = solver_dir / "leaf_phoneme_classes.json"
+    has_leaf_pc = leaf_pc_path.is_file()
+    if has_leaf_pc:
+        try:
+            pc_spec = load_phoneme_classes_file(leaf_pc_path)
+            class_members = {
+                unicodedata.normalize("NFC", seg)
+                for cls in pc_spec.resolved_classes()
+                for seg in cls.members
+            }
+            phoneme_members = {
+                unicodedata.normalize("NFC", entry.token)
+                for entry in pc_spec.phonemes
+            }
+            leaked_segs = sorted((class_members | phoneme_members) - observed_tokens)
+            if leaked_segs:
+                errors.append(
+                    f"leaf_phoneme_classes.json leaks non-leaf/unattested phonemes: {leaked_segs}"
+                )
+            scope_ids = sorted(
+                {
+                    nid
+                    for item in (*pc_spec.classes, *pc_spec.phonemes)
+                    for nid in item.scope_node_ids
+                }
+            )
+            if scope_ids:
+                errors.append(
+                    f"leaf_phoneme_classes.json contains non-empty scope_node_ids: {scope_ids}"
+                )
+        except Exception as exc:
+            errors.append(f"Invalid solver_input/leaf_phoneme_classes.json: {exc}")
+    elif manifest is not None and manifest.has_leaf_phoneme_classes:
+        errors.append(
+            "blind_manifest.json sets has_leaf_phoneme_classes=True but leaf_phoneme_classes.json is missing"
+        )
+
+    report = ZeroLeakageAuditReport(
+        bundle_root=str(root_dir),
+        solver_input_dir=str(solver_dir),
+        ok=(len(errors) == 0),
+        errors=tuple(errors),
+        checked_files=tuple(checked_files),
+        taxon_count=len(taxon_ids),
+        concept_count=len(concept_ids),
+        form_count=form_count,
+        has_leaf_phoneme_classes=has_leaf_pc,
+        include_paradigms=bool(manifest.include_paradigms) if manifest is not None else False,
+    )
+    if raise_on_error and not report.ok:
+        raise CLDFIngestionError(
+            f"Zero-leakage audit failed for {solver_dir}: " + "; ".join(report.errors)
+        )
+    return report
+
+
+def _restrict_phoneme_classes_to_tokens(
+    spec: PhonemeClassFileSpec,
+    allowed_tokens: set[str],
+) -> PhonemeClassFileSpec:
+    """Project a validated leaf phoneme-class file to the active solver-visible tokens."""
+    filtered_classes: list[PhonemeClassDefinition] = []
+    for cls in spec.classes:
+        kept = tuple(
+            tok for tok in cls.members if unicodedata.normalize("NFC", tok) in allowed_tokens
+        )
+        if kept:
+            filtered_classes.append(
+                PhonemeClassDefinition(
+                    class_id=cls.class_id,
+                    features=cls.features,
+                    members=kept,
+                    scope_node_ids=cls.scope_node_ids,
+                    description=cls.description,
+                )
+            )
+    filtered_phonemes = tuple(
+        PhonemeEntrySpec(
+            token=entry.token,
+            classes=entry.classes,
+            features=entry.features,
+            scope_node_ids=entry.scope_node_ids,
+        )
+        for entry in spec.phonemes
+        if unicodedata.normalize("NFC", entry.token) in allowed_tokens
+    )
+    return PhonemeClassFileSpec(
+        schema_version=spec.schema_version,
+        family_id=spec.family_id,
+        classes=tuple(filtered_classes),
+        phonemes=filtered_phonemes,
+    )
+
+
+def load_synthphylo_solver_input(
+    bundle_path: str | Path,
+    *,
+    include_paradigms: bool = False,
+) -> WordlistInput:
+    """Solver-only entrypoint reading EXCLUSIVELY ``<bundle_root>/solver_input/``.
+
+    Runs :func:`verify_zero_leakage_bundle` before ingestion and emits a strictly
+    attested, zero-prior ``WordlistInput`` (``partial_priors=None``, ``prompt_priors=None``).
+    Never reads or touches ``<bundle_root>/truth/``.
+    """
+    _, solver_dir = _resolve_solver_input_dir(bundle_path)
+    verify_zero_leakage_bundle(solver_dir, raise_on_error=True)
+
+    manifest = BlindSolverManifest.model_validate_json(
+        (solver_dir / "blind_manifest.json").read_text(encoding="utf-8")
+    )
+    if include_paradigms and not manifest.include_paradigms:
+        raise CLDFIngestionError(
+            f"Bundle {manifest.dataset_id!r} was exported with include_paradigms=False; "
+            "cannot load solver input with include_paradigms=True"
+        )
+
+    cldf_meta = solver_dir / "cldf" / "Wordlist-metadata.json"
+    base_input = load_cldf_wordlist_input(
+        cldf_meta,
+        dataset_id=manifest.dataset_id,
+        include_paradigms=include_paradigms,
+        strip_dataset_prefix=True,
+        leaf_phoneme_classes=None,
+        partial_priors=None,
+        prompt_priors=None,
+    )
+
+    leaf_pc_path = solver_dir / "leaf_phoneme_classes.json"
+    leaf_pc: PhonemeClassFileSpec | None = None
+    if leaf_pc_path.is_file():
+        loaded_pc = load_phoneme_classes_file(leaf_pc_path)
+        if not include_paradigms and manifest.include_paradigms:
+            # Paired paradigm ablation on one identical bundle: project out paradigm-only tokens.
+            visible = {tok for form in base_input.forms for tok in form.segments}
+            leaf_pc = _restrict_phoneme_classes_to_tokens(loaded_pc, visible)
+        else:
+            leaf_pc = loaded_pc
+
+    return WordlistInput(
+        dataset_id=base_input.dataset_id,
+        taxa=base_input.taxa,
+        concept_ids=base_input.concept_ids,
+        forms=base_input.forms,
+        leaf_phoneme_classes=leaf_pc,
+        include_paradigms=include_paradigms,
+        paradigms=base_input.paradigms if include_paradigms else (),
+        partial_priors=None,
+        prompt_priors=None,
+    )
+
+
+def _read_csv_rows(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        return [dict(row) for row in csv.DictReader(handle)]
+
+
+def _load_cldf_truth_tables(
+    truth_dir: Path,
+    bundle_root: Path,
+    proto_lexicons: SynthPhyloProtoLexicons,
+) -> SynthPhyloCldfTruth:
+    cldf_truth_dir = truth_dir / "cldf_truth"
+    if cldf_truth_dir.is_dir():
+        trees: dict[str, str] = {}
+        for row in _read_csv_rows(cldf_truth_dir / "trees.csv"):
+            nwk = _safe_str(row.get("Newick")).strip()
+            tid = _safe_str(row.get("ID")).strip()
+            if nwk and tid:
+                trees[tid] = nwk
+
+        cognates: list[SynthPhyloCognateTruthRow] = []
+        for row in _read_csv_rows(cldf_truth_dir / "cognates.csv"):
+            cid = _safe_str(row.get("ID")).strip()
+            fid = _safe_str(row.get("Form_ID")).strip()
+            raw_fid = _safe_str(row.get("Raw_Form_ID")).strip() or fid
+            cogset = _safe_str(row.get("Cognateset_ID")).strip()
+            raw_etymon = _safe_str(row.get("Raw_Etymon_ID")).strip() or cogset
+            seg_slice = _safe_str(row.get("Segment_Slice")).strip()
+            if cid and fid and cogset and seg_slice:
+                cognates.append(
+                    SynthPhyloCognateTruthRow(
+                        row_id=cid,
+                        form_id=fid,
+                        raw_form_id=raw_fid,
+                        cognateset_id=cogset,
+                        raw_etymon_id=raw_etymon,
+                        segment_slice=seg_slice,
+                        doubt=_as_bool(row.get("Doubt")),
+                    )
+                )
+
+        forms_loans: list[SynthPhyloFormLoanTruthRow] = []
+        for row in _read_csv_rows(cldf_truth_dir / "forms_loans.csv"):
+            fid = _safe_str(row.get("Form_ID")).strip()
+            raw_fid = _safe_str(row.get("Raw_Form_ID")).strip() or fid
+            lid = _safe_str(row.get("Language_ID")).strip()
+            raw_lid = _safe_str(row.get("Raw_Language_ID")).strip() or lid
+            pid = _safe_str(row.get("Parameter_ID")).strip()
+            segs_raw = _safe_str(row.get("Segments")).strip()
+            segs = tuple(
+                unicodedata.normalize("NFC", tok)
+                for tok in segs_raw.split()
+                if tok
+            )
+            if fid and lid and pid:
+                forms_loans.append(
+                    SynthPhyloFormLoanTruthRow(
+                        form_id=fid,
+                        raw_form_id=raw_fid,
+                        language_id=lid,
+                        raw_language_id=raw_lid,
+                        parameter_id=pid,
+                        is_loan=_as_bool(row.get("Loan")),
+                        loan_event_id=_safe_str(row.get("Loan_Event_ID")).strip() or None,
+                        segments=segs,
+                    )
+                )
+
+        paradigms_etymons: list[SynthPhyloParadigmEtymonTruthRow] = []
+        for row in _read_csv_rows(cldf_truth_dir / "paradigms_etymons.csv"):
+            rid = _safe_str(row.get("ID")).strip()
+            lid = _safe_str(row.get("Language_ID")).strip()
+            raw_lid = _safe_str(row.get("Raw_Language_ID")).strip() or lid
+            pid = _safe_str(row.get("Parameter_ID")).strip()
+            cell_id = _safe_str(row.get("Cell_ID")).strip()
+            raw_cell_id = _safe_str(row.get("Raw_Cell_ID")).strip() or cell_id
+            etymon = _safe_str(row.get("Etymon_ID")).strip()
+            raw_etymon = _safe_str(row.get("Raw_Etymon_ID")).strip() or etymon
+            if rid and lid and pid and cell_id and etymon:
+                paradigms_etymons.append(
+                    SynthPhyloParadigmEtymonTruthRow(
+                        row_id=rid,
+                        language_id=lid,
+                        raw_language_id=raw_lid,
+                        parameter_id=pid,
+                        cell_id=cell_id,
+                        raw_cell_id=raw_cell_id,
+                        is_citation=_as_bool(row.get("Is_Citation")),
+                        etymon_id=etymon,
+                        raw_etymon_id=raw_etymon,
+                    )
+                )
+
+        return SynthPhyloCldfTruth(
+            trees=trees,
+            cognates=tuple(cognates),
+            forms_loans=tuple(forms_loans),
+            paradigms_etymons=tuple(paradigms_etymons),
+        )
+
+    # Legacy v1 bundle fallback: populate from <bundle_root>/cldf/
+    legacy_cldf_dir = bundle_root / "cldf"
+    if not legacy_cldf_dir.is_dir():
+        return SynthPhyloCldfTruth()
+
+    trees = {}
+    for row in _read_csv_rows(legacy_cldf_dir / "trees.csv"):
+        nwk = _safe_str(row.get("Newick")).strip()
+        tid = _safe_str(row.get("ID")).strip()
+        if nwk and tid:
+            trees[tid] = nwk
+
+    cognates = []
+    for row in _read_csv_rows(legacy_cldf_dir / "cognates.csv"):
+        cid = _safe_str(row.get("ID")).strip()
+        fid = _safe_str(row.get("Form_ID")).strip()
+        cogset = _safe_str(row.get("Cognateset_ID")).strip()
+        seg_slice = _safe_str(row.get("Segment_Slice")).strip()
+        if cid and fid and cogset and seg_slice:
+            cognates.append(
+                SynthPhyloCognateTruthRow(
+                    row_id=cid,
+                    form_id=fid,
+                    raw_form_id=proto_lexicons.blind_form_id_map.get(fid, fid),
+                    cognateset_id=cogset,
+                    raw_etymon_id=proto_lexicons.blind_cognateset_map.get(cogset, cogset),
+                    segment_slice=seg_slice,
+                    doubt=_as_bool(row.get("Doubt")),
+                )
+            )
+
+    forms_loans = []
+    for row in _read_csv_rows(legacy_cldf_dir / "forms.csv"):
+        fid = _safe_str(row.get("ID")).strip()
+        lid = _safe_str(row.get("Language_ID")).strip()
+        pid = _safe_str(row.get("Parameter_ID")).strip()
+        segs = tuple(
+            unicodedata.normalize("NFC", tok)
+            for tok in _safe_str(row.get("Segments")).split()
+            if tok
+        )
+        if fid and lid and pid:
+            forms_loans.append(
+                SynthPhyloFormLoanTruthRow(
+                    form_id=fid,
+                    raw_form_id=proto_lexicons.blind_form_id_map.get(fid, fid),
+                    language_id=lid,
+                    raw_language_id=proto_lexicons.blind_leaf_id_map.get(lid, lid),
+                    parameter_id=pid,
+                    is_loan=_as_bool(row.get("Loan")),
+                    loan_event_id=None,
+                    segments=segs,
+                )
+            )
+
+    return SynthPhyloCldfTruth(
+        trees=trees,
+        cognates=tuple(cognates),
+        forms_loans=tuple(forms_loans),
+        paradigms_etymons=(),
+    )
+
+
+def load_synthphylo_truth_bundle(
+    bundle_path: str | Path,
+    *,
+    regime: str = DEFAULT_SYNTHPHYLO_REGIME,
+    view: str = DEFAULT_SYNTHPHYLO_VIEW,
+) -> SynthPhyloTruthBundle:
+    """Evaluator-only loader reading ``<bundle_root>/truth/`` (supports blind v1.1 & legacy v1)."""
+    requested = Path(bundle_path).expanduser().resolve()
+    if requested.name == "truth" and requested.is_dir():
+        truth_dir = requested
+        bundle_root = requested.parent
+    elif (requested / "truth").is_dir():
+        bundle_root = requested
+        truth_dir = requested / "truth"
+    else:
+        raise CLDFIngestionError(
+            f"SynthPhylo truth directory not found under {requested}"
+        )
+
+    proto_path = truth_dir / "proto_lexicons.json"
+    rules_path = truth_dir / "branch_rules.json"
+    events_path = truth_dir / "events.json"
+    traces_path = truth_dir / "derivation_traces.json"
+    paradigms_path = truth_dir / "paradigms.json"
+
+    for req_path in (proto_path, rules_path, events_path, traces_path):
+        if not req_path.is_file():
+            raise CLDFIngestionError(f"Missing required SynthPhylo truth file: {req_path}")
+
+    try:
+        proto_lexicons = SynthPhyloProtoLexicons.model_validate_json(
+            proto_path.read_text(encoding="utf-8")
+        )
+        branch_rules = SynthPhyloBranchRulesFile.model_validate_json(
+            rules_path.read_text(encoding="utf-8")
+        )
+        events = SynthPhyloEventsFile.model_validate_json(
+            events_path.read_text(encoding="utf-8")
+        )
+        derivation_traces = SynthPhyloDerivationTracesFile.model_validate_json(
+            traces_path.read_text(encoding="utf-8")
+        )
+    except Exception as exc:
+        raise CLDFIngestionError(
+            f"Failed parsing SynthPhylo truth JSON under {truth_dir}: {exc}"
+        ) from exc
+
+    family_id = proto_lexicons.family_id
+    for label, art_fid in (
+        ("branch_rules.json", branch_rules.family_id),
+        ("events.json", events.family_id),
+        ("derivation_traces.json", derivation_traces.family_id),
+    ):
+        if art_fid != family_id:
+            raise CLDFIngestionError(
+                f"truth/{label} family_id ({art_fid!r}) != proto_lexicons.family_id ({family_id!r})"
+            )
+
+    paradigms: SynthPhyloParadigmsFile | None = None
+    if paradigms_path.is_file():
+        try:
+            paradigms = SynthPhyloParadigmsFile.model_validate_json(
+                paradigms_path.read_text(encoding="utf-8")
+            )
+        except Exception as exc:
+            raise CLDFIngestionError(
+                f"Invalid truth/paradigms.json at {paradigms_path}: {exc}"
+            ) from exc
+
+    manifest: SynthPhyloManifest | None = None
+    for cand_manifest in (
+        truth_dir / "generation_manifest.json",
+        bundle_root / "generation_manifest.json",
+    ):
+        if cand_manifest.is_file():
+            try:
+                manifest = SynthPhyloManifest.model_validate_json(
+                    cand_manifest.read_text(encoding="utf-8")
+                )
+            except Exception as exc:
+                raise CLDFIngestionError(
+                    f"Invalid generation_manifest.json at {cand_manifest}: {exc}"
+                ) from exc
+            break
+
+    tree_newick = proto_lexicons.newick
+    for cand_tree in (truth_dir / "tree.nwk", bundle_root / "tree.nwk"):
+        if cand_tree.is_file():
+            text = cand_tree.read_text(encoding="utf-8").strip()
+            if text:
+                tree_newick = text
+                break
+
+    full_pc: PhonemeClassFileSpec | None = None
+    for cand_pc in (
+        truth_dir / "full_phoneme_classes.json",
+        bundle_root / "phoneme_classes.json",
+    ):
+        if cand_pc.is_file():
+            try:
+                full_pc = load_phoneme_classes_file(cand_pc)
+            except Exception as exc:
+                raise CLDFIngestionError(
+                    f"Invalid phoneme classes at {cand_pc}: {exc}"
+                ) from exc
+            break
+
+    oracle_summary: SynthPhyloOracleSummary | None = None
+    for cand_oracle in (
+        truth_dir / "identifiability_oracle.json",
+        bundle_root / "identifiability_oracle.json",
+    ):
+        if cand_oracle.is_file():
+            oracle_summary = _parse_oracle_summary(
+                cand_oracle,
+                expected_family_id=family_id,
+                regime=regime,
+                view=view,
+            )
+            break
+
+    cldf_truth = _load_cldf_truth_tables(truth_dir, bundle_root, proto_lexicons)
+
+    return SynthPhyloTruthBundle(
+        bundle_root=str(bundle_root),
+        truth_dir=str(truth_dir),
+        family_id=family_id,
+        tree_newick=tree_newick,
+        manifest=manifest,
+        proto_lexicons=proto_lexicons,
+        branch_rules=branch_rules,
+        events=events,
+        derivation_traces=derivation_traces,
+        paradigms=paradigms,
+        full_phoneme_classes=full_pc,
+        oracle_summary=oracle_summary,
+        cldf_truth=cldf_truth,
+    )
+
+
 __all__ = [
     "DEFAULT_K_MAX_ALTERNATIVES",
     "DEFAULT_SYNTHPHYLO_REGIME",
     "DEFAULT_SYNTHPHYLO_VIEW",
+    "SYNTHPHYLO_BLIND_INPUT_SCHEMA_VERSION",
     "SYNTHPHYLO_MANIFEST_SCHEMA_VERSION",
     "SYNTHPHYLO_ORACLE_SCHEMA_VERSION",
     "SYNTHPHYLO_TRUTH_SCHEMA_VERSION",
+    "SYNTHPHYLO_TRUTH_SCHEMA_VERSION_V1_1",
+    "BlindSolverManifest",
+    "SynthPhyloBranchRule",
+    "SynthPhyloBranchRulesFile",
+    "SynthPhyloCldfTruth",
+    "SynthPhyloCognateTruthRow",
+    "SynthPhyloDerivationEdge",
+    "SynthPhyloDerivationTracesFile",
+    "SynthPhyloEventsFile",
+    "SynthPhyloFormLoanTruthRow",
     "SynthPhyloLoadResult",
     "SynthPhyloManifest",
     "SynthPhyloMorphemeSlice",
     "SynthPhyloOracleNodeConceptSummary",
     "SynthPhyloOracleSummary",
     "SynthPhyloOracleViewSummary",
+    "SynthPhyloParadigmComparison",
+    "SynthPhyloParadigmEtymonTruthRow",
+    "SynthPhyloParadigmTruthRecord",
+    "SynthPhyloParadigmsFile",
     "SynthPhyloProtoForm",
     "SynthPhyloProtoLexicons",
+    "SynthPhyloSimulationEvent",
+    "SynthPhyloTruthBundle",
     "SynthPhyloViewValidity",
+    "ZeroLeakageAuditReport",
     "compute_cldf_directory_sha256",
     "load_synthphylo_bundle",
+    "load_synthphylo_solver_input",
+    "load_synthphylo_truth_bundle",
     "verify_workbench_payload_parity",
+    "verify_zero_leakage_bundle",
 ]

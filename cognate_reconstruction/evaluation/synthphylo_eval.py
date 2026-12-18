@@ -1,0 +1,1858 @@
+"""Polytomy-aware, branch-length-free SynthPhylo evaluation suite (`synthphylo-eval-v2`).
+
+Consumes ONLY held-out ``truth/`` sidecars (:func:`load_synthphylo_truth_bundle`) and
+never imports ``conlang_cognate_generation`` or ``scipy``. Remaps opaque shuffled solver
+leaf IDs via ``truth.blind_leaf_id_map``, aligns inferred internal clades strictly via
+leaf-set bijection ``L(u_hat) == L(u*)``, and compresses unresolved polytomy branches
+onto exact true ancestor-descendant paths ``P*(u* ~> v*)``.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
+import itertools
+import math
+import random
+import statistics
+from typing import Literal
+import unicodedata
+
+from pydantic import Field
+
+from cognate_reconstruction.evaluation.diagnostics import strip_suprasegmental_tokens
+from cognate_reconstruction.evaluation.forward import compute_corpus_contrast_equivalence
+from cognate_reconstruction.evaluation.metrics import (
+    compare_to_nearest,
+    normalized_edit_distance,
+)
+from cognate_reconstruction.evaluation.synthphylo_rules import (
+    InferredBranchRule,
+    PrecisionRecallF1,
+    RuleChronologyEvaluation,
+    compute_prf,
+    evaluate_branch_rules_axis,
+    feature_normalized_edit_distance,
+    hungarian_max_weight_matching,
+)
+from cognate_reconstruction.ingestion.synthphylo import (
+    DEFAULT_SYNTHPHYLO_REGIME,
+    DEFAULT_SYNTHPHYLO_VIEW,
+    SynthPhyloProtoForm,
+    SynthPhyloTruthBundle,
+)
+from cognate_reconstruction.schemas.common import (
+    MORPHOLOGICAL_BOUNDARY_TOKENS,
+    NonEmptyStr,
+    WorkbenchModel,
+)
+from cognate_reconstruction.schemas.historical import TargetValidity
+from cognate_reconstruction.tree import TreeNode, assign_node_ids, parse_newick
+
+SYNTHPHYLO_EVAL_SCHEMA_VERSION: Literal["synthphylo-eval-v2"] = "synthphylo-eval-v2"
+SYNTHPHYLO_SUBMISSION_SCHEMA_VERSION: Literal["synthphylo-submission-v1"] = (
+    "synthphylo-submission-v1"
+)
+
+BORROWING_STRATA: tuple[str, ...] = (
+    "late_internal",
+    "early_cryptic",
+    "external_substrate",
+    "wanderwort",
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Submission Schemas (`WorkbenchModel`, consumed from M6/M7 runs & CLI)
+# ---------------------------------------------------------------------------
+
+
+class InferredBorrowing(WorkbenchModel):
+    """One solver-submitted borrowing annotation (aligned with ``mark_borrowing``)."""
+
+    form_id: NonEmptyStr
+    status: Literal["borrowed", "suspect", "inherited"] = "borrowed"
+    donor: NonEmptyStr = "?"
+    after_rule: NonEmptyStr | None = None
+    before_rule: NonEmptyStr | None = None
+    stratum_label: str | None = None
+
+
+class InferredCognateSpan(WorkbenchModel):
+    """One morpheme/span member inside an inferred span-level cognate cluster."""
+
+    form_id: NonEmptyStr
+    segment_indices: tuple[int, ...] = Field(min_length=1)
+
+
+class InferredSemanticShift(WorkbenchModel):
+    """One solver-submitted cross-concept semantic shift link."""
+
+    source_concept_id: NonEmptyStr
+    target_concept_id: NonEmptyStr
+    linked_form_ids: tuple[NonEmptyStr, ...] = ()
+    root_concept_candidates: tuple[NonEmptyStr, ...] = ()
+    preferred_root_concept_id: NonEmptyStr | None = None
+
+
+class InferredOrthographyEmendation(WorkbenchModel):
+    """One solver-submitted non-destructive orthography emendation overlay."""
+
+    form_id: NonEmptyStr
+    original_segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
+    emended_segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
+
+
+class InferredPromotedProtoRevision(WorkbenchModel):
+    """One Stage-3 deep-time revision of a Stage-2 promoted clade proto-form (Axis 6)."""
+
+    taxon_id: NonEmptyStr
+    concept_id: NonEmptyStr
+    member_leaf_ids: tuple[NonEmptyStr, ...] = Field(min_length=2)
+    before_segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
+    after_segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
+
+
+class SynthPhyloRunSubmission(WorkbenchModel):
+    """Unified evaluation submission contract for blind, steered, and hierarchical runs."""
+
+    schema_version: Literal["synthphylo-submission-v1"] = (
+        SYNTHPHYLO_SUBMISSION_SCHEMA_VERSION
+    )
+    dataset_id: NonEmptyStr
+    inferred_newick: NonEmptyStr
+    root_ambiguity_declared: bool = False
+    branch_rules: tuple[InferredBranchRule, ...] = ()
+    node_proto_forms: dict[NonEmptyStr, dict[NonEmptyStr, tuple[NonEmptyStr, ...]]] = (
+        Field(default_factory=dict)
+    )
+    node_proto_candidates: dict[
+        NonEmptyStr, dict[NonEmptyStr, tuple[tuple[NonEmptyStr, ...], ...]]
+    ] = Field(default_factory=dict)
+    forward_leaf_predictions: dict[
+        NonEmptyStr, dict[NonEmptyStr, tuple[NonEmptyStr, ...]]
+    ] = Field(default_factory=dict)
+    borrowings: tuple[InferredBorrowing, ...] = ()
+    cognate_clusters: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
+        default_factory=dict
+    )
+    span_cognate_clusters: dict[NonEmptyStr, tuple[InferredCognateSpan, ...]] = Field(
+        default_factory=dict
+    )
+    morpheme_boundaries: dict[NonEmptyStr, tuple[int, ...]] = Field(
+        default_factory=dict
+    )
+    semantic_shifts: tuple[InferredSemanticShift, ...] = ()
+    orthography_emendations: tuple[InferredOrthographyEmendation, ...] = ()
+    promoted_proto_revisions: tuple[InferredPromotedProtoRevision, ...] = ()
+    include_paradigms: bool = False
+
+
+# ---------------------------------------------------------------------------
+# 2. Report Schemas (`synthphylo-eval-v2`)
+# ---------------------------------------------------------------------------
+
+
+class PhylogenyRootingEvaluation(WorkbenchModel):
+    """Axis 1: Polytomy-aware topology, generalized RF (CID), quartets & rooting."""
+
+    generalized_rf_cid: float = Field(ge=0.0, le=1.0)
+    generalized_rf_similarity: float = Field(ge=0.0, le=1.0)
+    classic_normalized_rf: float = Field(ge=0.0, le=1.0)
+    unrooted_splits: PrecisionRecallF1
+    rooted_splits: PrecisionRecallF1
+    quartets: PrecisionRecallF1
+    clade_matched_node_coverage: float = Field(ge=0.0, le=1.0)
+    matched_internal_node_count: int = Field(ge=0)
+    total_true_internal_node_count: int = Field(ge=0)
+    polytomy_calibration_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    root_exact: bool
+    root_distance_edges: int = Field(ge=0)
+    root_ambiguity_declared: bool = False
+    matched_node_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+    compressed_branch_paths: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
+        default_factory=dict
+    )
+
+
+class BorrowingEvaluation(WorkbenchModel):
+    """Axis 3: Stratified borrowing detection, donor identification & relative stratum."""
+
+    loan_detection: PrecisionRecallF1
+    by_stratum: dict[NonEmptyStr, PrecisionRecallF1] = Field(default_factory=dict)
+    stratum_recall: dict[NonEmptyStr, float | None] = Field(default_factory=dict)
+    unknown_donor_quarantine_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    donor_clade_exact_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    direction_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
+    relative_stratum_specified_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    relative_stratum_containment_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class CognacyMorphemeShiftOrthographyEvaluation(WorkbenchModel):
+    """Axis 4: Form/span B-Cubed cognacy, morpheme boundaries, semantic shifts & orthography."""
+
+    form_cognacy_bcubed: PrecisionRecallF1
+    span_cognacy_bcubed: PrecisionRecallF1
+    morpheme_boundary_overall: PrecisionRecallF1
+    morpheme_boundary_explicit: PrecisionRecallF1
+    morpheme_boundary_fused: PrecisionRecallF1
+    cross_concept_shift: PrecisionRecallF1
+    root_concept_candidate_recall: float | None = Field(default=None, ge=0.0, le=1.0)
+    orthography_false_emendation_rate: float = Field(ge=0.0, le=1.0)
+    orthography_false_emendation_count: int = Field(default=0, ge=0)
+    clean_attested_form_count: int = Field(default=0, ge=0)
+    typo_recovery: PrecisionRecallF1 | None = None
+
+
+class ProtoSliceMetrics(WorkbenchModel):
+    """Aggregated proto-form reconstruction metrics over a slice of ``(node, concept)`` items."""
+
+    count: int = Field(ge=0)
+    evaluated_count: int = Field(ge=0)
+    raw_exact_rate: float = Field(ge=0.0, le=1.0)
+    raw_mean_token_ned: float = Field(ge=0.0, le=1.0)
+    raw_mean_feature_ned: float = Field(ge=0.0, le=1.0)
+    raw_relabel_invariant_corpus_bcubed_f1: float = Field(ge=0.0, le=1.0)
+    suprasegmental_stripped_exact_rate: float = Field(ge=0.0, le=1.0)
+    suprasegmental_stripped_mean_token_ned: float = Field(ge=0.0, le=1.0)
+    suprasegmental_stripped_mean_feature_ned: float = Field(ge=0.0, le=1.0)
+    suprasegmental_stripped_relabel_invariant_bcubed_f1: float = Field(ge=0.0, le=1.0)
+
+
+class ProtoItemScore(WorkbenchModel):
+    """Per-``(true_node_id, concept_id)`` score retained for paired ablation slicing."""
+
+    true_node_id: NonEmptyStr
+    concept_id: NonEmptyStr
+    target_validity: NonEmptyStr
+    exact: bool
+    token_ned: float = Field(ge=0.0, le=1.0)
+    feature_ned: float = Field(ge=0.0, le=1.0)
+    suprasegmental_stripped_exact: bool
+
+
+class ProtoReconstructionEvaluation(WorkbenchModel):
+    """Axis 5: Oracle-stratified proto-form reconstruction across Root & matched internals."""
+
+    overall: ProtoSliceMetrics
+    root_only: ProtoSliceMetrics | None = None
+    by_node: dict[NonEmptyStr, ProtoSliceMetrics] = Field(default_factory=dict)
+    by_target_validity: dict[NonEmptyStr, ProtoSliceMetrics] = Field(default_factory=dict)
+    by_level_0: dict[NonEmptyStr, ProtoSliceMetrics] = Field(default_factory=dict)
+    by_level_i_failure_mode: dict[NonEmptyStr, ProtoSliceMetrics] = Field(
+        default_factory=dict
+    )
+    level_i_efficiency_ratio: float | None = Field(default=None, ge=0.0)
+    level_i_consistent_tie_efficiency_ratio: float | None = Field(default=None, ge=0.0)
+    delta_ned_vs_sankoff: float | None = None
+    delta_ned_vs_loo_ctmc: float | None = None
+    delta_exact_vs_sankoff: float | None = None
+    delta_exact_vs_loo_ctmc: float | None = None
+    item_scores: dict[NonEmptyStr, ProtoItemScore] = Field(default_factory=dict)
+
+
+class MacroPromotionEvaluation(WorkbenchModel):
+    """Axis 6 (Part B): Stage-2 vs. Stage-3 promoted proto-form revision gain."""
+
+    total_revisions_evaluated: int = Field(ge=0)
+    improved_count: int = Field(ge=0)
+    regressed_count: int = Field(ge=0)
+    exact_before_rate: float = Field(ge=0.0, le=1.0)
+    exact_after_rate: float = Field(ge=0.0, le=1.0)
+    exact_net_gain: float
+    mean_ned_before: float = Field(ge=0.0, le=1.0)
+    mean_ned_after: float = Field(ge=0.0, le=1.0)
+    promoted_proto_revision_net_gain: float
+
+
+class PairedParadigmAblationReport(WorkbenchModel):
+    """Axis 6 (Part A): Paired ``(include_paradigms=True) - (include_paradigms=False)`` delta."""
+
+    schema_version: Literal["synthphylo-eval-v2"] = SYNTHPHYLO_EVAL_SCHEMA_VERSION
+    dataset_id: NonEmptyStr
+    resolvable_item_count: int = Field(ge=0)
+    control_item_count: int = Field(ge=0)
+    delta_resolvable_top1_exact: float | None = None
+    delta_resolvable_ned: float | None = None
+    delta_root_exact: int
+    delta_chronology_pair_accuracy: float | None = None
+    control_subset_delta: float | None = None
+
+
+class SynthPhyloEvalReport(WorkbenchModel):
+    """Complete 6-axis ``synthphylo-eval-v2`` evaluation report."""
+
+    schema_version: Literal["synthphylo-eval-v2"] = SYNTHPHYLO_EVAL_SCHEMA_VERSION
+    dataset_id: NonEmptyStr
+    family_id: NonEmptyStr
+    regime: NonEmptyStr
+    view: NonEmptyStr
+    include_paradigms: bool = False
+    phylogeny: PhylogenyRootingEvaluation
+    rules_chronology: RuleChronologyEvaluation
+    borrowing: BorrowingEvaluation
+    cognacy_morphology_orthography: CognacyMorphemeShiftOrthographyEvaluation
+    proto_reconstruction: ProtoReconstructionEvaluation
+    macro_promotion: MacroPromotionEvaluation | None = None
+
+
+# ---------------------------------------------------------------------------
+# 3. Tree & Clade Bijection Utilities (Axis 1 Core)
+# ---------------------------------------------------------------------------
+
+
+def _canonical_split(
+    side: frozenset[str], all_leaves: frozenset[str]
+) -> frozenset[str]:
+    other = all_leaves - side
+    if len(side) < len(other):
+        return side
+    if len(other) < len(side):
+        return other
+    return side if sorted(side) <= sorted(other) else other
+
+
+def _clone_and_normalize_tree(
+    root: TreeNode,
+    *,
+    strip_prefix: str | None = None,
+    leaf_remap: Mapping[str, str] | None = None,
+) -> tuple[TreeNode, dict[int, str], dict[str, TreeNode]]:
+    """Copy a parsed TreeNode stripping optional family prefix and remapping leaf IDs."""
+    prefix = f"{strip_prefix}:" if strip_prefix else None
+
+    def _visit(node: TreeNode) -> TreeNode:
+        label = node.label
+        if label is not None and prefix and label.startswith(prefix):
+            label = label[len(prefix) :]
+        if node.is_leaf and label is not None and leaf_remap is not None:
+            label = leaf_remap.get(label, label)
+        children = [_visit(c) for c in node.children]
+        cloned = TreeNode(label=label, children=children, branch_length=None)
+        for child in children:
+            child.parent = cloned
+        return cloned
+
+    cloned_root = _visit(root)
+    id_map = assign_node_ids(cloned_root)
+    by_id: dict[str, TreeNode] = {}
+
+    def _index(node: TreeNode) -> None:
+        by_id[id_map[id(node)]] = node
+        for child in node.children:
+            _index(child)
+
+    _index(cloned_root)
+    return cloned_root, id_map, by_id
+
+
+def _clade_leaf_sets(
+    root: TreeNode,
+    id_map: Mapping[int, str],
+    *,
+    leaf_remap: Mapping[str, str] | None = None,
+) -> tuple[dict[str, frozenset[str]], dict[frozenset[str], str]]:
+    """Compute true-leaf-namespace clade sets while keeping node keys in tree-native ID space."""
+    node_to_leaves: dict[str, frozenset[str]] = {}
+    leaves_to_node: dict[frozenset[str], str] = {}
+
+    def _visit(node: TreeNode) -> frozenset[str]:
+        nid = id_map[id(node)]
+        if node.is_leaf:
+            mapped_leaf = leaf_remap.get(nid, nid) if leaf_remap is not None else nid
+            lset = frozenset({mapped_leaf})
+        else:
+            acc: set[str] = set()
+            for child in node.children:
+                acc.update(_visit(child))
+            lset = frozenset(acc)
+        node_to_leaves[nid] = lset
+        leaves_to_node[lset] = nid
+        return lset
+
+    _visit(root)
+    return node_to_leaves, leaves_to_node
+
+
+def _nontrivial_unrooted_splits(
+    node_to_leaves: Mapping[str, frozenset[str]],
+    all_leaves: frozenset[str],
+) -> set[frozenset[str]]:
+    n = len(all_leaves)
+    splits: set[frozenset[str]] = set()
+    for lset in node_to_leaves.values():
+        if 2 <= len(lset) <= n - 2:
+            splits.add(_canonical_split(lset, all_leaves))
+    return splits
+
+
+def _nontrivial_rooted_clades(
+    node_to_leaves: Mapping[str, frozenset[str]],
+    all_leaves: frozenset[str],
+) -> set[frozenset[str]]:
+    n = len(all_leaves)
+    return {lset for lset in node_to_leaves.values() if 2 <= len(lset) <= n - 1}
+
+
+def _split_entropy(size_a: int, n: int) -> float:
+    size_b = n - size_a
+    if size_a <= 0 or size_b <= 0 or n <= 0:
+        return 0.0
+    pa = size_a / n
+    pb = size_b / n
+    return -(pa * math.log2(pa) + pb * math.log2(pb))
+
+
+def _mutual_clustering_info(
+    s1: frozenset[str], s2: frozenset[str], all_leaves: frozenset[str]
+) -> float:
+    """Smith (2020) mutual clustering information I(s1, s2) in bits."""
+    n = len(all_leaves)
+    if n == 0:
+        return 0.0
+    a1, b1 = s1, all_leaves - s1
+    a2, b2 = s2, all_leaves - s2
+    mi = 0.0
+    for x in (a1, b1):
+        lx = len(x)
+        if lx == 0:
+            continue
+        for y in (a2, b2):
+            ly = len(y)
+            if ly == 0:
+                continue
+            inter = len(x & y)
+            if inter > 0:
+                mi += (inter / n) * math.log2((n * inter) / (lx * ly))
+    return max(0.0, mi)
+
+
+def _generalized_rf_cid(
+    inferred_splits: set[frozenset[str]],
+    true_splits: set[frozenset[str]],
+    all_leaves: frozenset[str],
+) -> float:
+    """Normalized Smith (2020) Clustering Information Distance in [0.0, 1.0]."""
+    n = len(all_leaves)
+    if not inferred_splits and not true_splits:
+        return 0.0
+    h_inf = sum(_split_entropy(len(s), n) for s in inferred_splits)
+    h_true = sum(_split_entropy(len(s), n) for s in true_splits)
+    h_tot = h_inf + h_true
+    if h_tot <= 0.0:
+        return 0.0
+    if not inferred_splits or not true_splits:
+        return 1.0
+    inf_list = sorted(inferred_splits, key=lambda s: (len(s), sorted(s)))
+    true_list = sorted(true_splits, key=lambda s: (len(s), sorted(s)))
+    mi_matrix = [
+        [_mutual_clustering_info(s1, s2, all_leaves) for s2 in true_list]
+        for s1 in inf_list
+    ]
+    matched = hungarian_max_weight_matching(mi_matrix)
+    matched_mi = sum(w for _, _, w in matched)
+    cid = 1.0 - (2.0 * matched_mi / h_tot)
+    return min(1.0, max(0.0, cid))
+
+
+def _resolve_quartet(
+    quad: tuple[str, str, str, str],
+    splits: set[frozenset[str]],
+) -> tuple[frozenset[str], frozenset[str]] | None:
+    """Return canonical resolved bipartition of a 4-leaf quartet, or None if unresolved star."""
+    qset = frozenset(quad)
+    for sp in splits:
+        in_side = qset & sp
+        if len(in_side) == 2:
+            out_side = qset - in_side
+            p1, p2 = sorted((in_side, out_side), key=lambda s: sorted(s))
+            return (p1, p2)
+    return None
+
+
+def _evaluate_quartets(
+    inferred_splits: set[frozenset[str]],
+    true_splits: set[frozenset[str]],
+    all_leaves: frozenset[str],
+    *,
+    max_exact_leaves: int = 25,
+    sample_size: int = 5000,
+) -> PrecisionRecallF1:
+    sorted_leaves = sorted(all_leaves)
+    n = len(sorted_leaves)
+    if n < 4:
+        return compute_prf(0, 0, 0)
+
+    if n <= max_exact_leaves:
+        quartets_iter = itertools.combinations(sorted_leaves, 4)
+    else:
+        rng = random.Random(20260401)
+        seen: set[tuple[str, str, str, str]] = set()
+        sampled: list[tuple[str, str, str, str]] = []
+        while len(sampled) < sample_size:
+            q = tuple(sorted(rng.sample(sorted_leaves, 4)))
+            if q not in seen:
+                seen.add(q)
+                sampled.append(q)
+        quartets_iter = iter(sampled)
+
+    tp = 0
+    fp = 0
+    fn = 0
+    for quad in quartets_iter:
+        inf_res = _resolve_quartet(quad, inferred_splits)
+        true_res = _resolve_quartet(quad, true_splits)
+        if inf_res is None and true_res is None:
+            continue
+        if inf_res is not None and true_res is not None:
+            if inf_res == true_res:
+                tp += 1
+            else:
+                fp += 1
+                fn += 1
+        elif inf_res is not None:
+            fp += 1
+        else:
+            fn += 1
+    return compute_prf(tp, fp, fn)
+
+
+def _compute_root_metrics(
+    inferred_root: TreeNode,
+    true_root: TreeNode,
+    inferred_id_map: Mapping[int, str],
+    true_id_map: Mapping[int, str],
+    inferred_leaves_map: Mapping[str, frozenset[str]],
+    true_leaves_map: Mapping[str, frozenset[str]],
+    all_leaves: frozenset[str],
+) -> tuple[bool, int]:
+    """Compute branch-length-free ``(root_exact, root_distance_edges)`` cleanly for binary & polytomous trees."""
+    inf_root_partition = frozenset(
+        inferred_leaves_map[inferred_id_map[id(c)]] for c in inferred_root.children
+    )
+    true_root_partition = frozenset(
+        true_leaves_map[true_id_map[id(c)]] for c in true_root.children
+    )
+    if inf_root_partition == true_root_partition:
+        return True, 0
+
+    # Build the subdivided unrooted graph of T*:
+    # - Vertices are all non-root-degree-2 nodes of T* (leaves + internal nodes; binary true_root
+    #   is suppressed into the edge connecting its two children, with its midpoint representing true_root!).
+    adj: dict[str, set[str]] = defaultdict(set)
+    split_to_edge_mid: dict[frozenset[str], str] = {}
+    vertex_to_partition: dict[str, frozenset[frozenset[str]]] = {}
+
+    def _add_subdivided_edge(u_id: str, v_id: str, side_leaves: frozenset[str]) -> str:
+        split_key = _canonical_split(side_leaves, all_leaves)
+        mid = f"__edge__:{min(u_id, v_id)}--{max(u_id, v_id)}"
+        adj[u_id].add(mid)
+        adj[mid].add(u_id)
+        adj[v_id].add(mid)
+        adj[mid].add(v_id)
+        split_to_edge_mid[split_key] = mid
+        return mid
+
+    true_root_id = true_id_map[id(true_root)]
+    if len(true_root.children) == 2:
+        c0, c1 = true_root.children
+        c0_id = true_id_map[id(c0)]
+        c1_id = true_id_map[id(c1)]
+        true_root_anchor = _add_subdivided_edge(
+            c0_id, c1_id, true_leaves_map[c0_id]
+        )
+        start_nodes = [c0, c1]
+    else:
+        true_root_anchor = true_root_id
+        vertex_to_partition[true_root_id] = true_root_partition
+        start_nodes = [true_root]
+
+    stack = list(start_nodes)
+    visited_tree_nodes: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in visited_tree_nodes:
+            continue
+        visited_tree_nodes.add(id(node))
+        nid = true_id_map[id(node)]
+        if not node.is_leaf:
+            part_sets: list[frozenset[str]] = [
+                true_leaves_map[true_id_map[id(ch)]] for ch in node.children
+            ]
+            outside = all_leaves - true_leaves_map[nid]
+            if outside:
+                part_sets.append(outside)
+            vertex_to_partition[nid] = frozenset(part_sets)
+        for child in node.children:
+            cid = true_id_map[id(child)]
+            _add_subdivided_edge(nid, cid, true_leaves_map[cid])
+            stack.append(child)
+
+    # Locate inferred root anchor in subdivided U(T*) if compatible
+    inf_anchor: str | None = None
+    if len(inf_root_partition) == 2:
+        part_list = list(inf_root_partition)
+        inf_split = _canonical_split(part_list[0], all_leaves)
+        inf_anchor = split_to_edge_mid.get(inf_split)
+    else:
+        for vid, vpart in vertex_to_partition.items():
+            if vpart == inf_root_partition:
+                inf_anchor = vid
+                break
+
+    if inf_anchor is not None:
+        # Shortest path in subdivided graph: 2 half-steps == 1 topological edge!
+        dist_half: dict[str, int] = {true_root_anchor: 0}
+        queue: deque[str] = deque([true_root_anchor])
+        while queue:
+            cur = queue.popleft()
+            if cur == inf_anchor:
+                return False, max(1, (dist_half[cur] + 1) // 2)
+            for nxt in adj.get(cur, ()):
+                if nxt not in dist_half:
+                    dist_half[nxt] = dist_half[cur] + 1
+                    queue.append(nxt)
+
+    # Fallback when inferred root bipartition crosses a topology error:
+    # count flipped shared unrooted split orientations (+1 since root is not exact).
+    inf_unrooted = _nontrivial_unrooted_splits(inferred_leaves_map, all_leaves)
+    true_unrooted = _nontrivial_unrooted_splits(true_leaves_map, all_leaves)
+    shared = inf_unrooted & true_unrooted
+    inf_rooted = _nontrivial_rooted_clades(inferred_leaves_map, all_leaves)
+    true_rooted = _nontrivial_rooted_clades(true_leaves_map, all_leaves)
+    flipped = 0
+    for sp in shared:
+        comp = all_leaves - sp
+        inf_orient = (sp in inf_rooted, comp in inf_rooted)
+        true_orient = (sp in true_rooted, comp in true_rooted)
+        if inf_orient != true_orient:
+            flipped += 1
+    return False, max(1, flipped)
+
+
+def _true_ancestor_path(
+    u_true_id: str,
+    v_true_id: str,
+    true_by_id: Mapping[str, TreeNode],
+    true_id_map: Mapping[int, str],
+) -> tuple[str, ...] | None:
+    """Return ordered true ``branch_id`` path ``P*(u* ~> v*)`` if ``u*`` is a strict ancestor of ``v*``."""
+    cur = true_by_id.get(v_true_id)
+    if cur is None or u_true_id == v_true_id:
+        return None
+    edges_rev: list[str] = []
+    while cur.parent is not None:
+        p_id = true_id_map[id(cur.parent)]
+        c_id = true_id_map[id(cur)]
+        edges_rev.append(f"{p_id}->{c_id}")
+        if p_id == u_true_id:
+            return tuple(reversed(edges_rev))
+        cur = cur.parent
+    return None
+
+
+def _evaluate_phylogeny_axis(
+    truth: SynthPhyloTruthBundle,
+    submission: SynthPhyloRunSubmission,
+) -> tuple[
+    PhylogenyRootingEvaluation,
+    dict[str, str],
+    dict[tuple[str, str], tuple[str, ...]],
+    dict[str, frozenset[str]],
+    dict[str, frozenset[str]],
+    dict[str, str],
+]:
+    true_parsed = parse_newick(truth.tree_newick)
+    inf_parsed = parse_newick(submission.inferred_newick)
+
+    # Keep inf_root node IDs strictly in solver namespace (avoiding permutation collisions like L01<->L02!),
+    # remapping leaves only when computing each node's true-namespace leaf set L(u_hat).
+    true_root, true_id_map, true_by_id = _clone_and_normalize_tree(
+        true_parsed, strip_prefix=truth.family_id
+    )
+    inf_root, inf_id_map, inf_by_id = _clone_and_normalize_tree(
+        inf_parsed,
+        strip_prefix=truth.family_id,
+        leaf_remap=None,
+    )
+
+    true_node_leaves, true_leaves_to_node = _clade_leaf_sets(true_root, true_id_map)
+    inf_node_leaves, _ = _clade_leaf_sets(
+        inf_root, inf_id_map, leaf_remap=truth.blind_leaf_id_map
+    )
+
+    true_root_id = true_id_map[id(true_root)]
+    inf_root_id = inf_id_map[id(inf_root)]
+    all_true_leaves = true_node_leaves[true_root_id]
+    all_inf_leaves = inf_node_leaves[inf_root_id]
+    if all_true_leaves != all_inf_leaves:
+        raise ValueError(
+            f"Inferred tree leaf set (remapped) {sorted(all_inf_leaves)} does not match "
+            f"true tree leaf set {sorted(all_true_leaves)}"
+        )
+
+    # Leaf-set bijection L(u_hat) == L(u*) strictly in solver_node_id -> true_node_id
+    matched_node_map: dict[str, str] = {}
+    for inf_nid, lset in inf_node_leaves.items():
+        true_nid = true_leaves_to_node.get(lset)
+        if true_nid is not None:
+            matched_node_map[inf_nid] = true_nid
+
+    # Alias map when inferred Newick omitted the root label ("internal:root") while submission uses "Root"
+    root_alias_map: dict[str, str] = {}
+    if inf_root_id == "internal:root" and "Root" not in inf_by_id:
+        root_alias_map["Root"] = inf_root_id
+
+    # Compressed true path mapping P*(u* ~> v*) strictly 1-to-1 with inferred tree edges
+    branch_to_true_path: dict[tuple[str, str], tuple[str, ...]] = {}
+    compressed_branch_paths: dict[str, tuple[str, ...]] = {}
+
+    def _walk_branches(node: TreeNode) -> None:
+        p_id = inf_id_map[id(node)]
+        p_true = matched_node_map.get(p_id)
+        for child in node.children:
+            c_id = inf_id_map[id(child)]
+            c_true = matched_node_map.get(c_id)
+            if p_true is not None and c_true is not None:
+                tpath = _true_ancestor_path(p_true, c_true, true_by_id, true_id_map)
+                if tpath is not None:
+                    branch_to_true_path[(p_id, c_id)] = tpath
+                    compressed_branch_paths[f"{p_id}->{c_id}"] = tpath
+            _walk_branches(child)
+
+    _walk_branches(inf_root)
+
+    # Unrooted & rooted split P/R/F1
+    inf_unrooted = _nontrivial_unrooted_splits(inf_node_leaves, all_true_leaves)
+    true_unrooted = _nontrivial_unrooted_splits(true_node_leaves, all_true_leaves)
+    unrooted_tp = len(inf_unrooted & true_unrooted)
+    unrooted_fp = len(inf_unrooted - true_unrooted)
+    unrooted_fn = len(true_unrooted - inf_unrooted)
+    unrooted_prf = compute_prf(unrooted_tp, unrooted_fp, unrooted_fn)
+
+    inf_rooted = _nontrivial_rooted_clades(inf_node_leaves, all_true_leaves)
+    true_rooted = _nontrivial_rooted_clades(true_node_leaves, all_true_leaves)
+    rooted_tp = len(inf_rooted & true_rooted)
+    rooted_fp = len(inf_rooted - true_rooted)
+    rooted_fn = len(true_rooted - inf_rooted)
+    rooted_prf = compute_prf(rooted_tp, rooted_fp, rooted_fn)
+
+    # Generalized RF (Smith CID) & classic normalized RF
+    gen_rf_cid = _generalized_rf_cid(inf_unrooted, true_unrooted, all_true_leaves)
+    classic_denom = len(inf_unrooted) + len(true_unrooted)
+    classic_rf = (
+        len(inf_unrooted ^ true_unrooted) / classic_denom
+        if classic_denom > 0
+        else 0.0
+    )
+
+    # Quartets
+    quartets_prf = _evaluate_quartets(inf_unrooted, true_unrooted, all_true_leaves)
+
+    # Clade-matched non-root internal node coverage
+    true_non_root_internals = {
+        nid
+        for nid, node in true_by_id.items()
+        if not node.is_leaf and nid != true_root_id
+    }
+    matched_true_non_root = {
+        t_nid for t_nid in matched_node_map.values() if t_nid in true_non_root_internals
+    }
+    clade_cov = (
+        len(matched_true_non_root) / len(true_non_root_internals)
+        if true_non_root_internals
+        else 1.0
+    )
+
+    # Polytomy calibration rate over true polytomies & linkage-radiation clades
+    linkage_parent_nodes: set[str] = set()
+    for tr in truth.branch_rules.rules:
+        if tr.linkage_group_id is not None and "->" in tr.branch_id:
+            linkage_parent_nodes.add(tr.branch_id.split("->", 1)[0])
+    true_polytomy_nodes = {
+        nid
+        for nid, node in true_by_id.items()
+        if (not node.is_leaf and len(node.children) >= 3) or nid in linkage_parent_nodes
+    }
+    polytomy_cal: float | None = None
+    if true_polytomy_nodes:
+        true_to_inf_node = {v: k for k, v in matched_node_map.items() if k in inf_by_id}
+        calibrated = 0
+        for t_nid in true_polytomy_nodes:
+            inf_nid = true_to_inf_node.get(t_nid)
+            if inf_nid is not None and len(inf_by_id[inf_nid].children) >= 3:
+                calibrated += 1
+        polytomy_cal = calibrated / len(true_polytomy_nodes)
+
+    # Branch-length-free rooting accuracy
+    root_exact, root_dist = _compute_root_metrics(
+        inf_root,
+        true_root,
+        inf_id_map,
+        true_id_map,
+        inf_node_leaves,
+        true_node_leaves,
+        all_true_leaves,
+    )
+
+    report = PhylogenyRootingEvaluation(
+        generalized_rf_cid=gen_rf_cid,
+        generalized_rf_similarity=1.0 - gen_rf_cid,
+        classic_normalized_rf=classic_rf,
+        unrooted_splits=unrooted_prf,
+        rooted_splits=rooted_prf,
+        quartets=quartets_prf,
+        clade_matched_node_coverage=clade_cov,
+        matched_internal_node_count=len(matched_true_non_root) + 1,
+        total_true_internal_node_count=len(true_non_root_internals) + 1,
+        polytomy_calibration_rate=polytomy_cal,
+        root_exact=root_exact,
+        root_distance_edges=root_dist,
+        root_ambiguity_declared=submission.root_ambiguity_declared,
+        matched_node_map=matched_node_map,
+        compressed_branch_paths=compressed_branch_paths,
+    )
+    return (
+        report,
+        matched_node_map,
+        branch_to_true_path,
+        inf_node_leaves,
+        true_node_leaves,
+        root_alias_map,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Axis 3: Borrowing Detection, Donor & Relative Stratum
+# ---------------------------------------------------------------------------
+
+
+def _classify_borrowing_stratum(
+    donor_node_id: str | None,
+    details: Mapping[str, object],
+) -> str:
+    if details.get("wanderwort_chain_id") or int(details.get("wanderwort_hop") or 0) >= 1:
+        return "wanderwort"
+    if donor_node_id == "EXT_SUBSTRATE" or bool(details.get("is_external_substrate")):
+        return "external_substrate"
+    if bool(details.get("is_cryptic")) or float(details.get("loan_age_fraction") or 0.0) >= 0.35:
+        return "early_cryptic"
+    return "late_internal"
+
+
+def _evaluate_borrowing_axis(
+    *,
+    truth: SynthPhyloTruthBundle,
+    submission: SynthPhyloRunSubmission,
+    inf_node_leaves: Mapping[str, frozenset[str]],
+    true_node_leaves: Mapping[str, frozenset[str]],
+    rules_eval: RuleChronologyEvaluation,
+) -> BorrowingEvaluation:
+    # Build lookup of borrowing events by event_id & raw_form_id
+    borrow_events_by_id = {
+        ev.event_id: ev
+        for ev in truth.events.events
+        if ev.event_kind == "borrowing"
+    }
+    borrow_events_by_form: dict[str, list[object]] = defaultdict(list)
+    for ev in borrow_events_by_id.values():
+        for raw_fid in ev.affected_form_ids:
+            borrow_events_by_form[raw_fid].append(ev)
+
+    # Identify ground-truth borrowed leaf forms (keyed by raw_form_id)
+    # Info: {raw_form_id: {stratum, donor_node_id, t_loan_ky, recipient_leaf_id}}
+    true_loans: dict[str, dict[str, object]] = {}
+    for row in truth.cldf_truth.forms_loans:
+        if not row.is_loan:
+            continue
+        ev = (
+            borrow_events_by_id.get(row.loan_event_id)
+            if row.loan_event_id
+            else None
+        )
+        if ev is None and row.raw_form_id in borrow_events_by_form:
+            ev = borrow_events_by_form[row.raw_form_id][-1]  # type: ignore[assignment]
+        donor_id = ev.donor_node_id if ev is not None else None
+        details = ev.details if ev is not None else {}
+        t_loan = ev.time_from_root_ky if ev is not None else None
+        stratum = _classify_borrowing_stratum(donor_id, details)
+        true_loans[row.raw_form_id] = {
+            "stratum": stratum,
+            "donor_node_id": donor_id,
+            "t_loan_ky": t_loan,
+            "recipient_leaf_id": row.raw_language_id,
+        }
+
+    # Legacy fallback when forms_loans.csv lacks Loan=true flags
+    if not true_loans and borrow_events_by_id:
+        for ev in borrow_events_by_id.values():
+            stratum = _classify_borrowing_stratum(ev.donor_node_id, ev.details)
+            rec_child = ev.branch_id.split("->", 1)[1] if "->" in ev.branch_id else ev.branch_id
+            for raw_fid in ev.affected_form_ids:
+                true_loans[raw_fid] = {
+                    "stratum": stratum,
+                    "donor_node_id": ev.donor_node_id,
+                    "t_loan_ky": ev.time_from_root_ky,
+                    "recipient_leaf_id": rec_child,
+                }
+
+    # Index submitted committed borrowings (`status == "borrowed"` ONLY; `"suspect"` is watchlist)
+    pred_loans: dict[str, InferredBorrowing] = {}
+    for b in submission.borrowings:
+        if b.status != "borrowed":
+            continue
+        raw_fid = truth.remap_blind_form_id(b.form_id)
+        pred_loans[raw_fid] = b
+
+    true_set = set(true_loans.keys())
+    pred_set = set(pred_loans.keys())
+    tp_ids = true_set & pred_set
+    fp_ids = pred_set - true_set
+    fn_ids = true_set - pred_set
+    overall_prf = compute_prf(len(tp_ids), len(fp_ids), len(fn_ids))
+
+    # Stratified metrics
+    by_stratum: dict[str, PrecisionRecallF1] = {}
+    stratum_recall: dict[str, float | None] = {}
+    for st in BORROWING_STRATA:
+        st_true = {fid for fid, info in true_loans.items() if info["stratum"] == st}
+        st_tp = len(st_true & pred_set)
+        st_fn = len(st_true - pred_set)
+        # Attribute external FPs to external_substrate; internal FPs to internal strata without double-counting
+        if st == "external_substrate":
+            st_fp = sum(1 for fid in fp_ids if pred_loans[fid].donor == "EXT_SUBSTRATE")
+        else:
+            st_fp = sum(
+                1
+                for fid in fp_ids
+                if pred_loans[fid].donor != "EXT_SUBSTRATE"
+                and (
+                    pred_loans[fid].stratum_label == st
+                    or (
+                        st == "late_internal"
+                        and pred_loans[fid].stratum_label not in BORROWING_STRATA
+                    )
+                )
+            )
+        by_stratum[st] = compute_prf(st_tp, st_fp, st_fn)
+        stratum_recall[st] = (st_tp / len(st_true)) if st_true else None
+
+    # Conditional on TP loans: unknown-donor quarantine, donor clade exactness, direction, relative stratum
+    unknown_donor_count = 0
+    resolved_donor_total = 0
+    donor_exact_hits = 0
+    direction_total = 0
+    direction_hits = 0
+    stratum_spec_total = 0
+    stratum_contained_hits = 0
+
+    for raw_fid in sorted(tp_ids):
+        pred = pred_loans[raw_fid]
+        info = true_loans[raw_fid]
+        true_donor = info["donor_node_id"]
+        t_loan = info["t_loan_ky"]
+        rec_leaf = str(info["recipient_leaf_id"])
+
+        if pred.donor == "?":
+            unknown_donor_count += 1
+        else:
+            resolved_donor_total += 1
+            if true_donor == "EXT_SUBSTRATE":
+                if pred.donor == "EXT_SUBSTRATE":
+                    donor_exact_hits += 1
+            elif isinstance(true_donor, str):
+                true_donor_leaves = true_node_leaves.get(
+                    true_donor, frozenset({true_donor})
+                )
+                pred_donor_clean = truth.strip_family_prefix(pred.donor)
+                if pred_donor_clean in inf_node_leaves:
+                    pred_donor_leaves = inf_node_leaves[pred_donor_clean]
+                else:
+                    remapped_leaf = truth.remap_blind_leaf_id(pred_donor_clean)
+                    pred_donor_leaves = frozenset({remapped_leaf})
+
+                if pred_donor_leaves == true_donor_leaves:
+                    donor_exact_hits += 1
+
+                # Direction accuracy on internal loans with non-external resolved donor
+                if pred.donor != "EXT_SUBSTRATE":
+                    direction_total += 1
+                    rec_leaves = true_node_leaves.get(rec_leaf, frozenset({rec_leaf}))
+                    if (
+                        pred_donor_leaves
+                        and not (pred_donor_leaves & rec_leaves)
+                        and bool(pred_donor_leaves & true_donor_leaves)
+                    ):
+                        direction_hits += 1
+
+        # Relative-rule stratum containment (zero numeric timestamps required!)
+        if pred.after_rule is not None or pred.before_rule is not None:
+            stratum_spec_total += 1
+            if isinstance(t_loan, (int, float)):
+                ok = True
+                t_after: float | None = None
+                t_before: float | None = None
+                if pred.after_rule is not None:
+                    matched_key = rules_eval.inferred_to_true_rule_map.get(
+                        pred.after_rule, pred.after_rule
+                    )
+                    t_after = rules_eval.true_rule_time_map.get(matched_key)
+                    if t_after is None or t_after > float(t_loan) + 1e-9:
+                        ok = False
+                if pred.before_rule is not None:
+                    matched_key = rules_eval.inferred_to_true_rule_map.get(
+                        pred.before_rule, pred.before_rule
+                    )
+                    t_before = rules_eval.true_rule_time_map.get(matched_key)
+                    if t_before is None or float(t_loan) > t_before + 1e-9:
+                        ok = False
+                if (
+                    t_after is not None
+                    and t_before is not None
+                    and t_after > t_before + 1e-9
+                ):
+                    ok = False
+                if ok:
+                    stratum_contained_hits += 1
+
+    tp_count = len(tp_ids)
+    return BorrowingEvaluation(
+        loan_detection=overall_prf,
+        by_stratum=by_stratum,
+        stratum_recall=stratum_recall,
+        unknown_donor_quarantine_rate=(
+            unknown_donor_count / tp_count if tp_count > 0 else None
+        ),
+        donor_clade_exact_rate=(
+            donor_exact_hits / resolved_donor_total
+            if resolved_donor_total > 0
+            else None
+        ),
+        direction_accuracy=(
+            direction_hits / direction_total if direction_total > 0 else None
+        ),
+        relative_stratum_specified_rate=(
+            stratum_spec_total / tp_count if tp_count > 0 else None
+        ),
+        relative_stratum_containment_rate=(
+            stratum_contained_hits / stratum_spec_total
+            if stratum_spec_total > 0
+            else None
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Axis 4: Cognacy B-Cubed, Morphemes, Shifts & Orthography Restraint
+# ---------------------------------------------------------------------------
+
+
+def _partition_bcubed(
+    pred_labels: Mapping[str, str],
+    true_labels: Mapping[str, str],
+) -> PrecisionRecallF1:
+    """Exact Bagga & Baldwin B-Cubed Precision, Recall, F1 over an item universe."""
+    items = sorted(set(true_labels.keys()))
+    if not items:
+        return compute_prf(0, 0, 0)
+    pred_clusters: dict[str, set[str]] = defaultdict(set)
+    true_clusters: dict[str, set[str]] = defaultdict(set)
+    resolved_pred: dict[str, str] = {}
+    for item in items:
+        p_lbl = pred_labels.get(item, f"__singleton__:{item}")
+        resolved_pred[item] = p_lbl
+        pred_clusters[p_lbl].add(item)
+        true_clusters[true_labels[item]].add(item)
+
+    precisions: list[float] = []
+    recalls: list[float] = []
+    for item in items:
+        p_set = pred_clusters[resolved_pred[item]]
+        t_set = true_clusters[true_labels[item]]
+        inter = len(p_set & t_set)
+        precisions.append(inter / len(p_set))
+        recalls.append(inter / len(t_set))
+    p = statistics.fmean(precisions)
+    r = statistics.fmean(recalls)
+    f1 = (2.0 * p * r / (p + r)) if (p + r) > 0 else 0.0
+    return PrecisionRecallF1(
+        precision=p,
+        recall=r,
+        f1=f1,
+        true_positives=len(items),
+        false_positives=0,
+        false_negatives=0,
+    )
+
+
+def _parse_1based_slice_bounds(slice_spec: str) -> tuple[int, int]:
+    if ":" in slice_spec:
+        a, b = slice_spec.split(":", 1)
+        return int(a), int(b)
+    v = int(slice_spec)
+    return v, v
+
+
+def _evaluate_cognacy_morphology_orthography_axis(
+    *,
+    truth: SynthPhyloTruthBundle,
+    submission: SynthPhyloRunSubmission,
+) -> CognacyMorphemeShiftOrthographyEvaluation:
+    # 1. Form-level & span-level true cognacy from truth/cldf_truth/cognates.csv
+    true_form_etymon: dict[str, str] = {}
+    true_span_etymon: dict[str, str] = {}
+    true_slices_by_form: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+
+    for row in truth.cldf_truth.cognates:
+        start, end = _parse_1based_slice_bounds(row.segment_slice)
+        true_slices_by_form[row.raw_form_id].append((start, end, row.raw_etymon_id))
+        for idx_1based in range(start, end + 1):
+            true_span_etymon[f"{row.raw_form_id}@{idx_1based - 1}"] = row.raw_etymon_id
+
+    for raw_fid, slices in true_slices_by_form.items():
+        # Pick primary root slice (longest slice / first root-looking etymon)
+        slices.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+        root_etymon = next(
+            (et for _, _, et in slices if "AFFIX" not in et and "REDUP" not in et),
+            slices[0][2],
+        )
+        true_form_etymon[raw_fid] = root_etymon
+
+    pred_form_cluster: dict[str, str] = {}
+    for cid, fids in submission.cognate_clusters.items():
+        for fid in fids:
+            pred_form_cluster[truth.remap_blind_form_id(fid)] = cid
+
+    form_bcubed = _partition_bcubed(pred_form_cluster, true_form_etymon)
+
+    pred_span_cluster: dict[str, str] = {}
+    if submission.span_cognate_clusters:
+        for cid, spans in submission.span_cognate_clusters.items():
+            for sp in spans:
+                raw_fid = truth.remap_blind_form_id(sp.form_id)
+                for idx in sp.segment_indices:
+                    pred_span_cluster[f"{raw_fid}@{idx}"] = cid
+    else:
+        for span_key in true_span_etymon:
+            raw_fid = span_key.split("@", 1)[0]
+            if raw_fid in pred_form_cluster:
+                pred_span_cluster[span_key] = pred_form_cluster[raw_fid]
+
+    span_bcubed = _partition_bcubed(pred_span_cluster, true_span_etymon)
+
+    # 2. Morpheme boundaries (explicit_boundary vs fused_boundary)
+    true_explicit_bounds: set[tuple[str, int]] = set()
+    true_fused_bounds: set[tuple[str, int]] = set()
+    surface_explicit_bounds: set[tuple[str, int]] = set()
+
+    forms_by_raw_id = {row.raw_form_id: row for row in truth.cldf_truth.forms_loans}
+    for raw_fid, row in forms_by_raw_id.items():
+        segs = row.segments
+        # Map 1-based raw token index -> 0-based phonetic index (skipping +/-)
+        raw_to_phon: dict[int, int] = {}
+        phon_pos = 0
+        for idx_1based, tok in enumerate(segs, start=1):
+            if tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                if phon_pos > 0:
+                    surface_explicit_bounds.add((raw_fid, phon_pos - 1))
+            else:
+                raw_to_phon[idx_1based] = phon_pos
+                phon_pos += 1
+
+        slices = sorted(true_slices_by_form.get(raw_fid, ()), key=lambda s: s[0])
+        for s_idx in range(len(slices) - 1):
+            left_end_1b = slices[s_idx][1]
+            right_start_1b = slices[s_idx + 1][0]
+            left_phon = raw_to_phon.get(left_end_1b)
+            if left_phon is None:
+                continue
+            between = segs[left_end_1b : right_start_1b - 1]
+            if any(tok in MORPHOLOGICAL_BOUNDARY_TOKENS for tok in between):
+                true_explicit_bounds.add((raw_fid, left_phon))
+            else:
+                true_fused_bounds.add((raw_fid, left_phon))
+
+    pred_bounds: set[tuple[str, int]] = set(surface_explicit_bounds)
+    for fid, b_positions in submission.morpheme_boundaries.items():
+        raw_fid = truth.remap_blind_form_id(fid)
+        for pos in b_positions:
+            pred_bounds.add((raw_fid, int(pos)))
+
+    true_all_bounds = true_explicit_bounds | true_fused_bounds
+    mb_overall = compute_prf(
+        len(pred_bounds & true_all_bounds),
+        len(pred_bounds - true_all_bounds),
+        len(true_all_bounds - pred_bounds),
+    )
+    mb_explicit = compute_prf(
+        len(pred_bounds & true_explicit_bounds),
+        len((pred_bounds - true_all_bounds) & surface_explicit_bounds),
+        len(true_explicit_bounds - pred_bounds),
+    )
+    pred_non_surface = pred_bounds - surface_explicit_bounds
+    mb_fused = compute_prf(
+        len(pred_non_surface & true_fused_bounds),
+        len(pred_non_surface - true_all_bounds),
+        len(true_fused_bounds - pred_bounds),
+    )
+
+    # 3. Cross-concept semantic shifts & root_concept_candidate_recall
+    root_etymon_to_root_concept: dict[str, str] = {}
+    root_node_id = truth.proto_lexicons.root_node_id
+    for pf in truth.proto_lexicons.proto_forms:
+        if pf.node_id == root_node_id:
+            root_etymon_to_root_concept[pf.etymon_id] = pf.concept_id
+
+    etymon_to_leaf_concepts: dict[str, set[str]] = defaultdict(set)
+    for raw_fid, row in forms_by_raw_id.items():
+        et = true_form_etymon.get(raw_fid)
+        if et:
+            etymon_to_leaf_concepts[et].add(row.parameter_id)
+
+    true_shift_pairs: dict[frozenset[str], set[str]] = defaultdict(set)
+    for et, cset in etymon_to_leaf_concepts.items():
+        if len(cset) >= 2:
+            root_c = root_etymon_to_root_concept.get(et)
+            for c1, c2 in itertools.combinations(sorted(cset), 2):
+                pair = frozenset({c1, c2})
+                if root_c is not None:
+                    true_shift_pairs[pair].add(root_c)
+                else:
+                    true_shift_pairs[pair].update({c1, c2})
+
+    # Also capture explicit semantic_shift events whose source/target core concepts are recorded
+    for ev in truth.events.events:
+        if ev.event_kind == "semantic_shift":
+            src_c = ev.details.get("source_concept_id")
+            tgt_c = ev.details.get("target_concept_id")
+            if (
+                isinstance(src_c, str)
+                and isinstance(tgt_c, str)
+                and src_c != tgt_c
+                and not src_c.startswith("POOL_")
+                and not tgt_c.startswith("POOL_")
+            ):
+                true_shift_pairs[frozenset({src_c, tgt_c})].add(src_c)
+
+    pred_shift_map: dict[frozenset[str], InferredSemanticShift] = {}
+    for sh in submission.semantic_shifts:
+        c1 = truth.strip_family_prefix(sh.source_concept_id)
+        c2 = truth.strip_family_prefix(sh.target_concept_id)
+        if c1 != c2:
+            pred_shift_map[frozenset({c1, c2})] = sh
+
+    true_shift_keys = set(true_shift_pairs.keys())
+    pred_shift_keys = set(pred_shift_map.keys())
+    shift_tp_keys = true_shift_keys & pred_shift_keys
+    shift_prf = compute_prf(
+        len(shift_tp_keys),
+        len(pred_shift_keys - true_shift_keys),
+        len(true_shift_keys - pred_shift_keys),
+    )
+
+    root_cand_hits = 0
+    root_cand_total = 0
+    for pair in sorted(shift_tp_keys, key=lambda p: sorted(p)):
+        true_roots = true_shift_pairs[pair]
+        sh = pred_shift_map[pair]
+        cands = {truth.strip_family_prefix(c) for c in sh.root_concept_candidates}
+        if sh.preferred_root_concept_id:
+            cands.add(truth.strip_family_prefix(sh.preferred_root_concept_id))
+        root_cand_total += 1
+        if cands & true_roots:
+            root_cand_hits += 1
+    root_cand_recall = (
+        root_cand_hits / root_cand_total if root_cand_total > 0 else None
+    )
+
+    # 4. Orthography restraint (false-emendation rate) & typo recovery F1
+    noisy_form_ids: set[str] = set()
+    for ev in truth.events.events:
+        if ev.event_kind == "noise":
+            noisy_form_ids.update(ev.affected_form_ids)
+
+    all_attested_form_ids = set(forms_by_raw_id.keys()) | set(true_form_etymon.keys())
+    clean_form_ids = all_attested_form_ids - noisy_form_ids
+
+    emended_form_ids: set[str] = set()
+    for em in submission.orthography_emendations:
+        if em.emended_segments != em.original_segments:
+            emended_form_ids.add(truth.remap_blind_form_id(em.form_id))
+
+    false_emendations = emended_form_ids & clean_form_ids
+    false_rate = (
+        len(false_emendations) / len(clean_form_ids)
+        if clean_form_ids
+        else 0.0
+    )
+
+    typo_prf: PrecisionRecallF1 | None = None
+    if noisy_form_ids:
+        typo_prf = compute_prf(
+            len(emended_form_ids & noisy_form_ids),
+            len(emended_form_ids - noisy_form_ids),
+            len(noisy_form_ids - emended_form_ids),
+        )
+
+    return CognacyMorphemeShiftOrthographyEvaluation(
+        form_cognacy_bcubed=form_bcubed,
+        span_cognacy_bcubed=span_bcubed,
+        morpheme_boundary_overall=mb_overall,
+        morpheme_boundary_explicit=mb_explicit,
+        morpheme_boundary_fused=mb_fused,
+        cross_concept_shift=shift_prf,
+        root_concept_candidate_recall=root_cand_recall,
+        orthography_false_emendation_rate=false_rate,
+        orthography_false_emendation_count=len(false_emendations),
+        clean_attested_form_count=len(clean_form_ids),
+        typo_recovery=typo_prf,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Axis 5: Oracle-Stratified Proto-Form Reconstruction
+# ---------------------------------------------------------------------------
+
+
+def _select_proto_alternatives(
+    pf: SynthPhyloProtoForm,
+    regime: str,
+    view: str,
+) -> tuple[TargetValidity, tuple[tuple[str, ...], ...]]:
+    rec = next(
+        (r for r in pf.validity_by_view if r.regime == regime and r.view == view),
+        None,
+    )
+    if rec is None:
+        return TargetValidity.VALIDATED, (pf.tokens,)
+    if rec.validity is TargetValidity.UNDERDETERMINED:
+        alts: list[tuple[str, ...]] = [pf.tokens]
+        seen = {pf.tokens}
+        for alt in rec.tie_alternatives:
+            t_alt = tuple(alt)
+            if t_alt not in seen:
+                seen.add(t_alt)
+                alts.append(t_alt)
+        return rec.validity, tuple(alts)
+    return rec.validity, (pf.tokens,)
+
+
+def _aggregate_proto_slice(
+    items: Sequence[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]],
+) -> ProtoSliceMetrics:
+    """Aggregate raw, suprasegmental-stripped, feature NED & relabel-invariant B-Cubed F1."""
+    if not items:
+        return ProtoSliceMetrics(
+            count=0,
+            evaluated_count=0,
+            raw_exact_rate=0.0,
+            raw_mean_token_ned=0.0,
+            raw_mean_feature_ned=0.0,
+            raw_relabel_invariant_corpus_bcubed_f1=0.0,
+            suprasegmental_stripped_exact_rate=0.0,
+            suprasegmental_stripped_mean_token_ned=0.0,
+            suprasegmental_stripped_mean_feature_ned=0.0,
+            suprasegmental_stripped_relabel_invariant_bcubed_f1=0.0,
+        )
+
+    raw_exacts: list[float] = []
+    raw_token_neds: list[float] = []
+    raw_feat_neds: list[float] = []
+    strip_exacts: list[float] = []
+    strip_token_neds: list[float] = []
+    strip_feat_neds: list[float] = []
+
+    raw_inf_map: dict[str, Sequence[str] | None] = {}
+    raw_ref_map: dict[str, Sequence[str] | None] = {}
+    strip_inf_map: dict[str, Sequence[str] | None] = {}
+    strip_ref_map: dict[str, Sequence[str] | None] = {}
+    keys: list[str] = []
+    evaluated_count = 0
+
+    for item_key, pred_toks, gold_alts in items:
+        keys.append(item_key)
+        if pred_toks is None:
+            raw_exacts.append(0.0)
+            raw_token_neds.append(1.0)
+            raw_feat_neds.append(1.0)
+            strip_exacts.append(0.0)
+            strip_token_neds.append(1.0)
+            strip_feat_neds.append(1.0)
+            raw_inf_map[item_key] = None
+            raw_ref_map[item_key] = gold_alts[0]
+            strip_inf_map[item_key] = None
+            strip_ref_map[item_key] = strip_suprasegmental_tokens(gold_alts[0])
+            continue
+
+        evaluated_count += 1
+        cmp = compare_to_nearest(pred_toks, gold_alts)
+        raw_exacts.append(1.0 if cmp.exact else 0.0)
+        raw_token_neds.append(cmp.normalized_edit_distance)
+        raw_feat_neds.append(feature_normalized_edit_distance(pred_toks, cmp.nearest_target))
+        raw_inf_map[item_key] = pred_toks
+        raw_ref_map[item_key] = cmp.nearest_target
+
+        pred_strip = strip_suprasegmental_tokens(pred_toks, strip_boundaries=True)
+        gold_strip_alts = tuple(
+            s
+            for s in (strip_suprasegmental_tokens(a, strip_boundaries=True) for a in gold_alts)
+            if s
+        ) or (cmp.nearest_target,)
+        if pred_strip:
+            scmp = compare_to_nearest(pred_strip, gold_strip_alts)
+            strip_exacts.append(1.0 if scmp.exact else 0.0)
+            strip_token_neds.append(scmp.normalized_edit_distance)
+            strip_feat_neds.append(
+                feature_normalized_edit_distance(pred_strip, scmp.nearest_target)
+            )
+            strip_inf_map[item_key] = pred_strip
+            strip_ref_map[item_key] = scmp.nearest_target
+        else:
+            strip_exacts.append(0.0)
+            strip_token_neds.append(1.0)
+            strip_feat_neds.append(1.0)
+            strip_inf_map[item_key] = None
+            strip_ref_map[item_key] = gold_strip_alts[0]
+
+    raw_contrast = compute_corpus_contrast_equivalence(raw_inf_map, raw_ref_map, keys)
+    strip_contrast = compute_corpus_contrast_equivalence(strip_inf_map, strip_ref_map, keys)
+
+    return ProtoSliceMetrics(
+        count=len(items),
+        evaluated_count=evaluated_count,
+        raw_exact_rate=statistics.fmean(raw_exacts),
+        raw_mean_token_ned=statistics.fmean(raw_token_neds),
+        raw_mean_feature_ned=statistics.fmean(raw_feat_neds),
+        raw_relabel_invariant_corpus_bcubed_f1=float(
+            raw_contrast["relabel_invariant_corpus_bcubed_f1"]
+        ),
+        suprasegmental_stripped_exact_rate=statistics.fmean(strip_exacts),
+        suprasegmental_stripped_mean_token_ned=statistics.fmean(strip_token_neds),
+        suprasegmental_stripped_mean_feature_ned=statistics.fmean(strip_feat_neds),
+        suprasegmental_stripped_relabel_invariant_bcubed_f1=float(
+            strip_contrast["relabel_invariant_corpus_bcubed_f1"]
+        ),
+    )
+
+
+def _evaluate_proto_reconstruction_axis(
+    *,
+    truth: SynthPhyloTruthBundle,
+    submission: SynthPhyloRunSubmission,
+    matched_node_map: Mapping[str, str],
+    regime: str,
+    view: str,
+) -> ProtoReconstructionEvaluation:
+    # Map true_node_id -> inferred_node_id (preferring nodes actually present in node_proto_forms)
+    true_to_inf_forms: dict[str, dict[str, tuple[str, ...]]] = {}
+    for inf_nid, true_nid in matched_node_map.items():
+        if inf_nid in submission.node_proto_forms:
+            true_to_inf_forms[true_nid] = {
+                truth.strip_family_prefix(cid): tuple(
+                    unicodedata.normalize("NFC", t) for t in toks
+                )
+                for cid, toks in submission.node_proto_forms[inf_nid].items()
+            }
+        elif true_nid not in true_to_inf_forms:
+            true_to_inf_forms[true_nid] = {}
+
+    matched_true_nodes = set(matched_node_map.values())
+    oracle = truth.oracle_summary
+
+    all_items: list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]] = []
+    by_node_items: dict[str, list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]]] = defaultdict(list)
+    by_validity_items: dict[str, list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]]] = defaultdict(list)
+    by_l0_items: dict[str, list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]]] = defaultdict(list)
+    by_fm_items: dict[str, list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]]] = defaultdict(list)
+
+    item_scores: dict[str, ProtoItemScore] = {}
+    l1_obs_exacts: list[float] = []
+    l1_bayes_exps: list[float] = []
+    l1_cons_ubs: list[float] = []
+    sankoff_ned_deltas: list[float] = []
+    ctmc_ned_deltas: list[float] = []
+    sankoff_exact_deltas: list[float] = []
+    ctmc_exact_deltas: list[float] = []
+
+    for pf in truth.proto_lexicons.proto_forms:
+        if pf.node_id not in matched_true_nodes:
+            continue
+        item_key = f"{pf.node_id}:{pf.concept_id}"
+        pred_map = true_to_inf_forms.get(pf.node_id, {})
+        pred_toks = pred_map.get(pf.concept_id)
+        validity, gold_alts = _select_proto_alternatives(pf, regime, view)
+        entry = (item_key, pred_toks, gold_alts)
+
+        all_items.append(entry)
+        by_node_items[pf.node_id].append(entry)
+        by_validity_items[validity.value].append(entry)
+
+        if pred_toks is not None:
+            cmp = compare_to_nearest(pred_toks, gold_alts)
+            obs_exact = 1.0 if cmp.exact else 0.0
+            obs_ned = cmp.normalized_edit_distance
+            obs_fned = feature_normalized_edit_distance(pred_toks, cmp.nearest_target)
+            pred_s = strip_suprasegmental_tokens(pred_toks, strip_boundaries=True)
+            gold_s = tuple(
+                s for s in (strip_suprasegmental_tokens(a, strip_boundaries=True) for a in gold_alts) if s
+            )
+            strip_exact = bool(pred_s and gold_s and compare_to_nearest(pred_s, gold_s).exact)
+        else:
+            obs_exact = 0.0
+            obs_ned = 1.0
+            obs_fned = 1.0
+            strip_exact = False
+
+        item_scores[item_key] = ProtoItemScore(
+            true_node_id=pf.node_id,
+            concept_id=pf.concept_id,
+            target_validity=validity.value,
+            exact=bool(obs_exact),
+            token_ned=obs_ned,
+            feature_ned=obs_fned,
+            suprasegmental_stripped_exact=strip_exact,
+        )
+
+        if oracle is not None:
+            orec = oracle.record_for(pf.node_id, pf.concept_id)
+            if orec is not None:
+                by_l0_items[
+                    "etymon_identifiable" if orec.etymon_identifiable else "etymon_ambiguous"
+                ].append(entry)
+                by_l0_items[
+                    "fully_cognate" if orec.fully_cognate_across_children else "partially_cognate"
+                ].append(entry)
+                for fm in orec.failure_modes:
+                    by_fm_items[fm].append(entry)
+                if orec.bayes_tie_expectation is not None:
+                    l1_obs_exacts.append(obs_exact)
+                    l1_bayes_exps.append(orec.bayes_tie_expectation)
+                if orec.consistent_tie_upper_bound is not None:
+                    l1_cons_ubs.append(orec.consistent_tie_upper_bound)
+                if orec.sankoff_ned is not None:
+                    sankoff_ned_deltas.append(obs_ned - orec.sankoff_ned)
+                if orec.loo_ctmc_ned is not None:
+                    ctmc_ned_deltas.append(obs_ned - orec.loo_ctmc_ned)
+                if orec.sankoff_parsimony_exact is not None:
+                    sankoff_exact_deltas.append(
+                        obs_exact - (1.0 if orec.sankoff_parsimony_exact else 0.0)
+                    )
+                if orec.loo_ctmc_posterior_exact is not None:
+                    ctmc_exact_deltas.append(
+                        obs_exact - (1.0 if orec.loo_ctmc_posterior_exact else 0.0)
+                    )
+
+    overall = _aggregate_proto_slice(all_items)
+    root_nid = truth.proto_lexicons.root_node_id
+    root_only = (
+        _aggregate_proto_slice(by_node_items[root_nid])
+        if root_nid in by_node_items
+        else None
+    )
+
+    l1_eff: float | None = None
+    if l1_obs_exacts and l1_bayes_exps:
+        mean_bayes = statistics.fmean(l1_bayes_exps)
+        if mean_bayes > 0.0:
+            l1_eff = statistics.fmean(l1_obs_exacts) / mean_bayes
+
+    l1_cons_eff: float | None = None
+    if l1_obs_exacts and l1_cons_ubs:
+        mean_ub = statistics.fmean(l1_cons_ubs)
+        if mean_ub > 0.0:
+            l1_cons_eff = statistics.fmean(l1_obs_exacts) / mean_ub
+
+    return ProtoReconstructionEvaluation(
+        overall=overall,
+        root_only=root_only,
+        by_node={nid: _aggregate_proto_slice(its) for nid, its in sorted(by_node_items.items())},
+        by_target_validity={
+            val: _aggregate_proto_slice(its) for val, its in sorted(by_validity_items.items())
+        },
+        by_level_0={k: _aggregate_proto_slice(its) for k, its in sorted(by_l0_items.items())},
+        by_level_i_failure_mode={
+            fm: _aggregate_proto_slice(its) for fm, its in sorted(by_fm_items.items())
+        },
+        level_i_efficiency_ratio=l1_eff,
+        level_i_consistent_tie_efficiency_ratio=l1_cons_eff,
+        delta_ned_vs_sankoff=(
+            statistics.fmean(sankoff_ned_deltas) if sankoff_ned_deltas else None
+        ),
+        delta_ned_vs_loo_ctmc=(
+            statistics.fmean(ctmc_ned_deltas) if ctmc_ned_deltas else None
+        ),
+        delta_exact_vs_sankoff=(
+            statistics.fmean(sankoff_exact_deltas) if sankoff_exact_deltas else None
+        ),
+        delta_exact_vs_loo_ctmc=(
+            statistics.fmean(ctmc_exact_deltas) if ctmc_exact_deltas else None
+        ),
+        item_scores=item_scores,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Axis 6: Paired Paradigm Ablation & Macro-Family Promotion Revision Gain
+# ---------------------------------------------------------------------------
+
+
+def _evaluate_macro_promotion_axis(
+    *,
+    truth: SynthPhyloTruthBundle,
+    submission: SynthPhyloRunSubmission,
+    true_node_leaves: Mapping[str, frozenset[str]],
+    regime: str,
+    view: str,
+) -> MacroPromotionEvaluation | None:
+    if not submission.promoted_proto_revisions:
+        return None
+    leaves_to_true_node = {lset: nid for nid, lset in true_node_leaves.items()}
+    proto_index = {
+        (pf.node_id, pf.concept_id): pf for pf in truth.proto_lexicons.proto_forms
+    }
+
+    neds_before: list[float] = []
+    neds_after: list[float] = []
+    exacts_before: list[float] = []
+    exacts_after: list[float] = []
+    improved = 0
+    regressed = 0
+
+    for rev in submission.promoted_proto_revisions:
+        remapped_leaves = frozenset(
+            truth.remap_blind_leaf_id(lid) for lid in rev.member_leaf_ids
+        )
+        true_nid = leaves_to_true_node.get(remapped_leaves)
+        if true_nid is None:
+            continue
+        cid = truth.strip_family_prefix(rev.concept_id)
+        pf = proto_index.get((true_nid, cid))
+        if pf is None:
+            continue
+        _, gold_alts = _select_proto_alternatives(pf, regime, view)
+        bef_cmp = compare_to_nearest(rev.before_segments, gold_alts)
+        aft_cmp = compare_to_nearest(rev.after_segments, gold_alts)
+        neds_before.append(bef_cmp.normalized_edit_distance)
+        neds_after.append(aft_cmp.normalized_edit_distance)
+        exacts_before.append(1.0 if bef_cmp.exact else 0.0)
+        exacts_after.append(1.0 if aft_cmp.exact else 0.0)
+        if aft_cmp.normalized_edit_distance < bef_cmp.normalized_edit_distance - 1e-12:
+            improved += 1
+        elif aft_cmp.normalized_edit_distance > bef_cmp.normalized_edit_distance + 1e-12:
+            regressed += 1
+
+    if not neds_before:
+        return None
+    mean_bef = statistics.fmean(neds_before)
+    mean_aft = statistics.fmean(neds_after)
+    ex_bef = statistics.fmean(exacts_before)
+    ex_aft = statistics.fmean(exacts_after)
+    return MacroPromotionEvaluation(
+        total_revisions_evaluated=len(neds_before),
+        improved_count=improved,
+        regressed_count=regressed,
+        exact_before_rate=ex_bef,
+        exact_after_rate=ex_aft,
+        exact_net_gain=ex_aft - ex_bef,
+        mean_ned_before=mean_bef,
+        mean_ned_after=mean_aft,
+        promoted_proto_revision_net_gain=mean_bef - mean_aft,
+    )
+
+
+def compare_paired_paradigm_runs(
+    without_paradigms_report: SynthPhyloEvalReport,
+    with_paradigms_report: SynthPhyloEvalReport,
+    truth: SynthPhyloTruthBundle,
+) -> PairedParadigmAblationReport:
+    """Axis 6: Compute paired ``(include_paradigms=True) - (include_paradigms=False)`` delta."""
+    oracle = truth.oracle_summary
+    resolvable_keys: set[str] = set()
+    control_keys: set[str] = set()
+    if oracle is not None:
+        for rec in oracle.records:
+            key = f"{rec.raw_node_id}:{rec.raw_concept_id}"
+            if rec.paradigm_comparison is not None:
+                if rec.paradigm_comparison.paradigm_resolves_ambiguity:
+                    resolvable_keys.add(key)
+                else:
+                    control_keys.add(key)
+            else:
+                control_keys.add(key)
+
+    wo_scores = without_paradigms_report.proto_reconstruction.item_scores
+    w_scores = with_paradigms_report.proto_reconstruction.item_scores
+    shared_keys = set(wo_scores.keys()) & set(w_scores.keys())
+
+    res_shared = sorted(shared_keys & resolvable_keys)
+    ctrl_shared = sorted(shared_keys & control_keys) if control_keys else sorted(shared_keys - resolvable_keys)
+
+    delta_res_exact: float | None = None
+    delta_res_ned: float | None = None
+    if res_shared:
+        delta_res_exact = statistics.fmean(
+            (1.0 if w_scores[k].exact else 0.0) - (1.0 if wo_scores[k].exact else 0.0)
+            for k in res_shared
+        )
+        delta_res_ned = statistics.fmean(
+            w_scores[k].token_ned - wo_scores[k].token_ned for k in res_shared
+        )
+
+    ctrl_delta: float | None = None
+    if ctrl_shared:
+        ctrl_delta = statistics.fmean(
+            (1.0 if w_scores[k].exact else 0.0) - (1.0 if wo_scores[k].exact else 0.0)
+            for k in ctrl_shared
+        )
+
+    delta_root = int(with_paradigms_report.phylogeny.root_exact) - int(
+        without_paradigms_report.phylogeny.root_exact
+    )
+    wo_chron = without_paradigms_report.rules_chronology.relative_order_precedence_accuracy
+    w_chron = with_paradigms_report.rules_chronology.relative_order_precedence_accuracy
+    delta_chron = (
+        (w_chron - wo_chron)
+        if (w_chron is not None and wo_chron is not None)
+        else None
+    )
+
+    return PairedParadigmAblationReport(
+        dataset_id=without_paradigms_report.dataset_id,
+        resolvable_item_count=len(res_shared),
+        control_item_count=len(ctrl_shared),
+        delta_resolvable_top1_exact=delta_res_exact,
+        delta_resolvable_ned=delta_res_ned,
+        delta_root_exact=delta_root,
+        delta_chronology_pair_accuracy=delta_chron,
+        control_subset_delta=ctrl_delta,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. Top-Level Entrypoint (`evaluate_synthphylo_reconstruction`)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_synthphylo_reconstruction(
+    truth: SynthPhyloTruthBundle,
+    submission: SynthPhyloRunSubmission,
+    *,
+    regime: str = DEFAULT_SYNTHPHYLO_REGIME,
+    view: str = DEFAULT_SYNTHPHYLO_VIEW,
+    rule_match_threshold: float = 0.50,
+) -> SynthPhyloEvalReport:
+    """Evaluate a blind, human-steered, or hierarchical reconstruction on all 6 axes."""
+    # Axis 1: Polytomy-Aware Phylogeny & Rooting
+    (
+        phylogeny_eval,
+        matched_node_map,
+        branch_to_true_path,
+        inf_node_leaves,
+        true_node_leaves,
+        root_alias_map,
+    ) = _evaluate_phylogeny_axis(truth, submission)
+
+    # Resolve optional "Root" -> "internal:root" alias and strip optional family prefix on rule/proto keys
+    def _norm_node(nid: str) -> str:
+        stripped = truth.strip_family_prefix(nid)
+        return root_alias_map.get(stripped, stripped)
+
+    normalized_rules = tuple(
+        ir.model_copy(
+            update={
+                "parent_id": _norm_node(ir.parent_id),
+                "child_id": _norm_node(ir.child_id),
+            }
+        )
+        for ir in submission.branch_rules
+    )
+    normalized_proto_forms: dict[str, dict[str, tuple[str, ...]]] = {}
+    for nid, cmap in submission.node_proto_forms.items():
+        normalized_proto_forms[_norm_node(nid)] = cmap
+
+    # Axis 2: Relative Chronology & Ordered Branch Rules
+    rules_eval = evaluate_branch_rules_axis(
+        truth=truth,
+        inferred_rules=normalized_rules,
+        branch_to_true_path=branch_to_true_path,
+        inferred_node_proto_forms=normalized_proto_forms,
+        matched_node_map=matched_node_map,
+        forward_leaf_predictions=submission.forward_leaf_predictions,
+        match_threshold=rule_match_threshold,
+    )
+
+    # Axis 3: Borrowing Detection, Donor & Relative Stratum
+    borrowing_eval = _evaluate_borrowing_axis(
+        truth=truth,
+        submission=submission,
+        inf_node_leaves=inf_node_leaves,
+        true_node_leaves=true_node_leaves,
+        rules_eval=rules_eval,
+    )
+
+    # Axis 4: Cognacy, Morphemes, Shifts & Orthography Restraint
+    cognacy_eval = _evaluate_cognacy_morphology_orthography_axis(
+        truth=truth,
+        submission=submission,
+    )
+
+    # Axis 5: Oracle-Stratified Proto-Form Reconstruction
+    normalized_submission = (
+        submission.model_copy(update={"node_proto_forms": normalized_proto_forms})
+        if normalized_proto_forms != submission.node_proto_forms
+        else submission
+    )
+    proto_eval = _evaluate_proto_reconstruction_axis(
+        truth=truth,
+        submission=normalized_submission,
+        matched_node_map=matched_node_map,
+        regime=regime,
+        view=view,
+    )
+
+    # Axis 6 (Part B): Macro-Family Promotion Revision Gain
+    macro_eval = _evaluate_macro_promotion_axis(
+        truth=truth,
+        submission=submission,
+        true_node_leaves=true_node_leaves,
+        regime=regime,
+        view=view,
+    )
+
+    return SynthPhyloEvalReport(
+        dataset_id=submission.dataset_id,
+        family_id=truth.family_id,
+        regime=regime,
+        view=view,
+        include_paradigms=submission.include_paradigms,
+        phylogeny=phylogeny_eval,
+        rules_chronology=rules_eval,
+        borrowing=borrowing_eval,
+        cognacy_morphology_orthography=cognacy_eval,
+        proto_reconstruction=proto_eval,
+        macro_promotion=macro_eval,
+    )
+
+
+__all__ = [
+    "BORROWING_STRATA",
+    "SYNTHPHYLO_EVAL_SCHEMA_VERSION",
+    "SYNTHPHYLO_SUBMISSION_SCHEMA_VERSION",
+    "BorrowingEvaluation",
+    "CognacyMorphemeShiftOrthographyEvaluation",
+    "InferredBorrowing",
+    "InferredCognateSpan",
+    "InferredOrthographyEmendation",
+    "InferredPromotedProtoRevision",
+    "InferredSemanticShift",
+    "MacroPromotionEvaluation",
+    "PairedParadigmAblationReport",
+    "PhylogenyRootingEvaluation",
+    "ProtoItemScore",
+    "ProtoReconstructionEvaluation",
+    "ProtoSliceMetrics",
+    "SynthPhyloEvalReport",
+    "SynthPhyloRunSubmission",
+    "compare_paired_paradigm_runs",
+    "evaluate_synthphylo_reconstruction",
+]
