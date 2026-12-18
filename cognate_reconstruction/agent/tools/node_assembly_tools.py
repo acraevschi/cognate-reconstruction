@@ -947,6 +947,8 @@ class WorkspaceSummarizeCorrespondencesResult(WorkbenchModel):
     sets: tuple[WorkspaceCorrespondenceEntry, ...] = ()
     next_offset: int | None = None
     prosodic_associations: tuple[ProsodicContextAssociation, ...] = ()
+    ambiguous_slot_forms: tuple[str, ...] = ()
+    relic_archaism_forms: tuple[str, ...] = ()
 
 
 def workspace_summarize_correspondences(
@@ -957,7 +959,7 @@ def workspace_summarize_correspondences(
     del call_id
     args = WorkspaceSummarizeCorrespondencesArgs.model_validate(raw_arguments)
     workspace = _resolve_workspace(context)
-    child_ids, aln_map, _, _ = _build_node_units_v3_map(
+    child_ids, aln_map, resolved_by_child, _ = _build_node_units_v3_map(
         workspace,
         args.node_id,
         aligner_kind=args.aligner_kind,
@@ -984,6 +986,30 @@ def workspace_summarize_correspondences(
         if args.include_prosodic_associations and args.offset == 0
         else ()
     )
+    ambig_notes: list[str] = []
+    relic_notes: list[str] = []
+    if args.offset == 0:
+        for ch_id in child_ids:
+            for cid, flist in sorted(resolved_by_child.get(ch_id, {}).items()):
+                for rf in flist:
+                    if rf.ambiguous_slots:
+                        ambig_notes.append(
+                            f"{ch_id}:{cid} {render_form_with_ambiguous_slots(rf)}"
+                        )
+            ch_taxon = workspace.taxa_by_id.get(ch_id)
+            if ch_taxon is not None and ch_taxon.origin == "llm_reconstructed":
+                rel_map, _ = resolve_node_forms(
+                    workspace,
+                    ch_id,
+                    concept_ids=args.concept_ids,
+                    include_relic_archaisms=True,
+                )
+                for cid, flist in sorted(rel_map.items()):
+                    for rf in flist:
+                        if rf.witness_role == "relic_archaism":
+                            relic_notes.append(
+                                f"{ch_id}:{cid} {render_form_with_ambiguous_slots(rf)}"
+                            )
     return WorkspaceSummarizeCorrespondencesResult(
         rev=workspace.rev,
         node_id=args.node_id,
@@ -1003,6 +1029,8 @@ def workspace_summarize_correspondences(
         ),
         next_offset=next_off,
         prosodic_associations=prosodic,
+        ambiguous_slot_forms=tuple(ambig_notes[:20]),
+        relic_archaism_forms=tuple(relic_notes[:20]),
     )
 
 
@@ -1277,14 +1305,57 @@ def workspace_polarize(
         ir_signals = tuple(relevant_sigs)
         ir_underlying = {sig.proposed_underlying_segment for sig in relevant_sigs}
 
+    # Also collect ambiguous_slots options & relic_archaism witnesses on llm_reconstructed children
+    # at matched concepts so Stage-3 polarization treats ambiguous_slots as compatible with all options!
+    ambig_options_by_child_idx: dict[int, set[str]] = defaultdict(set)
+    relic_witness_segs: set[str] = set()
+    for aln in aln_map.alignments:
+        if aln.concept_id not in matched_concepts:
+            continue
+        by_v = {m.variety_id: m.aligned_segments for m in aln.members if not m.is_anchor}
+        if not all(ch in by_v for ch in child_ids):
+            continue
+        width = len(by_v[child_ids[0]])
+        for c_idx in range(width):
+            if tuple(by_v[ch][c_idx] for ch in child_ids) != target_reflexes:
+                continue
+            for ch_pos, ch_id in enumerate(child_ids):
+                flist = resolved_by_child.get(ch_id, {}).get(aln.concept_id, ())
+                if not flist or not flist[0].ambiguous_slots:
+                    continue
+                seg_idx = sum(1 for k in range(c_idx) if by_v[ch_id][k] is not None)
+                if seg_idx in flist[0].ambiguous_slots:
+                    ambig_options_by_child_idx[ch_pos].update(flist[0].ambiguous_slots[seg_idx])
+            break
+    for ch_id in child_ids:
+        ch_taxon = workspace.taxa_by_id.get(ch_id)
+        if ch_taxon is not None and ch_taxon.origin == "llm_reconstructed" and matched_concepts:
+            rel_map, _ = resolve_node_forms(
+                workspace, ch_id, concept_ids=matched_concepts, include_relic_archaisms=True
+            )
+            for cid in matched_concepts:
+                for rf in rel_map.get(cid, ()):
+                    if rf.witness_role == "relic_archaism":
+                        relic_witness_segs.update(rf.phonetic_segments)
+
+    extra_ambig_pool = {opt for opts in ambig_options_by_child_idx.values() for opt in opts}
     candidate_pool = sorted(
-        set(observed_segs) | {s for s, _ in outgroup_counts.most_common(4)} | ir_underlying
+        set(observed_segs)
+        | extra_ambig_pool
+        | {s for s, _ in outgroup_counts.most_common(4)}
+        | ir_underlying
     )
     scored_cands: list[PolarizeCandidateScore] = []
     for cand in candidate_pool:
-        nat_log_p = sum(
-            log_naturalness_prior(cand, ref) for ref in target_reflexes if ref is not None
-        )
+        nat_log_p = 0.0
+        for ch_pos, ref in enumerate(target_reflexes):
+            if ref is None:
+                continue
+            amb_opts = ambig_options_by_child_idx.get(ch_pos)
+            if amb_opts and cand in amb_opts:
+                nat_log_p += log_naturalness_prior(cand, cand)
+            else:
+                nat_log_p += log_naturalness_prior(cand, ref)
         og_cnt = outgroup_counts.get(cand, 0)
         ir_hit = cand in ir_underlying
         combined = round(nat_log_p + 1.5 * og_cnt + (2.5 if ir_hit else 0.0), 4)
@@ -1302,7 +1373,14 @@ def workspace_polarize(
     note = (
         f"Polarized {resolved_pid or target_reflexes} across {len(matched_concepts)} concept(s) "
         f"with {len(outgroup_ids)} outgroup(s)"
-        + (f" and {len(ir_signals)} paradigm IR signal(s)." if ir_signals else ".")
+        + (f" and {len(ir_signals)} paradigm IR signal(s)" if ir_signals else "")
+        + (f"; ambiguous_slot options={sorted(extra_ambig_pool)}" if extra_ambig_pool else "")
+        + (
+            f"; relic_archaism segments={sorted(relic_witness_segs & set(candidate_pool))}"
+            if relic_witness_segs & set(candidate_pool)
+            else ""
+        )
+        + "."
     )
     return WorkspacePolarizeResult(
         rev=workspace.rev,
@@ -2285,6 +2363,19 @@ def workspace_segment_morphemes(
                 f"Unknown form_id {item.form_id!r} in segment_morphemes.",
                 code="unknown-form",
                 remediation="Supply valid form_ids from WordlistInput.",
+            )
+        if orig.origin != "attested":
+            raise ToolInputError(
+                f"segment_morphemes is restricted strictly to origin='attested' forms; "
+                f"{orig.form_id!r} has origin={orig.origin!r} (a promoted clade hypothesis). "
+                f"Inspect daughter witnesses with inspect_clade_witnesses("
+                f"taxon_id={orig.taxon_id!r}, concept_id={orig.concept_id!r}) and update "
+                "via revise_promoted_proto_form.",
+                code="invalid-morpheme-pattern",
+                remediation=(
+                    f"Call inspect_clade_witnesses(taxon_id={orig.taxon_id!r}, "
+                    f"concept_id={orig.concept_id!r}) and update via revise_promoted_proto_form."
+                ),
             )
         em = workspace.current_snapshot.orthography_emendations.get(item.form_id)
         base_raw_segs = em.emended_segments if em is not None else orig.segments

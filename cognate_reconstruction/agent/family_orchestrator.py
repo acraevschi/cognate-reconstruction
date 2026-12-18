@@ -384,9 +384,13 @@ class FamilySessionOrchestrator:
         self.provider = provider
         self.workspace = workspace
         self.enable_ask_linguist = bool(enable_ask_linguist)
+        self.has_promoted_taxa = any(
+            t.origin == "llm_reconstructed" for t in workspace.wordlist_input.taxa
+        )
         self.registry = registry or default_workspace_tool_registry(
             include_paradigms=workspace.wordlist_input.include_paradigms,
             enable_ask_linguist=self.enable_ask_linguist,
+            enable_promotion_tools=self.has_promoted_taxa,
         )
         self.instructions = instructions
         self.thresholds = compute_compaction_thresholds(compaction_watermark_tokens)
@@ -1627,14 +1631,20 @@ class FamilySessionOrchestrator:
         orch.tool_bpt_tracker = ToolBptTracker(session_state.tool_bpt_state)
         orch.telemetry = copy.deepcopy(session_state.compaction_telemetry)
         orch.compaction_notebooks = list(session_state.compaction_notebooks)
-        orch._messages = _MessageLog(
-            audit=list(session_state.audit_messages),
-            prompt=list(session_state.prompt_messages),
-        )
-        if orch._messages.prompt:
+        if session_state.prompt_messages:
+            orch._messages = _MessageLog(
+                audit=list(session_state.audit_messages),
+                prompt=list(session_state.prompt_messages),
+            )
             orch._system_message = orch._messages.prompt[0]
             if len(orch._messages.prompt) > 1:
                 orch._initial_user_message = orch._messages.prompt[1]
+        else:
+            # Stitched hierarchical v4.0 checkpoints persist prompt_messages=():
+            # seed a crisp [SYSTEM, USER] prompt over the stitched WorkingBoard!
+            seed_prompt = [orch._system_message, orch._initial_user_message]
+            audit_msgs = list(session_state.audit_messages) or list(seed_prompt)
+            orch._messages = _MessageLog(audit=audit_msgs, prompt=seed_prompt)
         orch._turn_count = int(session_state.turn_count)
         orch._tool_call_count = int(session_state.tool_call_count)
         orch._human_reply_shield_active = bool(session_state.human_reply_shield_active)

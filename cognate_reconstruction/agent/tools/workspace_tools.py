@@ -574,6 +574,7 @@ def default_workspace_tool_registry(
     *,
     include_paradigms: bool = False,
     enable_ask_linguist: bool = False,
+    enable_promotion_tools: bool = False,
 ) -> ToolRegistry:
     """Create a fresh ``ToolRegistry`` pre-populated with all workspace tools.
 
@@ -587,9 +588,11 @@ def default_workspace_tool_registry(
     - 4 lexicon-wide morpheme pattern & ``attested``-only orthography repair tools
     - 1 terminal ``finalize_reconstruction`` audit & commit tool
 
-    Opt-in strictly gated registrations (0 schema tokens when False):
+    Opt-in / conditional strictly gated registrations (0 schema tokens when False):
     - ``inspect_paradigms`` ONLY when ``include_paradigms=True``
     - ``ask_linguist`` ONLY when ``enable_ask_linguist=True``
+    - ``inspect_clade_witnesses`` & ``revise_promoted_proto_form`` ONLY when
+      ``enable_promotion_tools=True`` (auto-enabled whenever ``llm_reconstructed`` taxa exist)
     """
     from cognate_reconstruction.agent.tools.ask_linguist import (
         register_ask_linguist_tool,
@@ -603,6 +606,9 @@ def default_workspace_tool_registry(
     )
     from cognate_reconstruction.agent.tools.node_assembly_tools import (
         register_node_assembly_tools,
+    )
+    from cognate_reconstruction.agent.tools.promotion_tools import (
+        register_promotion_tools,
     )
     from cognate_reconstruction.agent.tools.topology_tools import register_topology_tools
 
@@ -619,6 +625,8 @@ def default_workspace_tool_registry(
         register_paradigm_tools(registry)
     if enable_ask_linguist:
         register_ask_linguist_tool(registry)
+    if enable_promotion_tools:
+        register_promotion_tools(registry)
     return registry
 
 

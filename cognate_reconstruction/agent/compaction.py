@@ -84,6 +84,7 @@ CLASS_B_TOOLS: frozenset[str] = frozenset(
     {
         "finalize_reconstruction",
         "ask_linguist",
+        "commit_macro_triage",
     }
 )
 

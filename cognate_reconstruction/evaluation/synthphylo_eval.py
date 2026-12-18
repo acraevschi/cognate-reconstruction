@@ -2256,18 +2256,24 @@ def workspace_to_synthphylo_submission(
         for _fid, e in sorted(snap.orthography_emendations.items())
     )
 
-    promoted_proto_revisions = tuple(
-        InferredPromotedProtoRevision(
-            taxon_id=pr.taxon_id,
-            concept_id=pr.concept_id,
-            member_leaf_ids=tuple(workspace.taxa_by_id[pr.taxon_id].member_leaf_ids),
-            before_segments=tuple(pr.original_segments),
-            after_segments=tuple(pr.revised_segments),
-        )
-        for _key, pr in sorted(snap.promoted_proto_revisions.items())
-        if pr.taxon_id in workspace.taxa_by_id
-        and len(workspace.taxa_by_id[pr.taxon_id].member_leaf_ids) >= 2
-    )
+    promoted_proto_revisions_list: list[InferredPromotedProtoRevision] = []
+    for _key, pr in sorted(snap.promoted_proto_revisions.items()):
+        member_leaves: tuple[str, ...] = ()
+        if pr.taxon_id in workspace.taxa_by_id:
+            member_leaves = tuple(workspace.taxa_by_id[pr.taxon_id].member_leaf_ids)
+        elif pr.taxon_id in snap.nodes and not snap.nodes[pr.taxon_id].is_leaf:
+            member_leaves = tuple(sorted(workspace.descendant_leaves(pr.taxon_id)))
+        if len(member_leaves) >= 2:
+            promoted_proto_revisions_list.append(
+                InferredPromotedProtoRevision(
+                    taxon_id=pr.taxon_id,
+                    concept_id=pr.concept_id,
+                    member_leaf_ids=member_leaves,
+                    before_segments=tuple(pr.original_segments),
+                    after_segments=tuple(pr.revised_segments),
+                )
+            )
+    promoted_proto_revisions = tuple(promoted_proto_revisions_list)
 
     return SynthPhyloRunSubmission(
         dataset_id=workspace.dataset_id,

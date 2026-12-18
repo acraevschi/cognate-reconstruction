@@ -646,8 +646,18 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         RemoveMorphemePatternArgs,
         RevertOrthographyEmendationArgs,
     )
+    from cognate_reconstruction.agent.tools.promotion_tools import (
+        CommitMacroTriageArgs,
+        InspectCladeWitnessesArgs,
+        RevisePromotedProtoFormArgs,
+        macro_triage_tool_registry,
+    )
     from cognate_reconstruction.agent.tools.workspace_tools import (
         FinalizeReconstructionArgs,
+    )
+    from cognate_reconstruction.schemas.promotion import (
+        MacroTriageCladeSpec,
+        MacroTriagePartition,
     )
     from cognate_reconstruction.schemas.workspace import (
         VerifyBranchDerivationArgs,
@@ -838,6 +848,69 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
     assert set(defs_by_name) == set(expected_mutating) | set(expected_read_only)
     assert "inspect_paradigms" not in defs_by_name
     assert "ask_linguist" not in defs_by_name
+    assert "inspect_clade_witnesses" not in defs_by_name
+    assert "revise_promoted_proto_form" not in defs_by_name
+
+    # Opt-in enable_promotion_tools=True registers inspect_clade_witnesses (Class C, no rationale)
+    # and revise_promoted_proto_form (Class A2, rationale key #1, minLength=16)
+    ws_registry_promo = default_workspace_tool_registry(enable_promotion_tools=True)
+    promo_defs = {d.name: d.parameters for d in ws_registry_promo.definitions()}
+    assert set(promo_defs) == set(defs_by_name) | {
+        "inspect_clade_witnesses",
+        "revise_promoted_proto_form",
+    }
+    for schema in (
+        InspectCladeWitnessesArgs.model_json_schema(),
+        promo_defs["inspect_clade_witnesses"],
+        _prepare_gemini_tool_parameters(promo_defs["inspect_clade_witnesses"]),
+    ):
+        assert "rationale" not in schema["properties"]
+    revise_expected = (
+        "rationale",
+        "taxon_id",
+        "concept_id",
+        "selected_candidate_rank",
+        "revised_segments",
+        "witness_form_ids_cited",
+    )
+    for schema in (
+        RevisePromotedProtoFormArgs.model_json_schema(),
+        promo_defs["revise_promoted_proto_form"],
+        _prepare_gemini_tool_parameters(promo_defs["revise_promoted_proto_form"]),
+    ):
+        assert list(schema["properties"].keys()) == list(revise_expected)
+        assert schema["required"][0] == "rationale"
+        assert schema["properties"]["rationale"]["minLength"] == 16
+
+    # Stage-1 macro_triage_tool_registry registers commit_macro_triage (Class B, rationale key #1, minLength=16)
+    triage_registry = macro_triage_tool_registry()
+    triage_defs = {d.name: d.parameters for d in triage_registry.definitions()}
+    assert set(triage_defs) == {"commit_macro_triage"}
+    triage_expected = ("rationale", "fat_clades", "untouched_isolates")
+    clade_spec_expected = [
+        "rationale",
+        "clade_id",
+        "subsession_id",
+        "member_taxon_ids",
+        "mean_similarity",
+        "supporting_innovations",
+    ]
+    for schema in (
+        CommitMacroTriageArgs.model_json_schema(),
+        triage_defs["commit_macro_triage"],
+        _prepare_gemini_tool_parameters(triage_defs["commit_macro_triage"]),
+    ):
+        assert list(schema["properties"].keys()) == list(triage_expected)
+        assert schema["required"][0] == "rationale"
+        assert schema["properties"]["rationale"]["minLength"] == 16
+    assert list(MacroTriageCladeSpec.model_json_schema()["properties"].keys()) == clade_spec_expected
+    assert MacroTriageCladeSpec.model_json_schema()["required"][0] == "rationale"
+    assert MacroTriageCladeSpec.model_json_schema()["properties"]["rationale"]["minLength"] == 12
+    assert list(MacroTriagePartition.model_json_schema()["properties"].keys())[0] == "rationale"
+    assert MacroTriagePartition.model_json_schema()["required"][0] == "rationale"
+    assert MacroTriagePartition.model_json_schema()["properties"]["rationale"]["minLength"] == 16
+    gem_triage = _prepare_gemini_tool_parameters(triage_defs["commit_macro_triage"])
+    assert _gemini_object_properties(gem_triage, ("fat_clades", "[]")) == clade_spec_expected
 
     # Opt-in include_paradigms=True registers strictly inspect_paradigms (read-only, no rationale)
     ws_registry_paradigms = default_workspace_tool_registry(include_paradigms=True)
@@ -938,11 +1011,12 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         "remove_morpheme_pattern",
         "emend_form_orthography",
         "revert_orthography_emendation",
+        "revise_promoted_proto_form",
     ):
         assert classify_tool_interruptibility(a2_tool) is InterruptibilityClass.A2
-    for c_tool in ("check_loan_stratum", "inspect_cognate_candidates"):
+    for c_tool in ("check_loan_stratum", "inspect_cognate_candidates", "inspect_clade_witnesses"):
         assert classify_tool_interruptibility(c_tool) is InterruptibilityClass.C
-    for b_tool in ("ask_linguist", "finalize_reconstruction"):
+    for b_tool in ("ask_linguist", "finalize_reconstruction", "commit_macro_triage"):
         assert classify_tool_interruptibility(b_tool) is InterruptibilityClass.B
 
     # Runtime min_length enforcement on mutating schemas
@@ -1040,6 +1114,28 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         )
     with pytest.raises(ValidationError):
         RevertWorkspaceArgs(rationale="too short", to_rev=0)
+    with pytest.raises(ValidationError):
+        RevisePromotedProtoFormArgs(
+            rationale="too short",
+            taxon_id="Proto_West",
+            concept_id="C052",
+            selected_candidate_rank=2,
+        )
+    with pytest.raises(ValidationError):
+        RevisePromotedProtoFormArgs(
+            rationale="Valid sixteen+ character rationale.",
+            taxon_id="Proto_West",
+            concept_id="C052",
+        )
+    with pytest.raises(ValidationError):
+        RevisePromotedProtoFormArgs(
+            rationale="Valid sixteen+ character rationale.",
+            taxon_id="Proto_West",
+            concept_id="C052",
+            revised_segments=(),
+        )
+    with pytest.raises(ValidationError):
+        CommitMacroTriageArgs(rationale="too short", untouched_isolates=("A", "B"))
 
     # Out-of-order JSON remains parseable by key name
     parsed_propose = ProposeCladeArgs.model_validate_json(

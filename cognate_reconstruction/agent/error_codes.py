@@ -195,6 +195,12 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "ask-linguist-budget-exhausted": ToolErrorCategory.PROTOCOL,
         "ask-linguist-cooldown": ToolErrorCategory.PROTOCOL,
         "ask-linguist-unavailable": ToolErrorCategory.PROTOCOL,
+        # Hierarchical promotion & Stage-1 macro-triage epistemic guardrail codes.
+        "promotion-tool-forbidden-origin": ToolErrorCategory.PROTOCOL,
+        "invalid-promotion-target": ToolErrorCategory.PROTOCOL,
+        "unknown-promoted-candidate": ToolErrorCategory.PROTOCOL,
+        "missing-subsession-checkpoint": ToolErrorCategory.PROTOCOL,
+        "invalid-macro-triage": ToolErrorCategory.PROTOCOL,
         # The model called a tool that is not registered.
         "unknown-tool": ToolErrorCategory.PROTOCOL,
         # No structural code was attached; see UNCLASSIFIED_ERROR_CODE.

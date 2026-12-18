@@ -262,15 +262,21 @@ def _validate_workspace_invariants(
             raise ValueError(f"OrthographyEmendation key {form_id!r} != form_id {em.form_id!r}")
 
     # Epistemic guard: promoted proto revisions strictly for origin == "llm_reconstructed"
+    # (or stitched internal clade nodes that were promoted from Stage-2 subsessions).
     for rev_key, pr in snapshot.promoted_proto_revisions.items():
         taxon = taxa_by_id.get(pr.taxon_id)
-        if taxon is None:
-            raise ValueError(f"PromotedProtoRevision references unknown taxon {pr.taxon_id!r}")
-        if taxon.origin != "llm_reconstructed":
-            raise ValueError(
-                f"revise_promoted_proto_form is restricted strictly to origin='llm_reconstructed' taxa; "
-                f"{pr.taxon_id!r} has origin={taxon.origin!r}."
-            )
+        if taxon is not None:
+            if taxon.origin != "llm_reconstructed":
+                raise ValueError(
+                    f"revise_promoted_proto_form is restricted strictly to origin='llm_reconstructed' taxa; "
+                    f"{pr.taxon_id!r} has origin={taxon.origin!r}."
+                )
+        else:
+            stitched_node = nodes.get(pr.taxon_id)
+            if stitched_node is None or stitched_node.is_leaf:
+                raise ValueError(
+                    f"PromotedProtoRevision references unknown taxon {pr.taxon_id!r}"
+                )
         expected_key = f"{pr.taxon_id}:{pr.concept_id}"
         if rev_key != expected_key:
             raise ValueError(
@@ -323,6 +329,9 @@ class FamilyWorkspace:
         self._alignment_overlays: dict[str, tuple[WorkspaceAlignmentOverlayRecord, ...]] = {}
         self._node_beam_candidates: dict[str, dict[str, list[tuple[tuple[str, ...], float]]]] = {}
         self._node_anomalies: dict[str, tuple[Any, ...]] = {}
+        # Lazy read-only promotion dossier / Stage-2 subsession checkpoint caches (0 prompt tokens)
+        self._promoted_clade_dossiers: dict[str, Any] = {}
+        self._subsession_checkpoint_cache: dict[str, Any] = {}
 
         if snapshot_store is not None:
             self._snapshots = snapshot_store
@@ -601,6 +610,20 @@ class FamilyWorkspace:
 
     def id_counters(self) -> WorkspaceIdCounters:
         return self.id_allocator.snapshot()
+
+    def attach_promoted_clade_dossier(self, dossier: Any) -> None:
+        """Attach an in-memory Stage-2 ``PromotedCladeDossier`` for lazy Stage-3 witness drill-down."""
+        taxon_id = str(dossier.taxon_spec.taxon_id)
+        self._promoted_clade_dossiers[taxon_id] = dossier
+
+    def attach_promoted_clade_dossiers(self, dossiers: Sequence[Any]) -> None:
+        """Attach multiple Stage-2 ``PromotedCladeDossier`` records for Stage-3 drill-down."""
+        for dossier in dossiers:
+            self.attach_promoted_clade_dossier(dossier)
+
+    def get_promoted_clade_dossier(self, taxon_id: str) -> Any | None:
+        """Return the attached in-memory ``PromotedCladeDossier`` for ``taxon_id`` if present."""
+        return self._promoted_clade_dossiers.get(taxon_id)
 
     def descendant_leaves(self, node_id: str) -> frozenset[str]:
         """Return the set of leaf taxon IDs descending from ``node_id`` in the current snapshot."""

@@ -47,6 +47,11 @@ from cognate_reconstruction.agent.family_orchestrator import (
     FamilySessionOrchestrator,
     resolve_family_session_budgets,
 )
+from cognate_reconstruction.agent.hierarchical_orchestrator import (
+    DEFAULT_HIERARCHICAL_THRESHOLD,
+    HierarchicalFamilyOrchestrator,
+    _save_workspace_v4_checkpoint,
+)
 from cognate_reconstruction.agent.providers.chat_template import (
     analyze_template, locate_lm_studio_template, probe_reasoning_consumption,
 )
@@ -1940,6 +1945,13 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             f"--min-turns-between-asks must be >= 0, got {min_turns_between_asks}"
         )
     live_board_enabled = bool(getattr(args, "live_board", False))
+    hierarchical_threshold = int(
+        getattr(args, "hierarchical_threshold", DEFAULT_HIERARCHICAL_THRESHOLD)
+    )
+    if hierarchical_threshold < 3:
+        raise ValueError(
+            f"--hierarchical-threshold must be >= 3, got {hierarchical_threshold}"
+        )
 
     checkpoint_store = CheckpointStore(args.checkpoint) if args.checkpoint else None
     checkpoint: FamilyCheckpoint | None = None
@@ -2022,6 +2034,103 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
         eff_max_turns = None if resume_max_turns == 0 else resume_max_turns
     if resume_max_tool_calls is not None:
         eff_max_tool_calls = None if resume_max_tool_calls == 0 else resume_max_tool_calls
+
+    if not args.resume and len(wordlist_input.taxa) > hierarchical_threshold:
+        if checkpoint_store is not None and checkpoint_store.path.exists():
+            raise ValueError(
+                f"checkpoint already exists: {checkpoint_store.path}; use "
+                "--resume or choose a new checkpoint path"
+            )
+        run_id = args.run_id or f"run-{uuid.uuid4()}"
+        op_settings = {
+            "max_retries": args.max_retries,
+            "retry_backoff_seconds": args.retry_backoff_seconds,
+            "max_retry_seconds": args.max_retry_seconds,
+            "retry_max_delay_seconds": args.retry_max_delay_seconds,
+            "max_run_seconds": args.max_run_seconds,
+            "max_total_cost_usd": args.max_total_cost_usd,
+            "compaction_watermark_tokens": args.compaction_watermark_tokens,
+        }
+        hier_orch = HierarchicalFamilyOrchestrator(
+            provider,
+            wordlist_input,
+            hierarchical_threshold=hierarchical_threshold,
+            compaction_watermark_tokens=effective_watermark,
+            max_turns=eff_max_turns,
+            max_turns_explicit=True,
+            max_tool_calls=eff_max_tool_calls,
+            max_tool_calls_explicit=True,
+            max_total_cost_usd=args.max_total_cost_usd,
+            max_run_seconds=args.max_run_seconds,
+            intervention_queue=intervention_queue,
+            event_bus=event_bus,
+            enable_ask_linguist=enable_ask_linguist,
+            max_ask_linguist_calls=max_ask_linguist_calls,
+            min_turns_between_asks=min_turns_between_asks,
+            run_dir=output_dir,
+            run_id=run_id,
+            input_sha256=input_sha256,
+            configuration_sha256=configuration_sha256,
+            configuration_components=components,
+            operational_settings=op_settings,
+        )
+        dashboard: CliLiveDashboard | None = None
+        if live_board_enabled:
+            dashboard = CliLiveDashboard(event_bus, intervention_queue)
+            dashboard.start()
+        try:
+            hier_result = hier_orch.run()
+        finally:
+            if dashboard is not None:
+                dashboard.stop()
+
+        if checkpoint_store is not None and hier_orch.stitched_workspace is not None:
+            _save_workspace_v4_checkpoint(
+                checkpoint_store.path,
+                hier_orch.stitched_workspace,
+                run_id=run_id,
+                finalized=hier_result.finalized,
+                input_sha256=input_sha256,
+                configuration_sha256=configuration_sha256,
+                configuration_components=components,
+                operational_settings=op_settings,
+            )
+
+        _write_json(args.output, hier_result.model_dump_json(indent=2))
+        summary_path = Path(args.output).expanduser().with_name("run_summary.json")
+        summary_payload = {
+            "mode": "blind-workspace",
+            "hierarchical": True,
+            "hierarchical_threshold": hierarchical_threshold,
+            "run_id": run_id,
+            "dataset_id": wordlist_input.dataset_id,
+            "configuration_sha256": configuration_sha256,
+            "final_rev": hier_result.final_rev,
+            "turn_count": hier_result.total_turn_count,
+            "tool_call_count": hier_result.total_tool_call_count,
+            "finalized": hier_result.finalized,
+            "subsession_count": len(hier_result.subsession_records),
+            "untouched_isolate_count": (
+                len(hier_result.triage_partition.untouched_isolates)
+                if hier_result.triage_partition is not None
+                else 0
+            ),
+            "promoted_proto_revision_count": (
+                len(hier_orch.stitched_workspace.current_snapshot.promoted_proto_revisions)
+                if hier_orch.stitched_workspace is not None
+                else 0
+            ),
+            "final_r07_passed": (
+                hier_result.substance_v2_report.passed
+                if hier_result.substance_v2_report is not None
+                else False
+            ),
+            "manifest_path": hier_result.manifest_path,
+            "submission_path": hier_result.submission_path,
+            "audit_report_path": hier_result.audit_report_path,
+        }
+        _write_json(str(summary_path), json.dumps(summary_payload, indent=2))
+        return
 
     def _save_pause_checkpoint(active_orch: FamilySessionOrchestrator) -> None:
         nonlocal checkpoint
@@ -2169,6 +2278,7 @@ def _command_infer(args: argparse.Namespace) -> None:
     if mode == "blind-workspace":
         _command_infer_blind_workspace(args)
         return
+    explicit_flags: set[str] = set(getattr(args, "_explicit_cli_flags", ()))
     blind_only_flags = [
         flag
         for flag, active in (
@@ -2176,6 +2286,7 @@ def _command_infer(args: argparse.Namespace) -> None:
             ("--initial-prior-file", getattr(args, "initial_prior_file", None) is not None),
             ("--live-board", bool(getattr(args, "live_board", False))),
             ("--enable-ask-linguist", bool(getattr(args, "enable_ask_linguist", False))),
+            ("--hierarchical-threshold", "hierarchical_threshold" in explicit_flags),
         )
         if active
     ]
@@ -3527,6 +3638,17 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=5,
         help="Minimum turns cooldown between ask_linguist calls when --enable-ask-linguist is set (default 5).",
+    )
+    infer.add_argument(
+        "--hierarchical-threshold",
+        action=_TrackExplicitStoreAction,
+        type=int,
+        default=DEFAULT_HIERARCHICAL_THRESHOLD,
+        help=(
+            "Taxon-count threshold triggering 3-stage HierarchicalFamilyOrchestrator "
+            "macro-family decomposition under --mode blind-workspace (default 15; "
+            "<= threshold runs directly in one continuous FamilySessionOrchestrator)."
+        ),
     )
     infer.add_argument("--timeout", type=float, default=300.0)
     infer.add_argument(

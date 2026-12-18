@@ -25,7 +25,7 @@ import math
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from cognate_reconstruction.agent.error_codes import ToolInputError
@@ -330,6 +330,7 @@ class _ActiveForm:
     segments: tuple[str, ...]
     candidate_rank: int | None
     witness_role: str | None
+    ambiguous_slots: Mapping[int, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -398,26 +399,40 @@ def _resolve_active_forms(workspace: FamilyWorkspace) -> list[_ActiveForm]:
     snap = workspace.current_snapshot
     active: list[_ActiveForm] = []
     for form in workspace.wordlist_input.forms:
+        if form.witness_role == "relic_archaism":
+            continue
         borrowing = snap.borrowings.get(form.form_id)
         if borrowing is not None and borrowing.status == "borrowed":
             continue
 
         segs = form.segments
+        amb_slots: dict[int, tuple[str, ...]] = dict(form.ambiguous_slots)
         rev_key = f"{form.taxon_id}:{form.concept_id}"
-        if rev_key in snap.promoted_proto_revisions and form.witness_role != "relic_archaism":
+        if (
+            form.origin == "llm_reconstructed"
+            and rev_key in snap.promoted_proto_revisions
+        ):
             segs = snap.promoted_proto_revisions[rev_key].revised_segments
-        if form.form_id in snap.orthography_emendations:
+            amb_slots = {}
+        if form.origin == "attested" and form.form_id in snap.orthography_emendations:
             segs = snap.orthography_emendations[form.form_id].emended_segments
 
         # Strip boundary tokens and active morpheme pattern affixes for phonological columns
-        phonetic = tuple(
-            _norm_tok(s) for s in segs if s not in form.morphological_boundary_tokens
-        )
-        phonetic = _apply_morpheme_patterns(form, phonetic, snap)
-        if not phonetic:
-            phonetic = tuple(
-                _norm_tok(s) for s in segs if s not in form.morphological_boundary_tokens
-            )
+        phonetic_pairs = [
+            (idx, _norm_tok(s))
+            for idx, s in enumerate(segs)
+            if s not in form.morphological_boundary_tokens
+        ]
+        phonetic = tuple(tok for _idx, tok in phonetic_pairs)
+        mapped_amb: dict[int, tuple[str, ...]] = {}
+        if amb_slots:
+            for p_idx, (raw_idx, _tok) in enumerate(phonetic_pairs):
+                if raw_idx in amb_slots:
+                    mapped_amb[p_idx] = tuple(_norm_tok(o) for o in amb_slots[raw_idx])
+        stripped = _apply_morpheme_patterns(form, phonetic, snap)
+        if stripped and stripped != phonetic:
+            phonetic = stripped
+            mapped_amb = {}
         if not phonetic:
             continue
 
@@ -429,6 +444,7 @@ def _resolve_active_forms(workspace: FamilyWorkspace) -> list[_ActiveForm]:
                 segments=phonetic,
                 candidate_rank=form.candidate_rank,
                 witness_role=form.witness_role,
+                ambiguous_slots=mapped_amb,
             )
         )
     return active
@@ -558,15 +574,34 @@ def _extract_correspondence_patterns(
         aligned = _align_group_rows(group_forms, aligner)
         if len(aligned) < 2:
             continue
+        forms_by_tid = {f.taxon_id: f for f in group_forms}
+        # Map aligned column index -> original phonetic segment index per taxon
+        col_to_seg_idx: dict[str, list[int | None]] = {}
+        for tid, row in aligned.items():
+            seg_cursor = 0
+            mapping: list[int | None] = []
+            for cell in row:
+                if cell is None:
+                    mapping.append(None)
+                else:
+                    mapping.append(seg_cursor)
+                    seg_cursor += 1
+            col_to_seg_idx[tid] = mapping
+
         width = len(next(iter(aligned.values())))
         for col_idx in range(width):
             reflexes: dict[str, str | None] = {}
+            ambig_opts_by_tid: dict[str, tuple[str, ...]] = {}
             left_ctx: dict[str, str] = {}
             right_ctx: dict[str, str] = {}
             for tid in sorted(aligned.keys()):
                 row = aligned[tid]
                 tok = row[col_idx]
                 reflexes[tid] = tok
+                seg_pos = col_to_seg_idx[tid][col_idx]
+                af = forms_by_tid.get(tid)
+                if af is not None and seg_pos is not None and seg_pos in af.ambiguous_slots:
+                    ambig_opts_by_tid[tid] = af.ambiguous_slots[seg_pos]
                 # Find nearest non-gap left and right neighbor for context analysis
                 left_tok = "#"
                 for j in range(col_idx - 1, -1, -1):
@@ -583,6 +618,20 @@ def _extract_correspondence_patterns(
             # Skip all-gap columns
             if all(v is None for v in reflexes.values()):
                 continue
+            # Treat ambiguous_slots on llm_reconstructed forms as compatible with any
+            # unambiguous sister segment listed in its merger options (prevents false
+            # 4-gamete conflicts before sister-clade disambiguation!).
+            if ambig_opts_by_tid:
+                unambig_sister_vals = {
+                    tok
+                    for tid, tok in reflexes.items()
+                    if tok is not None and tid not in ambig_opts_by_tid
+                }
+                if len(unambig_sister_vals) == 1:
+                    sister_tok = next(iter(unambig_sister_vals))
+                    for tid, opts in ambig_opts_by_tid.items():
+                        if sister_tok in opts:
+                            reflexes[tid] = sister_tok
             key = tuple((tid, reflexes.get(tid)) for tid in all_taxa if tid in reflexes)
             columns_by_key[key].append(
                 _ColumnWitness(

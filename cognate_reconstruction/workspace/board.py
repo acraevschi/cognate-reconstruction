@@ -118,6 +118,23 @@ def _descendant_leaf_ids(
     return result
 
 
+def _descendant_node_ids(
+    nodes: Mapping[str, TreeNodeState],
+    node_id: str,
+) -> set[str]:
+    result: set[str] = set()
+    stack = [node_id]
+    while stack:
+        current = stack.pop()
+        if current in result or current not in nodes:
+            continue
+        result.add(current)
+        node = nodes[current]
+        if not node.is_leaf:
+            stack.extend(node.children)
+    return result
+
+
 def _format_archived_tombstone(rec: ArchivedCladeRecord) -> str:
     children_csv = ",".join(rec.member_children)
     short_conflict = _truncate(rec.conflict_evidence_summary, _TOMBSTONE_SUMMARY_MAX_CHARS)
@@ -229,10 +246,11 @@ class WorkingBoardRenderer:
             else:
                 proto_state = snapshot.node_proto_lexicons.get(nid)
                 desc_leaves = _descendant_leaf_ids(nodes, nid)
+                desc_all = _descendant_node_ids(nodes, nid)
                 q_count = sum(quarantined_by_taxon.get(lid, 0) for lid in desc_leaves)
                 u_count = sum(unresolved_by_taxon.get(lid, 0) for lid in desc_leaves)
                 s_count = sum(shifts_by_taxon.get(lid, 0) for lid in desc_leaves)
-                r_count = sum(repairs_by_taxon.get(lid, 0) for lid in desc_leaves)
+                r_count = sum(repairs_by_taxon.get(d, 0) for d in desc_all)
                 fwd_pct = (
                     round(proto_state.forward_exact_match_rate * 100.0, 1)
                     if proto_state and proto_state.forward_exact_match_rate is not None
@@ -274,10 +292,10 @@ class WorkingBoardRenderer:
             for child_id in node.children:
                 focus_scope.add(child_id)
                 incident_edges.add(f"{fn}->{child_id}")
-        focus_descendant_leaves: set[str] = set()
+        focus_descendant_nodes: set[str] = set()
         for nid in focus_scope:
-            focus_descendant_leaves.update(_descendant_leaf_ids(nodes, nid))
-        focus_taxa = focus_scope | focus_descendant_leaves
+            focus_descendant_nodes.update(_descendant_node_ids(nodes, nid))
+        focus_taxa = focus_scope | focus_descendant_nodes
 
         overflow_counts: dict[str, int] = {}
 
