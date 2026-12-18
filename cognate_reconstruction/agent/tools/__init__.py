@@ -46,9 +46,21 @@ from cognate_reconstruction.agent.tools.chronology_tools import (
     chronology_tool_specs,
     register_chronology_tools,
 )
+from cognate_reconstruction.agent.tools.cognacy_tools import (
+    cognacy_tool_specs,
+    register_cognacy_tools,
+)
+from cognate_reconstruction.agent.tools.contact_tools import (
+    contact_tool_specs,
+    register_contact_tools,
+)
 from cognate_reconstruction.agent.tools.inspect_paradigms import (
     inspect_paradigms_tool_spec,
     register_paradigm_tools,
+)
+from cognate_reconstruction.agent.tools.lexical_repair_tools import (
+    lexical_repair_tool_specs,
+    register_lexical_repair_tools,
 )
 from cognate_reconstruction.agent.tools.node_assembly_tools import (
     node_assembly_tool_specs,
@@ -235,14 +247,20 @@ __all__ = [
     "ToolRegistry",
     "ToolSpec",
     "chronology_tool_specs",
+    "cognacy_tool_specs",
+    "contact_tool_specs",
     "default_tool_registry",
     "default_workspace_tool_registry",
     "describe_session_validations",
     "inspect_paradigms_tool_spec",
+    "lexical_repair_tool_specs",
     "node_assembly_tool_specs",
     "polarize",
     "realign",
     "register_chronology_tools",
+    "register_cognacy_tools",
+    "register_contact_tools",
+    "register_lexical_repair_tools",
     "register_node_assembly_tools",
     "register_paradigm_tools",
     "register_topology_tools",

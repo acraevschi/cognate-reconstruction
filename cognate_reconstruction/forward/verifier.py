@@ -122,6 +122,7 @@ def _evaluate_rule_sequence(
     *,
     leveling_form_ids: set[str],
     leveling_concept_ids: set[str],
+    suspect_loan_form_ids: set[str] = frozenset(),  # type: ignore[assignment]
 ) -> tuple[
     list[BranchDerivationItem],
     dict[str, int],
@@ -162,6 +163,8 @@ def _evaluate_rule_sequence(
             target_form.form_id in leveling_form_ids
             or cid in leveling_concept_ids
         )
+        is_suspect = target_form.form_id in suspect_loan_form_ids
+        item_flags: tuple[str, ...] = ("[suspect-loan]",) if is_suspect else ()
         if is_masked:
             masked_count += 1
             # Executable MORPHOLOGICAL_LEVELING mask: excluded from sound-law residual fit.
@@ -179,6 +182,8 @@ def _evaluate_rule_sequence(
                 ambiguous_slot_compatible=used_ambig,
                 feature_ned=ned,
                 leveling_masked=is_masked,
+                suspect_loan=is_suspect,
+                flags=item_flags,
                 applied_rule_ids=tuple(applied_ids),
                 step_trace=tuple(step_trace),
             )
@@ -512,6 +517,7 @@ def verify_branch_derivation(
         concept_ids=concept_ids,
         exclude_borrowed=True,
         apply_morpheme_patterns=True,
+        apply_semantic_shifts=True,
     )
 
     shared_cids = sorted(set(parent_forms) & set(child_forms))
@@ -554,12 +560,18 @@ def verify_branch_derivation(
         extra_form_ids=leveling_form_ids,
         extra_concept_ids=leveling_concept_ids,
     )
+    suspect_fids = {
+        fid
+        for fid, b_ann in snap.borrowings.items()
+        if b_ann.status == "suspect" and b_ann.taxon_id == child_id
+    }
     all_items, app_counts, elig_counts, empty_counts, masked_count = _evaluate_rule_sequence(
         engine,
         parsed_rules,
         paired,
         leveling_form_ids=lvl_forms,
         leveling_concept_ids=lvl_concepts,
+        suspect_loan_form_ids=suspect_fids,
     )
 
     # Exclude MORPHOLOGICAL_LEVELING masked items from the sound-law fit denominator.
@@ -567,6 +579,7 @@ def verify_branch_derivation(
     total_n = len(unmasked_items)
     exact_n = sum(1 for it in unmasked_items if it.exact_match)
     resid_n = total_n - exact_n
+    suspect_n = sum(1 for it in unmasked_items if it.suspect_loan)
     exact_rate = round(exact_n / float(total_n), 6) if total_n else 1.0
     mean_ned = round(
         sum(it.feature_ned for it in unmasked_items) / float(total_n), 6
@@ -574,6 +587,14 @@ def verify_branch_derivation(
 
     rule_stats: list[RuleApplicationStats] = []
     advisories: list[str] = []
+    for it in unmasked_items:
+        if it.suspect_loan and it.child_form_id is not None:
+            b_ann = snap.borrowings.get(it.child_form_id)
+            donor_txt = b_ann.donor if b_ann is not None else "?"
+            advisories.append(
+                f"suspect_loan: {it.child_form_id} ({it.concept_id}) is flagged [suspect-loan] "
+                f"(donor={donor_txt}); inspect via check_loan_stratum or quarantine via mark_borrowing."
+            )
     for pr in parsed_rules:
         ac = app_counts[pr.rule_id]
         if ac == 0:
@@ -645,6 +666,7 @@ def verify_branch_derivation(
         rule_order=tuple(r.rule_id for r in parsed_rules),
         evaluated_concept_count=total_n,
         excluded_borrowed_count=excluded_borrowed,
+        suspect_loan_count=suspect_n,
         masked_leveling_count=masked_count,
         exact_match_count=exact_n,
         residual_count=resid_n,
@@ -763,7 +785,9 @@ def verify_family_derivation(
     total_excluded_borrowed = 0
     leaf_forms_map: dict[str, dict[str, list[ResolvedNodeForm]]] = {}
     for lid in leaf_ids:
-        l_forms, exc = resolve_node_forms(workspace, lid, concept_ids=concept_ids)
+        l_forms, exc = resolve_node_forms(
+            workspace, lid, concept_ids=concept_ids, apply_semantic_shifts=True
+        )
         leaf_forms_map[lid] = l_forms
         total_excluded_borrowed += exc
 

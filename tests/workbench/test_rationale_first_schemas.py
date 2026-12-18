@@ -608,6 +608,10 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
     """Every workspace, topology, chronology, node-assembly & opt-in paradigm tool enforces rationale-first key #1 on mutating calls and omits it on read-only calls."""
     from pydantic import ValidationError
 
+    from cognate_reconstruction.agent.compaction import (
+        InterruptibilityClass,
+        classify_tool_interruptibility,
+    )
     from cognate_reconstruction.agent.tools.chronology_tools import (
         EditBranchRulesArgs,
         WorkspaceTestRuleCascadeArgs,
@@ -625,6 +629,21 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         WorkspaceSegmentMorphemesArgs,
         WorkspaceSummarizeCorrespondencesArgs,
         WorkspaceTestProtoAssemblyArgs,
+    )
+    from cognate_reconstruction.schemas.cognacy import (
+        EditCognateClustersArgs,
+        InspectCognateCandidatesArgs,
+    )
+    from cognate_reconstruction.schemas.contact import (
+        CheckLoanStratumArgs,
+        LinkSemanticShiftArgs,
+        MarkBorrowingArgs,
+    )
+    from cognate_reconstruction.schemas.lexical_repairs import (
+        ApplyMorphemePatternArgs,
+        EmendFormOrthographyArgs,
+        RemoveMorphemePatternArgs,
+        RevertOrthographyEmendationArgs,
     )
     from cognate_reconstruction.schemas.workspace import (
         VerifyBranchDerivationArgs,
@@ -712,6 +731,81 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
             12,
             ("rationale", "node_id", "segmentations", "base_overlay_id"),
         ),
+        "mark_borrowing": (
+            MarkBorrowingArgs,
+            12,
+            (
+                "rationale",
+                "form_id",
+                "status",
+                "donor",
+                "after_rule",
+                "before_rule",
+                "stratum_label",
+            ),
+        ),
+        "link_semantic_shift": (
+            LinkSemanticShiftArgs,
+            12,
+            (
+                "rationale",
+                "source_concept_id",
+                "target_concept_id",
+                "linked_form_ids",
+                "target_cognate_cluster_id",
+                "proposed_root_proto_form",
+                "root_concept_candidates",
+                "preferred_root_concept_id",
+                "shift_direction_rationale",
+            ),
+        ),
+        "edit_cognate_clusters": (
+            EditCognateClustersArgs,
+            12,
+            ("rationale", "concept_id", "action", "form_ids", "target_cluster_id"),
+        ),
+        "apply_morpheme_pattern": (
+            ApplyMorphemePatternArgs,
+            12,
+            (
+                "rationale",
+                "language_id",
+                "pattern_kind",
+                "affix_segments",
+                "boundary_marker",
+                "pos_filter",
+                "min_stem_length",
+                "exclude_form_ids",
+                "exclude_rationales",
+                "irregular_exception",
+                "exception_form_ids",
+                "dry_run",
+            ),
+        ),
+        "remove_morpheme_pattern": (
+            RemoveMorphemePatternArgs,
+            12,
+            ("rationale", "pattern_id"),
+        ),
+        "emend_form_orthography": (
+            EmendFormOrthographyArgs,
+            16,
+            (
+                "rationale",
+                "ruling_out_untouched_retention",
+                "ruling_out_unrecognized_conditioning",
+                "ruling_out_borrowing_or_analogy",
+                "form_id",
+                "error_kind",
+                "original_segments",
+                "emended_segments",
+            ),
+        ),
+        "revert_orthography_emendation": (
+            RevertOrthographyEmendationArgs,
+            12,
+            ("rationale", "emendation_id"),
+        ),
     }
     expected_read_only: dict[str, type[Any]] = {
         "read_working_board": ReadWorkingBoardArgs,
@@ -727,6 +821,8 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         "get_alignments": WorkspaceGetAlignmentsArgs,
         "polarize": WorkspacePolarizeArgs,
         "test_proto_assembly": WorkspaceTestProtoAssemblyArgs,
+        "check_loan_stratum": CheckLoanStratumArgs,
+        "inspect_cognate_candidates": InspectCognateCandidatesArgs,
     }
 
     # Verify complete coverage of EVERY tool registered in default_workspace_tool_registry(include_paradigms=False)
@@ -785,7 +881,72 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         ):
             assert "rationale" not in schema["properties"], f"{tool_name} must not have rationale"
 
+    # Verify 3-part MinLen20Str falsification checklist on emend_form_orthography across all 3 views
+    for em_schema in (
+        EmendFormOrthographyArgs.model_json_schema(),
+        defs_by_name["emend_form_orthography"],
+        _prepare_gemini_tool_parameters(defs_by_name["emend_form_orthography"]),
+    ):
+        for chk_field in (
+            "ruling_out_untouched_retention",
+            "ruling_out_unrecognized_conditioning",
+            "ruling_out_borrowing_or_analogy",
+        ):
+            assert em_schema["properties"][chk_field]["minLength"] == 20
+            assert chk_field in em_schema["required"]
+
+    # Verify InterruptibilityClass taxonomy for all 9 contact/cognacy/repair tools
+    assert classify_tool_interruptibility("apply_morpheme_pattern", {"dry_run": True}) is InterruptibilityClass.C
+    assert classify_tool_interruptibility("apply_morpheme_pattern", None) is InterruptibilityClass.C
+    assert classify_tool_interruptibility("apply_morpheme_pattern", {"dry_run": False}) is InterruptibilityClass.A1
+    for a2_tool in (
+        "mark_borrowing",
+        "link_semantic_shift",
+        "edit_cognate_clusters",
+        "remove_morpheme_pattern",
+        "emend_form_orthography",
+        "revert_orthography_emendation",
+    ):
+        assert classify_tool_interruptibility(a2_tool) is InterruptibilityClass.A2
+    for c_tool in ("check_loan_stratum", "inspect_cognate_candidates"):
+        assert classify_tool_interruptibility(c_tool) is InterruptibilityClass.C
+
     # Runtime min_length enforcement on mutating schemas
+    with pytest.raises(ValidationError):
+        MarkBorrowingArgs(rationale="too short", form_id="A:C001:1")
+    with pytest.raises(ValidationError):
+        LinkSemanticShiftArgs(
+            rationale="too short",
+            source_concept_id="C001",
+            target_concept_id="C002",
+            linked_form_ids=("A:C001:1", "B:C002:1"),
+            root_concept_candidates=("C001",),
+        )
+    with pytest.raises(ValidationError):
+        EditCognateClustersArgs(
+            rationale="too short",
+            concept_id="C001",
+            action="merge_forms",
+            form_ids=("A:C001:1", "B:C001:1"),
+        )
+    with pytest.raises(ValidationError):
+        ApplyMorphemePatternArgs(
+            rationale="too short",
+            language_id="A",
+            pattern_kind="suffix",
+            affix_segments=("t", "a"),
+        )
+    with pytest.raises(ValidationError):
+        EmendFormOrthographyArgs(
+            rationale="Valid sixteen+ character rationale.",
+            ruling_out_untouched_retention="short",
+            ruling_out_unrecognized_conditioning="Clearly conditioned nowhere else across the attested lexicon.",
+            ruling_out_borrowing_or_analogy="No sister or substrate language attests this spelling form.",
+            form_id="B:C001:1",
+            error_kind="digraph_typo",
+            original_segments=("f", "a", "t", "h", "a"),
+            emended_segments=("f", "a", "θ", "a"),
+        )
     with pytest.raises(ValidationError):
         OrderedSoundRuleSpec(rationale="short", dsl="p > f / _")
     with pytest.raises(ValidationError):

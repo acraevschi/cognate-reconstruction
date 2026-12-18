@@ -336,6 +336,30 @@ class PersistedUnitsV3IdMap(WorkbenchModel):
     pattern_id_entries: tuple[PersistedUnitsV3PatternIdEntry, ...] = ()
 
 
+class OverlayRebindSummary(WorkbenchModel):
+    """Deterministic report of localized ``units-v3`` correspondence & hypothesis re-binding."""
+
+    old_evidence_revision: NonEmptyStr | None = None
+    new_evidence_revision: NonEmptyStr | None = None
+    affected_concept_ids: tuple[NonEmptyStr, ...] = ()
+    unaffected_concept_count: int = Field(default=0, ge=0)
+    total_concept_count: int = Field(default=0, ge=0)
+    preserved_pattern_id_count: int = Field(default=0, ge=0)
+    total_base_pattern_count: int = Field(default=0, ge=0)
+    preserved_pattern_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+    preserved_local_set_id_count: int = Field(default=0, ge=0)
+    total_base_local_set_count: int = Field(default=0, ge=0)
+    preserved_local_set_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+    newly_minted_pattern_ids: tuple[NonEmptyStr, ...] = ()
+    newly_minted_local_set_ids: tuple[NonEmptyStr, ...] = ()
+    invalidated_pattern_ids: tuple[NonEmptyStr, ...] = ()
+    invalidated_local_set_ids: tuple[NonEmptyStr, ...] = ()
+    rebound_commitment_count: int = Field(default=0, ge=0)
+    rebound_shared_claim_count: int = Field(default=0, ge=0)
+    dropped_claim_count: int = Field(default=0, ge=0)
+    rebound_hypothesis_id: NonEmptyStr | None = None
+
+
 class NodeProtoLexiconState(WorkbenchModel):
     """Reconstructed proto-forms & correspondence claims for one internal clade or Root."""
 
@@ -638,6 +662,7 @@ __all__ = [
     "NodeOrigin",
     "OrderedSoundRule",
     "OrthographyEmendation",
+    "OverlayRebindSummary",
     "PersistedNodeHypothesis",
     "PersistedUnitsV3IdMap",
     "PersistedUnitsV3LocalIdEntry",

@@ -1,0 +1,999 @@
+"""Workspace blind cognate candidate scanner and real-time cognate cluster editor.
+
+Provides:
+- ``inspect_cognate_candidates``: read-only deterministic scanner surfacing borderline
+  within-concept pairs (0.25 <= P_PMI < 0.62), cluster/forward-rule outliers, and
+  cross-concept forward-projection shift candidates (Dist_BIPA <= 0.15).
+- ``edit_cognate_clusters``: rationale-first mutation (``merge_forms``, ``split_form``,
+  ``eject_false_cognate``) updating ``FamilyWorkspace.cognate_clusters`` (``cg*``) and
+  triggering localized ``units-v3`` Merkle re-binding for ``concept_id`` only.
+"""
+
+from __future__ import annotations
+
+import unicodedata
+from collections import defaultdict
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
+
+from cognate_reconstruction.alignment.short_ids import (
+    WorkspaceIdAllocator,
+    is_cognate_cluster_id,
+)
+from cognate_reconstruction.cognacy.bootstrap import (
+    DEFAULT_BORDERLINE_MIN,
+    DEFAULT_TAU_SEED,
+    CognacyFormRecord,
+    LexStatPmiScorer,
+)
+from cognate_reconstruction.forward.synthesizer import (
+    ResolvedNodeForm,
+    resolve_leaf_active_forms,
+)
+from cognate_reconstruction.phonology.features import sequence_feature_ned
+from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
+from cognate_reconstruction.schemas.cognacy import (
+    BorderlineCognatePair,
+    ClusterOutlierCandidate,
+    CognateEditAction,
+    CrossConceptShiftCandidate,
+    EditCognateClustersResult,
+    InspectCognateCandidatesResult,
+)
+from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
+from cognate_reconstruction.schemas.workspace import (
+    CognateClusterState,
+    OrderedSoundRule,
+    WorkspaceSnapshot,
+)
+
+if TYPE_CHECKING:
+    from cognate_reconstruction.workspace.state import FamilyWorkspace
+
+CROSS_CONCEPT_MAX_NED: float = 0.15
+OUTLIER_MAX_MEAN_PMI: float = 0.50
+OUTLIER_FORWARD_NED_THRESHOLD: float = 0.30
+
+
+def _raise_tool_error(
+    message: str,
+    *,
+    code: str,
+    remediation: str | None = None,
+) -> NoReturn:
+    from cognate_reconstruction.agent.error_codes import ToolInputError
+
+    raise ToolInputError(message, code=code, remediation=remediation)
+
+
+def _lineage_path(
+    snap: WorkspaceSnapshot,
+    ancestor_id: str,
+    descendant_id: str,
+) -> list[str] | None:
+    """Return directed node path ``[ancestor_id, ..., descendant_id]`` or ``None``."""
+    cur: str | None = descendant_id
+    rev_path: list[str] = []
+    seen: set[str] = set()
+    while cur is not None:
+        if cur in seen:
+            return None
+        seen.add(cur)
+        rev_path.append(cur)
+        if cur == ancestor_id:
+            rev_path.reverse()
+            return rev_path
+        node = snap.nodes.get(cur)
+        if node is None:
+            return None
+        cur = node.parent_id
+    return None
+
+
+def _path_ordered_rules(
+    snap: WorkspaceSnapshot,
+    path: Sequence[str],
+) -> tuple[OrderedSoundRule, ...]:
+    rules: list[OrderedSoundRule] = []
+    for idx in range(len(path) - 1):
+        edge_key = f"{path[idx]}->{path[idx + 1]}"
+        rules.extend(snap.branch_rules.get(edge_key, ()))
+    return tuple(rules)
+
+
+def _compile_rules_safe(
+    engine: ForwardRuleEngine,
+    rules: Sequence[OrderedSoundRule],
+) -> tuple[Any, ...]:
+    compiled: list[Any] = []
+    for r in rules:
+        try:
+            compiled.append(
+                engine.parse(
+                    r.dsl,
+                    operation=r.operation,
+                    rule_id=r.rule_id,
+                    tier=r.tier,
+                    notes=r.notes,
+                )
+            )
+        except ValueError:
+            continue
+    return tuple(compiled)
+
+
+def _active_leaf_forms_all(
+    workspace: FamilyWorkspace,
+) -> tuple[dict[str, ResolvedNodeForm], dict[str, dict[str, list[ResolvedNodeForm]]]]:
+    """Return ``(by_form_id, by_taxon_concept)`` over all active non-borrowed leaf forms."""
+    by_fid: dict[str, ResolvedNodeForm] = {}
+    by_taxon_concept: dict[str, dict[str, list[ResolvedNodeForm]]] = {}
+    for tid in sorted(workspace.taxa_by_id):
+        forms_map, _ = resolve_leaf_active_forms(
+            workspace,
+            tid,
+            exclude_borrowed=True,
+            apply_morpheme_patterns=True,
+        )
+        by_taxon_concept[tid] = forms_map
+        for flist in forms_map.values():
+            for rf in flist:
+                by_fid[rf.form_id] = rf
+    return by_fid, by_taxon_concept
+
+
+def _draft_or_committed_proto_forms(
+    workspace: FamilyWorkspace,
+    node_id: str,
+) -> dict[str, tuple[str, ...]]:
+    """Return committed proto-forms for ``node_id``, falling back to latest stored ``h*`` draft."""
+    snap = workspace.current_snapshot
+    proto = snap.node_proto_lexicons.get(node_id)
+    if proto is not None and proto.proto_forms_by_concept:
+        return {
+            cid: tuple(unicodedata.normalize("NFC", t) for t in segs)
+            for cid, segs in proto.proto_forms_by_concept.items()
+        }
+    node_hyps = [
+        h
+        for h in getattr(workspace, "_node_hypotheses", {}).values()
+        if h.get("node_id") == node_id and h.get("proto_forms_by_concept")
+    ]
+    if node_hyps:
+        # Pick highest hypothesis_id deterministically (most recent draft).
+        latest = max(
+            node_hyps,
+            key=lambda h: (
+                int("".join(ch for ch in str(h.get("hypothesis_id", "0")) if ch.isdigit()) or 0),
+                str(h.get("hypothesis_id", "")),
+            ),
+        )
+        return {
+            cid: tuple(unicodedata.normalize("NFC", t) for t in segs)
+            for cid, segs in latest["proto_forms_by_concept"].items()
+        }
+    return {}
+
+
+def inspect_cognate_candidates(
+    workspace: FamilyWorkspace,
+    *,
+    concept_ids: Sequence[str] = (),
+    include_cross_concept_shifts: bool = True,
+    limit: int = 25,
+) -> InspectCognateCandidatesResult:
+    """Scan active forms for borderline cognate pairs, cluster outliers & cross-concept shifts."""
+    snap = workspace.current_snapshot
+    valid_concepts = set(workspace.wordlist_input.concept_ids)
+    if concept_ids:
+        unknown = [c for c in concept_ids if c not in valid_concepts]
+        if unknown:
+            _raise_tool_error(
+                f"Unknown concept_ids in inspect_cognate_candidates: {unknown}.",
+                code="empty-scope",
+                remediation="Supply concept_ids present in WordlistInput.concept_ids.",
+            )
+        target_concepts = tuple(dict.fromkeys(concept_ids))
+    else:
+        target_concepts = workspace.wordlist_input.concept_ids
+    target_set = set(target_concepts)
+
+    by_fid, by_taxon_concept = _active_leaf_forms_all(workspace)
+    records = [
+        CognacyFormRecord(
+            form_id=rf.form_id,
+            taxon_id=rf.taxon_id,
+            concept_id=rf.concept_id,
+            segments=rf.phonetic_segments,
+        )
+        for rf in sorted(by_fid.values(), key=lambda x: x.form_id)
+        if rf.phonetic_segments
+    ]
+    scorer = LexStatPmiScorer(records)
+
+    # Map form_id -> CognateClusterState
+    form_to_cluster: dict[str, CognateClusterState] = {}
+    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+        for fid in cg.form_ids:
+            form_to_cluster[fid] = cg
+
+    # Group active forms by surface concept_id
+    by_concept: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
+    for rf in sorted(by_fid.values(), key=lambda x: x.form_id):
+        by_concept[rf.concept_id].append(rf)
+
+    # ------------------------------------------------------------------
+    # (a) Borderline within-concept pairs (0.25 <= P_PMI < 0.62)
+    # ------------------------------------------------------------------
+    borderline_raw: list[tuple[tuple[float, str, str, str], BorderlineCognatePair]] = []
+    for cid in sorted(target_set):
+        c_forms = by_concept.get(cid, [])
+        if len(c_forms) < 2:
+            continue
+        for i in range(len(c_forms)):
+            fa = c_forms[i]
+            cg_a = form_to_cluster.get(fa.form_id)
+            for j in range(i + 1, len(c_forms)):
+                fb = c_forms[j]
+                if fa.taxon_id == fb.taxon_id:
+                    continue
+                cg_b = form_to_cluster.get(fb.form_id)
+                if cg_a is not None and cg_b is not None and cg_a.cluster_id == cg_b.cluster_id:
+                    continue
+                pmi = scorer.score_forms(fa.form_id, fb.form_id)
+                if DEFAULT_BORDERLINE_MIN <= pmi < DEFAULT_TAU_SEED:
+                    ned = round(
+                        sequence_feature_ned(fa.phonetic_segments, fb.phonetic_segments),
+                        6,
+                    )
+                    target_cg = cg_a.cluster_id if cg_a is not None else (
+                        cg_b.cluster_id if cg_b is not None else None
+                    )
+                    hint = (
+                        f"Inspect alignments; if regular correspondences match, merge via "
+                        f"edit_cognate_clusters(concept_id={cid!r}, action='merge_forms', "
+                        f"form_ids=[{fa.form_id!r}, {fb.form_id!r}]"
+                        + (f", target_cluster_id={target_cg!r}" if target_cg else "")
+                        + ")."
+                    )
+                    borderline_raw.append(
+                        (
+                            (-pmi, cid, fa.form_id, fb.form_id),
+                            BorderlineCognatePair(
+                                concept_id=cid,
+                                form_a_id=fa.form_id,
+                                taxon_a=fa.taxon_id,
+                                segments_a=fa.phonetic_segments,
+                                cluster_a_id=cg_a.cluster_id if cg_a else None,
+                                form_b_id=fb.form_id,
+                                taxon_b=fb.taxon_id,
+                                segments_b=fb.phonetic_segments,
+                                cluster_b_id=cg_b.cluster_id if cg_b else None,
+                                pmi_score=pmi,
+                                feature_ned=ned,
+                                suggestion=hint,
+                            ),
+                        )
+                    )
+    borderline_raw.sort(key=lambda item: item[0])
+    borderline_pairs = tuple(item[1] for item in borderline_raw[:limit])
+
+    # Prepare ForwardRuleEngine for outlier & cross-concept forward projections.
+    all_tokens = sorted(
+        {tok for rf in by_fid.values() for tok in rf.segments if tok not in MORPHOLOGICAL_BOUNDARY_TOKENS}
+    )
+    engine = ForwardRuleEngine(candidate_inventory=all_tokens)
+    proto_by_node: dict[str, dict[str, tuple[str, ...]]] = {
+        nid: _draft_or_committed_proto_forms(workspace, nid)
+        for nid, node in snap.nodes.items()
+        if not node.is_leaf
+    }
+
+    def _project_from_nearest_ancestor(
+        leaf_id: str, concept_id: str
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None:
+        """Return ``(anc_id, proto_segs, predicted_segs, applied_rule_ids)`` from nearest ancestor with proto."""
+        cur = snap.nodes[leaf_id].parent_id if leaf_id in snap.nodes else None
+        while cur is not None:
+            p_segs = proto_by_node.get(cur, {}).get(concept_id)
+            if p_segs:
+                path = _lineage_path(snap, cur, leaf_id)
+                if path is not None:
+                    compiled = _compile_rules_safe(engine, _path_ordered_rules(snap, path))
+                    trace = engine.apply_cascade(compiled, p_segs, concept_id=concept_id)
+                    applied = tuple(st.rule_id for st in trace.steps if st.applied)
+                    pred_phon = tuple(
+                        t for t in trace.predicted_segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    )
+                    return cur, p_segs, pred_phon, applied
+            cur = snap.nodes[cur].parent_id
+        return None
+
+    # ------------------------------------------------------------------
+    # (b) Cluster outliers (candidates for eject_false_cognate or mark_borrowing)
+    # ------------------------------------------------------------------
+    outliers_raw: list[tuple[tuple[float, float, str, str], ClusterOutlierCandidate]] = []
+    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+        if cg.concept_id not in target_set:
+            continue
+        members = [by_fid[fid] for fid in cg.form_ids if fid in by_fid]
+        if len(members) < 2:
+            continue
+        fwd_by_fid: dict[str, tuple[tuple[str, ...], float]] = {}
+        for m in members:
+            proj = _project_from_nearest_ancestor(m.taxon_id, cg.concept_id)
+            if proj is not None:
+                _, _, pred_phon, _ = proj
+                f_ned = round(sequence_feature_ned(pred_phon, m.phonetic_segments), 6)
+                fwd_by_fid[m.form_id] = (pred_phon, f_ned)
+        min_other_fwd_ned = (
+            min(val[1] for val in fwd_by_fid.values()) if fwd_by_fid else None
+        )
+
+        for m in members:
+            others = [o for o in members if o.form_id != m.form_id]
+            if not others:
+                continue
+            mean_pmi = round(
+                sum(scorer.score_forms(m.form_id, o.form_id) for o in others) / float(len(others)),
+                6,
+            )
+            pred_segs: tuple[str, ...] | None = None
+            fwd_ned: float | None = None
+            if m.form_id in fwd_by_fid:
+                pred_segs, fwd_ned = fwd_by_fid[m.form_id]
+
+            low_pmi = mean_pmi < OUTLIER_MAX_MEAN_PMI
+            bad_forward = (
+                fwd_ned is not None
+                and fwd_ned >= OUTLIER_FORWARD_NED_THRESHOLD
+                and (min_other_fwd_ned is None or min_other_fwd_ned < 0.15)
+            )
+            if not (low_pmi or bad_forward):
+                continue
+
+            # Check if the form closely matches a non-sister taxon (loan hint) vs unrelated lexical root.
+            best_other_taxon_ned = min(
+                (
+                    sequence_feature_ned(m.phonetic_segments, other.phonetic_segments)
+                    for other in by_concept.get(m.concept_id, [])
+                    if other.taxon_id != m.taxon_id
+                ),
+                default=1.0,
+            )
+            rec_action: Literal["eject_false_cognate", "check_loan_stratum"] = (
+                "check_loan_stratum"
+                if (bad_forward and best_other_taxon_ned <= 0.15)
+                else "eject_false_cognate"
+            )
+            reasons: list[str] = []
+            if low_pmi:
+                reasons.append(f"low mean cluster LexStat-PMI ({mean_pmi:.2f} < {OUTLIER_MAX_MEAN_PMI:.2f})")
+            if bad_forward and pred_segs is not None and fwd_ned is not None:
+                reasons.append(
+                    f"forward derivation mismatch (predicted '{''.join(pred_segs)}' vs "
+                    f"observed '{''.join(m.phonetic_segments)}', NED={fwd_ned:.2f})"
+                )
+            outliers_raw.append(
+                (
+                    (mean_pmi, -(fwd_ned or 0.0), cg.concept_id, m.form_id),
+                    ClusterOutlierCandidate(
+                        concept_id=cg.concept_id,
+                        cluster_id=cg.cluster_id,
+                        form_id=m.form_id,
+                        taxon_id=m.taxon_id,
+                        segments=m.phonetic_segments,
+                        mean_cluster_pmi=mean_pmi,
+                        forward_predicted_segments=pred_segs,
+                        forward_feature_ned=fwd_ned,
+                        recommended_action=rec_action,
+                        reason="; ".join(reasons),
+                    ),
+                )
+            )
+    outliers_raw.sort(key=lambda item: item[0])
+    cluster_outliers = tuple(item[1] for item in outliers_raw[:limit])
+
+    # ------------------------------------------------------------------
+    # (c) Cross-concept forward-projection shift candidates (Dist_BIPA <= 0.15)
+    # ------------------------------------------------------------------
+    shift_candidates: tuple[CrossConceptShiftCandidate, ...] = ()
+    if include_cross_concept_shifts:
+        already_linked_pairs: set[tuple[str, str]] = set()
+        for sh in snap.semantic_shifts:
+            for fid in sh.linked_form_ids:
+                already_linked_pairs.add((sh.source_concept_id, fid))
+                already_linked_pairs.add((sh.target_concept_id, fid))
+
+        all_taxa = tuple(sorted(workspace.taxa_by_id))
+        num_taxa = len(all_taxa)
+        # Identify dominant cognate cluster per concept (largest multi-taxon cluster).
+        dominant_cluster_by_concept: dict[str, CognateClusterState] = {}
+        for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+            active_members = [by_fid[fid] for fid in cg.form_ids if fid in by_fid]
+            taxa_in_cg = {rf.taxon_id for rf in active_members}
+            if len(taxa_in_cg) < 2:
+                continue
+            prev_dom = dominant_cluster_by_concept.get(cg.concept_id)
+            if prev_dom is None:
+                dominant_cluster_by_concept[cg.concept_id] = cg
+            else:
+                prev_taxa = {by_fid[fid].taxon_id for fid in prev_dom.form_ids if fid in by_fid}
+                if len(taxa_in_cg) > len(prev_taxa):
+                    dominant_cluster_by_concept[cg.concept_id] = cg
+
+        best_by_key: dict[
+            tuple[str, str],
+            tuple[tuple[float, int, str, str], CrossConceptShiftCandidate],
+        ] = {}
+
+        for src_cid in sorted(target_set):
+            dom_cg = dominant_cluster_by_concept.get(src_cid)
+            dom_member_forms = (
+                [by_fid[fid] for fid in dom_cg.form_ids if fid in by_fid]
+                if dom_cg is not None
+                else by_concept.get(src_cid, [])
+            )
+            dom_taxa = {rf.taxon_id for rf in dom_member_forms}
+            dom_member_fids = tuple(sorted(rf.form_id for rf in dom_member_forms))
+
+            # Candidate missing taxa: taxa absent from src_cid's dominant cluster
+            missing_taxa = [tid for tid in all_taxa if tid not in dom_taxa]
+            if not missing_taxa:
+                continue
+
+            for missing_tid in missing_taxa:
+                # Build projections for (src_cid -> missing_tid):
+                # Priority 0: Root or nearest ancestor committed/drafted proto-form cascaded forward.
+                # Priority 1: Sister form in dom_cg cascaded along missing_tid's branch rules.
+                projections: list[
+                    tuple[int, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+                ] = []
+
+                # Try Root first, then nearest ancestor with proto-form
+                seen_ancs: set[str] = set()
+                anc_order: list[str] = []
+                cur_n = snap.nodes[missing_tid].parent_id if missing_tid in snap.nodes else None
+                while cur_n is not None:
+                    anc_order.append(cur_n)
+                    cur_n = snap.nodes[cur_n].parent_id
+                # Prefer Root when available, then nearer clades
+                if "Root" in anc_order:
+                    anc_order.remove("Root")
+                    anc_order.insert(0, "Root")
+                for anc_id in anc_order:
+                    if anc_id in seen_ancs:
+                        continue
+                    seen_ancs.add(anc_id)
+                    p_segs = proto_by_node.get(anc_id, {}).get(src_cid)
+                    if not p_segs:
+                        continue
+                    path = _lineage_path(snap, anc_id, missing_tid)
+                    if path is None:
+                        continue
+                    compiled = _compile_rules_safe(engine, _path_ordered_rules(snap, path))
+                    trace = engine.apply_cascade(compiled, p_segs, concept_id=src_cid)
+                    pred_phon = tuple(
+                        t for t in trace.predicted_segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    )
+                    if len(pred_phon) >= 2:
+                        applied = tuple(st.rule_id for st in trace.steps if st.applied)
+                        projections.append((0, anc_id, p_segs, pred_phon, applied))
+
+                # Sister-stem fallback (also catches shifts BEFORE proto-forms are drafted!)
+                if not projections and dom_member_forms:
+                    parent_of_missing = (
+                        snap.nodes[missing_tid].parent_id if missing_tid in snap.nodes else None
+                    )
+                    leaf_edge_rules = (
+                        _compile_rules_safe(
+                            engine,
+                            snap.branch_rules.get(f"{parent_of_missing}->{missing_tid}", ()),
+                        )
+                        if parent_of_missing is not None
+                        else ()
+                    )
+                    for sis in sorted(dom_member_forms, key=lambda x: x.form_id):
+                        sis_phon = sis.phonetic_segments
+                        if len(sis_phon) < 2:
+                            continue
+                        # Project sister stem through missing_tid's terminal rules if any
+                        if leaf_edge_rules:
+                            trace = engine.apply_cascade(
+                                leaf_edge_rules, sis_phon, concept_id=src_cid
+                            )
+                            pred_phon = tuple(
+                                t
+                                for t in trace.predicted_segments
+                                if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                            )
+                            applied = tuple(st.rule_id for st in trace.steps if st.applied)
+                            if len(pred_phon) >= 2:
+                                projections.append((1, sis.taxon_id, sis_phon, pred_phon, applied))
+                        projections.append((2, sis.taxon_id, sis_phon, sis_phon, ()))
+
+                if not projections:
+                    continue
+
+                # Scan missing_tid's active forms across OTHER concepts
+                for tgt_cid, tgt_forms in sorted(by_taxon_concept.get(missing_tid, {}).items()):
+                    if tgt_cid == src_cid:
+                        continue
+                    for cand in tgt_forms:
+                        if (src_cid, cand.form_id) in already_linked_pairs:
+                            continue
+                        cand_phon = cand.phonetic_segments
+                        if len(cand_phon) < 2:
+                            continue
+                        # Focus on unclustered forms, singletons, or non-pan-family clusters
+                        cand_cg = form_to_cluster.get(cand.form_id)
+                        if cand_cg is not None:
+                            cg_taxa = {
+                                by_fid[fid].taxon_id
+                                for fid in cand_cg.form_ids
+                                if fid in by_fid
+                            }
+                            if len(cg_taxa) >= num_taxa:
+                                continue
+
+                        for prio, src_node, src_stem, pred_phon, applied in projections:
+                            ned = round(sequence_feature_ned(pred_phon, cand_phon), 6)
+                            if ned > CROSS_CONCEPT_MAX_NED:
+                                continue
+                            key = (src_cid, cand.form_id)
+                            sort_key = (ned, prio, src_cid, tgt_cid, cand.form_id)
+                            prev_best = best_by_key.get(key)
+                            if prev_best is not None and sort_key >= prev_best[0]:
+                                continue
+                            expl = (
+                                f"Projecting {src_node} *{''.join(src_stem)} ({src_cid}) "
+                                f"to {missing_tid} yields '{''.join(pred_phon)}'"
+                                + (f" via {list(applied)}" if applied else "")
+                                + f", matching {cand.form_id} '{''.join(cand_phon)}' "
+                                f"({tgt_cid}) at BIPA NED={ned:.3f} <= {CROSS_CONCEPT_MAX_NED:.2f}."
+                            )
+                            best_by_key[key] = (
+                                sort_key,
+                                CrossConceptShiftCandidate(
+                                    source_concept_id=src_cid,
+                                    source_cluster_id=dom_cg.cluster_id if dom_cg else None,
+                                    source_node_id=src_node,
+                                    source_proto_or_stem=src_stem,
+                                    target_concept_id=tgt_cid,
+                                    candidate_form_id=cand.form_id,
+                                    candidate_taxon_id=missing_tid,
+                                    candidate_segments=cand_phon,
+                                    projected_segments=pred_phon,
+                                    applied_rule_ids=applied,
+                                    feature_ned=ned,
+                                    source_member_form_ids=dom_member_fids,
+                                    explanation=expl,
+                                ),
+                            )
+
+        ordered_shifts = sorted(best_by_key.values(), key=lambda item: item[0])
+        shift_candidates = tuple(item[1] for item in ordered_shifts[:limit])
+
+    summary = (
+        f"Scanned {len(target_set)} concept(s): "
+        f"{len(borderline_pairs)} borderline pair(s) (0.25<=P_PMI<0.62), "
+        f"{len(cluster_outliers)} cluster outlier(s), "
+        f"{len(shift_candidates)} cross-concept shift candidate(s) (Dist_BIPA<=0.15)."
+    )
+    return InspectCognateCandidatesResult(
+        rev=workspace.rev,
+        tau_seed=DEFAULT_TAU_SEED,
+        borderline_min=DEFAULT_BORDERLINE_MIN,
+        cross_concept_max_ned=CROSS_CONCEPT_MAX_NED,
+        scanned_concept_count=len(target_set),
+        borderline_pairs=borderline_pairs,
+        cluster_outliers=cluster_outliers,
+        cross_concept_shift_candidates=shift_candidates,
+        summary=summary,
+    )
+
+
+def edit_cognate_clusters(
+    workspace: FamilyWorkspace,
+    *,
+    rationale: str,
+    concept_id: str,
+    action: CognateEditAction,
+    form_ids: Sequence[str],
+    target_cluster_id: str | None = None,
+) -> EditCognateClustersResult:
+    """Mutate ``workspace.cognate_clusters`` (``cg*``) for ``concept_id`` + localized ``units-v3`` re-bind."""
+    snap = workspace.current_snapshot
+    if concept_id not in set(workspace.wordlist_input.concept_ids):
+        _raise_tool_error(
+            f"Unknown concept_id {concept_id!r} in edit_cognate_clusters.",
+            code="invalid-cognate-edit",
+            remediation="Pass a valid concept_id from WordlistInput.concept_ids.",
+        )
+
+    ordered_fids = tuple(form_ids)
+    if not ordered_fids:
+        _raise_tool_error(
+            "edit_cognate_clusters requires at least one form_id.",
+            code="invalid-cognate-edit",
+            remediation="Supply one or more valid form_ids.",
+        )
+    if len(set(ordered_fids)) != len(ordered_fids):
+        _raise_tool_error(
+            f"Duplicate form_ids in edit_cognate_clusters: {list(ordered_fids)}.",
+            code="invalid-cognate-edit",
+            remediation="List each form_id at most once.",
+        )
+
+    # Allow forms natively in concept_id OR currently member of a semantic-shift cluster anchored at concept_id.
+    shift_members_for_concept: set[str] = set()
+    for cg in snap.cognate_clusters.values():
+        if cg.concept_id == concept_id:
+            shift_members_for_concept.update(cg.form_ids)
+
+    touched_taxa: set[str] = set()
+    for fid in ordered_fids:
+        form = workspace.forms_by_id.get(fid)
+        if form is None:
+            _raise_tool_error(
+                f"Unknown form_id {fid!r} in edit_cognate_clusters.",
+                code="unknown-form",
+                remediation="Supply valid form_ids from WordlistInput.forms.",
+            )
+        if form.concept_id != concept_id and fid not in shift_members_for_concept:
+            _raise_tool_error(
+                f"Form {fid!r} belongs to concept {form.concept_id!r}, not {concept_id!r}.",
+                code="invalid-cognate-edit",
+                remediation=(
+                    "For cross-concept cognate linking, use link_semantic_shift; "
+                    "for within-concept editing, pass forms matching concept_id."
+                ),
+            )
+        touched_taxa.add(form.taxon_id)
+
+    if target_cluster_id is not None:
+        if not is_cognate_cluster_id(target_cluster_id) or target_cluster_id not in snap.cognate_clusters:
+            _raise_tool_error(
+                f"Unknown target_cluster_id {target_cluster_id!r} in edit_cognate_clusters.",
+                code="unknown-cognate-cluster",
+                remediation=(
+                    "Query existing cluster IDs via query_workspace_ledger(kind='cognate_clusters') "
+                    "or omit target_cluster_id to mint a fresh cg* ID."
+                ),
+            )
+        tgt_cg = snap.cognate_clusters[target_cluster_id]
+        if tgt_cg.concept_id != concept_id:
+            _raise_tool_error(
+                f"target_cluster_id {target_cluster_id!r} belongs to concept {tgt_cg.concept_id!r}, "
+                f"not {concept_id!r}.",
+                code="invalid-cognate-edit",
+                remediation="Choose a target_cluster_id for the same concept_id or use link_semantic_shift.",
+            )
+
+    if action == "merge_forms":
+        if len(ordered_fids) < 2 and target_cluster_id is None:
+            _raise_tool_error(
+                "merge_forms requires at least 2 form_ids (or 1 form_id plus an existing target_cluster_id).",
+                code="invalid-cognate-edit",
+                remediation="Pass >= 2 form_ids or specify an existing target_cluster_id.",
+            )
+    elif action == "split_form":
+        if target_cluster_id is None:
+            # Verify at least one form currently shares a cluster with another form.
+            in_multi = any(
+                fid in cg.form_ids and len(cg.form_ids) > 1
+                for fid in ordered_fids
+                for cg in snap.cognate_clusters.values()
+            )
+            if not in_multi and any(
+                fid in cg.form_ids and set(cg.form_ids) == set(ordered_fids)
+                for fid in ordered_fids
+                for cg in snap.cognate_clusters.values()
+            ):
+                _raise_tool_error(
+                    f"split_form is a no-op: {list(ordered_fids)} already form an isolated cluster.",
+                    code="invalid-cognate-edit",
+                    remediation="Select a subset of a multi-member cluster to split out.",
+                )
+    elif action == "eject_false_cognate":
+        in_multi = any(
+            fid in cg.form_ids and len(cg.form_ids) > 1
+            for fid in ordered_fids
+            for cg in snap.cognate_clusters.values()
+        )
+        if not in_multi:
+            _raise_tool_error(
+                f"eject_false_cognate requires at least one form currently inside a multi-member cluster: "
+                f"{list(ordered_fids)}.",
+                code="invalid-cognate-edit",
+                remediation="Check current cluster membership via query_workspace_ledger(kind='cognate_clusters').",
+            )
+
+    # Also include taxa of cluster peers and any affected semantic-shift links so all ancestors rebind cleanly.
+    fid_set = set(ordered_fids)
+    for cg in snap.cognate_clusters.values():
+        if cg.concept_id == concept_id or (fid_set & set(cg.form_ids)):
+            for mf in cg.form_ids:
+                if mf in workspace.forms_by_id:
+                    touched_taxa.add(workspace.forms_by_id[mf].taxon_id)
+    for sh in snap.semantic_shifts:
+        if fid_set & set(sh.linked_form_ids):
+            for mf in sh.linked_form_ids:
+                if mf in workspace.forms_by_id:
+                    touched_taxa.add(workspace.forms_by_id[mf].taxon_id)
+
+    from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        rebind_affected_units_v3_maps,
+        snapshot_affected_units_v3_maps,
+    )
+
+    pre_maps = snapshot_affected_units_v3_maps(workspace, touched_taxa)
+
+    affected_ids_holder: list[str] = []
+    removed_ids_holder: list[str] = []
+    updated_clusters_holder: list[CognateClusterState] = []
+
+    def _delta(prev_snap: WorkspaceSnapshot, alloc: WorkspaceIdAllocator) -> dict[str, Any]:
+        next_clusters = dict(prev_snap.cognate_clusters)
+        affected_ids: list[str] = []
+        removed_ids: list[str] = []
+        next_rev = prev_snap.rev + 1
+
+        def _remove_fids_from_all(
+            fids_to_pull: set[str], *, keep_cluster_id: str | None = None
+        ) -> None:
+            for cid_key in list(next_clusters.keys()):
+                if cid_key == keep_cluster_id:
+                    continue
+                cg = next_clusters[cid_key]
+                remaining = tuple(f for f in cg.form_ids if f not in fids_to_pull)
+                if len(remaining) == len(cg.form_ids):
+                    continue
+                if not remaining:
+                    del next_clusters[cid_key]
+                    removed_ids.append(cid_key)
+                else:
+                    rem_native_concepts = {
+                        workspace.forms_by_id[f].concept_id
+                        for f in remaining
+                        if f in workspace.forms_by_id
+                    }
+                    still_cross_concept = (
+                        cg.origin == "semantic_shift"
+                        and len(remaining) >= 2
+                        and len(rem_native_concepts) >= 2
+                    )
+                    new_origin: Literal["bootstrap", "agent_edited", "human_steered", "semantic_shift"] = (
+                        "semantic_shift" if still_cross_concept else "agent_edited"
+                    )
+                    new_concept_id = (
+                        next(iter(rem_native_concepts))
+                        if (not still_cross_concept and len(rem_native_concepts) == 1)
+                        else cg.concept_id
+                    )
+                    next_clusters[cid_key] = cg.model_copy(
+                        update={
+                            "concept_id": new_concept_id,
+                            "form_ids": remaining,
+                            "origin": new_origin,
+                            "rationale": rationale,
+                            "updated_at_rev": next_rev,
+                        }
+                    )
+                    affected_ids.append(cid_key)
+
+        if action == "merge_forms":
+            dest_id = target_cluster_id
+            if dest_id is None:
+                # Reuse first existing cluster containing ordered_fids[0] for this concept if present.
+                for cg_id_cand, cg_cand in sorted(next_clusters.items()):
+                    if cg_cand.concept_id == concept_id and ordered_fids[0] in cg_cand.form_ids:
+                        dest_id = cg_id_cand
+                        break
+            if dest_id is None:
+                dest_id = alloc.next_cognate_cluster_id()
+
+            existing_dest = next_clusters.get(dest_id)
+            base_members = list(existing_dest.form_ids) if existing_dest is not None else []
+            _remove_fids_from_all(fid_set, keep_cluster_id=dest_id)
+            merged_members = tuple(dict.fromkeys([*base_members, *ordered_fids]))
+            merged_native_concepts = {
+                workspace.forms_by_id[f].concept_id
+                for f in merged_members
+                if f in workspace.forms_by_id
+            }
+            next_clusters[dest_id] = CognateClusterState(
+                cluster_id=dest_id,
+                concept_id=concept_id,
+                form_ids=merged_members,
+                origin=(
+                    "semantic_shift"
+                    if (
+                        existing_dest is not None
+                        and existing_dest.origin == "semantic_shift"
+                        and len(merged_native_concepts) >= 2
+                    )
+                    else "agent_edited"
+                ),
+                rationale=rationale,
+                updated_at_rev=next_rev,
+            )
+            affected_ids.append(dest_id)
+
+        elif action == "split_form":
+            if target_cluster_id is not None:
+                dest_id = target_cluster_id
+                existing_dest = next_clusters[dest_id]
+                _remove_fids_from_all(fid_set, keep_cluster_id=dest_id)
+                merged_members = tuple(dict.fromkeys([*existing_dest.form_ids, *ordered_fids]))
+                merged_native_concepts = {
+                    workspace.forms_by_id[f].concept_id
+                    for f in merged_members
+                    if f in workspace.forms_by_id
+                }
+                next_clusters[dest_id] = existing_dest.model_copy(
+                    update={
+                        "form_ids": merged_members,
+                        "origin": (
+                            "semantic_shift"
+                            if (
+                                existing_dest.origin == "semantic_shift"
+                                and len(merged_native_concepts) >= 2
+                            )
+                            else "agent_edited"
+                        ),
+                        "rationale": rationale,
+                        "updated_at_rev": next_rev,
+                    }
+                )
+                affected_ids.append(dest_id)
+            else:
+                _remove_fids_from_all(fid_set)
+                # Group split forms by native form.concept_id so cross-concept ejections
+                # return cleanly to their native concept!
+                by_native_concept: dict[str, list[str]] = defaultdict(list)
+                for fid in sorted(ordered_fids):
+                    by_native_concept[workspace.forms_by_id[fid].concept_id].append(fid)
+                for nat_cid, grp_fids in sorted(by_native_concept.items()):
+                    new_cg_id = alloc.next_cognate_cluster_id()
+                    next_clusters[new_cg_id] = CognateClusterState(
+                        cluster_id=new_cg_id,
+                        concept_id=nat_cid,
+                        form_ids=tuple(grp_fids),
+                        origin="agent_edited",
+                        rationale=rationale,
+                        updated_at_rev=next_rev,
+                    )
+                    affected_ids.append(new_cg_id)
+
+        elif action == "eject_false_cognate":
+            _remove_fids_from_all(fid_set)
+            for fid in ordered_fids:
+                native_cid = workspace.forms_by_id[fid].concept_id
+                new_cg_id = alloc.next_cognate_cluster_id()
+                next_clusters[new_cg_id] = CognateClusterState(
+                    cluster_id=new_cg_id,
+                    concept_id=native_cid,
+                    form_ids=(fid,),
+                    origin="agent_edited",
+                    rationale=rationale,
+                    updated_at_rev=next_rev,
+                )
+                affected_ids.append(new_cg_id)
+
+        # Synchronize semantic_shifts against updated cognate_clusters:
+        # update linked_form_ids or retract links that no longer span both concepts & >= 2 taxa.
+        next_shifts = []
+        shifts_changed = False
+        for sh in prev_snap.semantic_shifts:
+            if not (fid_set & set(sh.linked_form_ids)) and (
+                sh.target_cognate_cluster_id is None
+                or sh.target_cognate_cluster_id in next_clusters
+            ):
+                next_shifts.append(sh)
+                continue
+            if sh.target_cognate_cluster_id is not None:
+                tgt_cg = next_clusters.get(sh.target_cognate_cluster_id)
+                kept_fids = tuple(
+                    f for f in sh.linked_form_ids if tgt_cg is not None and f in tgt_cg.form_ids
+                )
+            else:
+                kept_fids = tuple(f for f in sh.linked_form_ids if f not in fid_set)
+
+            kept_concepts = {
+                workspace.forms_by_id[f].concept_id
+                for f in kept_fids
+                if f in workspace.forms_by_id
+            }
+            kept_taxa = {
+                workspace.forms_by_id[f].taxon_id
+                for f in kept_fids
+                if f in workspace.forms_by_id
+            }
+            if (
+                len(kept_fids) >= 2
+                and len(kept_taxa) >= 2
+                and {sh.source_concept_id, sh.target_concept_id} <= kept_concepts
+            ):
+                if kept_fids != sh.linked_form_ids:
+                    next_shifts.append(sh.model_copy(update={"linked_form_ids": kept_fids}))
+                    shifts_changed = True
+                else:
+                    next_shifts.append(sh)
+            else:
+                shifts_changed = True
+                # Ensure orphaned cluster is no longer tagged semantic_shift if no other shift targets it.
+                if (
+                    sh.target_cognate_cluster_id is not None
+                    and sh.target_cognate_cluster_id in next_clusters
+                ):
+                    cg_orphan = next_clusters[sh.target_cognate_cluster_id]
+                    if cg_orphan.origin == "semantic_shift":
+                        orphan_concepts = {
+                            workspace.forms_by_id[f].concept_id
+                            for f in cg_orphan.form_ids
+                            if f in workspace.forms_by_id
+                        }
+                        if len(orphan_concepts) < 2:
+                            next_clusters[sh.target_cognate_cluster_id] = cg_orphan.model_copy(
+                                update={
+                                    "concept_id": (
+                                        next(iter(orphan_concepts))
+                                        if len(orphan_concepts) == 1
+                                        else cg_orphan.concept_id
+                                    ),
+                                    "origin": "agent_edited",
+                                    "updated_at_rev": next_rev,
+                                }
+                            )
+                            affected_ids.append(sh.target_cognate_cluster_id)
+
+        dedup_affected = list(dict.fromkeys(affected_ids))
+        affected_ids_holder.clear()
+        affected_ids_holder.extend(dedup_affected)
+        removed_ids_holder.clear()
+        removed_ids_holder.extend(dict.fromkeys(removed_ids))
+        updated_clusters_holder.clear()
+        updated_clusters_holder.extend(
+            next_clusters[cid_k] for cid_k in dedup_affected if cid_k in next_clusters
+        )
+        updates: dict[str, Any] = {"cognate_clusters": next_clusters}
+        if shifts_changed:
+            updates["semantic_shifts"] = tuple(next_shifts)
+        return updates
+
+    summary = (
+        f"edit_cognate_clusters({action}) on {concept_id}: "
+        f"{len(ordered_fids)} form(s) updated."
+    )
+    commit = workspace.commit_mutation(
+        "edit_cognate_clusters",
+        rationale,
+        _delta,
+        summary=summary,
+    )
+    rebind_summary = rebind_affected_units_v3_maps(workspace, pre_maps)
+    return EditCognateClustersResult(
+        rev=commit.rev,
+        concept_id=concept_id,
+        action=action,
+        affected_cluster_ids=tuple(affected_ids_holder),
+        updated_clusters=tuple(updated_clusters_holder),
+        removed_cluster_ids=tuple(removed_ids_holder),
+        rebind_summary=rebind_summary,
+        summary=(
+            f"edit_cognate_clusters({action}) on {concept_id}: "
+            f"clusters={list(affected_ids_holder)}"
+            + (f", removed={list(removed_ids_holder)}" if removed_ids_holder else "")
+        ),
+        board_delta=commit.board_delta,
+    )
+
+
+__all__ = [
+    "CROSS_CONCEPT_MAX_NED",
+    "OUTLIER_FORWARD_NED_THRESHOLD",
+    "OUTLIER_MAX_MEAN_PMI",
+    "edit_cognate_clusters",
+    "inspect_cognate_candidates",
+]

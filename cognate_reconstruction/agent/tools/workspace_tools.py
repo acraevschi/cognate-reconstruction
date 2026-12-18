@@ -388,12 +388,20 @@ def default_workspace_tool_registry(
     - 7 polytomy topology & rooting tools
     - 5 branch chronology & forward verification tools
     - 8 multi-pass node synthesis & localized ``units-v3`` overlay tools
+    - 3 incremental borrowing, loan stratum & semantic shift tools
+    - 2 blind cognacy discovery & cluster revision tools
+    - 4 lexicon-wide morpheme pattern & ``attested``-only orthography repair tools
 
     Strictly registers ``inspect_paradigms`` ONLY when ``include_paradigms=True``
     (0 prompt tokens and 0 CPU when ``include_paradigms=False``).
     """
     from cognate_reconstruction.agent.tools.chronology_tools import register_chronology_tools
+    from cognate_reconstruction.agent.tools.cognacy_tools import register_cognacy_tools
+    from cognate_reconstruction.agent.tools.contact_tools import register_contact_tools
     from cognate_reconstruction.agent.tools.inspect_paradigms import register_paradigm_tools
+    from cognate_reconstruction.agent.tools.lexical_repair_tools import (
+        register_lexical_repair_tools,
+    )
     from cognate_reconstruction.agent.tools.node_assembly_tools import (
         register_node_assembly_tools,
     )
@@ -404,6 +412,9 @@ def default_workspace_tool_registry(
     register_topology_tools(registry)
     register_chronology_tools(registry)
     register_node_assembly_tools(registry)
+    register_contact_tools(registry)
+    register_cognacy_tools(registry)
+    register_lexical_repair_tools(registry)
     if include_paradigms:
         register_paradigm_tools(registry)
     return registry

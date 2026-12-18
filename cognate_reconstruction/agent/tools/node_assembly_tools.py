@@ -138,6 +138,35 @@ def _require_internal_node(workspace: FamilyWorkspace, node_id: str) -> tuple[st
     return node.children
 
 
+def _dominant_cluster_for_internal_child(
+    workspace: FamilyWorkspace,
+    child_node_id: str,
+    concept_id: str,
+) -> str | None:
+    """Resolve the dominant descendant ``cg*`` cluster ID for a committed internal-node proto-form."""
+    snap = workspace.current_snapshot
+    if not snap.cognate_clusters:
+        return None
+    desc_leaves = workspace.descendant_leaves(child_node_id)
+    best: tuple[int, int, str] | None = None
+    for cg_id, cg in sorted(snap.cognate_clusters.items()):
+        if cg.concept_id != concept_id:
+            continue
+        desc_overlap = sum(
+            1
+            for fid in cg.form_ids
+            if fid in workspace.forms_by_id and workspace.forms_by_id[fid].taxon_id in desc_leaves
+        )
+        if desc_overlap == 0:
+            continue
+        key = (desc_overlap, len(cg.form_ids), cg_id)
+        if best is None or (key[0], key[1]) > (best[0], best[1]) or (
+            (key[0], key[1]) == (best[0], best[1]) and key[2] < best[2]
+        ):
+            best = key
+    return best[2] if best is not None else None
+
+
 def _resolve_child_lexicons_for_node(
     workspace: FamilyWorkspace,
     node_id: str,
@@ -146,24 +175,46 @@ def _resolve_child_lexicons_for_node(
 ) -> tuple[tuple[str, ...], tuple[LanguageLexicon, ...], dict[str, dict[str, list[ResolvedNodeForm]]]]:
     """Build deterministic ``LanguageLexicon``s for every direct child of ``node_id``.
 
+    Respects active ``cognate_clusters`` (``cg*``) and cross-concept ``semantic_shift``
+    alignment units so shifted cognates reinforce ``P*``/``U*`` correspondences while
+    non-cognate lexical replacements remain cleanly partitioned.
+
     If a direct child is an internal clade that has NOT yet had a proto-lexicon
-    committed, gracefully falls back to its most conservative descendant leaf
-    so early ``survey_node_dossier`` / ``summarize_correspondences`` never crash.
+    committed, gracefully falls back to its descendant leaf witnesses so early
+    ``survey_node_dossier`` / ``summarize_correspondences`` never crash.
     """
     child_ids = _require_internal_node(workspace, node_id)
     snap = workspace.current_snapshot
+    form_to_cluster: dict[str, Any] = {}
+    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+        for fid in cg.form_ids:
+            form_to_cluster[fid] = cg
+
+    concept_filter = set(concept_ids)
+    fetch_concepts = set(concept_filter)
+    if concept_filter:
+        for cg in snap.cognate_clusters.values():
+            if cg.origin == "semantic_shift" and cg.concept_id in concept_filter:
+                for fid in cg.form_ids:
+                    f_obj = workspace.forms_by_id.get(fid)
+                    if f_obj is not None:
+                        fetch_concepts.add(f_obj.concept_id)
+    fetch_tuple = tuple(sorted(fetch_concepts)) if concept_filter else ()
+
     lexicons: list[LanguageLexicon] = []
     resolved_by_child: dict[str, dict[str, list[ResolvedNodeForm]]] = {}
 
     for cid in child_ids:
+        is_leaf_child = snap.nodes[cid].is_leaf
         forms_map, _ = resolve_node_forms(
             workspace,
             cid,
-            concept_ids=concept_ids,
+            concept_ids=fetch_tuple if is_leaf_child else concept_ids,
             exclude_borrowed=True,
             apply_morpheme_patterns=True,
         )
-        if not forms_map and not snap.nodes[cid].is_leaf:
+        is_proto_child = (not is_leaf_child) and bool(forms_map)
+        if not forms_map and not is_leaf_child:
             # Fallback to descendant leaf witnesses until child clade proto-lexicon is drafted.
             desc_leaves = sorted(workspace.descendant_leaves(cid))
             merged_desc: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
@@ -171,32 +222,65 @@ def _resolve_child_lexicons_for_node(
                 l_map, _ = resolve_node_forms(
                     workspace,
                     lid,
-                    concept_ids=concept_ids,
+                    concept_ids=fetch_tuple,
                     exclude_borrowed=True,
                     apply_morpheme_patterns=True,
                 )
-                for concept, flist in l_map.items():
-                    if concept not in merged_desc and flist:
-                        merged_desc[concept].append(flist[0])
+                for _c_orig, flist in l_map.items():
+                    for rf in flist:
+                        cg = form_to_cluster.get(rf.form_id)
+                        eff_c = (
+                            cg.concept_id
+                            if (cg is not None and cg.origin == "semantic_shift")
+                            else rf.concept_id
+                        )
+                        if concept_filter and eff_c not in concept_filter:
+                            continue
+                        cur_list = merged_desc[eff_c]
+                        if not cur_list:
+                            cur_list.append(rf)
+                        else:
+                            # Prefer a witness belonging to a larger multi-taxon cognate cluster.
+                            prev_cg = form_to_cluster.get(cur_list[0].form_id)
+                            prev_sz = len(prev_cg.form_ids) if prev_cg is not None else 0
+                            new_sz = len(cg.form_ids) if cg is not None else 0
+                            if new_sz > prev_sz:
+                                cur_list[0] = rf
             forms_map = dict(merged_desc)
 
-        resolved_by_child[cid] = forms_map
+        indexed_resolved: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
         lex_forms: list[LexicalForm] = []
         for concept, flist in sorted(forms_map.items()):
             for f in flist:
+                if is_proto_child:
+                    lex_concept = concept
+                    dom_cg = _dominant_cluster_for_internal_child(workspace, cid, concept)
+                    lex_cog_id = dom_cg if dom_cg is not None else concept
+                else:
+                    cg = form_to_cluster.get(f.form_id)
+                    lex_concept = (
+                        cg.concept_id
+                        if (cg is not None and cg.origin == "semantic_shift")
+                        else f.concept_id
+                    )
+                    if concept_filter and lex_concept not in concept_filter:
+                        continue
+                    lex_cog_id = cg.cluster_id if cg is not None else lex_concept
+                indexed_resolved[lex_concept].append(f)
                 lex_forms.append(
                     LexicalForm(
                         form_id=f.form_id,
                         variety_id=cid,
-                        concept_id=concept,
+                        concept_id=lex_concept,
                         segments=f.segments,
-                        cognate_set_id=concept,
+                        cognate_set_id=lex_cog_id,
                         provenance=FormProvenance(
                             dataset_id=workspace.dataset_id,
                             source_form_id=f.form_id,
                         ),
                     )
                 )
+        resolved_by_child[cid] = dict(indexed_resolved)
         lexicons.append(
             LanguageLexicon(
                 variety_id=cid,
@@ -375,6 +459,99 @@ def _build_node_units_v3_map(
             )
         workspace._node_alignment_maps[cache_key] = new_map
     return child_ids, new_map, resolved_by_child, rebind_summary
+
+
+def snapshot_affected_units_v3_maps(
+    workspace: FamilyWorkspace,
+    affected_taxa: Sequence[str] | set[str],
+) -> dict[tuple[str, Literal["feature_msa", "syllable_tier"]], MultipleAlignmentMap]:
+    """Capture pre-mutation ``units-v3`` maps for every internal node impacted by ``affected_taxa``.
+
+    NEVER pops ``workspace._node_alignment_maps``: always preserves prior cached maps
+    (and warms immediate parent maps when uncached) so post-mutation re-binding pins
+    all unaffected ``P*``/``U*`` correspondence IDs monotonically.
+    """
+    snap = workspace.current_snapshot
+    taxa_set = set(affected_taxa)
+    if not taxa_set:
+        return {}
+
+    immediate_parents: set[str] = set()
+    for tid in taxa_set:
+        node = snap.nodes.get(tid)
+        if node is not None and node.parent_id is not None:
+            immediate_parents.add(node.parent_id)
+
+    captured: dict[tuple[str, Literal["feature_msa", "syllable_tier"]], MultipleAlignmentMap] = {}
+    restored_store = getattr(workspace, "_restored_units_v3_id_maps", {})
+
+    for nid in sorted(snap.nodes):
+        node = snap.nodes[nid]
+        if node.is_leaf:
+            continue
+        desc = workspace.descendant_leaves(nid)
+        if not (desc & taxa_set):
+            continue
+        for ak in ("feature_msa", "syllable_tier"):
+            ck = f"{nid}:{ak}"
+            if ck in workspace._node_alignment_maps:
+                captured[(nid, ak)] = workspace._node_alignment_maps[ck]
+            elif ck in restored_store or (nid in immediate_parents and ak == "feature_msa"):
+                _, loaded_map, _, _ = _build_node_units_v3_map(
+                    workspace, nid, aligner_kind=ak, use_rebind_cache=True
+                )
+                captured[(nid, ak)] = loaded_map
+
+    return captured
+
+
+def rebind_affected_units_v3_maps(
+    workspace: FamilyWorkspace,
+    pre_maps: Mapping[tuple[str, Literal["feature_msa", "syllable_tier"]], MultipleAlignmentMap],
+) -> OverlayRebindSummary | None:
+    """Re-bind all snapshotted ``units-v3`` maps & stored hypotheses in-place after a localized edit."""
+    if not pre_maps:
+        return None
+    primary_summary: OverlayRebindSummary | None = None
+    fallback_summary: OverlayRebindSummary | None = None
+
+    for (nid, ak), old_map in sorted(pre_maps.items()):
+        if nid not in workspace.current_snapshot.nodes or workspace.current_snapshot.nodes[nid].is_leaf:
+            continue
+        child_ids, new_map, _, rebind_summary = _build_node_units_v3_map(
+            workspace, nid, aligner_kind=ak, use_rebind_cache=True
+        )
+        if old_map.evidence_revision != new_map.evidence_revision:
+            if rebind_summary is None:
+                _, _, rebind_summary = rebind_units_v3_correspondences(
+                    old_map, new_map, columns=child_ids
+                )
+            updated = _rebind_stored_hypotheses_for_node(
+                workspace,
+                nid,
+                old_map,
+                new_map,
+                child_ids,
+                advance_evidence_revision=True,
+                base_rebind_summary=rebind_summary,
+            )
+            if updated is not None:
+                rebind_summary = updated
+            if primary_summary is None:
+                primary_summary = rebind_summary
+        elif fallback_summary is None:
+            total_c = len(old_map.concept_revisions)
+            fallback_summary = OverlayRebindSummary(
+                old_evidence_revision=old_map.evidence_revision,
+                new_evidence_revision=new_map.evidence_revision,
+                affected_concept_ids=(),
+                unaffected_concept_count=total_c,
+                total_concept_count=total_c,
+                preserved_pattern_ratio=1.0,
+                preserved_local_set_ratio=1.0,
+            )
+
+    return primary_summary or fallback_summary
 
 
 def _align_joint_child_and_outgroup_rows(
@@ -852,6 +1029,7 @@ class WorkspaceAlignmentRow(WorkbenchModel):
     form_id: NonEmptyStr
     aligned_segments: tuple[str | None, ...]
     rendered_with_slots: str | None = None
+    suspect_loan: bool = False
 
 
 class WorkspaceConceptAlignment(WorkbenchModel):
@@ -914,13 +1092,18 @@ def workspace_get_alignments(
                 if matched_rf is not None and (matched_rf.ambiguous_slots or matched_rf.witness_role == "relic_archaism")
                 else None
             )
+            b_ann = workspace.current_snapshot.borrowings.get(m.form_id)
+            is_suspect = b_ann is not None and b_ann.status == "suspect"
+            base_badge = badges.get(m.variety_id, m.variety_id)
+            row_badge = f"{base_badge} [suspect-loan]" if is_suspect else base_badge
             rows.append(
                 WorkspaceAlignmentRow(
                     taxon_id=m.variety_id,
-                    badge=badges.get(m.variety_id, m.variety_id),
+                    badge=row_badge,
                     form_id=m.form_id,
                     aligned_segments=m.aligned_segments,
                     rendered_with_slots=rendered,
+                    suspect_loan=is_suspect,
                 )
             )
             seen_relic_fids.add(m.form_id)
@@ -2118,7 +2301,9 @@ def workspace_segment_morphemes(
                 code="unknown-form",
                 remediation="Supply valid form_ids from WordlistInput.",
             )
-        orig_phon = tuple(t for t in orig.segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
+        em = workspace.current_snapshot.orthography_emendations.get(item.form_id)
+        base_raw_segs = em.emended_segments if em is not None else orig.segments
+        orig_phon = tuple(t for t in base_raw_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
         new_segs = tuple(unicodedata.normalize("NFC", t) for t in item.segments)
         new_phon = tuple(t for t in new_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
         if orig_phon != new_phon:

@@ -180,6 +180,16 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "node-already-exists": ToolErrorCategory.PROTOCOL,
         "invalid-branch-rule-id": ToolErrorCategory.PROTOCOL,
         "invalid-revert-target": ToolErrorCategory.PROTOCOL,
+        # Incremental borrowings, cross-concept shifts, blind cognacy & lexical repair codes.
+        "invalid-borrowing-argument": ToolErrorCategory.PROTOCOL,
+        "invalid-semantic-shift": ToolErrorCategory.PROTOCOL,
+        "unknown-cognate-cluster": ToolErrorCategory.PROTOCOL,
+        "invalid-cognate-edit": ToolErrorCategory.PROTOCOL,
+        "morpheme-pattern-insufficient-support": ToolErrorCategory.PROTOCOL,
+        "invalid-morpheme-pattern": ToolErrorCategory.PROTOCOL,
+        "orthography-emendation-forbidden-origin": ToolErrorCategory.PROTOCOL,
+        "orthography-stale-read": ToolErrorCategory.PROTOCOL,
+        "unknown-orthography-emendation": ToolErrorCategory.PROTOCOL,
         # The model called a tool that is not registered.
         "unknown-tool": ToolErrorCategory.PROTOCOL,
         # No structural code was attached; see UNCLASSIFIED_ERROR_CODE.

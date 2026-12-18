@@ -377,24 +377,20 @@ def _apply_morpheme_patterns(
     segments: tuple[str, ...],
     snapshot: WorkspaceSnapshot,
 ) -> tuple[str, ...]:
-    """Strip recurring affixes registered in active MorphemePatternRules for alignment."""
-    current = list(segments)
-    for mp in snapshot.morpheme_patterns:
-        if mp.language_id != form.taxon_id:
-            continue
-        if form.form_id in mp.exclude_form_ids:
-            continue
-        if mp.affected_form_ids and form.form_id not in mp.affected_form_ids:
-            continue
-        affix = list(mp.affix_segments)
-        n_aff = len(affix)
-        if n_aff == 0 or len(current) - n_aff < mp.min_stem_length:
-            continue
-        if mp.pattern_kind == "suffix" and current[-n_aff:] == affix:
-            current = current[:-n_aff]
-        elif mp.pattern_kind == "prefix" and current[:n_aff] == affix:
-            current = current[n_aff:]
-    return tuple(current)
+    """Strip recurring affixes/reduplicants registered in active MorphemePatternRules (all 5 kinds)."""
+    if not snapshot.morpheme_patterns:
+        return segments
+    from cognate_reconstruction.workspace.lexical_repairs import (
+        apply_morpheme_patterns_to_segments,
+    )
+
+    return apply_morpheme_patterns_to_segments(
+        form.form_id,
+        form.taxon_id,
+        segments,
+        snapshot.morpheme_patterns,
+        pos=form.pos,
+    )
 
 
 def _resolve_active_forms(workspace: FamilyWorkspace) -> list[_ActiveForm]:
@@ -1160,6 +1156,53 @@ def _clean_focus_after_node_removal(
     return tuple(updated[:4])
 
 
+def _sync_units_v3_maps_after_topology_change(workspace: FamilyWorkspace) -> None:
+    """Evict stale/removed node maps and rebind surviving ``units-v3`` caches after topology/revert edits."""
+    snap = workspace.current_snapshot
+    nodes = snap.nodes
+    cached = getattr(workspace, "_node_alignment_maps", None)
+    restored = getattr(workspace, "_restored_units_v3_id_maps", None)
+
+    if isinstance(restored, dict):
+        for ck in list(restored.keys()):
+            nid, _sep, _ak = ck.rpartition(":")
+            node = nodes.get(nid)
+            entry = restored[ck]
+            if (
+                node is None
+                or node.is_leaf
+                or tuple(node.children) != tuple(entry.variety_ids)
+            ):
+                restored.pop(ck, None)
+
+    if not isinstance(cached, dict) or not cached:
+        return
+
+    surviving_pre: dict[tuple[str, Literal["feature_msa", "syllable_tier"]], Any] = {}
+    for ck in list(cached.keys()):
+        nid, _sep, ak_raw = ck.rpartition(":")
+        node = nodes.get(nid)
+        old_map = cached[ck]
+        if (
+            node is None
+            or node.is_leaf
+            or tuple(node.children) != tuple(old_map.variety_ids)
+        ):
+            cached.pop(ck, None)
+        else:
+            ak: Literal["feature_msa", "syllable_tier"] = (
+                "syllable_tier" if ak_raw == "syllable_tier" else "feature_msa"
+            )
+            surviving_pre[(nid, ak)] = old_map
+
+    if surviving_pre:
+        from cognate_reconstruction.agent.tools.node_assembly_tools import (
+            rebind_affected_units_v3_maps,
+        )
+
+        rebind_affected_units_v3_maps(workspace, surviving_pre)
+
+
 # =============================================================================
 # 1. propose_clade
 # =============================================================================
@@ -1448,6 +1491,7 @@ def propose_clade(
         summary=summary,
         diagnostics=(reopen_audit_note,) if reopen_audit_note else (),
     )
+    _sync_units_v3_maps_after_topology_change(workspace)
 
     # Compact read-only quick consistency preview for immediate feedback
     consistency = test_clade_consistency(
@@ -1936,6 +1980,7 @@ def dissolve_clade(
             f"archived rejection rationale."
         ),
     )
+    _sync_units_v3_maps_after_topology_change(workspace)
     arch_id = archive_id_holder[0]
     return {
         "rev": commit.rev,
@@ -2117,6 +2162,7 @@ def move_subclade(
         _apply,
         summary=f"Moved {node_id} from {old_parent_id} to {new_parent_id}",
     )
+    _sync_units_v3_maps_after_topology_change(workspace)
     return {
         "rev": commit.rev,
         "status": commit.status,
@@ -3006,6 +3052,7 @@ def reroot_tree(
         ),
         diagnostics=reorientation_diags_holder,
     )
+    _sync_units_v3_maps_after_topology_change(workspace)
     return {
         "rev": commit.rev,
         "status": commit.status,
@@ -3050,7 +3097,7 @@ def revert_workspace(
     old_rev = current.rev
     breadcrumb = f"Reverted rev {old_rev} -> rev {to_rev}: {rationale}"
 
-    def _apply(prev: WorkspaceSnapshot, _alloc: WorkspaceIdAllocator) -> dict[str, Any]:
+    def _apply(prev: WorkspaceSnapshot, alloc: WorkspaceIdAllocator) -> dict[str, Any]:
         # Always preserve ALL archived_clades accumulated up to old_rev (duplicate guard survives rollback!)
         archived_by_id: dict[str, ArchivedCladeRecord] = {}
         ordered_archived: list[ArchivedCladeRecord] = []
@@ -3068,9 +3115,17 @@ def revert_workspace(
                 if fid in workspace.forms_by_id:
                     merged_borrowings[fid] = b
 
+            # Preserve latest cognate_clusters (including semantic_shift and agent_edited edits)
+            # so cross-concept shift links s* -> cg* and cognacy refinements survive topology revert.
+            merged_cognate_clusters = (
+                dict(prev.cognate_clusters)
+                if prev.cognate_clusters
+                else dict(target_snap.cognate_clusters)
+            )
+
             seen_shifts: set[str] = set()
             merged_shifts = []
-            valid_cg_ids = set(target_snap.cognate_clusters.keys())
+            valid_cg_ids = set(merged_cognate_clusters.keys())
             for shift in (*target_snap.semantic_shifts, *prev.semantic_shifts):
                 if shift.shift_id in seen_shifts:
                     continue
@@ -3101,18 +3156,65 @@ def revert_workspace(
                 taxon = workspace.taxa_by_id.get(pr.taxon_id)
                 if taxon is not None and taxon.origin == "llm_reconstructed":
                     merged_promoted[key] = pr
+
+            merged_seg_overlays = dict(target_snap.segmentation_overlays)
+            for mp in merged_mps:
+                if (
+                    mp.segmentation_overlay_id
+                    and mp.segmentation_overlay_id in prev.segmentation_overlays
+                    and mp.segmentation_overlay_id not in merged_seg_overlays
+                ):
+                    merged_seg_overlays[mp.segmentation_overlay_id] = prev.segmentation_overlays[
+                        mp.segmentation_overlay_id
+                    ]
+
+            next_active_seg_ov_id = target_snap.active_segmentation_overlay_id
+            needs_mp_sync = bool(merged_mps) and (
+                tuple(merged_mps) != target_snap.morpheme_patterns
+                or merged_emendations != target_snap.orthography_emendations
+                or merged_borrowings != target_snap.borrowings
+                or next_active_seg_ov_id is None
+            )
+            if needs_mp_sync:
+                from cognate_reconstruction.workspace.lexical_repairs import (
+                    synchronize_morpheme_patterns_and_overlays,
+                )
+
+                # Prefer target_snap's active overlay if set, else latest preserved mp*'s overlay ID.
+                seed_active_id = next_active_seg_ov_id
+                if seed_active_id is None:
+                    for mp in reversed(merged_mps):
+                        if mp.segmentation_overlay_id and mp.segmentation_overlay_id in merged_seg_overlays:
+                            seed_active_id = mp.segmentation_overlay_id
+                            break
+                synced_mps, next_active_seg_ov_id, merged_seg_overlays = (
+                    synchronize_morpheme_patterns_and_overlays(
+                        workspace,
+                        prev_snap=prev,
+                        alloc=alloc,
+                        morpheme_patterns=merged_mps,
+                        orthography_emendations=merged_emendations,
+                        borrowings=merged_borrowings,
+                        base_active_overlay_id=seed_active_id,
+                        base_segmentation_overlays=merged_seg_overlays,
+                    )
+                )
+                merged_mps = list(synced_mps)
         else:
+            merged_cognate_clusters = dict(target_snap.cognate_clusters)
             merged_borrowings = dict(target_snap.borrowings)
             merged_shifts = list(target_snap.semantic_shifts)
             merged_mps = list(target_snap.morpheme_patterns)
             merged_emendations = dict(target_snap.orthography_emendations)
             merged_promoted = dict(target_snap.promoted_proto_revisions)
+            merged_seg_overlays = dict(target_snap.segmentation_overlays)
+            next_active_seg_ov_id = target_snap.active_segmentation_overlay_id
 
         return {
             "nodes": dict(target_snap.nodes),
             "active_focus_node_ids": target_snap.active_focus_node_ids,
             "branch_rules": dict(target_snap.branch_rules),
-            "cognate_clusters": dict(target_snap.cognate_clusters),
+            "cognate_clusters": merged_cognate_clusters,
             "borrowings": merged_borrowings,
             "semantic_shifts": tuple(merged_shifts),
             "morpheme_patterns": tuple(merged_mps),
@@ -3124,8 +3226,8 @@ def revert_workspace(
             "open_diagnostics": target_snap.open_diagnostics,
             "root_ambiguity_declared": target_snap.root_ambiguity_declared,
             "active_alignment_overlay_id": target_snap.active_alignment_overlay_id,
-            "active_segmentation_overlay_id": target_snap.active_segmentation_overlay_id,
-            "segmentation_overlays": dict(target_snap.segmentation_overlays),
+            "active_segmentation_overlay_id": next_active_seg_ov_id,
+            "segmentation_overlays": merged_seg_overlays,
             "alignment_overlays": dict(target_snap.alignment_overlays),
         }
 
@@ -3135,6 +3237,7 @@ def revert_workspace(
         _apply,
         summary=breadcrumb,
     )
+    _sync_units_v3_maps_after_topology_change(workspace)
     return {
         "rev": commit.rev,
         "status": commit.status,

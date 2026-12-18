@@ -181,6 +181,8 @@ class BranchDerivationItem(WorkbenchModel):
     ambiguous_slot_compatible: bool = False
     feature_ned: float = Field(ge=0.0, le=1.0)
     leveling_masked: bool = False
+    suspect_loan: bool = False
+    flags: tuple[str, ...] = ()
     applied_rule_ids: tuple[NonEmptyStr, ...] = ()
     step_trace: tuple[str, ...] = ()
 
@@ -194,6 +196,7 @@ class VerifyBranchDerivationResult(WorkbenchModel):
     rule_order: tuple[NonEmptyStr, ...] = ()
     evaluated_concept_count: int = Field(ge=0)
     excluded_borrowed_count: int = Field(default=0, ge=0)
+    suspect_loan_count: int = Field(default=0, ge=0)
     masked_leveling_count: int = Field(default=0, ge=0)
     exact_match_count: int = Field(ge=0)
     residual_count: int = Field(ge=0)

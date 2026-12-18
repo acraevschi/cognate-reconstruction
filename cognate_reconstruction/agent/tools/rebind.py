@@ -27,7 +27,7 @@ from cognate_reconstruction.alignment.short_ids import (
     format_pattern_id,
 )
 from cognate_reconstruction.schemas.alignment import MultipleAlignmentMap
-from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
+from cognate_reconstruction.schemas.workspace import OverlayRebindSummary
 
 _NUM_SUFFIX_RE = re.compile(r"^[PU](\d+)")
 
@@ -35,30 +35,6 @@ _NUM_SUFFIX_RE = re.compile(r"^[PU](\d+)")
 def _extract_id_index(compact_id: str) -> int:
     m = _NUM_SUFFIX_RE.match(compact_id)
     return int(m.group(1)) if m else 0
-
-
-class OverlayRebindSummary(WorkbenchModel):
-    """Deterministic report of localized ``units-v3`` correspondence & hypothesis re-binding."""
-
-    old_evidence_revision: NonEmptyStr | None = None
-    new_evidence_revision: NonEmptyStr | None = None
-    affected_concept_ids: tuple[NonEmptyStr, ...] = ()
-    unaffected_concept_count: int = Field(default=0, ge=0)
-    total_concept_count: int = Field(default=0, ge=0)
-    preserved_pattern_id_count: int = Field(default=0, ge=0)
-    total_base_pattern_count: int = Field(default=0, ge=0)
-    preserved_pattern_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
-    preserved_local_set_id_count: int = Field(default=0, ge=0)
-    total_base_local_set_count: int = Field(default=0, ge=0)
-    preserved_local_set_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
-    newly_minted_pattern_ids: tuple[NonEmptyStr, ...] = ()
-    newly_minted_local_set_ids: tuple[NonEmptyStr, ...] = ()
-    invalidated_pattern_ids: tuple[NonEmptyStr, ...] = ()
-    invalidated_local_set_ids: tuple[NonEmptyStr, ...] = ()
-    rebound_commitment_count: int = Field(default=0, ge=0)
-    rebound_shared_claim_count: int = Field(default=0, ge=0)
-    dropped_claim_count: int = Field(default=0, ge=0)
-    rebound_hypothesis_id: NonEmptyStr | None = None
 
 
 def _pattern_records_from_occurrences(

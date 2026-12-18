@@ -46,29 +46,14 @@ def _apply_morpheme_patterns_to_segments(
     *,
     pos: str | None = None,
 ) -> tuple[str, ...]:
-    """Non-destructively strip active workspace prefix/suffix ``MorphemePatternRule``s."""
-    phon = [unicodedata.normalize("NFC", t) for t in segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS]
-    if not phon:
-        return segments
-    cur = list(phon)
-    for pat in patterns:
-        if pat.language_id != taxon_id:
-            continue
-        if form_id in pat.exclude_form_ids:
-            continue
-        if pat.affected_form_ids and form_id not in pat.affected_form_ids:
-            continue
-        if pat.pos_filter is not None and pos is not None and pat.pos_filter != pos:
-            continue
-        aff = [unicodedata.normalize("NFC", t) for t in pat.affix_segments]
-        k = len(aff)
-        if k == 0 or len(cur) - k < pat.min_stem_length:
-            continue
-        if pat.pattern_kind == "prefix" and cur[:k] == aff:
-            cur = cur[k:]
-        elif pat.pattern_kind == "suffix" and cur[-k:] == aff:
-            cur = cur[:-k]
-    return tuple(cur) if cur else tuple(phon)
+    """Non-destructively strip active workspace ``MorphemePatternRule``s (all 5 kinds)."""
+    from cognate_reconstruction.workspace.lexical_repairs import (
+        apply_morpheme_patterns_to_segments,
+    )
+
+    return apply_morpheme_patterns_to_segments(
+        form_id, taxon_id, segments, patterns, pos=pos
+    )
 
 
 def resolve_leaf_active_forms(
@@ -79,6 +64,7 @@ def resolve_leaf_active_forms(
     exclude_borrowed: bool = True,
     apply_morpheme_patterns: bool = True,
     include_relic_archaisms: bool = False,
+    apply_semantic_shifts: bool = False,
 ) -> tuple[dict[str, list[ResolvedNodeForm]], int]:
     """Resolve active forms for leaf taxon ``taxon_id`` applying all non-destructive overlays.
 
@@ -86,6 +72,24 @@ def resolve_leaf_active_forms(
     """
     snap: WorkspaceSnapshot = workspace.current_snapshot
     c_filter = set(concept_ids)
+
+    # Map form_id -> anchor_concept_id for explicit cross-concept semantic shift clusters.
+    shift_anchor_by_fid: dict[str, str] = {}
+    shift_anchors_active_for_taxon: set[str] = set()
+    effective_c_filter = set(c_filter)
+    if apply_semantic_shifts:
+        for cg in snap.cognate_clusters.values():
+            if cg.origin != "semantic_shift":
+                continue
+            for fid in cg.form_ids:
+                f_obj = workspace.forms_by_id.get(fid)
+                if f_obj is None or f_obj.taxon_id != taxon_id:
+                    continue
+                shift_anchor_by_fid[fid] = cg.concept_id
+                shift_anchors_active_for_taxon.add(cg.concept_id)
+                if c_filter and cg.concept_id in c_filter:
+                    effective_c_filter.add(f_obj.concept_id)
+
     seg_overlays: Mapping[str, Mapping[str, tuple[str, ...]]] = (
         snap.segmentation_overlays
         if snap.segmentation_overlays
@@ -103,7 +107,7 @@ def resolve_leaf_active_forms(
     for form in workspace.wordlist_input.forms:
         if form.taxon_id != taxon_id:
             continue
-        if c_filter and form.concept_id not in c_filter:
+        if effective_c_filter and form.concept_id not in effective_c_filter:
             continue
         if not include_relic_archaisms and form.witness_role == "relic_archaism":
             continue
@@ -135,13 +139,18 @@ def resolve_leaf_active_forms(
                 for t in snap.orthography_emendations[form.form_id].emended_segments
             )
 
-        # 3. Active workspace segmentation overlay (m*).
+        # 3. Active workspace segmentation overlay (m*) — apply only if phonetic content still
+        # matches current active segments (preserving any newer e* orthography emendation!).
         if form.form_id in active_seg_overlay:
-            segs = tuple(
+            ov_segs = tuple(
                 unicodedata.normalize("NFC", t) for t in active_seg_overlay[form.form_id]
             )
+            cur_phon = tuple(t for t in segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
+            ov_phon = tuple(t for t in ov_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
+            if cur_phon == ov_phon:
+                segs = ov_segs
 
-        # 4. Non-destructive lexicon-wide morpheme patterns.
+        # 4. Non-destructive lexicon-wide morpheme patterns (all 5 kinds).
         if apply_morpheme_patterns and snap.morpheme_patterns:
             segs = _apply_morpheme_patterns_to_segments(
                 form.form_id,
@@ -151,7 +160,12 @@ def resolve_leaf_active_forms(
                 pos=form.pos,
             )
 
-        by_concept[form.concept_id].append(
+        target_cid = (
+            shift_anchor_by_fid[form.form_id]
+            if apply_semantic_shifts and form.form_id in shift_anchor_by_fid
+            else form.concept_id
+        )
+        by_concept[target_cid].append(
             ResolvedNodeForm(
                 form_id=form.form_id,
                 taxon_id=form.taxon_id,
@@ -168,6 +182,22 @@ def resolve_leaf_active_forms(
             )
         )
 
+    if apply_semantic_shifts and shift_anchors_active_for_taxon:
+        # For concepts that have an explicit semantic-shift cognate for this taxon, prefer
+        # those linked cognate member(s) over an unshifted lexical replacement in that slot.
+        for anchor_cid in shift_anchors_active_for_taxon:
+            flist = by_concept.get(anchor_cid)
+            if not flist or len(flist) <= 1:
+                continue
+            shifted_only = [rf for rf in flist if rf.form_id in shift_anchor_by_fid]
+            if shifted_only:
+                by_concept[anchor_cid] = shifted_only
+
+    if c_filter:
+        by_concept = defaultdict(
+            list, {cid: flist for cid, flist in by_concept.items() if cid in c_filter}
+        )
+
     return dict(by_concept), excluded_borrowed
 
 
@@ -179,6 +209,7 @@ def resolve_node_forms(
     exclude_borrowed: bool = True,
     apply_morpheme_patterns: bool = True,
     include_relic_archaisms: bool = False,
+    apply_semantic_shifts: bool = False,
 ) -> tuple[dict[str, list[ResolvedNodeForm]], int]:
     """Resolve active forms for ANY node (leaf taxon OR internal clade/Root with proto-lexicon)."""
     snap = workspace.current_snapshot
@@ -193,6 +224,7 @@ def resolve_node_forms(
             exclude_borrowed=exclude_borrowed,
             apply_morpheme_patterns=apply_morpheme_patterns,
             include_relic_archaisms=include_relic_archaisms,
+            apply_semantic_shifts=apply_semantic_shifts,
         )
 
     c_filter = set(concept_ids)

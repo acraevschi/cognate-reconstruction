@@ -378,6 +378,19 @@ class FamilyWorkspace:
                     updated_at_rev=0,
                 )
 
+        if not initial_clusters:
+            from cognate_reconstruction.cognacy.bootstrap import (
+                DEFAULT_TAU_SEED,
+                bootstrap_cognate_clusters,
+            )
+
+            initial_clusters = bootstrap_cognate_clusters(
+                wordlist_input,
+                id_allocator=self.id_allocator,
+                excluded_form_ids=frozenset(initial_borrowings.keys()),
+                tau_seed=DEFAULT_TAU_SEED,
+            )
+
         rev0 = WorkspaceSnapshot(
             rev=0,
             trigger_tool="init_workspace",
