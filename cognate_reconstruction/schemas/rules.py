@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from enum import StrEnum
+from typing import Any, Literal
 
 from pydantic import (
     Field,
@@ -376,12 +377,23 @@ class ApplicationStatus(StrEnum):
 class MatchLocation(WorkbenchModel):
     start_token: int = Field(ge=0)
     end_token: int = Field(ge=0)
+    replacement_length: int | None = Field(default=None, ge=0)
+    insertion_anchor: Literal["left_piece", "right_piece", "boundary_piece"] = "left_piece"
 
     @model_validator(mode="after")
     def validate_span(self) -> MatchLocation:
-        if self.end_token <= self.start_token:
-            raise ValueError("match location must be a non-empty half-open span")
+        if self.end_token < self.start_token:
+            raise ValueError("match location must satisfy end_token >= start_token")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_match_location(self, handler: Any) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.replacement_length is None:
+            data.pop("replacement_length", None)
+        if self.insertion_anchor == "left_piece" and self.replacement_length is None:
+            data.pop("insertion_anchor", None)
+        return data
 
 
 class FormRuleResult(WorkbenchModel):
@@ -486,3 +498,8 @@ class AnomalyReport(WorkbenchModel):
         if self.form_id is None and self.concept_id is None:
             raise ValueError("an anomaly must identify a form_id or concept_id")
         return self
+
+    @property
+    def exclude_from_sound_law_fit(self) -> bool:
+        """Executable semantics: ``MORPHOLOGICAL_LEVELING`` masks the form from sound-law fit."""
+        return self.anomaly_type == AnomalyType.MORPHOLOGICAL_LEVELING

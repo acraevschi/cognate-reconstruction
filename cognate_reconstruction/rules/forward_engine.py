@@ -1,0 +1,1313 @@
+"""Unified 10-operation ``ForwardRuleEngine`` across segmental and prosodic tiers.
+
+Executes all 10 ``ForwardRuleOperation``s deterministically in parent-to-child
+order with lossless ``FormAnalysis`` index remapping:
+1. ``SUBSTITUTE`` (literal, ``[±feature]`` delta, ``$CLASS_ID``, ``{a, b}``)
+2. ``DELETE`` (``WOULD_EMPTY_FORM`` non-empty stem guard)
+3. ``EPENTHESIS`` (zero-width ``MatchLocation``, requires context/``#``/``@pos``)
+4. ``COALESCE`` (2+ -> 1 fusion with ``fused:<u1>+<u2>`` remap)
+5. ``SPLIT`` (1 -> 2+ diphthongization/affrication)
+6. ``METATHESIS`` (indexed ``\\1``, ``\\2`` back-references)
+7. ``COMPENSATORY_LENGTHENING`` (linked coda loss + nucleus lengthening)
+8. ``VOWEL_HARMONY`` (non-local ``[tier=vowel]`` projection skipping consonants)
+9. ``TONOGENESIS_CODA`` (coupled coda loss/change ``& TONE:=...``)
+10. ``REGISTROGENESIS_ONSET`` (coupled onset devoicing ``& REGISTER:=...``)
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
+
+from cognate_reconstruction.phonology.features import (
+    BUILTIN_BIPA_NATURAL_CLASSES,
+    apply_feature_delta,
+    is_tone_token,
+    is_vowel_segment,
+    parse_feature_spec,
+    segment_matches_builtin_class,
+    segment_matches_features,
+)
+from cognate_reconstruction.phonology.prosody import analyze_prosodic_word
+from cognate_reconstruction.rules.engine import remap_form_analysis_for_rule
+from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
+from cognate_reconstruction.schemas.evidence import FormAnalysis
+from cognate_reconstruction.schemas.forward import (
+    ForwardDerivationTrace,
+    ForwardFormStep,
+    ForwardReplacementAtom,
+    ForwardRuleOperation,
+    ForwardTokenMatcher,
+    ParsedForwardRule,
+    ProsodicTier,
+    SyllablePositionAnchor,
+)
+from cognate_reconstruction.schemas.prosody import ProsodicWordStructure
+from cognate_reconstruction.schemas.rules import (
+    ApplicationStatus,
+    FormRuleResult,
+    MatchLocation,
+)
+
+_GAP_TOKENS = frozenset({"Ø", "∅", "0", "NONE", "null"})
+_TIER_DIRECTIVE_RE = re.compile(r"\[\s*tier\s*=\s*([a-zA-Z_]+)\s*\]")
+_COUPLED_TONE_RE = re.compile(r"&\s*TONE\s*:=\s*(\S+)", re.IGNORECASE)
+_COUPLED_REG_RE = re.compile(r"&\s*REGISTER\s*:=\s*([HLhl])", re.IGNORECASE)
+_PROSODIC_PREFIX_RE = re.compile(r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?):(.+)$")
+_PROSODIC_STANDALONE_RE = re.compile(r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?)$")
+_CLASS_WITH_FEATS_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]$")
+_CLASS_ONLY_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)$")
+_FEAT_ONLY_RE = re.compile(r"^\[([^\]]+)\]$")
+_BACKREF_DELTA_RE = re.compile(r"^\\([1-9][0-9]*)\[([^\]]+)\]$")
+_BACKREF_RE = re.compile(r"^\\([1-9][0-9]*)$")
+
+_VALID_PROSODIC_ANCHORS: frozenset[str] = frozenset(
+    {
+        "any",
+        "onset",
+        "medial",
+        "nucleus",
+        "coda",
+        "stressed",
+        "unstressed",
+        "checked_stop_coda",
+        "sonorant_coda",
+        "open",
+    }
+)
+
+
+def _normalize_prosodic_anchor(raw: str) -> SyllablePositionAnchor:
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("syllable_type:"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    if cleaned not in _VALID_PROSODIC_ANCHORS:
+        raise ValueError(
+            f"Unsupported prosodic anchor '@{raw}'; expected one of {sorted(_VALID_PROSODIC_ANCHORS)}"
+        )
+    return cleaned  # type: ignore[return-value]
+
+
+def _tokenize_clause(text: str) -> list[str]:
+    """Split a DSL clause into tokens while keeping ``{...}`` and ``[...]`` intact."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    brace_depth = 0
+    bracket_depth = 0
+    for ch in text.strip():
+        if ch == "{":
+            brace_depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            buf.append(ch)
+        elif ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            buf.append(ch)
+        elif ch.isspace() and brace_depth == 0 and bracket_depth == 0:
+            if buf:
+                tokens.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    if brace_depth != 0 or bracket_depth != 0:
+        raise ValueError(f"Unbalanced braces or brackets in forward rule clause: {text!r}")
+    return tokens
+
+
+def _parse_feature_list(raw: str) -> tuple[str, ...]:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"Empty feature specification '[{raw}]'")
+    validated: list[str] = []
+    for part in parts:
+        fname, fval = parse_feature_spec(part)
+        validated.append(f"{fval}{fname}")
+    return tuple(validated)
+
+
+def _parse_token_matcher(
+    raw_tok: str,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+) -> ForwardTokenMatcher:
+    tok = unicodedata.normalize("NFC", raw_tok.strip())
+    if not tok:
+        raise ValueError("Empty token matcher in forward rule")
+    prosodic_slot: SyllablePositionAnchor = "any"
+    m_pref = _PROSODIC_PREFIX_RE.match(tok)
+    if m_pref:
+        prosodic_slot = _normalize_prosodic_anchor(m_pref.group(1))
+        tok = m_pref.group(2).strip()
+
+    if tok in _GAP_TOKENS:
+        return ForwardTokenMatcher(kind="zero", prosodic_slot=prosodic_slot)
+    if tok == "V":
+        return ForwardTokenMatcher(kind="any_vowel", class_id="VOWEL", prosodic_slot=prosodic_slot)
+    if tok == "C":
+        return ForwardTokenMatcher(kind="any_consonant", class_id="CONSONANT", prosodic_slot=prosodic_slot)
+
+    # Disjunction {a, b, c}
+    if tok.startswith("{") and tok.endswith("}"):
+        inner = tok[1:-1]
+        members = tuple(
+            dict.fromkeys(
+                unicodedata.normalize("NFC", item.strip())
+                for item in inner.split(",")
+                if item.strip()
+            )
+        )
+        if not members:
+            raise ValueError(f"Empty disjunction {raw_tok!r} in forward rule")
+        return ForwardTokenMatcher(
+            kind="disjunction",
+            literals=members,
+            prosodic_slot=prosodic_slot,
+        )
+
+    # $CLASS[+feat, -feat]
+    m_cf = _CLASS_WITH_FEATS_RE.match(tok)
+    if m_cf:
+        cid = m_cf.group(1)
+        if cid not in BUILTIN_BIPA_NATURAL_CLASSES and cid != "TONE" and not (
+            phoneme_classes and cid in phoneme_classes
+        ):
+            raise ValueError(f"Unknown phoneme class '${cid}' in forward rule")
+        preds = _parse_feature_list(m_cf.group(2))
+        return ForwardTokenMatcher(
+            kind="class",
+            class_id=cid,
+            feature_predicates=preds,
+            prosodic_slot=prosodic_slot,
+        )
+
+    # $CLASS
+    m_c = _CLASS_ONLY_RE.match(tok)
+    if m_c:
+        cid = m_c.group(1)
+        if cid not in BUILTIN_BIPA_NATURAL_CLASSES and cid != "TONE" and not (
+            phoneme_classes and cid in phoneme_classes
+        ):
+            raise ValueError(f"Unknown phoneme class '${cid}' in forward rule")
+        return ForwardTokenMatcher(
+            kind="class",
+            class_id=cid,
+            prosodic_slot=prosodic_slot,
+        )
+
+    # [+feat, -feat]
+    m_f = _FEAT_ONLY_RE.match(tok)
+    if m_f:
+        preds = _parse_feature_list(m_f.group(1))
+        return ForwardTokenMatcher(
+            kind="feature_predicate",
+            feature_predicates=preds,
+            prosodic_slot=prosodic_slot,
+        )
+
+    return ForwardTokenMatcher(
+        kind="literal",
+        literals=(tok,),
+        prosodic_slot=prosodic_slot,
+    )
+
+
+def _parse_replacement_atom(raw_tok: str) -> ForwardReplacementAtom:
+    tok = unicodedata.normalize("NFC", raw_tok.strip())
+    if not tok:
+        raise ValueError("Empty replacement atom in forward rule")
+    if tok in _GAP_TOKENS:
+        return ForwardReplacementAtom(kind="zero")
+    m_bd = _BACKREF_DELTA_RE.match(tok)
+    if m_bd:
+        return ForwardReplacementAtom(
+            kind="backref_delta",
+            backref_index=int(m_bd.group(1)),
+            feature_deltas=_parse_feature_list(m_bd.group(2)),
+        )
+    m_b = _BACKREF_RE.match(tok)
+    if m_b:
+        return ForwardReplacementAtom(
+            kind="backref",
+            backref_index=int(m_b.group(1)),
+        )
+    m_f = _FEAT_ONLY_RE.match(tok)
+    if m_f:
+        return ForwardReplacementAtom(
+            kind="feature_delta",
+            feature_deltas=_parse_feature_list(m_f.group(1)),
+        )
+    return ForwardReplacementAtom(kind="literal", literal=tok)
+
+
+def _parse_environment_clause(
+    env_text: str,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[
+    tuple[ForwardTokenMatcher, ...],
+    tuple[ForwardTokenMatcher, ...],
+    bool,
+    bool,
+    SyllablePositionAnchor,
+    Literal["left", "right", "either"],
+    ProsodicTier | None,
+]:
+    cleaned = env_text.strip()
+    tier_override: ProsodicTier | None = None
+    m_tier = _TIER_DIRECTIVE_RE.search(cleaned)
+    if m_tier:
+        raw_tier = m_tier.group(1).strip().lower()
+        try:
+            tier_override = ProsodicTier(raw_tier)
+        except ValueError as err:
+            raise ValueError(f"Unsupported tier directive '[tier={raw_tier}]'") from err
+        cleaned = _TIER_DIRECTIVE_RE.sub("", cleaned).strip()
+
+    if not cleaned or cleaned == "_":
+        return (), (), False, False, "any", "either", tier_override
+
+    # Normalize compact `#_` or `_#` or `V_V` into space-separated `_`.
+    if "_" not in cleaned:
+        raise ValueError(f"Rule environment must contain focus marker '_', got {env_text!r}")
+
+    # Find focus '_' outside $CLASS_ID or @syllable_type:checked_stop_coda or [feature_name]
+    focus_positions: list[int] = []
+    in_bracket = 0
+    for idx, ch in enumerate(cleaned):
+        if ch == "[":
+            in_bracket += 1
+        elif ch == "]":
+            in_bracket = max(0, in_bracket - 1)
+        elif ch == "_" and in_bracket == 0:
+            prev_ch = cleaned[idx - 1] if idx > 0 else " "
+            next_ch = cleaned[idx + 1] if idx + 1 < len(cleaned) else " "
+            # Part of an identifier ($VOICED_OBSTRUENT or @checked_stop_coda) iff surrounded by alnum/colon.
+            if (prev_ch.isalnum() or prev_ch == ":") and (next_ch.isalnum() or next_ch == ":"):
+                # Allow V_V shorthand!
+                if not (prev_ch in {"V", "C"} and next_ch in {"V", "C"} and (idx < 2 or cleaned[idx - 2].isspace())):
+                    continue
+            focus_positions.append(idx)
+
+    if len(focus_positions) != 1:
+        raise ValueError(
+            f"Rule environment must contain exactly one focus '_', got {env_text!r}"
+        )
+    fpos = focus_positions[0]
+    left_raw = cleaned[:fpos].strip()
+    right_raw = cleaned[fpos + 1 :].strip()
+
+    left_toks = _tokenize_clause(left_raw) if left_raw else []
+    right_toks = _tokenize_clause(right_raw) if right_raw else []
+
+    # Separate `#` word-edge markers and standalone `@prosodic` anchors.
+    word_initial = False
+    word_final = False
+    prosodic_anchor: SyllablePositionAnchor = "any"
+    prosodic_side: Literal["left", "right", "either"] = "either"
+
+    left_matchers: list[ForwardTokenMatcher] = []
+    for i, tok in enumerate(left_toks):
+        if tok == "#":
+            if i != 0:
+                raise ValueError(f"'#' on left side must be outermost in {env_text!r}")
+            word_initial = True
+        elif _PROSODIC_STANDALONE_RE.match(tok):
+            prosodic_anchor = _normalize_prosodic_anchor(tok[1:])
+            prosodic_side = "left"
+        else:
+            left_matchers.append(_parse_token_matcher(tok, phoneme_classes=phoneme_classes))
+
+    right_matchers: list[ForwardTokenMatcher] = []
+    for i, tok in enumerate(right_toks):
+        if tok == "#":
+            if i != len(right_toks) - 1:
+                raise ValueError(f"'#' on right side must be outermost in {env_text!r}")
+            word_final = True
+        elif _PROSODIC_STANDALONE_RE.match(tok):
+            prosodic_anchor = _normalize_prosodic_anchor(tok[1:])
+            prosodic_side = "either" if prosodic_side == "left" else "right"
+        else:
+            right_matchers.append(_parse_token_matcher(tok, phoneme_classes=phoneme_classes))
+
+    return (
+        tuple(left_matchers),
+        tuple(right_matchers),
+        word_initial,
+        word_final,
+        prosodic_anchor,
+        prosodic_side,
+        tier_override,
+    )
+
+
+def _infer_operation(
+    targets: tuple[ForwardTokenMatcher, ...],
+    replacements: tuple[ForwardReplacementAtom, ...],
+    tier: ProsodicTier,
+    coupled_tone: str | None,
+    coupled_register: str | None,
+) -> ForwardRuleOperation:
+    if coupled_tone is not None:
+        return ForwardRuleOperation.TONOGENESIS_CODA
+    if coupled_register is not None:
+        return ForwardRuleOperation.REGISTROGENESIS_ONSET
+    if tier == ProsodicTier.VOWEL:
+        return ForwardRuleOperation.VOWEL_HARMONY
+    if len(targets) == 1 and targets[0].kind == "zero":
+        return ForwardRuleOperation.EPENTHESIS
+    non_zero_reps = [r for r in replacements if r.kind != "zero"]
+    if not non_zero_reps:
+        return ForwardRuleOperation.DELETE
+    if len(targets) >= 2 and any(r.kind == "backref_delta" for r in replacements) and any(
+        r.kind == "zero" for r in replacements
+    ):
+        return ForwardRuleOperation.COMPENSATORY_LENGTHENING
+    if len(targets) >= 2 and len(non_zero_reps) >= 2 and all(
+        r.kind in {"backref", "backref_delta"} for r in non_zero_reps
+    ):
+        return ForwardRuleOperation.METATHESIS
+    if len(targets) >= 2 and len(non_zero_reps) == 1:
+        return ForwardRuleOperation.COALESCE
+    if len(targets) == 1 and len(non_zero_reps) >= 2:
+        return ForwardRuleOperation.SPLIT
+    return ForwardRuleOperation.SUBSTITUTE
+
+
+def parse_forward_rule(
+    dsl: str,
+    *,
+    operation: ForwardRuleOperation | str | None = None,
+    rule_id: str = "r1",
+    tier: ProsodicTier | str = ProsodicTier.SEGMENTAL,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    respect_compound_boundary: bool = True,
+    notes: str = "",
+) -> ParsedForwardRule:
+    """Parse any of the 10 forward sound-change DSL syntaxes into ``ParsedForwardRule``."""
+    raw = unicodedata.normalize("NFC", dsl.strip())
+    if ">" not in raw:
+        raise ValueError(f"Forward rule DSL must contain '>': {dsl!r}")
+
+    lhs_raw, rhs_and_env = raw.split(">", 1)
+    lhs_raw = lhs_raw.strip()
+    if not lhs_raw:
+        raise ValueError(f"Forward rule DSL has empty target before '>': {dsl!r}")
+
+    # Extract coupled prosodic directives (`& TONE:=⁴`, `& REGISTER:=L`) anywhere on RHS/env.
+    coupled_tone: str | None = None
+    coupled_register: str | None = None
+    m_tone = _COUPLED_TONE_RE.search(rhs_and_env)
+    if m_tone:
+        coupled_tone = unicodedata.normalize("NFC", m_tone.group(1).strip())
+        rhs_and_env = _COUPLED_TONE_RE.sub("", rhs_and_env).strip()
+    m_reg = _COUPLED_REG_RE.search(rhs_and_env)
+    if m_reg:
+        coupled_register = m_reg.group(1).strip().upper()
+        rhs_and_env = _COUPLED_REG_RE.sub("", rhs_and_env).strip()
+
+    if "/" in rhs_and_env:
+        rhs_raw, env_raw = rhs_and_env.split("/", 1)
+    else:
+        rhs_raw, env_raw = rhs_and_env, "_"
+    rhs_raw = rhs_raw.strip()
+    env_raw = env_raw.strip()
+    if not rhs_raw:
+        raise ValueError(f"Forward rule DSL has empty replacement after '>': {dsl!r}")
+
+    lhs_tokens = _tokenize_clause(lhs_raw)
+    rhs_tokens = _tokenize_clause(rhs_raw)
+    targets = tuple(
+        _parse_token_matcher(tok, phoneme_classes=phoneme_classes)
+        for tok in lhs_tokens
+    )
+    replacements = tuple(_parse_replacement_atom(tok) for tok in rhs_tokens)
+
+    (
+        left_ctx,
+        right_ctx,
+        word_initial,
+        word_final,
+        env_prosodic,
+        env_prosodic_side,
+        tier_override,
+    ) = _parse_environment_clause(env_raw, phoneme_classes=phoneme_classes)
+
+    resolved_tier = (
+        tier_override
+        if tier_override is not None
+        else (tier if isinstance(tier, ProsodicTier) else ProsodicTier(str(tier).lower()))
+    )
+
+    inferred_op = _infer_operation(
+        targets, replacements, resolved_tier, coupled_tone, coupled_register
+    )
+    if operation is not None:
+        requested_op = (
+            operation
+            if isinstance(operation, ForwardRuleOperation)
+            else ForwardRuleOperation(str(operation).lower())
+        )
+        # Never allow schema default "substitute" to silently disable unambiguous structural DSL ops.
+        if (
+            requested_op == ForwardRuleOperation.SUBSTITUTE
+            and inferred_op != ForwardRuleOperation.SUBSTITUTE
+        ):
+            resolved_op = inferred_op
+        else:
+            resolved_op = requested_op
+        # Upgrade tier automatically if VOWEL_HARMONY specified explicitly.
+        if resolved_op == ForwardRuleOperation.VOWEL_HARMONY and resolved_tier == ProsodicTier.SEGMENTAL:
+            resolved_tier = ProsodicTier.VOWEL
+    else:
+        resolved_op = inferred_op
+
+    # Operation-specific structural guards.
+    non_zero_reps = [r for r in replacements if r.kind != "zero"]
+    if resolved_op == ForwardRuleOperation.EPENTHESIS:
+        if not (len(targets) == 1 and targets[0].kind == "zero"):
+            raise ValueError(
+                f"EPENTHESIS rule {dsl!r} requires zero target 'Ø' before '>'"
+            )
+        has_context = bool(
+            left_ctx or right_ctx or word_initial or word_final or env_prosodic != "any"
+        )
+        if not has_context:
+            raise ValueError(
+                f"EPENTHESIS rule {dsl!r} requires non-empty context, '#', or '@syllable_pos'"
+            )
+        if not non_zero_reps:
+            raise ValueError(f"EPENTHESIS rule {dsl!r} must insert at least one segment")
+    if resolved_op == ForwardRuleOperation.DELETE and non_zero_reps:
+        raise ValueError(f"DELETE rule {dsl!r} must replace target with zero ('Ø')")
+    if resolved_op == ForwardRuleOperation.COALESCE and (
+        len(targets) < 2 or len(non_zero_reps) != 1
+    ):
+        raise ValueError(
+            f"COALESCE rule {dsl!r} requires >= 2 target slots and exactly 1 replacement segment"
+        )
+    if resolved_op == ForwardRuleOperation.SPLIT and (
+        len(targets) != 1 or len(non_zero_reps) < 2
+    ):
+        raise ValueError(
+            f"SPLIT rule {dsl!r} requires 1 target slot and >= 2 replacement segments"
+        )
+    if resolved_op == ForwardRuleOperation.METATHESIS:
+        if len(targets) < 2:
+            raise ValueError(f"METATHESIS rule {dsl!r} requires >= 2 target slots")
+    if resolved_op == ForwardRuleOperation.COMPENSATORY_LENGTHENING:
+        if len(targets) < 2:
+            raise ValueError(
+                f"COMPENSATORY_LENGTHENING rule {dsl!r} requires >= 2 target slots"
+            )
+    if resolved_op == ForwardRuleOperation.TONOGENESIS_CODA and coupled_tone is None:
+        raise ValueError(
+            f"TONOGENESIS_CODA rule {dsl!r} requires coupled '& TONE:=<value>'"
+        )
+    if resolved_op == ForwardRuleOperation.REGISTROGENESIS_ONSET and coupled_register is None:
+        raise ValueError(
+            f"REGISTROGENESIS_ONSET rule {dsl!r} requires coupled '& REGISTER:=H|L'"
+        )
+
+    return ParsedForwardRule(
+        rule_id=rule_id,
+        operation=resolved_op,
+        dsl=raw,
+        tier=resolved_tier,
+        targets=targets,
+        replacements=replacements,
+        left_context=left_ctx,
+        right_context=right_ctx,
+        word_initial=word_initial,
+        word_final=word_final,
+        environment_prosodic_anchor=env_prosodic,
+        environment_prosodic_side=env_prosodic_side,
+        coupled_tone_value=coupled_tone,
+        coupled_register_value=coupled_register,  # type: ignore[arg-type]
+        respect_compound_boundary=respect_compound_boundary,
+        notes=notes,
+    )
+
+
+class ForwardRuleEngine:
+    """Deterministic 10-operation parent-to-child sound-change executor."""
+
+    def __init__(
+        self,
+        *,
+        phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+        candidate_inventory: Iterable[str] | None = None,
+    ) -> None:
+        self.phoneme_classes: dict[str, tuple[str, ...]] = {
+            cid: tuple(members) for cid, members in (phoneme_classes or {}).items()
+        }
+        self.candidate_inventory: tuple[str, ...] | None = (
+            tuple(dict.fromkeys(candidate_inventory))
+            if candidate_inventory is not None
+            else None
+        )
+
+    def parse(
+        self,
+        dsl: str,
+        *,
+        operation: ForwardRuleOperation | str | None = None,
+        rule_id: str = "r1",
+        tier: ProsodicTier | str = ProsodicTier.SEGMENTAL,
+        respect_compound_boundary: bool = True,
+        notes: str = "",
+    ) -> ParsedForwardRule:
+        return parse_forward_rule(
+            dsl,
+            operation=operation,
+            rule_id=rule_id,
+            tier=tier,
+            phoneme_classes=self.phoneme_classes,
+            respect_compound_boundary=respect_compound_boundary,
+            notes=notes,
+        )
+
+    def _matches_prosodic(
+        self,
+        anchor: SyllablePositionAnchor,
+        prosody: ProsodicWordStructure,
+        token_index: int,
+    ) -> bool:
+        if anchor == "any":
+            return True
+        if token_index < 0 or token_index >= len(prosody.slot_roles):
+            return False
+        role = prosody.slot_roles[token_index]
+        if anchor in {"onset", "medial", "nucleus", "coda"}:
+            return role == anchor
+        syl = prosody.syllable_for_index(token_index)
+        if syl is None:
+            return False
+        if anchor == "stressed":
+            return syl.stressed
+        if anchor == "unstressed":
+            return not syl.stressed
+        if anchor in {"checked_stop_coda", "sonorant_coda", "open"}:
+            return syl.syllable_type == anchor
+        return False
+
+    def _matches_token(
+        self,
+        matcher: ForwardTokenMatcher,
+        token: str,
+        prosody: ProsodicWordStructure | None = None,
+        token_index: int | None = None,
+    ) -> bool:
+        if token in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            return matcher.kind == "literal" and token in matcher.literals
+        if (
+            matcher.prosodic_slot != "any"
+            and prosody is not None
+            and token_index is not None
+            and not self._matches_prosodic(matcher.prosodic_slot, prosody, token_index)
+        ):
+            return False
+
+        if matcher.kind == "literal":
+            return token in matcher.literals
+        if matcher.kind == "disjunction":
+            return token in matcher.literals
+        if matcher.kind == "any_vowel":
+            return is_vowel_segment(token)
+        if matcher.kind == "any_consonant":
+            return (
+                not is_vowel_segment(token)
+                and not is_tone_token(token)
+                and token not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            )
+        if matcher.kind == "feature_predicate":
+            return segment_matches_features(token, matcher.feature_predicates)
+        if matcher.kind == "class" and matcher.class_id is not None:
+            if matcher.class_id in self.phoneme_classes:
+                in_class = token in self.phoneme_classes[matcher.class_id]
+            else:
+                in_class = segment_matches_builtin_class(token, matcher.class_id)
+            if not in_class:
+                return False
+            if matcher.feature_predicates:
+                return segment_matches_features(token, matcher.feature_predicates)
+            return True
+        return False
+
+    def _compound_domain_bounds(
+        self,
+        segments: tuple[str, ...],
+        index: int,
+        respect_compound_boundary: bool,
+    ) -> tuple[int, int]:
+        """Return ``[dom_start, dom_end)`` delimited by ``+`` when ``respect_compound_boundary``."""
+        if not respect_compound_boundary:
+            return 0, len(segments)
+        lo = index
+        while lo > 0 and segments[lo - 1] != "+":
+            lo -= 1
+        hi = index
+        while hi < len(segments) and segments[hi] != "+":
+            hi += 1
+        return lo, hi
+
+    def _environment_matches(
+        self,
+        rule: ParsedForwardRule,
+        segments: tuple[str, ...],
+        prosody: ProsodicWordStructure,
+        span_start: int,
+        span_end: int,
+    ) -> bool:
+        anchor_idx = span_start if span_start < len(segments) else max(0, span_start - 1)
+        dom_start, dom_end = self._compound_domain_bounds(
+            segments, anchor_idx, rule.respect_compound_boundary
+        )
+
+        # Prosodic environment anchor check.
+        if rule.environment_prosodic_anchor != "any":
+            env_anchor = rule.environment_prosodic_anchor
+            if span_start == span_end:
+                # Epenthesis: respect left-vs-right placement of standalone @prosodic anchor relative to '_'.
+                r_idx = span_end
+                while r_idx < dom_end and segments[r_idx] == "-":
+                    r_idx += 1
+                l_idx = span_start - 1
+                while l_idx >= dom_start and segments[l_idx] == "-":
+                    l_idx -= 1
+                right_ok = r_idx < dom_end and self._matches_prosodic(env_anchor, prosody, r_idx)
+                left_ok = l_idx >= dom_start and self._matches_prosodic(env_anchor, prosody, l_idx)
+                if rule.environment_prosodic_side == "right":
+                    if not right_ok:
+                        return False
+                elif rule.environment_prosodic_side == "left":
+                    if not left_ok:
+                        return False
+                elif not (right_ok or left_ok):
+                    return False
+            elif env_anchor in {"stressed", "unstressed", "checked_stop_coda", "sonorant_coda", "open"}:
+                if not any(
+                    self._matches_prosodic(env_anchor, prosody, idx)
+                    for idx in range(span_start, span_end)
+                ):
+                    return False
+            elif env_anchor == "coda":
+                span_len = span_end - span_start
+                if span_len == 1:
+                    if not self._matches_prosodic("coda", prosody, span_start):
+                        return False
+                else:
+                    # For 2-token rules: either last matched token is coda (e.g. $VOWEL $STOP in CL)
+                    # OR token immediately following the span is coda (e.g. $LIQUID $VOWEL before @coda in metathesis).
+                    last_is_coda = self._matches_prosodic("coda", prosody, span_end - 1)
+                    next_idx = span_end
+                    while next_idx < dom_end and segments[next_idx] == "-":
+                        next_idx += 1
+                    next_is_coda = next_idx < dom_end and self._matches_prosodic("coda", prosody, next_idx)
+                    if not (last_is_coda or next_is_coda):
+                        return False
+            else:
+                if not any(
+                    self._matches_prosodic(env_anchor, prosody, idx)
+                    for idx in range(span_start, span_end)
+                ):
+                    return False
+
+        # Left context (transparent across `-`, stops at `+` domain boundary).
+        cursor = span_start - 1
+        for matcher in reversed(rule.left_context):
+            while cursor >= dom_start and (
+                segments[cursor] == "-" or is_tone_token(segments[cursor])
+            ):
+                cursor -= 1
+            if cursor < dom_start or not self._matches_token(matcher, segments[cursor], prosody, cursor):
+                return False
+            cursor -= 1
+        if rule.word_initial:
+            while cursor >= dom_start and (
+                segments[cursor] == "-" or is_tone_token(segments[cursor])
+            ):
+                cursor -= 1
+            if cursor >= dom_start:
+                return False
+
+        # Right context (transparent across `-`, stops at `+` domain boundary).
+        cursor = span_end
+        for matcher in rule.right_context:
+            while cursor < dom_end and (
+                segments[cursor] == "-" or is_tone_token(segments[cursor])
+            ):
+                cursor += 1
+            if cursor >= dom_end or not self._matches_token(matcher, segments[cursor], prosody, cursor):
+                return False
+            cursor += 1
+        if rule.word_final:
+            while cursor < dom_end and (
+                segments[cursor] == "-" or is_tone_token(segments[cursor])
+            ):
+                cursor += 1
+            if cursor < dom_end:
+                return False
+
+        return True
+
+    def _materialize_replacement(
+        self,
+        rule: ParsedForwardRule,
+        matched_tokens: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        out: list[str] = []
+        for idx, atom in enumerate(rule.replacements):
+            if atom.kind == "zero":
+                continue
+            if atom.kind == "literal" and atom.literal is not None:
+                out.append(atom.literal)
+            elif atom.kind == "feature_delta":
+                src = matched_tokens[min(idx, len(matched_tokens) - 1)]
+                out.append(
+                    apply_feature_delta(
+                        src,
+                        atom.feature_deltas,
+                        candidate_inventory=self.candidate_inventory,
+                    )
+                )
+            elif atom.kind == "backref" and atom.backref_index is not None:
+                ref = atom.backref_index - 1
+                if ref >= len(matched_tokens):
+                    raise ValueError(
+                        f"Backreference \\{atom.backref_index} out of range for {len(matched_tokens)} targets"
+                    )
+                out.append(matched_tokens[ref])
+            elif atom.kind == "backref_delta" and atom.backref_index is not None:
+                ref = atom.backref_index - 1
+                if ref >= len(matched_tokens):
+                    raise ValueError(
+                        f"Backreference \\{atom.backref_index} out of range for {len(matched_tokens)} targets"
+                    )
+                out.append(
+                    apply_feature_delta(
+                        matched_tokens[ref],
+                        atom.feature_deltas,
+                        candidate_inventory=self.candidate_inventory,
+                    )
+                )
+        return tuple(out)
+
+    def _find_target_span(
+        self,
+        rule: ParsedForwardRule,
+        segments: tuple[str, ...],
+        prosody: ProsodicWordStructure,
+        start_idx: int,
+    ) -> tuple[int, tuple[str, ...]] | None:
+        """Match ``rule.targets`` starting at ``start_idx`` within one ``+``-domain (transparent across ``-``)."""
+        if start_idx >= len(segments) or segments[start_idx] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            return None
+        _, dom_end = self._compound_domain_bounds(
+            segments, start_idx, rule.respect_compound_boundary
+        )
+        matched: list[str] = []
+        cursor = start_idx
+        for t_idx, matcher in enumerate(rule.targets):
+            if t_idx > 0:
+                while cursor < dom_end and segments[cursor] == "-":
+                    cursor += 1
+            if cursor >= dom_end or segments[cursor] == "+":
+                return None
+            if not self._matches_token(matcher, segments[cursor], prosody, cursor):
+                return None
+            matched.append(segments[cursor])
+            cursor += 1
+        return cursor, tuple(matched)
+
+    def _apply_vowel_harmony(
+        self,
+        rule: ParsedForwardRule,
+        segments: tuple[str, ...],
+        prosody: ProsodicWordStructure,
+        analysis: FormAnalysis | None,
+        form_id: str,
+    ) -> ForwardFormStep:
+        """Execute non-local ``[tier=vowel]`` harmony skipping all intervening consonants."""
+        progressive = bool(rule.left_context) or not bool(rule.right_context)
+        trigger_matcher = (
+            rule.left_context[-1]
+            if rule.left_context
+            else (rule.right_context[0] if rule.right_context else None)
+        )
+        target_matcher = rule.targets[0]
+
+        out = list(segments)
+        locations: list[MatchLocation] = []
+        # Split into `+`-delimited domains when respecting compound boundaries.
+        domains: list[tuple[int, int]] = []
+        start = 0
+        for idx, tok in enumerate(segments):
+            if rule.respect_compound_boundary and tok == "+":
+                if idx > start:
+                    domains.append((start, idx))
+                start = idx + 1
+        if start < len(segments):
+            domains.append((start, len(segments)))
+
+        for dom_lo, dom_hi in domains:
+            vowel_indices = [i for i in range(dom_lo, dom_hi) if is_vowel_segment(out[i])]
+            if len(vowel_indices) < 2:
+                continue
+            if progressive:
+                for pos in range(1, len(vowel_indices)):
+                    prev_idx = vowel_indices[pos - 1]
+                    curr_idx = vowel_indices[pos]
+                    if trigger_matcher is not None and not self._matches_token(
+                        trigger_matcher, out[prev_idx], prosody, prev_idx
+                    ):
+                        continue
+                    if self._matches_token(target_matcher, out[curr_idx], prosody, curr_idx):
+                        rep = self._materialize_replacement(rule, (out[curr_idx],))
+                        if len(rep) == 1 and rep[0] != out[curr_idx]:
+                            out[curr_idx] = rep[0]
+                            locations.append(
+                                MatchLocation(
+                                    start_token=curr_idx,
+                                    end_token=curr_idx + 1,
+                                    replacement_length=1,
+                                )
+                            )
+            else:
+                for pos in range(len(vowel_indices) - 2, -1, -1):
+                    next_idx = vowel_indices[pos + 1]
+                    curr_idx = vowel_indices[pos]
+                    if trigger_matcher is not None and not self._matches_token(
+                        trigger_matcher, out[next_idx], prosody, next_idx
+                    ):
+                        continue
+                    if self._matches_token(target_matcher, out[curr_idx], prosody, curr_idx):
+                        rep = self._materialize_replacement(rule, (out[curr_idx],))
+                        if len(rep) == 1 and rep[0] != out[curr_idx]:
+                            out[curr_idx] = rep[0]
+                            locations.append(
+                                MatchLocation(
+                                    start_token=curr_idx,
+                                    end_token=curr_idx + 1,
+                                    replacement_length=1,
+                                )
+                            )
+
+        locations.sort(key=lambda loc: loc.start_token)
+        out_tuple = tuple(out)
+        applied = bool(locations)
+        status = ApplicationStatus.APPLIED if applied else ApplicationStatus.TARGET_ABSENT
+        remapped = analysis
+        if applied and analysis is not None:
+            fr = FormRuleResult(
+                form_id=form_id,
+                input_segments=segments,
+                output_segments=out_tuple,
+                status=status,
+                locations=tuple(locations),
+                explanation="vowel harmony applied",
+            )
+            remapped = remap_form_analysis_for_rule(
+                analysis, rule, fr, lossless=True, rule_id=rule.rule_id
+            )
+        return ForwardFormStep(
+            rule_id=rule.rule_id,
+            operation=rule.operation,
+            dsl=rule.dsl,
+            input_segments=segments,
+            output_segments=out_tuple,
+            status=status,
+            locations=tuple(locations),
+            applied=applied,
+            remapped_analysis=remapped,
+            explanation=(
+                f"vowel harmony applied at {len(locations)} vowel-tier position(s)"
+                if applied
+                else "no vowel-tier harmony trigger/target pair matched"
+            ),
+        )
+
+    def _apply_prosodic_coupled(
+        self,
+        rule: ParsedForwardRule,
+        segments: tuple[str, ...],
+        prosody: ProsodicWordStructure,
+        analysis: FormAnalysis | None,
+        form_id: str,
+    ) -> ForwardFormStep:
+        """Execute ``TONOGENESIS_CODA`` or ``REGISTROGENESIS_ONSET`` syllable-by-syllable."""
+        edits: list[tuple[int, int, tuple[str, ...], str]] = []
+        target_matcher = rule.targets[0]
+
+        for syl in prosody.syllables:
+            if rule.operation == ForwardRuleOperation.TONOGENESIS_CODA:
+                candidate_indices = syl.coda_indices
+            else:
+                candidate_indices = syl.onset_indices
+
+            matched_idx: int | None = None
+            for idx in candidate_indices:
+                if self._matches_token(target_matcher, segments[idx], prosody, idx):
+                    matched_idx = idx
+                    break
+            if matched_idx is None:
+                continue
+
+            rep = self._materialize_replacement(rule, (segments[matched_idx],))
+            # Coupled segmental edit.
+            edits.append((matched_idx, matched_idx + 1, rep, "left_piece"))
+
+            # Coupled tone / register insertion or replacement at syllable end.
+            supraseg_val = (
+                rule.coupled_tone_value
+                if rule.operation == ForwardRuleOperation.TONOGENESIS_CODA
+                else rule.coupled_register_value
+            )
+            if supraseg_val is not None:
+                if syl.tone_indices:
+                    t_start = syl.tone_indices[0]
+                    t_end = syl.tone_indices[-1] + 1
+                    edits.append((t_start, t_end, (supraseg_val,), "left_piece"))
+                else:
+                    # Insert right after last index of this syllable.
+                    insert_pos = max(syl.all_indices) + 1
+                    edits.append((insert_pos, insert_pos, (supraseg_val,), "left_piece"))
+
+        if not edits:
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=segments,
+                output_segments=segments,
+                status=ApplicationStatus.TARGET_ABSENT,
+                locations=(),
+                applied=False,
+                remapped_analysis=analysis,
+                explanation=f"{rule.operation.value}: no matching syllable trigger",
+            )
+
+        # Merge/sort edits by span start without overlap.
+        edits.sort(key=lambda e: (e[0], e[1]))
+        out: list[str] = []
+        locs: list[MatchLocation] = []
+        cursor = 0
+        for s_tok, e_tok, rep_toks, anchor in edits:
+            if s_tok < cursor:
+                continue
+            out.extend(segments[cursor:s_tok])
+            out.extend(rep_toks)
+            locs.append(
+                MatchLocation(
+                    start_token=s_tok,
+                    end_token=e_tok,
+                    replacement_length=len(rep_toks),
+                    insertion_anchor=anchor,  # type: ignore[arg-type]
+                )
+            )
+            cursor = e_tok
+        out.extend(segments[cursor:])
+        out_tuple = tuple(out)
+
+        # Guard against emptying form.
+        if not any(t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t) for t in out_tuple):
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=segments,
+                output_segments=segments,
+                status=ApplicationStatus.WOULD_EMPTY_FORM,
+                locations=(),
+                applied=False,
+                remapped_analysis=analysis,
+                explanation="coupled prosodic rule refused: would empty segmental stem",
+            )
+
+        remapped = analysis
+        if analysis is not None:
+            fr = FormRuleResult(
+                form_id=form_id,
+                input_segments=segments,
+                output_segments=out_tuple,
+                status=ApplicationStatus.APPLIED,
+                locations=tuple(locs),
+                explanation=f"{rule.operation.value} applied",
+            )
+            remapped = remap_form_analysis_for_rule(
+                analysis, rule, fr, lossless=True, rule_id=rule.rule_id
+            )
+        return ForwardFormStep(
+            rule_id=rule.rule_id,
+            operation=rule.operation,
+            dsl=rule.dsl,
+            input_segments=segments,
+            output_segments=out_tuple,
+            status=ApplicationStatus.APPLIED,
+            locations=tuple(locs),
+            applied=True,
+            remapped_analysis=remapped,
+            explanation=f"{rule.operation.value} applied on {len(locs)} edit site(s)",
+        )
+
+    def apply_rule(
+        self,
+        rule: ParsedForwardRule,
+        segments: Sequence[str],
+        *,
+        analysis: FormAnalysis | None = None,
+        form_id: str = "form",
+    ) -> ForwardFormStep:
+        """Apply one ``ParsedForwardRule`` to ``segments`` with lossless ``FormAnalysis`` remap."""
+        segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+        if not segs:
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=(),
+                output_segments=(),
+                status=ApplicationStatus.TARGET_ABSENT,
+                applied=False,
+                remapped_analysis=analysis,
+                explanation="empty input segments",
+            )
+
+        prosody = analyze_prosodic_word(segs, form_id=form_id)
+
+        if rule.operation == ForwardRuleOperation.VOWEL_HARMONY or rule.tier == ProsodicTier.VOWEL:
+            return self._apply_vowel_harmony(rule, segs, prosody, analysis, form_id)
+
+        if rule.operation in {
+            ForwardRuleOperation.TONOGENESIS_CODA,
+            ForwardRuleOperation.REGISTROGENESIS_ONSET,
+        }:
+            return self._apply_prosodic_coupled(rule, segs, prosody, analysis, form_id)
+
+        # Zero-width EPENTHESIS.
+        if rule.operation == ForwardRuleOperation.EPENTHESIS:
+            inserted = self._materialize_replacement(rule, ())
+            raw_sites: list[int] = []
+            for pos in range(len(segs) + 1):
+                if self._environment_matches(rule, segs, prosody, pos, pos):
+                    raw_sites.append(pos)
+            # Collapse consecutive zero-width sites straddling transparent '-' affix boundary tokens.
+            insert_sites: list[int] = []
+            for pos in raw_sites:
+                if insert_sites and all(
+                    segs[k] == "-" for k in range(insert_sites[-1], pos)
+                ):
+                    continue
+                insert_sites.append(pos)
+            if not insert_sites:
+                return ForwardFormStep(
+                    rule_id=rule.rule_id,
+                    operation=rule.operation,
+                    dsl=rule.dsl,
+                    input_segments=segs,
+                    output_segments=segs,
+                    status=ApplicationStatus.CONTEXT_MISMATCH,
+                    locations=(),
+                    applied=False,
+                    remapped_analysis=analysis,
+                    explanation="epenthesis environment did not match",
+                )
+            out: list[str] = []
+            locs: list[MatchLocation] = []
+            cursor = 0
+            for pos in insert_sites:
+                out.extend(segs[cursor:pos])
+                out.extend(inserted)
+                anchor: str = "left_piece" if pos > 0 else "right_piece"
+                locs.append(
+                    MatchLocation(
+                        start_token=pos,
+                        end_token=pos,
+                        replacement_length=len(inserted),
+                        insertion_anchor=anchor,  # type: ignore[arg-type]
+                    )
+                )
+                cursor = pos
+            out.extend(segs[cursor:])
+            out_tuple = tuple(out)
+            remapped = analysis
+            if analysis is not None:
+                fr = FormRuleResult(
+                    form_id=form_id,
+                    input_segments=segs,
+                    output_segments=out_tuple,
+                    status=ApplicationStatus.APPLIED,
+                    locations=tuple(locs),
+                    explanation="epenthesis applied",
+                )
+                remapped = remap_form_analysis_for_rule(
+                    analysis, rule, fr, lossless=True, rule_id=rule.rule_id
+                )
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=segs,
+                output_segments=out_tuple,
+                status=ApplicationStatus.APPLIED,
+                locations=tuple(locs),
+                applied=True,
+                remapped_analysis=remapped,
+                explanation=f"epenthesis inserted {list(inserted)} at {len(locs)} position(s)",
+            )
+
+        # Segmental span operations: SUBSTITUTE, DELETE, COALESCE, SPLIT, METATHESIS, COMPENSATORY_LENGTHENING.
+        target_hits = 0
+        applied_spans: list[tuple[int, int, tuple[str, ...]]] = []
+        idx = 0
+        while idx < len(segs):
+            found = self._find_target_span(rule, segs, prosody, idx)
+            if found is None:
+                idx += 1
+                continue
+            span_end, matched_tokens = found
+            target_hits += 1
+            if self._environment_matches(rule, segs, prosody, idx, span_end):
+                rep = self._materialize_replacement(rule, matched_tokens)
+                # Preserve internal `-` only if not coalescing/deleting across it and replacement is 1:1.
+                if rep != segs[idx:span_end]:
+                    applied_spans.append((idx, span_end, rep))
+                idx = span_end
+            else:
+                idx += 1
+
+        if target_hits == 0:
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=segs,
+                output_segments=segs,
+                status=ApplicationStatus.TARGET_ABSENT,
+                locations=(),
+                applied=False,
+                remapped_analysis=analysis,
+                explanation="target absent",
+            )
+        if not applied_spans:
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=segs,
+                output_segments=segs,
+                status=ApplicationStatus.CONTEXT_MISMATCH,
+                locations=(),
+                applied=False,
+                remapped_analysis=analysis,
+                explanation="target present but environment mismatched or change was vacuous",
+            )
+
+        out_list: list[str] = []
+        locs_list: list[MatchLocation] = []
+        cursor = 0
+        for s_tok, e_tok, rep_toks in applied_spans:
+            out_list.extend(segs[cursor:s_tok])
+            out_list.extend(rep_toks)
+            locs_list.append(
+                MatchLocation(
+                    start_token=s_tok,
+                    end_token=e_tok,
+                    replacement_length=len(rep_toks),
+                )
+            )
+            cursor = e_tok
+        out_list.extend(segs[cursor:])
+        out_tuple = tuple(out_list)
+
+        # WOULD_EMPTY_FORM guard.
+        has_phonetic = any(
+            tok not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(tok)
+            for tok in out_tuple
+        )
+        if not has_phonetic:
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=segs,
+                output_segments=segs,
+                status=ApplicationStatus.WOULD_EMPTY_FORM,
+                locations=(),
+                applied=False,
+                remapped_analysis=analysis,
+                explanation=(
+                    "rule matched, but applying it would empty the stem; "
+                    "form carried through unchanged (WOULD_EMPTY_FORM)"
+                ),
+            )
+
+        remapped = analysis
+        if analysis is not None:
+            fr = FormRuleResult(
+                form_id=form_id,
+                input_segments=segs,
+                output_segments=out_tuple,
+                status=ApplicationStatus.APPLIED,
+                locations=tuple(locs_list),
+                explanation=f"{rule.operation.value} applied",
+            )
+            remapped = remap_form_analysis_for_rule(
+                analysis, rule, fr, lossless=True, rule_id=rule.rule_id
+            )
+        return ForwardFormStep(
+            rule_id=rule.rule_id,
+            operation=rule.operation,
+            dsl=rule.dsl,
+            input_segments=segs,
+            output_segments=out_tuple,
+            status=ApplicationStatus.APPLIED,
+            locations=tuple(locs_list),
+            applied=True,
+            remapped_analysis=remapped,
+            explanation=f"{rule.operation.value} applied at {len(locs_list)} location(s)",
+        )
+
+    def apply_cascade(
+        self,
+        rules: Sequence[ParsedForwardRule],
+        segments: Sequence[str],
+        *,
+        concept_id: str = "concept",
+        parent_form_id: str | None = None,
+        analysis: FormAnalysis | None = None,
+    ) -> ForwardDerivationTrace:
+        """Apply an ordered cascade ``rules[0] >> ... >> rules[k-1]`` to one form."""
+        cur_segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+        cur_analysis = analysis
+        steps: list[ForwardFormStep] = []
+        for rule in rules:
+            step = self.apply_rule(
+                rule,
+                cur_segs,
+                analysis=cur_analysis,
+                form_id=parent_form_id or concept_id,
+            )
+            steps.append(step)
+            cur_segs = step.output_segments
+            cur_analysis = step.remapped_analysis
+        return ForwardDerivationTrace(
+            concept_id=concept_id,
+            parent_form_id=parent_form_id,
+            input_segments=tuple(unicodedata.normalize("NFC", s) for s in segments),
+            predicted_segments=cur_segs,
+            steps=tuple(steps),
+            final_analysis=cur_analysis,
+        )
+
+
+__all__ = [
+    "ForwardRuleEngine",
+    "parse_forward_rule",
+]

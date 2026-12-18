@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from .common import NonEmptyStr, WorkbenchModel
 
 EVIDENCE_CONTRACT_VERSION = "units-v2"
+UNITS_V3_CONTRACT_VERSION = "units-v3"
 COUNT_SEMANTICS_VERSION = "independent-etyma-v1"
 
 
@@ -26,6 +27,9 @@ class PieceSource(WorkbenchModel):
     segment_indices: tuple[int, ...] = ()
 
 
+PieceRole = Literal["root", "prefix", "suffix", "infix", "reduplicant"]
+
+
 class EvidencePiece(WorkbenchModel):
     unit_id: NonEmptyStr
     cognate_set_id: NonEmptyStr | None = None
@@ -33,6 +37,9 @@ class EvidencePiece(WorkbenchModel):
     segment_indices: tuple[int, ...] = Field(min_length=1)
     sources: tuple[PieceSource, ...] = ()
     column_ids: tuple[NonEmptyStr, ...] = ()
+    occurrence_index: int = Field(default=1, ge=1)
+    piece_role: PieceRole | None = None
+    discontinuous_group_id: NonEmptyStr | None = None
 
     @model_validator(mode="after")
     def indices_in_order(self):
@@ -41,6 +48,19 @@ class EvidencePiece(WorkbenchModel):
         if self.segment_indices[0] < 0:
             raise ValueError("piece positions must be non-negative")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_piece(self, handler: Any) -> dict[str, Any]:
+        # Omit units-v3 optional metadata when at default values so legacy units-v2
+        # digests and JSON payloads stay 100% byte-identical.
+        data: dict[str, Any] = handler(self)
+        if self.occurrence_index == 1:
+            data.pop("occurrence_index", None)
+        if self.piece_role is None:
+            data.pop("piece_role", None)
+        if self.discontinuous_group_id is None:
+            data.pop("discontinuous_group_id", None)
+        return data
 
 
 class FormAnalysis(WorkbenchModel):
@@ -52,9 +72,11 @@ class FormAnalysis(WorkbenchModel):
 
     @model_validator(mode="after")
     def unique_occurrences(self):
-        ids = [piece.unit_id for piece in self.pieces]
-        if len(set(ids)) != len(ids):
-            raise ValueError("repeated units need distinct occurrence unit_ids; no piece may overwrite another")
+        occ_keys = [(piece.unit_id, piece.occurrence_index) for piece in self.pieces]
+        if len(set(occ_keys)) != len(occ_keys):
+            raise ValueError(
+                "repeated units need distinct (unit_id, occurrence_index) keys; no piece may overwrite another"
+            )
         return self
 
     def validate_segments(self, length: int) -> None:
@@ -64,6 +86,30 @@ class FormAnalysis(WorkbenchModel):
 
     def compatibility_key(self) -> str:
         """Linguistic claims, excluding their separately retained histories."""
+        has_v3_meta = any(
+            p.occurrence_index != 1
+            or p.piece_role is not None
+            or p.discontinuous_group_id is not None
+            for p in self.pieces
+        )
+        if has_v3_meta:
+            return digest(
+                [
+                    self.order_status,
+                    [
+                        (
+                            p.unit_id,
+                            p.cognate_set_id,
+                            p.kind,
+                            p.segment_indices,
+                            p.occurrence_index,
+                            p.piece_role,
+                            p.discontinuous_group_id,
+                        )
+                        for p in self.pieces
+                    ],
+                ]
+            )
         return digest([self.order_status, [(p.unit_id, p.cognate_set_id, p.kind, p.segment_indices)
                                           for p in self.pieces]])
 

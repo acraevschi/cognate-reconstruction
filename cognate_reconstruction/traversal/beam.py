@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -127,6 +127,11 @@ class BeamPolicy:
         }
 
 TIE_BREAK_POLICY = "segment-lexicographic"
+FEATURE_NATURALNESS_TIE_BREAK_POLICY = "feature-naturalness-v1"
+SUPPORTED_TIE_BREAK_POLICIES = (
+    TIE_BREAK_POLICY,
+    FEATURE_NATURALNESS_TIE_BREAK_POLICY,
+)
 """How equal-mass candidates are ordered, chosen rather than inherited.
 
 Candidates that score exactly the same still have to come out of the sort in
@@ -199,22 +204,95 @@ def decided_by_tie_break(distribution: ConceptCandidateDistribution) -> bool:
     return abs(candidates[0].log_score - candidates[1].log_score) < TIE_BREAK_EPSILON
 
 
+def _is_simplex_stem(segments: Sequence[str]) -> bool:
+    """Heuristic distinguishing unaffixed/non-reduplicated simplex stems from affixed/reduplicated forms."""
+    if not segments:
+        return False
+    if any(tok in {"+", "-"} for tok in segments):
+        return False
+    # Check exact full reduplication (e.g. ('ʔ','o','n','e','ʔ','o','n','e')).
+    n = len(segments)
+    if n >= 4 and n % 2 == 0 and tuple(segments[: n // 2]) == tuple(segments[n // 2 :]):
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class AdaptiveBeamRetentionPolicy:
+    """Retains cumulative mass >= ``target_cumulative_mass`` in ``[min_candidates, max_candidates]``
+    plus a reserved simplex-stem diversity slot preventing truncation of simplex stems."""
+
+    target_cumulative_mass: float = 0.98
+    min_candidates: int = 3
+    max_candidates: int = 12
+    reserve_simplex_stem_slot: bool = True
+
+    def __post_init__(self) -> None:
+        if not (0.0 < self.target_cumulative_mass <= 1.0):
+            raise ValueError("target_cumulative_mass must be in (0.0, 1.0]")
+        if self.min_candidates < 1 or self.max_candidates < self.min_candidates:
+            raise ValueError("require 1 <= min_candidates <= max_candidates")
+
+    def select(
+        self,
+        bucketed: Sequence[tuple[tuple[tuple[str, ...], str], float]],
+    ) -> list[tuple[tuple[tuple[str, ...], str], float]]:
+        """Select retained entries from sorted ``(key, log_score)`` pairs."""
+        if not bucketed:
+            return []
+        if len(bucketed) <= self.min_candidates:
+            return list(bucketed)
+
+        total_lse = _logsumexp(score for _, score in bucketed)
+        selected: list[tuple[tuple[tuple[str, ...], str], float]] = []
+        cum_mass = 0.0
+        for idx, entry in enumerate(bucketed):
+            if idx >= self.max_candidates:
+                break
+            selected.append(entry)
+            cum_mass += math.exp(min(0.0, entry[1] - total_lse))
+            if len(selected) >= self.min_candidates and cum_mass >= self.target_cumulative_mass:
+                break
+
+        if self.reserve_simplex_stem_slot and len(bucketed) > len(selected):
+            has_simplex = any(_is_simplex_stem(entry[0][0]) for entry in selected)
+            if not has_simplex:
+                # Find the highest-scoring simplex stem remaining outside the cutoff.
+                best_simplex = next(
+                    (entry for entry in bucketed[len(selected) :] if _is_simplex_stem(entry[0][0])),
+                    None,
+                )
+                if best_simplex is not None:
+                    if len(selected) < self.max_candidates:
+                        selected.append(best_simplex)
+                    else:
+                        selected[-1] = best_simplex
+        return selected
+
+
 def normalize_and_prune(
     node_id: str,
     concept_id: str,
     raw_candidates: Iterable[RawCandidate],
     *,
     beam_width: int,
+    tie_break_policy: str = TIE_BREAK_POLICY,
+    naturalness_scorer: Callable[[tuple[str, ...]], float] | None = None,
+    daughter_forms: Sequence[Sequence[str]] = (),
+    adaptive_retention: AdaptiveBeamRetentionPolicy | None = None,
 ) -> ConceptCandidateDistribution:
-    """Merge identical strings, retain top N by log mass, and normalize.
+    """Merge identical strings, retain top N (or adaptive mass) by log mass, and normalize.
 
-    Ordering is by descending log mass, and equal masses are broken by
-    `TIE_BREAK_POLICY` — ascending lexicographic order of the segment tuple.
-    That tie-break is deliberate and deliberately arbitrary: it exists so runs
-    reproduce, and it asserts nothing about which of two equally supported
-    reconstructions is the better historical hypothesis. Read `TIE_BREAK_POLICY`
-    before treating the winner of a tie as a finding.
+    Ordering is by descending log mass. Equal masses within ``TIE_BREAK_EPSILON``
+    are broken by ``tie_break_policy``:
+    - ``"segment-lexicographic"`` (default, bit-identical legacy fixed-tree policy), or
+    - ``"feature-naturalness-v1"`` (28-feature directional naturalness prior,
+      falling back to lexicographic order only on exact naturalness ties).
     """
+    if tie_break_policy not in SUPPORTED_TIE_BREAK_POLICIES:
+        raise ValueError(
+            f"Unsupported tie_break_policy {tie_break_policy!r}; expected one of {SUPPORTED_TIE_BREAK_POLICIES}"
+        )
     grouped_scores: dict[tuple, list[float]] = defaultdict(list)
     grouped_derivations: dict[tuple, list[CandidateDerivation]] = defaultdict(list)
     analyses = {}
@@ -231,13 +309,29 @@ def normalize_and_prune(
         ((key, _logsumexp(scores)) for key, scores in grouped_scores.items()),
         key=lambda item: -item[1],
     )
+
+    scorer = naturalness_scorer
+    if tie_break_policy == FEATURE_NATURALNESS_TIE_BREAK_POLICY and scorer is None and daughter_forms:
+        from cognate_reconstruction.phonology.naturalness import candidate_naturalness_score
+
+        scorer = lambda segs: candidate_naturalness_score(segs, daughter_forms)
+
     def _flush_bucket(entries: list[tuple[tuple, float]]) -> list[tuple[tuple, float]]:
-        entries.sort(key=lambda entry: (_tie_break_key(entry[0][0]), entry[0][1]))
+        if tie_break_policy == FEATURE_NATURALNESS_TIE_BREAK_POLICY and scorer is not None:
+            entries.sort(
+                key=lambda entry: (
+                    -round(float(scorer(entry[0][0])), 9),
+                    _tie_break_key(entry[0][0]),
+                    entry[0][1],
+                )
+            )
+        else:
+            entries.sort(key=lambda entry: (_tie_break_key(entry[0][0]), entry[0][1]))
         if len(entries) <= 1:
             return entries
         # Snap tied candidates within TIE_BREAK_EPSILON to the bucket's exact
         # mean log-score so ConceptCandidateDistribution's descending-probability
-        # invariant holds cleanly after lexicographic tie-breaking.
+        # invariant holds cleanly after tie-breaking.
         snapped = math.fsum(score for _, score in entries) / len(entries)
         return [(key, snapped) for key, _ in entries]
 
@@ -255,7 +349,10 @@ def normalize_and_prune(
             anchor_score = item[1]
     if bucket:
         bucketed.extend(_flush_bucket(bucket))
-    merged = bucketed[:beam_width]
+    if adaptive_retention is not None:
+        merged = adaptive_retention.select(bucketed)
+    else:
+        merged = bucketed[:beam_width]
     normalizer = _logsumexp(score for _, score in merged)
     candidates = tuple(
         ReconstructionCandidate(
@@ -269,9 +366,10 @@ def normalize_and_prune(
         )
         for key, score in merged
     )
+    retained_count = len(merged)
     return ConceptCandidateDistribution(concept_id=concept_id, candidates=candidates,
         pre_prune_candidate_count=len(grouped_scores) if any(a[0] is not None for a in analyses.values()) else None,
-        pruned_candidate_count=max(0, len(grouped_scores) - beam_width) if any(a[0] is not None for a in analyses.values()) else None)
+        pruned_candidate_count=max(0, len(grouped_scores) - retained_count) if any(a[0] is not None for a in analyses.values()) else None)
 
 
 def make_leaf_beam(lexicon: LanguageLexicon, *, beam_width: int, carry_analysis: bool = True) -> NodeBeamState:

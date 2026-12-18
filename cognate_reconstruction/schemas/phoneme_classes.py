@@ -349,6 +349,46 @@ class PhonemeClassRegistry:
                 )
         return tuple(warnings)
 
+    @classmethod
+    def resolve_from_features(
+        cls,
+        features: Sequence[str],
+        input_visible_segments: Iterable[str],
+    ) -> tuple[str, ...]:
+        """Resolve ``PhonemeClassDefinition.features`` strictly over ``input_visible_segments``.
+
+        Zero-leakage invariant: returned members are ALWAYS a sorted subset of
+        ``input_visible_segments`` evaluated by the 28-feature BIPA parser,
+        never introducing unattested proto-phonemes.
+        """
+        from cognate_reconstruction.phonology.features import resolve_segments_from_features
+
+        return resolve_segments_from_features(features, input_visible_segments)
+
+    @classmethod
+    def build_definition_from_features(
+        cls,
+        *,
+        class_id: str,
+        features: Sequence[str],
+        input_visible_segments: Iterable[str],
+        scope_node_ids: Sequence[str] = (),
+        description: str | None = None,
+    ) -> PhonemeClassDefinition:
+        """Build a zero-leakage ``PhonemeClassDefinition`` from feature predicates."""
+        members = cls.resolve_from_features(features, input_visible_segments)
+        if not members:
+            raise ValueError(
+                f"Feature predicates {list(features)} matched no segments in input_visible_segments"
+            )
+        return PhonemeClassDefinition(
+            class_id=class_id,
+            features=tuple(features),
+            members=members,
+            scope_node_ids=tuple(scope_node_ids),
+            description=description,
+        )
+
 
 def load_phoneme_classes_file(path: Path | str) -> PhonemeClassFileSpec:
     """Load and validate a JSON or YAML `PhonemeClassFileSpec` from disk."""

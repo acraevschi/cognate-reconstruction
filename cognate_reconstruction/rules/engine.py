@@ -78,16 +78,26 @@ def _context_matches(rule: ParsedSoundRule, sequence: tuple[str, ...], start: in
 
 def remap_form_analysis_for_rule(
     analysis: FormAnalysis,
-    rule: ParsedSoundRule,
+    rule: ParsedSoundRule | object | None,
     result: FormRuleResult,
+    *,
+    lossless: bool | None = None,
+    rule_id: str | None = None,
 ) -> FormAnalysis | None:
-    """Remap `FormAnalysis` piece segment indices across one applied rule.
+    """Remap ``FormAnalysis`` piece segment indices across one applied rule.
 
-    Returns the preserved `FormAnalysis` with updated `segment_indices` whenever
-    every match lies strictly inside a single piece and every piece retains at
-    least one segment in the output. Returns `None` when a multi-token rule
-    spans two or more distinct pieces (ambiguous piece assignment) or when a
-    deletion empties a piece cleanly.
+    Handles:
+    1. Monotonic offset shifts (substitutions, splits, partial deletions),
+    2. Zero-width epenthesis (``loc.start_token == loc.end_token``) anchored via
+       ``loc.insertion_anchor`` (``left_piece`` / ``right_piece`` / ``boundary_piece``),
+    3. Cross-piece coalescence (``fused:<u1>+<u2>``) in lossless mode, and
+    4. Complete piece deletion (``deleted_piece:<unit_id>@<rule_id>`` in notes)
+       in lossless mode without wiping surviving pieces to ``whole:unknown``.
+
+    Backward compatibility: when called from legacy ``RuleBasedReconstructor``
+    with a ``ParsedSoundRule`` whose locations carry ``replacement_length=None``
+    and ``lossless is None``, cross-piece matches and piece-emptying deletions
+    preserve the historical ``None`` return.
     """
     if not result.locations:
         return analysis
@@ -97,45 +107,188 @@ def remap_form_analysis_for_rule(
     )
     if positions != tuple(range(input_len)):
         return None
+
+    has_extended_loc = any(
+        loc.replacement_length is not None or loc.start_token == loc.end_token
+        for loc in result.locations
+    )
+    effective_lossless = (
+        lossless
+        if lossless is not None
+        else (has_extended_loc or not isinstance(rule, ParsedSoundRule))
+    )
+    effective_rule_id = (
+        rule_id
+        or getattr(rule, "rule_id", None)
+        or "rule"
+    )
+    default_rep_len = (
+        len(rule.replacement.tokens)
+        if isinstance(rule, ParsedSoundRule)
+        else 0
+    )
+
     owner = [0] * input_len
     for piece_idx, piece in enumerate(analysis.pieces):
         for seg_idx in piece.segment_indices:
             owner[seg_idx] = piece_idx
 
-    rep_len = len(rule.replacement.tokens)
-    new_indices_by_piece: list[list[int]] = [[] for _ in analysis.pieces]
+    # Union-find / merge groups for cross-piece coalescence in lossless mode.
+    group_parent = list(range(len(analysis.pieces)))
+
+    def _find(p_idx: int) -> int:
+        while group_parent[p_idx] != p_idx:
+            group_parent[p_idx] = group_parent[group_parent[p_idx]]
+            p_idx = group_parent[p_idx]
+        return p_idx
+
+    def _union_in_order(piece_indices: Sequence[int]) -> int:
+        ordered = sorted({_find(p) for p in piece_indices})
+        head = ordered[0]
+        for other in ordered[1:]:
+            group_parent[other] = head
+        return head
+
+    def _choose_epenthesis_piece(loc: MatchLocation) -> int:
+        pos = loc.start_token
+        left_p = owner[pos - 1] if pos > 0 else None
+        right_p = owner[pos] if pos < input_len else None
+        if loc.insertion_anchor == "boundary_piece":
+            if left_p is not None and analysis.pieces[left_p].kind == "boundary":
+                return _find(left_p)
+            if right_p is not None and analysis.pieces[right_p].kind == "boundary":
+                return _find(right_p)
+            if left_p is not None:
+                return _find(left_p)
+            return _find(right_p if right_p is not None else 0)
+        if loc.insertion_anchor == "right_piece":
+            if right_p is not None:
+                return _find(right_p)
+            return _find(left_p if left_p is not None else 0)
+        # Default: "left_piece"
+        if left_p is not None:
+            return _find(left_p)
+        return _find(right_p if right_p is not None else 0)
+
+    new_indices_by_group: list[list[int]] = [[] for _ in analysis.pieces]
     in_cursor = 0
     out_cursor = 0
+
     for loc in result.locations:
-        touched_pieces = {
-            owner[i] for i in range(loc.start_token, loc.end_token)
-        }
-        if len(touched_pieces) != 1:
+        if loc.start_token < in_cursor or loc.end_token > input_len:
             return None
         for i in range(in_cursor, loc.start_token):
-            new_indices_by_piece[owner[i]].append(out_cursor)
+            new_indices_by_group[_find(owner[i])].append(out_cursor)
             out_cursor += 1
-        target_piece = owner[loc.start_token]
+
+        rep_len = (
+            loc.replacement_length
+            if loc.replacement_length is not None
+            else default_rep_len
+        )
+        if loc.start_token == loc.end_token:
+            # Zero-width epenthesis.
+            target_group = _choose_epenthesis_piece(loc)
+        else:
+            touched = sorted({owner[i] for i in range(loc.start_token, loc.end_token)})
+            if len(touched) > 1:
+                if not effective_lossless:
+                    return None
+                # Fuse all spanned pieces into one canonical group (moving any already-assigned indices).
+                head = _union_in_order(touched)
+                for p_idx in touched:
+                    if p_idx != head and new_indices_by_group[p_idx]:
+                        new_indices_by_group[head].extend(new_indices_by_group[p_idx])
+                        new_indices_by_group[p_idx].clear()
+                target_group = head
+            else:
+                target_group = _find(touched[0])
+
         for _ in range(rep_len):
-            new_indices_by_piece[target_piece].append(out_cursor)
+            new_indices_by_group[target_group].append(out_cursor)
             out_cursor += 1
         in_cursor = loc.end_token
+
     for i in range(in_cursor, input_len):
-        new_indices_by_piece[owner[i]].append(out_cursor)
+        new_indices_by_group[_find(owner[i])].append(out_cursor)
         out_cursor += 1
 
     if out_cursor != len(result.output_segments):
         return None
-    if any(not idxs for idxs in new_indices_by_piece):
+
+    # Consolidate merged piece groups.
+    members_by_head: dict[int, list[int]] = {}
+    for p_idx in range(len(analysis.pieces)):
+        head = _find(p_idx)
+        members_by_head.setdefault(head, []).append(p_idx)
+        if p_idx != head and new_indices_by_group[p_idx]:
+            new_indices_by_group[head].extend(new_indices_by_group[p_idx])
+            new_indices_by_group[p_idx].clear()
+
+    remapped_pieces = []
+    extra_notes: list[str] = []
+    for head in sorted(members_by_head):
+        member_indices = members_by_head[head]
+        idxs = tuple(sorted(set(new_indices_by_group[head])))
+        member_pieces = [analysis.pieces[i] for i in member_indices]
+        if not idxs:
+            if not effective_lossless:
+                return None
+            for deleted in member_pieces:
+                extra_notes.append(f"deleted_piece:{deleted.unit_id}@{effective_rule_id}")
+            continue
+        if len(member_pieces) == 1:
+            remapped_pieces.append(
+                member_pieces[0].model_copy(update={"segment_indices": idxs})
+            )
+        else:
+            # Cross-piece coalescence: lossless fused:<u1>+<u2> provenance!
+            non_boundary = [p for p in member_pieces if p.kind != "boundary"]
+            label_pieces = non_boundary if non_boundary else member_pieces
+            fused_unit_id = "fused:" + "+".join(p.unit_id for p in label_pieces)
+            fused_kind = next(
+                (p.kind for p in label_pieces if p.kind in ("cognate", "whole")),
+                label_pieces[0].kind,
+            )
+            fused_cog = next(
+                (p.cognate_set_id for p in label_pieces if p.cognate_set_id is not None),
+                None,
+            )
+            fused_sources = tuple(
+                dict.fromkeys(src for p in member_pieces for src in p.sources)
+            )
+            fused_columns = tuple(
+                dict.fromkeys(col for p in member_pieces for col in p.column_ids)
+            )
+            remapped_pieces.append(
+                member_pieces[0].model_copy(
+                    update={
+                        "unit_id": fused_unit_id,
+                        "cognate_set_id": fused_cog,
+                        "kind": fused_kind,
+                        "segment_indices": idxs,
+                        "sources": fused_sources,
+                        "column_ids": fused_columns,
+                    }
+                )
+            )
+
+    if not remapped_pieces:
         return None
 
-    remapped_pieces = tuple(
-        piece.model_copy(update={"segment_indices": tuple(new_idxs)})
-        for piece, new_idxs in zip(
-            analysis.pieces, new_indices_by_piece, strict=True
-        )
+    # Sort pieces by first segment index and verify exact surface-order partition.
+    remapped_pieces.sort(key=lambda piece: piece.segment_indices[0])
+    flat = tuple(idx for piece in remapped_pieces for idx in piece.segment_indices)
+    if flat != tuple(range(len(result.output_segments))):
+        return None
+
+    updated_notes = tuple(dict.fromkeys((*analysis.notes, *extra_notes)))
+    return analysis.model_copy(
+        update={
+            "pieces": tuple(remapped_pieces),
+            "notes": updated_notes,
+        }
     )
-    return analysis.model_copy(update={"pieces": remapped_pieces})
 
 
 def _select_non_overlapping(

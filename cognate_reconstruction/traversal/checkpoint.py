@@ -23,6 +23,8 @@ from cognate_reconstruction.schemas.traversal import ReconstructionStep
 from cognate_reconstruction.schemas.wordlist_input import WordlistInput
 from cognate_reconstruction.schemas.workspace import (
     HumanInterventionMessage,
+    PersistedNodeHypothesis,
+    PersistedUnitsV3IdMap,
     WorkspaceDeltaEntry,
     WorkspaceSnapshot,
 )
@@ -62,6 +64,12 @@ class WorkspaceSessionCheckpoint(WorkbenchModel):
     )
     human_reply_shield_active: bool = False
     finalized: bool = False
+    stored_node_hypotheses: dict[NonEmptyStr, PersistedNodeHypothesis] = Field(
+        default_factory=dict
+    )
+    units_v3_id_maps: dict[NonEmptyStr, PersistedUnitsV3IdMap] = Field(
+        default_factory=dict
+    )
 
 
 class FamilyCheckpoint(WorkbenchModel):

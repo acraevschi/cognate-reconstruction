@@ -25,8 +25,13 @@ from cognate_reconstruction.schemas.workspace import (
     LedgerKind,
     MutationCommitResult,
     OrderedSoundRule,
+    PersistedNodeHypothesis,
+    PersistedUnitsV3IdMap,
+    PersistedUnitsV3LocalIdEntry,
+    PersistedUnitsV3PatternIdEntry,
     TreeNodeState,
     WorkingBoard,
+    WorkspaceAlignmentOverlayRecord,
     WorkspaceDeltaEntry,
     WorkspaceEvent,
     WorkspaceSnapshot,
@@ -308,10 +313,19 @@ class FamilyWorkspace:
         self._event_counter: int = 0
         self.board_renderer = board_renderer or WorkingBoardRenderer()
         self.id_allocator = WorkspaceIdAllocator(id_counters)
+        # Runtime node-scoped caches for M4 multi-pass synthesis, units-v3 rebinding & overlays
+        self._node_hypotheses: dict[str, dict[str, Any]] = {}
+        self._node_alignment_maps: dict[str, Any] = {}
+        self._restored_units_v3_id_maps: dict[str, PersistedUnitsV3IdMap] = {}
+        self._segmentation_overlays: dict[str, dict[str, tuple[str, ...]]] = {}
+        self._alignment_overlays: dict[str, tuple[WorkspaceAlignmentOverlayRecord, ...]] = {}
+        self._node_beam_candidates: dict[str, dict[str, list[tuple[tuple[str, ...], float]]]] = {}
+        self._node_anomalies: dict[str, tuple[Any, ...]] = {}
 
         if snapshot_store is not None:
             self._snapshots = snapshot_store
             self._sync_allocator_from_snapshot(self._snapshots.latest)
+            self._sync_runtime_mirrors_from_snapshot(self._snapshots.latest)
             _validate_workspace_invariants(
                 self._snapshots.latest,
                 taxa_by_id=self.taxa_by_id,
@@ -403,11 +417,70 @@ class FamilyWorkspace:
             self.id_allocator.observe("archived_clade", arch.archive_id)
         if snapshot.active_segmentation_overlay_id:
             self.id_allocator.observe("seg_overlay", snapshot.active_segmentation_overlay_id)
+        for seg_ov_id in snapshot.segmentation_overlays:
+            self.id_allocator.observe("seg_overlay", seg_ov_id)
         if snapshot.active_alignment_overlay_id:
             self.id_allocator.observe("aln_overlay", snapshot.active_alignment_overlay_id)
+        for aln_ov_id in snapshot.alignment_overlays:
+            self.id_allocator.observe("aln_overlay", aln_ov_id)
         for proto in snapshot.node_proto_lexicons.values():
             if proto.hypothesis_id:
                 self.id_allocator.observe("hypothesis", proto.hypothesis_id)
+
+    def _sync_runtime_mirrors_from_snapshot(
+        self,
+        snapshot: WorkspaceSnapshot,
+        *,
+        previous_snapshot: WorkspaceSnapshot | None = None,
+    ) -> None:
+        """Keep in-memory runtime overlay/beam/anomaly mirrors aligned with ``snapshot``."""
+        if (
+            previous_snapshot is None
+            or snapshot.segmentation_overlays != previous_snapshot.segmentation_overlays
+        ):
+            self._segmentation_overlays = {
+                ov_id: {fid: tuple(segs) for fid, segs in entries.items()}
+                for ov_id, entries in snapshot.segmentation_overlays.items()
+            }
+        if (
+            previous_snapshot is None
+            or snapshot.alignment_overlays != previous_snapshot.alignment_overlays
+        ):
+            self._alignment_overlays = {
+                ov_id: tuple(records)
+                for ov_id, records in snapshot.alignment_overlays.items()
+            }
+        if (
+            previous_snapshot is None
+            or snapshot.node_proto_lexicons != previous_snapshot.node_proto_lexicons
+        ):
+            prev_nids = (
+                set(previous_snapshot.node_proto_lexicons.keys())
+                if previous_snapshot is not None
+                else set()
+            )
+            curr_nids = set(snapshot.node_proto_lexicons.keys())
+            for removed_nid in prev_nids - curr_nids:
+                self._node_beam_candidates.pop(removed_nid, None)
+                self._node_anomalies.pop(removed_nid, None)
+            for nid, proto in snapshot.node_proto_lexicons.items():
+                if proto.beam_candidates_by_concept:
+                    self._node_beam_candidates[nid] = {
+                        cid: [(tuple(segs), float(prob)) for segs, prob in cands]
+                        for cid, cands in proto.beam_candidates_by_concept.items()
+                    }
+                elif previous_snapshot is not None and (
+                    nid not in previous_snapshot.node_proto_lexicons
+                    or previous_snapshot.node_proto_lexicons[nid].beam_candidates_by_concept
+                ):
+                    self._node_beam_candidates.pop(nid, None)
+                if proto.anomalies:
+                    self._node_anomalies[nid] = tuple(proto.anomalies)
+                elif previous_snapshot is not None and (
+                    nid not in previous_snapshot.node_proto_lexicons
+                    or previous_snapshot.node_proto_lexicons[nid].anomalies
+                ):
+                    self._node_anomalies.pop(nid, None)
 
     def add_event_listener(self, listener: EventListener) -> None:
         """Attach an optional WorkspaceEvent listener (e.g. M6 WorkspaceEventBus)."""
@@ -598,6 +671,9 @@ class FamilyWorkspace:
 
         delta_entry = self._snapshots.record(candidate)
         self.id_allocator.restore(staged_allocator.snapshot())
+        self._sync_runtime_mirrors_from_snapshot(
+            candidate, previous_snapshot=prev_snapshot
+        )
 
         added_nodes = tuple(sorted(set(candidate.nodes) - set(prev_snapshot.nodes)))
         removed_nodes = tuple(sorted(set(prev_snapshot.nodes) - set(candidate.nodes)))
@@ -821,6 +897,170 @@ class FamilyWorkspace:
         latest, deltas = self._snapshots.export_checkpoint_pair()
         return latest, deltas, self.id_counters()
 
+    def export_runtime_state(
+        self,
+    ) -> tuple[dict[str, PersistedNodeHypothesis], dict[str, PersistedUnitsV3IdMap]]:
+        """Export stored ``h*`` node hypotheses and canonical ``units-v3`` ID maps for v4.0 resume."""
+        from cognate_reconstruction.alignment.correspondence_sets import (
+            _collect_all_unit_occurrences,
+            _compute_canonical_id_maps,
+        )
+
+        persisted_hyps: dict[str, PersistedNodeHypothesis] = {}
+        for h_id, rec in sorted(self._node_hypotheses.items()):
+            raw_claims = rec.get("claims_by_pattern", {})
+            dumped_claims: dict[str, dict[str, Any]] = {}
+            for pid, claim in sorted(raw_claims.items()):
+                if hasattr(claim, "model_dump"):
+                    dumped_claims[str(pid)] = claim.model_dump(mode="json")
+                elif isinstance(claim, Mapping):
+                    dumped_claims[str(pid)] = dict(claim)
+            raw_reflexes = rec.get("claim_reflexes_by_pattern", {})
+            dumped_reflexes = {
+                str(pid): tuple(ref)
+                for pid, ref in sorted(raw_reflexes.items())
+            }
+            raw_overrides = rec.get("concept_overrides", {})
+            dumped_overrides = {
+                str(cid): tuple(segs)
+                for cid, segs in sorted(raw_overrides.items())
+            }
+            raw_protos = rec.get("proto_forms_by_concept", {})
+            dumped_protos = {
+                str(cid): tuple(segs)
+                for cid, segs in sorted(raw_protos.items())
+            }
+            raw_beam = rec.get("beam_by_concept", {})
+            dumped_beam = {
+                str(cid): tuple((tuple(segs), float(prob)) for segs, prob in cands)
+                for cid, cands in sorted(raw_beam.items())
+            }
+            persisted_hyps[h_id] = PersistedNodeHypothesis(
+                hypothesis_id=h_id,
+                node_id=str(rec["node_id"]),
+                child_ids=tuple(rec.get("child_ids", ())),
+                evidence_revision=rec.get("evidence_revision"),
+                claims_by_pattern=dumped_claims,
+                claim_reflexes_by_pattern=dumped_reflexes,
+                concept_overrides=dumped_overrides,
+                residue_policy=rec.get("residue_policy", "retain_from_witness"),
+                residue_witness_child_id=rec.get("residue_witness_child_id"),
+                proto_forms_by_concept=dumped_protos,
+                beam_by_concept=dumped_beam,
+                unaccounted_column_rate=float(rec.get("unaccounted_column_rate", 0.0)),
+                tie_break_policy=str(rec.get("tie_break_policy", "segment-lexicographic")),
+                aligner_kind=rec.get("aligner_kind", "feature_msa"),
+            )
+
+        persisted_maps: dict[str, PersistedUnitsV3IdMap] = dict(
+            self._restored_units_v3_id_maps
+        )
+        for cache_key, aln_map in sorted(self._node_alignment_maps.items()):
+            node_id, _, aligner_kind = cache_key.partition(":")
+            cols = tuple(aln_map.variety_ids)
+            map_key = (cols, "")
+            local_map = aln_map._canonical_unit_set_ids.get(map_key)
+            pat_map = aln_map._canonical_pattern_ids.get(map_key)
+            if local_map is None or pat_map is None:
+                occ = _collect_all_unit_occurrences(aln_map, cols)
+                local_map, pat_map = _compute_canonical_id_maps(aln_map, cols, occ, "")
+            persisted_maps[cache_key] = PersistedUnitsV3IdMap(
+                cache_key=cache_key,
+                node_id=node_id,
+                aligner_kind=(
+                    "syllable_tier" if aligner_kind == "syllable_tier" else "feature_msa"
+                ),
+                variety_ids=cols,
+                evidence_revision=aln_map.evidence_revision,
+                concept_revisions=dict(aln_map.concept_revisions),
+                local_id_entries=tuple(
+                    PersistedUnitsV3LocalIdEntry(
+                        reflexes=tuple(ref),
+                        scope_id=scope_id,
+                        set_id=uid,
+                    )
+                    for (ref, scope_id), uid in sorted(
+                        local_map.items(),
+                        key=lambda kv: (
+                            kv[1],
+                            tuple("" if x is None else x for x in kv[0][0]),
+                            kv[0][1] or "",
+                        ),
+                    )
+                ),
+                pattern_id_entries=tuple(
+                    PersistedUnitsV3PatternIdEntry(
+                        reflexes=tuple(ref),
+                        category=cat,
+                        pattern_id=pid,
+                    )
+                    for (ref, cat), pid in sorted(
+                        pat_map.items(),
+                        key=lambda kv: (
+                            kv[1],
+                            tuple("" if x is None else x for x in kv[0][0]),
+                            kv[0][1],
+                        ),
+                    )
+                ),
+            )
+        return persisted_hyps, persisted_maps
+
+    def restore_runtime_state(
+        self,
+        *,
+        stored_node_hypotheses: Mapping[str, PersistedNodeHypothesis | Mapping[str, Any]] | None = None,
+        units_v3_id_maps: Mapping[str, PersistedUnitsV3IdMap | Mapping[str, Any]] | None = None,
+    ) -> None:
+        """Restore persisted ``h*`` node hypotheses and ``units-v3`` canonical ID maps."""
+        if stored_node_hypotheses:
+            for h_id, raw in stored_node_hypotheses.items():
+                model = (
+                    raw
+                    if isinstance(raw, PersistedNodeHypothesis)
+                    else PersistedNodeHypothesis.model_validate(raw)
+                )
+                self.id_allocator.observe("hypothesis", model.hypothesis_id)
+                self._node_hypotheses[model.hypothesis_id] = {
+                    "hypothesis_id": model.hypothesis_id,
+                    "node_id": model.node_id,
+                    "child_ids": tuple(model.child_ids),
+                    "evidence_revision": model.evidence_revision,
+                    "claims_by_pattern": {
+                        pid: dict(spec)
+                        for pid, spec in model.claims_by_pattern.items()
+                    },
+                    "claim_reflexes_by_pattern": {
+                        pid: tuple(ref)
+                        for pid, ref in model.claim_reflexes_by_pattern.items()
+                    },
+                    "concept_overrides": {
+                        cid: tuple(segs)
+                        for cid, segs in model.concept_overrides.items()
+                    },
+                    "residue_policy": model.residue_policy,
+                    "residue_witness_child_id": model.residue_witness_child_id,
+                    "proto_forms_by_concept": {
+                        cid: tuple(segs)
+                        for cid, segs in model.proto_forms_by_concept.items()
+                    },
+                    "beam_by_concept": {
+                        cid: [(tuple(segs), float(prob)) for segs, prob in cands]
+                        for cid, cands in model.beam_by_concept.items()
+                    },
+                    "unaccounted_column_rate": float(model.unaccounted_column_rate),
+                    "tie_break_policy": model.tie_break_policy,
+                    "aligner_kind": model.aligner_kind,
+                }
+        if units_v3_id_maps:
+            for cache_key, raw_map in units_v3_id_maps.items():
+                model_map = (
+                    raw_map
+                    if isinstance(raw_map, PersistedUnitsV3IdMap)
+                    else PersistedUnitsV3IdMap.model_validate(raw_map)
+                )
+                self._restored_units_v3_id_maps[cache_key] = model_map
+
     @classmethod
     def from_checkpoint_state(
         cls,
@@ -831,16 +1071,23 @@ class FamilyWorkspace:
         id_counters: WorkspaceIdCounters,
         event_listener: EventListener | None = None,
         board_renderer: WorkingBoardRenderer | None = None,
+        stored_node_hypotheses: Mapping[str, PersistedNodeHypothesis | Mapping[str, Any]] | None = None,
+        units_v3_id_maps: Mapping[str, PersistedUnitsV3IdMap | Mapping[str, Any]] | None = None,
     ) -> FamilyWorkspace:
-        """Rehydrate ``FamilyWorkspace`` (all revisions 0..R + monotonic counters) from checkpoint."""
+        """Rehydrate ``FamilyWorkspace`` (all revisions 0..R + monotonic counters + M4 runtime state) from checkpoint."""
         store = WorkspaceSnapshotStore.from_checkpoint(latest_snapshot, delta_journal)
-        return cls(
+        ws = cls(
             wordlist_input,
             event_listener=event_listener,
             board_renderer=board_renderer,
             id_counters=id_counters,
             snapshot_store=store,
         )
+        ws.restore_runtime_state(
+            stored_node_hypotheses=stored_node_hypotheses,
+            units_v3_id_maps=units_v3_id_maps,
+        )
+        return ws
 
 
 __all__ = [

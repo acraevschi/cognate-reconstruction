@@ -1536,10 +1536,14 @@ def test_family_session_orchestrator_executes_topology_tools_and_interruptibilit
     ):
         assert required_concept in fam_prompt
 
-    # Verify fixed-tree default_tool_registry() does not include workspace topology tools
+    # Verify fixed-tree default_tool_registry() does not include workspace/topology-exclusive tools
     fixed_names = {d.name for d in default_tool_registry().definitions()}
     ws_names = {d.name for d in default_workspace_tool_registry().definitions()}
-    assert {
+    topology_and_workspace_exclusive = {
+        "read_working_board",
+        "set_board_focus",
+        "query_workspace_ledger",
+        "compact_context",
         "propose_clade",
         "test_clade_consistency",
         "dissolve_clade",
@@ -1547,8 +1551,14 @@ def test_family_session_orchestrator_executes_topology_tools_and_interruptibilit
         "diagnose_root_asymmetries",
         "reroot_tree",
         "revert_workspace",
-    } <= ws_names
-    assert fixed_names.isdisjoint(ws_names)
+        "edit_branch_rules",
+        "verify_branch_derivation",
+        "verify_family_derivation",
+        "survey_node_dossier",
+        "commit_node_proto_lexicon",
+    }
+    assert topology_and_workspace_exclusive <= ws_names
+    assert fixed_names.isdisjoint(topology_and_workspace_exclusive)
 
     # 3. Run FamilySessionOrchestrator through a full scripted topology exploration sequence
     wl = _build_canonical_abcd_wordlist()

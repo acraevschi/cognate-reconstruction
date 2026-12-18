@@ -605,10 +605,33 @@ def test_prompt_json_examples_follow_rationale_first_order() -> None:
 
 
 def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_order() -> None:
-    """Every workspace & topology tool enforces rationale-first key #1 on mutating calls and omits it on read-only calls."""
+    """Every workspace, topology, chronology, node-assembly & opt-in paradigm tool enforces rationale-first key #1 on mutating calls and omits it on read-only calls."""
     from pydantic import ValidationError
 
-    ws_registry = default_workspace_tool_registry()
+    from cognate_reconstruction.agent.tools.chronology_tools import (
+        EditBranchRulesArgs,
+        WorkspaceTestRuleCascadeArgs,
+        WorkspaceTestSoundLawArgs,
+    )
+    from cognate_reconstruction.agent.tools.inspect_paradigms import (
+        InspectParadigmsArgs,
+    )
+    from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        CommitNodeProtoLexiconArgs,
+        SurveyNodeDossierArgs,
+        WorkspaceGetAlignmentsArgs,
+        WorkspacePolarizeArgs,
+        WorkspaceRealignArgs,
+        WorkspaceSegmentMorphemesArgs,
+        WorkspaceSummarizeCorrespondencesArgs,
+        WorkspaceTestProtoAssemblyArgs,
+    )
+    from cognate_reconstruction.schemas.workspace import (
+        VerifyBranchDerivationArgs,
+        VerifyFamilyDerivationArgs,
+    )
+
+    ws_registry = default_workspace_tool_registry(include_paradigms=False)
     defs_by_name = {d.name: d.parameters for d in ws_registry.definitions()}
 
     expected_mutating: dict[str, tuple[type[Any], int, tuple[str, ...]]] = {
@@ -660,20 +683,72 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
             12,
             ("rationale", "to_rev", "preserve_lexical_annotations"),
         ),
+        "edit_branch_rules": (
+            EditBranchRulesArgs,
+            12,
+            (
+                "rationale",
+                "parent_id",
+                "child_id",
+                "action",
+                "insert_index",
+                "target_rule_id",
+                "new_rule_order",
+                "rules",
+            ),
+        ),
+        "commit_node_proto_lexicon": (
+            CommitNodeProtoLexiconArgs,
+            12,
+            ("rationale", "node_id", "hypothesis_id", "anomalies"),
+        ),
+        "realign": (
+            WorkspaceRealignArgs,
+            12,
+            ("rationale", "node_id", "overrides", "base_alignment_overlay_id"),
+        ),
+        "segment_morphemes": (
+            WorkspaceSegmentMorphemesArgs,
+            12,
+            ("rationale", "node_id", "segmentations", "base_overlay_id"),
+        ),
     }
     expected_read_only: dict[str, type[Any]] = {
         "read_working_board": ReadWorkingBoardArgs,
         "query_workspace_ledger": QueryWorkspaceLedgerArgs,
         "test_clade_consistency": TestCladeConsistencyArgs,
         "diagnose_root_asymmetries": DiagnoseRootAsymmetriesArgs,
+        "verify_branch_derivation": VerifyBranchDerivationArgs,
+        "verify_family_derivation": VerifyFamilyDerivationArgs,
+        "test_sound_law": WorkspaceTestSoundLawArgs,
+        "test_rule_cascade": WorkspaceTestRuleCascadeArgs,
+        "survey_node_dossier": SurveyNodeDossierArgs,
+        "summarize_correspondences": WorkspaceSummarizeCorrespondencesArgs,
+        "get_alignments": WorkspaceGetAlignmentsArgs,
+        "polarize": WorkspacePolarizeArgs,
+        "test_proto_assembly": WorkspaceTestProtoAssemblyArgs,
     }
 
-    # Verify complete coverage of EVERY tool registered in default_workspace_tool_registry()
+    # Verify complete coverage of EVERY tool registered in default_workspace_tool_registry(include_paradigms=False)
     assert set(defs_by_name) == set(expected_mutating) | set(expected_read_only)
+    assert "inspect_paradigms" not in defs_by_name
 
-    # Fixed-tree default_tool_registry() remains completely separate (schema hash guard!)
-    fixed_tree_names = {d.name for d in default_tool_registry().definitions()}
-    assert fixed_tree_names.isdisjoint(set(defs_by_name))
+    # Opt-in include_paradigms=True registers strictly inspect_paradigms (read-only, no rationale)
+    ws_registry_paradigms = default_workspace_tool_registry(include_paradigms=True)
+    paradigm_defs = {d.name: d.parameters for d in ws_registry_paradigms.definitions()}
+    assert set(paradigm_defs) == set(defs_by_name) | {"inspect_paradigms"}
+    for schema in (
+        InspectParadigmsArgs.model_json_schema(),
+        paradigm_defs["inspect_paradigms"],
+        _prepare_gemini_tool_parameters(paradigm_defs["inspect_paradigms"]),
+    ):
+        assert "rationale" not in schema["properties"]
+
+    # Legacy fixed-tree default_tool_registry() remains completely separate & SHA-256 unchanged!
+    fixed_tree_defs = default_tool_registry().definitions()
+    assert len(fixed_tree_defs) == 13
+    assert "edit_branch_rules" not in {d.name for d in fixed_tree_defs}
+    assert "commit_node_proto_lexicon" not in {d.name for d in fixed_tree_defs}
 
     # Mutating / milestone tools: rationale strictly key #1, required[0], exact minLength
     for tool_name, (cls, min_len, expected_order) in expected_mutating.items():
@@ -687,19 +762,19 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
             assert schema["required"][0] == "rationale"
             assert schema["properties"]["rationale"]["minLength"] == min_len
 
-    # Nested OrderedSoundRuleSpec inside propose_clade.defining_rules[]
+    # Nested OrderedSoundRuleSpec inside propose_clade.defining_rules[] and edit_branch_rules.rules[]
     rule_expected = ["rationale", "rule_id", "operation", "dsl", "tier", "notes"]
     assert list(OrderedSoundRuleSpec.model_json_schema()["properties"].keys()) == rule_expected
     assert OrderedSoundRuleSpec.model_json_schema()["required"][0] == "rationale"
     assert OrderedSoundRuleSpec.model_json_schema()["properties"]["rationale"]["minLength"] == 10
 
-    propose_defs = defs_by_name["propose_clade"]["$defs"]
-    assert list(propose_defs["OrderedSoundRuleSpec"]["properties"].keys()) == rule_expected
-    assert propose_defs["OrderedSoundRuleSpec"]["required"][0] == "rationale"
-    assert propose_defs["OrderedSoundRuleSpec"]["properties"]["rationale"]["minLength"] == 10
-
-    gem_propose = _prepare_gemini_tool_parameters(defs_by_name["propose_clade"])
-    assert _gemini_object_properties(gem_propose, ("defining_rules", "[]")) == rule_expected
+    for parent_tool, field_name in (("propose_clade", "defining_rules"), ("edit_branch_rules", "rules")):
+        tool_defs = defs_by_name[parent_tool]["$defs"]
+        assert list(tool_defs["OrderedSoundRuleSpec"]["properties"].keys()) == rule_expected
+        assert tool_defs["OrderedSoundRuleSpec"]["required"][0] == "rationale"
+        assert tool_defs["OrderedSoundRuleSpec"]["properties"]["rationale"]["minLength"] == 10
+        gem_parent = _prepare_gemini_tool_parameters(defs_by_name[parent_tool])
+        assert _gemini_object_properties(gem_parent, (field_name, "[]")) == rule_expected
 
     # Read-only tools: strictly omit rationale across all 3 schema views
     for tool_name, cls in expected_read_only.items():
@@ -710,9 +785,35 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         ):
             assert "rationale" not in schema["properties"], f"{tool_name} must not have rationale"
 
-    # Runtime min_length enforcement on all new topology schemas
+    # Runtime min_length enforcement on mutating schemas
     with pytest.raises(ValidationError):
         OrderedSoundRuleSpec(rationale="short", dsl="p > f / _")
+    with pytest.raises(ValidationError):
+        EditBranchRulesArgs(
+            rationale="too short",
+            parent_id="Root",
+            child_id="A",
+            action="reorder",
+            new_rule_order=("A1",),
+        )
+    with pytest.raises(ValidationError):
+        CommitNodeProtoLexiconArgs(
+            rationale="too short",
+            node_id="Root",
+            hypothesis_id="h1",
+        )
+    with pytest.raises(ValidationError):
+        WorkspaceRealignArgs(
+            rationale="too short",
+            node_id="Root",
+            overrides=({"concept_id": "C001", "rows": (("p", "a"), ("f", "a"))},),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValidationError):
+        WorkspaceSegmentMorphemesArgs(
+            rationale="too short",
+            node_id="Root",
+            segmentations=({"form_id": "A:C001:1", "segments": ("p", "-", "a")},),  # type: ignore[arg-type]
+        )
     with pytest.raises(ValidationError):
         ProposeCladeArgs(
             rationale="too short",

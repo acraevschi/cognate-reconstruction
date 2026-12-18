@@ -22,6 +22,7 @@ from cognate_reconstruction.alignment.short_ids import (
     is_semantic_shift_id,
 )
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
+from cognate_reconstruction.schemas.rules import AnomalyReport
 from cognate_reconstruction.schemas.wordlist_input import TaxonOrigin
 
 NodeOrigin = Literal["initial_polytomy", "agent_proposed", "human_steered"]
@@ -269,6 +270,72 @@ class ArchivedCladeRecord(WorkbenchModel):
         return value
 
 
+class WorkspaceAlignmentOverlayRecord(WorkbenchModel):
+    """Typed manual alignment override persisted inside a versioned workspace overlay."""
+
+    node_id: NonEmptyStr
+    concept_id: NonEmptyStr
+    unit_id: NonEmptyStr | None = None
+    rows: tuple[tuple[str | None, ...], ...] = Field(min_length=2)
+    rationale: NonEmptyStr
+
+
+class PersistedNodeHypothesis(WorkbenchModel):
+    """Checkpoint-persisted compact ``h*`` node assembly hypothesis state."""
+
+    hypothesis_id: NonEmptyStr
+    node_id: NonEmptyStr
+    child_ids: tuple[NonEmptyStr, ...] = ()
+    evidence_revision: NonEmptyStr | None = None
+    claims_by_pattern: dict[NonEmptyStr, dict[str, Any]] = Field(default_factory=dict)
+    claim_reflexes_by_pattern: dict[NonEmptyStr, tuple[str | None, ...]] = Field(
+        default_factory=dict
+    )
+    concept_overrides: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
+        default_factory=dict
+    )
+    residue_policy: Literal["retain_from_witness", "drop"] = "retain_from_witness"
+    residue_witness_child_id: NonEmptyStr | None = None
+    proto_forms_by_concept: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
+        default_factory=dict
+    )
+    beam_by_concept: dict[
+        NonEmptyStr, tuple[tuple[tuple[NonEmptyStr, ...], float], ...]
+    ] = Field(default_factory=dict)
+    unaccounted_column_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    tie_break_policy: NonEmptyStr = "segment-lexicographic"
+    aligner_kind: Literal["feature_msa", "syllable_tier"] = "feature_msa"
+
+
+class PersistedUnitsV3LocalIdEntry(WorkbenchModel):
+    """One persisted ``units-v3`` canonical local ``U*`` correspondence-set ID entry."""
+
+    reflexes: tuple[str | None, ...]
+    scope_id: str | None = None
+    set_id: NonEmptyStr
+
+
+class PersistedUnitsV3PatternIdEntry(WorkbenchModel):
+    """One persisted ``units-v3`` canonical recurrence pattern ``P*`` ID entry."""
+
+    reflexes: tuple[str | None, ...]
+    category: NonEmptyStr
+    pattern_id: NonEmptyStr
+
+
+class PersistedUnitsV3IdMap(WorkbenchModel):
+    """Checkpoint-persisted ``units-v3`` canonical ``P*``/``U*`` ID tables for one node."""
+
+    cache_key: NonEmptyStr
+    node_id: NonEmptyStr
+    aligner_kind: Literal["feature_msa", "syllable_tier"] = "feature_msa"
+    variety_ids: tuple[NonEmptyStr, ...] = ()
+    evidence_revision: NonEmptyStr | None = None
+    concept_revisions: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+    local_id_entries: tuple[PersistedUnitsV3LocalIdEntry, ...] = ()
+    pattern_id_entries: tuple[PersistedUnitsV3PatternIdEntry, ...] = ()
+
+
 class NodeProtoLexiconState(WorkbenchModel):
     """Reconstructed proto-forms & correspondence claims for one internal clade or Root."""
 
@@ -278,6 +345,10 @@ class NodeProtoLexiconState(WorkbenchModel):
     proto_forms_by_concept: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
         default_factory=dict
     )
+    beam_candidates_by_concept: dict[
+        NonEmptyStr, tuple[tuple[tuple[NonEmptyStr, ...], float], ...]
+    ] = Field(default_factory=dict)
+    anomalies: tuple[AnomalyReport, ...] = ()
     reconstructed_concept_count: int = Field(ge=0)
     total_target_concepts: int = Field(ge=0)
     unaccounted_column_rate: float = Field(ge=0.0, le=1.0)
@@ -338,6 +409,12 @@ class WorkspaceSnapshot(WorkbenchModel):
     root_ambiguity_declared: bool = False
     active_alignment_overlay_id: NonEmptyStr | None = None
     active_segmentation_overlay_id: NonEmptyStr | None = None
+    segmentation_overlays: dict[
+        NonEmptyStr, dict[NonEmptyStr, tuple[NonEmptyStr, ...]]
+    ] = Field(default_factory=dict)
+    alignment_overlays: dict[
+        NonEmptyStr, tuple[WorkspaceAlignmentOverlayRecord, ...]
+    ] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_focus_nodes_exist(self) -> WorkspaceSnapshot:
@@ -561,6 +638,10 @@ __all__ = [
     "NodeOrigin",
     "OrderedSoundRule",
     "OrthographyEmendation",
+    "PersistedNodeHypothesis",
+    "PersistedUnitsV3IdMap",
+    "PersistedUnitsV3LocalIdEntry",
+    "PersistedUnitsV3PatternIdEntry",
     "PromotedProtoRevision",
     "ProsodicTierName",
     "ProtoLexiconStatus",
@@ -569,6 +650,7 @@ __all__ = [
     "VerifyBranchDerivationArgs",
     "VerifyFamilyDerivationArgs",
     "WorkingBoard",
+    "WorkspaceAlignmentOverlayRecord",
     "WorkspaceDeltaEntry",
     "WorkspaceEvent",
     "WorkspaceSnapshot",

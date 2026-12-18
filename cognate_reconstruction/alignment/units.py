@@ -833,7 +833,8 @@ def align_tuple(forms, child_ids, aligner, *, unit_order=None, overrides=(),
 def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids=(None, None),
                  max_tuples=MAX_UNIT_TUPLES, cache=None, survey_child_beam_top_k: int | None = None,
                  diagnostics: dict[str, Any] | None = None,
-                 canonical_child_ids: Sequence[str] | None = None):
+                 canonical_child_ids: Sequence[str] | None = None,
+                 evidence_contract_version: str = EVIDENCE_CONTRACT_VERSION):
     # Source histories with the same unit claims merge in beams. Apply that
     # same canonicalization before surveying, retaining their merged sources,
     # original leaf/beam form_id provenance, and child-beam rank/prior ordering.
@@ -1075,49 +1076,95 @@ def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids
         diagnostics["truncated_tuple_concepts"] = truncated_tuple_concepts
         diagnostics["retained_tuple_mass_by_concept"] = retained_mass_by_concept
 
-    revision_payload: list[Any] = [
-        alignment_identity(aligner),
-        child_ids,
-        [(l.variety_id, sorted([(f.concept_id, semantic_form(f)) for f in l.forms], key=digest)) for l in lexicons],
-        overlay_ids,
-        [c.model_dump(mode="json") for c in unit_orders],
-        [o.model_dump(mode="json") for o in overrides],
-    ]
-    multi_component_partitions = [
-        (concept, [sorted(comp.unit_ids) for comp in comps])
-        for concept, comps in sorted(components_by_concept.items())
-        if len(comps) > 1
-    ]
-    if multi_component_partitions:
-        revision_payload.append(["p0_components_v1", multi_component_partitions])
-    if truncated_tuple_concepts:
-        revision_payload.append(
-            [
-                "best_first_truncation_v1",
-                [(c, concept_retained_counts[c]) for c in truncated_tuple_concepts],
-            ]
+    concept_revisions: dict[str, str] = {}
+    if evidence_contract_version == "units-v3":
+        align_id = alignment_identity(aligner)
+        orders_by_concept = {
+            c.concept_id: c.model_dump(mode="json") for c in unit_orders
+        }
+        overrides_by_concept: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for ov in overrides:
+            overrides_by_concept[ov.concept_id].append(ov.model_dump(mode="json"))
+        all_concepts = sorted(
+            {f.concept_id for l in lexicons for f in l.forms}
+            | set(orders_by_concept)
+            | set(overrides_by_concept)
         )
-    revision = digest(revision_payload)
+        for concept in all_concepts:
+            c_forms = [
+                (
+                    l.variety_id,
+                    sorted(
+                        [semantic_form(f) for f in l.forms if f.concept_id == concept],
+                        key=digest,
+                    ),
+                )
+                for l in lexicons
+            ]
+            c_comps = components_by_concept.get(concept, ())
+            c_payload: list[Any] = [
+                "units-v3",
+                align_id,
+                child_ids,
+                concept,
+                c_forms,
+                orders_by_concept.get(concept),
+                sorted(overrides_by_concept.get(concept, ()), key=digest),
+            ]
+            if len(c_comps) > 1:
+                c_payload.append([sorted(comp.unit_ids) for comp in c_comps])
+            if concept in truncated_concepts:
+                c_payload.append(["truncated", concept_retained_counts[concept]])
+            concept_revisions[concept] = digest(c_payload)
+        revision = digest(
+            ["units-v3-merkle", child_ids, sorted(concept_revisions.items())]
+        )
+        base_rev_tag = ""
+        rev_tag = ""
+    else:
+        revision_payload: list[Any] = [
+            alignment_identity(aligner),
+            child_ids,
+            [(l.variety_id, sorted([(f.concept_id, semantic_form(f)) for f in l.forms], key=digest)) for l in lexicons],
+            overlay_ids,
+            [c.model_dump(mode="json") for c in unit_orders],
+            [o.model_dump(mode="json") for o in overrides],
+        ]
+        multi_component_partitions = [
+            (concept, [sorted(comp.unit_ids) for comp in comps])
+            for concept, comps in sorted(components_by_concept.items())
+            if len(comps) > 1
+        ]
+        if multi_component_partitions:
+            revision_payload.append(["p0_components_v1", multi_component_partitions])
+        if truncated_tuple_concepts:
+            revision_payload.append(
+                [
+                    "best_first_truncation_v1",
+                    [(c, concept_retained_counts[c]) for c in truncated_tuple_concepts],
+                ]
+            )
+        revision = digest(revision_payload)
+        base_rev_tag = format_revision_tag(
+            segmentation_overlay_id=overlay_ids[0],
+            alignment_overlay_id=overlay_ids[1],
+            unit_orders=unit_orders,
+            has_raw_overrides=bool(overrides),
+            evidence_revision=revision,
+        )
+        rev_tag = format_revision_tag(
+            segmentation_overlay_id=overlay_ids[0],
+            alignment_overlay_id=overlay_ids[1],
+            unit_orders=unit_orders,
+            has_raw_overrides=bool(overrides),
+            evidence_revision=revision,
+            scope_columns=child_ids,
+            canonical_columns=canonical_child_ids,
+        )
     work = _EvidenceAssemblyWork(**counters)
     work._retained_tuple_mass = retained_tuple_mass
     work._truncated_tuple_concepts = truncated_tuple_concepts
     work._retained_tuple_mass_by_concept = retained_mass_by_concept
-    base_rev_tag = format_revision_tag(
-        segmentation_overlay_id=overlay_ids[0],
-        alignment_overlay_id=overlay_ids[1],
-        unit_orders=unit_orders,
-        has_raw_overrides=bool(overrides),
-        evidence_revision=revision,
-    )
-    rev_tag = format_revision_tag(
-        segmentation_overlay_id=overlay_ids[0],
-        alignment_overlay_id=overlay_ids[1],
-        unit_orders=unit_orders,
-        has_raw_overrides=bool(overrides),
-        evidence_revision=revision,
-        scope_columns=child_ids,
-        canonical_columns=canonical_child_ids,
-    )
     result_map = MultipleAlignmentMap(
         variety_ids=child_ids,
         alignments=tuple(alignments),
@@ -1127,4 +1174,6 @@ def evidence_map(lexicons, aligner, *, unit_orders=(), overrides=(), overlay_ids
     )
     object.__setattr__(result_map, "_id_revision_tag", rev_tag)
     object.__setattr__(result_map, "_id_base_revision_tag", base_rev_tag)
+    object.__setattr__(result_map, "_concept_revisions", concept_revisions)
+    object.__setattr__(result_map, "_contract_version", evidence_contract_version)
     return result_map, work

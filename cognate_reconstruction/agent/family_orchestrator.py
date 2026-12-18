@@ -344,7 +344,9 @@ class FamilySessionOrchestrator:
     ) -> None:
         self.provider = provider
         self.workspace = workspace
-        self.registry = registry or default_workspace_tool_registry()
+        self.registry = registry or default_workspace_tool_registry(
+            include_paradigms=workspace.wordlist_input.include_paradigms
+        )
         self.instructions = instructions
         self.thresholds = compute_compaction_thresholds(compaction_watermark_tokens)
         self.max_turns, self.max_tool_calls = resolve_family_session_budgets(
@@ -1296,6 +1298,7 @@ class FamilySessionOrchestrator:
         from cognate_reconstruction.traversal.checkpoint import WorkspaceSessionCheckpoint
 
         latest_snap, delta_journal, id_counters = self.workspace.export_checkpoint_state()
+        stored_hyps, units_v3_maps = self.workspace.export_runtime_state()
         return WorkspaceSessionCheckpoint(
             dataset_id=self.workspace.dataset_id,
             wordlist_input=self.workspace.wordlist_input,
@@ -1315,6 +1318,8 @@ class FamilySessionOrchestrator:
             compaction_watermark_tokens=self.thresholds.ceiling_tokens,
             human_reply_shield_active=self._human_reply_shield_active,
             finalized=self.session_context.finalized,
+            stored_node_hypotheses=stored_hyps,
+            units_v3_id_maps=units_v3_maps,
         )
 
     @classmethod
@@ -1342,6 +1347,10 @@ class FamilySessionOrchestrator:
             latest_snapshot=session_state.latest_snapshot,
             delta_journal=session_state.delta_journal,
             id_counters=session_state.id_counters,
+            stored_node_hypotheses=getattr(
+                session_state, "stored_node_hypotheses", None
+            ),
+            units_v3_id_maps=getattr(session_state, "units_v3_id_maps", None),
         )
         effective_wm = (
             compaction_watermark_tokens

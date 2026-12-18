@@ -42,6 +42,18 @@ from cognate_reconstruction.agent.tools.registry import ToolRegistry, ToolSpec
 from cognate_reconstruction.agent.tools.segment_morphemes import segment_morphemes
 from cognate_reconstruction.agent.tools.test_sound_law import test_sound_law
 from cognate_reconstruction.agent.tools.test_rule_cascade import test_rule_cascade
+from cognate_reconstruction.agent.tools.chronology_tools import (
+    chronology_tool_specs,
+    register_chronology_tools,
+)
+from cognate_reconstruction.agent.tools.inspect_paradigms import (
+    inspect_paradigms_tool_spec,
+    register_paradigm_tools,
+)
+from cognate_reconstruction.agent.tools.node_assembly_tools import (
+    node_assembly_tool_specs,
+    register_node_assembly_tools,
+)
 from cognate_reconstruction.agent.tools.topology_tools import (
     register_topology_tools,
     topology_tool_specs,
@@ -222,11 +234,17 @@ __all__ = [
     "ToolInputError",
     "ToolRegistry",
     "ToolSpec",
+    "chronology_tool_specs",
     "default_tool_registry",
     "default_workspace_tool_registry",
     "describe_session_validations",
+    "inspect_paradigms_tool_spec",
+    "node_assembly_tool_specs",
     "polarize",
     "realign",
+    "register_chronology_tools",
+    "register_node_assembly_tools",
+    "register_paradigm_tools",
     "register_topology_tools",
     "register_workspace_tools",
     "summarize_commit",

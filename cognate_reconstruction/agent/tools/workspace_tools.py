@@ -377,13 +377,35 @@ def register_workspace_tools(registry: ToolRegistry) -> ToolRegistry:
     return registry
 
 
-def default_workspace_tool_registry() -> ToolRegistry:
-    """Create a fresh ``ToolRegistry`` pre-populated with workspace board, ledger, compaction & topology tools."""
+def default_workspace_tool_registry(
+    *,
+    include_paradigms: bool = False,
+) -> ToolRegistry:
+    """Create a fresh ``ToolRegistry`` pre-populated with all workspace tools.
+
+    Always registers:
+    - 4 workspace board/ledger/compaction tools
+    - 7 polytomy topology & rooting tools
+    - 5 branch chronology & forward verification tools
+    - 8 multi-pass node synthesis & localized ``units-v3`` overlay tools
+
+    Strictly registers ``inspect_paradigms`` ONLY when ``include_paradigms=True``
+    (0 prompt tokens and 0 CPU when ``include_paradigms=False``).
+    """
+    from cognate_reconstruction.agent.tools.chronology_tools import register_chronology_tools
+    from cognate_reconstruction.agent.tools.inspect_paradigms import register_paradigm_tools
+    from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        register_node_assembly_tools,
+    )
     from cognate_reconstruction.agent.tools.topology_tools import register_topology_tools
 
     registry = ToolRegistry()
     register_workspace_tools(registry)
     register_topology_tools(registry)
+    register_chronology_tools(registry)
+    register_node_assembly_tools(registry)
+    if include_paradigms:
+        register_paradigm_tools(registry)
     return registry
 
 

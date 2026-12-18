@@ -86,7 +86,7 @@ class AlignmentResult(WorkbenchModel):
     members: tuple[AlignmentMember, ...] = Field(min_length=2)
     cognate_set_id: NonEmptyStr | None = None
     alignment_score: float | None = None
-    method: Literal["sca"] = "sca"
+    method: Literal["sca", "feature_msa", "syllable_tier"] = "sca"
     mode: Literal["global", "local", "overlap", "dialign"] = "global"
 
     @model_validator(mode="after")
@@ -187,6 +187,18 @@ class MultipleAlignmentMap(WorkbenchModel):
     _id_base_revision_tag: str | None = PrivateAttr(default=None)
     _canonical_unit_set_ids: dict[tuple[tuple[str, ...], str], dict[tuple[tuple[str | None, ...], str | None], str]] = PrivateAttr(default_factory=dict)
     _canonical_pattern_ids: dict[tuple[tuple[str, ...], str], dict[tuple[tuple[str | None, ...], str], str]] = PrivateAttr(default_factory=dict)
+    _concept_revisions: dict[str, str] = PrivateAttr(default_factory=dict)
+    _contract_version: str = PrivateAttr(default="units-v2")
+
+    @property
+    def concept_revisions(self) -> dict[str, str]:
+        """Per-concept Merkle revisions populated under ``units-v3``."""
+        return dict(self._concept_revisions)
+
+    @property
+    def contract_version(self) -> str:
+        """Evidence contract version (``units-v2`` default or ``units-v3``)."""
+        return self._contract_version
 
     @model_validator(mode="after")
     def validate_varieties(self) -> MultipleAlignmentMap:

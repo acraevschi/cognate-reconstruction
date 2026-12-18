@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import math
 import unicodedata
-from collections.abc import Sequence
-from typing import Literal
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
+
+from pydantic import Field
 
 from cognate_reconstruction.alignment.environments import (
     WORD_EDGE_TOKEN,
@@ -40,7 +43,10 @@ from cognate_reconstruction.schemas.alignment import (
     MultipleAlignmentMap,
     NeighborTupleCount,
 )
-from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
+from cognate_reconstruction.schemas.common import (
+    MORPHOLOGICAL_BOUNDARY_TOKENS,
+    WorkbenchModel,
+)
 from cognate_reconstruction.schemas.inventory import derive_set_id
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon
 from cognate_reconstruction.schemas.evidence import digest, COUNT_SEMANTICS_VERSION
@@ -552,6 +558,14 @@ def _effective_revision_tag(
 ) -> str:
     if revision_tag is not None:
         return revision_tag
+    if getattr(alignment_map, "_contract_version", "units-v2") == "units-v3":
+        if tuple(columns) != tuple(alignment_map.variety_ids):
+            return format_revision_tag(
+                evidence_revision=alignment_map.evidence_revision,
+                scope_columns=columns,
+                canonical_columns=alignment_map.variety_ids,
+            )
+        return ""
     full_tag = getattr(alignment_map, "_id_revision_tag", "") or ""
     non_scope_tag = getattr(alignment_map, "_id_base_revision_tag", None)
     if not full_tag and (segmentation_overlay_id or alignment_overlay_id):
@@ -1756,18 +1770,262 @@ def context_association_pairs(
     return tuple(pair for _key, pair in scored[:limit]), len(scored)
 
 
+class ProsodicContextAssociation(WorkbenchModel):
+    """Coupled Fisher association between tone/vowel patterns and prosodic or vowel-tier features."""
+
+    set_ids: tuple[str, str]
+    segments: tuple[tuple[str | None, ...], tuple[str | None, ...]]
+    supports: tuple[int, int]
+    tier: Literal["prosodic", "vowel"]
+    condition: str
+    with_condition: tuple[int, int]
+    fisher_p_value: float = Field(ge=0.0, le=1.0)
+    contributing_node_ids: tuple[str, ...] = ()
+    explanation: str
+
+
+def install_stable_units_v3_id_maps(
+    alignment_map: MultipleAlignmentMap,
+    columns: Sequence[str],
+    local_id_map: Mapping[tuple[tuple[str | None, ...], str | None], str],
+    pattern_id_map: Mapping[tuple[tuple[str | None, ...], str], str],
+    *,
+    tag: str = "",
+) -> None:
+    """Install preserved ``units-v3`` compact ``U*``/``P*`` ID maps onto ``alignment_map``."""
+    col_tuple = tuple(columns)
+    cache_key = (col_tuple, tag)
+    object.__setattr__(
+        alignment_map,
+        "_canonical_unit_set_ids",
+        {**alignment_map._canonical_unit_set_ids, cache_key: dict(local_id_map)},
+    )
+    object.__setattr__(
+        alignment_map,
+        "_canonical_pattern_ids",
+        {**alignment_map._canonical_pattern_ids, cache_key: dict(pattern_id_map)},
+    )
+
+
+def prosodic_context_association_pairs(
+    alignment_map: MultipleAlignmentMap,
+    *,
+    columns: Sequence[str] | None = None,
+    min_support: int = 2,
+    alpha: float = DEFAULT_CONTEXT_ASSOCIATION_ALPHA,
+    limit: int = MAX_CONTEXT_ASSOCIATION_PAIRS,
+) -> tuple[ProsodicContextAssociation, ...]:
+    """Screen tone/phonation columns against syllable-level prosodic cues and vowels on ``tier='vowel'``.
+
+    Tests:
+    - Tone columns against same-syllable ``@syllable_type:checked_stop_coda``,
+      ``@syllable_type:sonorant_coda``, ``@syllable_type:open``,
+      ``@coda:$STOP``, ``@coda:$NASAL``, ``@onset:$VOICED_OBSTRUENT``,
+      ``@onset:$VOICELESS_OBSTRUENT``.
+    - Vowel columns on ``tier='vowel'`` against previous/next vowel skipping
+      intervening consonants (``@prev_vowel:$BACK_VOWEL``, ``@prev_vowel:$FRONT_VOWEL``,
+      ``@prev_vowel:$ROUND_VOWEL``, ``@next_vowel:$HIGH_VOWEL``, ``@next_vowel:$FRONT_VOWEL``).
+    """
+    from cognate_reconstruction.phonology.features import (
+        is_tone_token,
+        is_vowel_segment,
+        parse_bipa_segment,
+        segment_matches_builtin_class,
+    )
+    from cognate_reconstruction.phonology.prosody import analyze_prosodic_word
+
+    col_tuple = tuple(columns) if columns is not None else tuple(alignment_map.variety_ids)
+    if len(col_tuple) < 2:
+        return ()
+
+    # Extract per-column pattern occurrences + prosodic/vowel-tier features per alignment.
+    inv = build_correspondence_sets(
+        alignment_map,
+        node_ids=col_tuple,
+    )
+    source_sets = inv.recurrence_patterns if inv.recurrence_patterns else inv.sets
+    patterns_by_reflexes: dict[tuple[str | None, ...], CorrespondenceSet] = {
+        s.segments: s for s in source_sets if s.support >= min_support
+    }
+    if len(patterns_by_reflexes) < 2:
+        return ()
+
+    # For each pattern, map unit_key -> set of active prosodic/vowel-tier feature tags.
+    tone_pat_units: dict[tuple[str | None, ...], dict[tuple[str, str], set[str]]] = defaultdict(dict)
+    vowel_pat_units: dict[tuple[str | None, ...], dict[tuple[str, str], set[str]]] = defaultdict(dict)
+
+    for alignment in alignment_map.alignments:
+        rows = _column_rows(alignment, col_tuple)
+        if rows is None:
+            continue
+        width = len(rows[0]) if rows else 0
+        # Map each aligned row's non-gap tokens back to ProsodicWordStructure.
+        row_prosody: list[tuple[dict[int, int], Any, list[tuple[int, str]]]] = []
+        for row in rows:
+            raw_tokens: list[str] = []
+            col_to_raw: dict[int, int] = {}
+            vowel_track: list[tuple[int, str]] = []
+            for c_idx, tok in enumerate(row):
+                if tok is not None:
+                    raw_idx = len(raw_tokens)
+                    col_to_raw[c_idx] = raw_idx
+                    raw_tokens.append(tok)
+                    if is_vowel_segment(tok):
+                        vowel_track.append((c_idx, tok))
+            struct = analyze_prosodic_word(raw_tokens) if raw_tokens else None
+            row_prosody.append((col_to_raw, struct, vowel_track))
+
+        for c_idx in range(width):
+            reflexes = tuple(row[c_idx] for row in rows)
+            if reflexes not in patterns_by_reflexes:
+                continue
+            non_null = [t for t in reflexes if t is not None]
+            if not non_null:
+                continue
+            unit_key = (
+                alignment.concept_id,
+                alignment.evidence_columns[c_idx].unit_id
+                if alignment.evidence_columns
+                else alignment.alignment_id,
+            )
+
+            # Case 1: Tone column OR inline tone-bearing vowel column screening against
+            # same-syllable coda / onset / syllable_type.
+            is_standalone_tone_col = all(is_tone_token(t) for t in non_null)
+            has_inline_tone = not is_standalone_tone_col and any(
+                parse_bipa_segment(t).tone is not None for t in non_null
+            )
+            if is_standalone_tone_col or has_inline_tone:
+                tags: set[str] = set()
+                for r_idx, tok in enumerate(reflexes):
+                    if tok is None:
+                        continue
+                    col_to_raw, struct, _ = row_prosody[r_idx]
+                    if struct is None or c_idx not in col_to_raw:
+                        continue
+                    syl = struct.syllable_for_index(col_to_raw[c_idx])
+                    if syl is None:
+                        continue
+                    tags.add(f"@syllable_type:{syl.syllable_type}")
+                    coda_toks = [struct.segments[i] for i in syl.coda_indices]
+                    onset_toks = [struct.segments[i] for i in syl.onset_indices]
+                    if any(segment_matches_builtin_class(ct, "STOP") for ct in coda_toks):
+                        tags.add("@coda:$STOP")
+                    if any(segment_matches_builtin_class(ct, "NASAL") for ct in coda_toks):
+                        tags.add("@coda:$NASAL")
+                    if any(segment_matches_builtin_class(ot, "VOICED_OBSTRUENT") for ot in onset_toks):
+                        tags.add("@onset:$VOICED_OBSTRUENT")
+                    if any(segment_matches_builtin_class(ot, "VOICELESS_OBSTRUENT") for ot in onset_toks):
+                        tags.add("@onset:$VOICELESS_OBSTRUENT")
+                tone_pat_units[reflexes].setdefault(unit_key, set()).update(tags)
+
+            # Case 2: Vowel column screening on tier="vowel" (skipping consonants).
+            if all(is_vowel_segment(t) for t in non_null):
+                v_tags: set[str] = set()
+                for r_idx, tok in enumerate(reflexes):
+                    if tok is None:
+                        continue
+                    _, _, vowel_track = row_prosody[r_idx]
+                    v_pos = next((k for k, (vc, _) in enumerate(vowel_track) if vc == c_idx), None)
+                    if v_pos is None:
+                        continue
+                    if v_pos > 0:
+                        prev_v = vowel_track[v_pos - 1][1]
+                        for cls_name in ("BACK_VOWEL", "FRONT_VOWEL", "ROUND_VOWEL", "HIGH_VOWEL", "LOW_VOWEL"):
+                            if segment_matches_builtin_class(prev_v, cls_name):
+                                v_tags.add(f"@prev_vowel:${cls_name}")
+                    if v_pos + 1 < len(vowel_track):
+                        next_v = vowel_track[v_pos + 1][1]
+                        for cls_name in ("BACK_VOWEL", "FRONT_VOWEL", "ROUND_VOWEL", "HIGH_VOWEL", "LOW_VOWEL"):
+                            if segment_matches_builtin_class(next_v, cls_name):
+                                v_tags.add(f"@next_vowel:${cls_name}")
+                vowel_pat_units[reflexes].setdefault(unit_key, set()).update(v_tags)
+
+    results: list[tuple[tuple[float, int, str, str], ProsodicContextAssociation]] = []
+
+    def _screen_bucket(
+        bucket: dict[tuple[str | None, ...], dict[tuple[str, str], set[str]]],
+        tier_label: Literal["prosodic", "vowel"],
+        require_shared_reflex: bool,
+    ) -> None:
+        keys = sorted(bucket.keys(), key=lambda r: tuple("" if x is None else x for x in r))
+        for i in range(len(keys)):
+            for j in range(i + 1, len(keys)):
+                ra, rb = keys[i], keys[j]
+                if require_shared_reflex and not any(
+                    a is not None and a == b for a, b in zip(ra, rb, strict=True)
+                ):
+                    continue
+                units_a = bucket[ra]
+                units_b = bucket[rb]
+                n_a = len(units_a)
+                n_b = len(units_b)
+                if n_a < min_support or n_b < min_support:
+                    continue
+                all_tags = sorted(
+                    {t for s in units_a.values() for t in s}
+                    | {t for s in units_b.values() for t in s}
+                )
+                best: tuple[float, int, str, int, int] | None = None
+                for tag in all_tags:
+                    a_with = sum(1 for s in units_a.values() if tag in s)
+                    b_with = sum(1 for s in units_b.values() if tag in s)
+                    p_val = _fisher_exact_two_sided(
+                        a_with, n_a - a_with, b_with, n_b - b_with
+                    )
+                    if p_val <= alpha:
+                        # Prefer holistic @syllable_type:* over narrower @coda/@onset tags on exact Fisher ties.
+                        tag_prio = 0 if tag.startswith("@syllable_type:") else 1
+                        cand = (p_val, tag_prio, tag, a_with, b_with)
+                        if best is None or cand[:3] < best[:3]:
+                            best = cand
+                if best is None:
+                    continue
+                p_val, _prio, tag, a_with, b_with = best
+                pa = patterns_by_reflexes[ra]
+                pb = patterns_by_reflexes[rb]
+                assoc = ProsodicContextAssociation(
+                    set_ids=(pa.set_id, pb.set_id),
+                    segments=(ra, rb),
+                    supports=(n_a, n_b),
+                    tier=tier_label,
+                    condition=tag,
+                    with_condition=(a_with, b_with),
+                    fisher_p_value=round(p_val, 8),
+                    contributing_node_ids=col_tuple,
+                    explanation=(
+                        f"{pa.set_id} vs {pb.set_id} separated by {tag} "
+                        f"({a_with}/{n_a} vs {b_with}/{n_b}, Fisher p={p_val:.4g})"
+                    ),
+                )
+                results.append(
+                    ((p_val, -(n_a + n_b), pa.set_id, pb.set_id), assoc)
+                )
+
+    # For tone patterns, screen all tone pattern pairs (even when Chao contours diverge completely across checked vs smooth!).
+    _screen_bucket(tone_pat_units, "prosodic", require_shared_reflex=False)
+    # For vowel patterns, screen pairs sharing at least one reflex on vowel tier.
+    _screen_bucket(vowel_pat_units, "vowel", require_shared_reflex=True)
+
+    results.sort(key=lambda item: item[0])
+    return tuple(assoc for _key, assoc in results[:limit])
+
+
 __all__ = [
     "BUILTIN_IPA_NATURAL_CLASSES",
     "CONTEXT_TEST_MODES",
     "DEFAULT_CONTEXT_ASSOCIATION_ALPHA",
     "MAX_COMPLEMENTARY_CANDIDATES",
     "MAX_CONTEXT_ASSOCIATION_PAIRS",
+    "ProsodicContextAssociation",
     "build_correspondence_sets",
     "complementary_candidates",
     "context_association_pairs",
+    "install_stable_units_v3_id_maps",
     "is_boundary_only_column",
     "normalize_ipa_base_symbol",
     "one_reading_per_node",
+    "prosodic_context_association_pairs",
     "unit_set_id",
     "unit_set_id_map",
 ]

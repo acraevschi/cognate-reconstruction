@@ -290,8 +290,17 @@ def _directional_change_cost(
     if (s, d) in _UNNATURAL_REVERSE_CHANGES:
         return _UNNATURAL_REVERSE_CHANGES[(s, d)]
 
-    # Neutral / symmetric sound change (vowels, liquids, nasals, same-manner lateral shifts)
-    return (2.0, "neutral_change")
+    # Fall back to 28-feature BIPA directional naturalness prior.
+    from cognate_reconstruction.phonology.naturalness import directional_change_cost
+
+    feat_cost = directional_change_cost(
+        s,
+        d,
+        left=("a" if intervocalic_ratio >= 0.55 else None),
+        right=("i" if right_front_ratio >= 0.60 else ("a" if intervocalic_ratio >= 0.55 else None)),
+        word_final=(word_final_ratio >= 0.55),
+    )
+    return (round(min(4.2, max(0.9, feat_cost)), 3), "feature_naturalness")
 
 
 def _candidate_ancestral_states(observed: set[str | None]) -> list[str | None]:
@@ -636,6 +645,9 @@ def _extract_correspondence_patterns(
         intervocalic_ratio = intervoc_hits / n_w
 
         # Determine dominant environment label & homoplasy-prone specificity weight
+        # driven by phonology.naturalness.rule_specificity_weight().
+        from cognate_reconstruction.phonology.naturalness import rule_specificity_weight
+
         distinct_non_null = {v for v in reflexes.values() if v is not None}
         has_gap = any(v is None for v in reflexes.values())
         dominant_context = "unconditioned"
@@ -651,31 +663,33 @@ def _extract_correspondence_patterns(
             dominant_context = "_ {i, e} (front vowel)"
             is_homoplasy_prone = True
             homoplasy_reason = "Common conditioned palatalization before front vowel (high parallel-drift risk)."
-            specificity = 2.4
+            specificity = rule_specificity_weight(conditioned_env="_ {i, e}")
         elif intervocalic_ratio >= 0.70 and (distinct_non_null & _VOICELESS_OBSTRUENTS) and (
             distinct_non_null & _VOICED_OBSTRUENTS
         ):
             dominant_context = "V _ V (intervocalic)"
             is_homoplasy_prone = True
             homoplasy_reason = "Common intervocalic voicing/lenition (moderate parallel-drift risk)."
-            specificity = 3.0
+            specificity = rule_specificity_weight(conditioned_env="V _ V")
         elif word_final_ratio >= 0.70 and has_gap and all(_is_vowel(v) for v in distinct_non_null):
             dominant_context = "_ # (word-final)"
             is_homoplasy_prone = True
             homoplasy_reason = "Common word-final vowel apocope (prone to independent drift)."
-            specificity = 2.5
+            specificity = rule_specificity_weight(
+                operation="delete", conditioned_env="_ #"
+            )
         elif word_final_ratio >= 0.70 and (distinct_non_null & _VOICELESS_OBSTRUENTS) and (
             distinct_non_null & _VOICED_OBSTRUENTS
         ):
             dominant_context = "_ # (word-final)"
             is_homoplasy_prone = True
             homoplasy_reason = "Common word-final obstruent devoicing (prone to independent drift)."
-            specificity = 2.6
+            specificity = rule_specificity_weight(conditioned_env="_ #")
         else:
             # Check context diversity: truly unconditioned shifts appear across multiple right/left tokens
             if len(right_counts) >= 2 or len(left_counts) >= 2:
                 dominant_context = "unconditioned (multi-context)"
-                specificity = 6.2
+                specificity = rule_specificity_weight(multi_context=True)
             else:
                 top_r = right_counts.most_common(1)[0][0] if right_counts else "_"
                 dominant_context = f"_ {top_r}"
@@ -702,10 +716,13 @@ def _extract_correspondence_patterns(
     # Detect irreversible 2-to-1 merger pairs across non-complementary patterns
     mergers = _detect_merger_pairs(patterns)
     merger_pids = {m.pattern_a_id for m in mergers} | {m.pattern_b_id for m in mergers}
+    from cognate_reconstruction.phonology.naturalness import rule_specificity_weight as _rsw
+
+    merger_bits = _rsw(is_merger=True)
     for pat in patterns:
         if pat.pattern_id in merger_pids and len({v for v in pat.reflexes.values() if v is not None}) >= 2:
             pat.is_merger_participant = True
-            pat.specificity_bits = max(pat.specificity_bits, 8.2)
+            pat.specificity_bits = max(pat.specificity_bits, merger_bits)
 
     return patterns, mergers
 
@@ -1344,6 +1361,8 @@ def propose_clade(
         for spec in normalized_rule_specs:
             if spec["rule_id"] is not None:
                 alloc.observe("branch_rule", spec["rule_id"])
+        from cognate_reconstruction.rules.forward_engine import parse_forward_rule
+
         seeded_rules: list[OrderedSoundRule] = []
         seeded_ids: list[str] = []
         for spec in normalized_rule_specs:
@@ -1351,12 +1370,26 @@ def propose_clade(
             if rid is None:
                 rid = alloc.next_branch_rule_id()
             seeded_ids.append(rid)
+            resolved_op = spec["operation"]
+            resolved_tier = spec["tier"]
+            if resolved_op == "substitute":
+                try:
+                    parsed_rule = parse_forward_rule(
+                        spec["dsl"],
+                        operation=resolved_op,
+                        rule_id=rid,
+                        tier=resolved_tier,
+                    )
+                    resolved_op = parsed_rule.operation.value
+                    resolved_tier = parsed_rule.tier.value
+                except ValueError:
+                    pass
             seeded_rules.append(
                 OrderedSoundRule(
                     rule_id=rid,
-                    operation=spec["operation"],
+                    operation=resolved_op,
                     dsl=spec["dsl"],
-                    tier=spec["tier"],
+                    tier=resolved_tier,
                     rationale=spec["rationale"],
                     notes=spec["notes"],
                     status="active",
@@ -2369,7 +2402,31 @@ def _extract_paradigm_ir_signals(
     if not wl.include_paradigms or not wl.paradigms:
         return []
 
+    from cognate_reconstruction.morphology.internal_reconstruction import (
+        analyze_family_paradigms,
+    )
+
+    ir_report = analyze_family_paradigms(wl.paradigms)
     signals: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for sig in ir_report.signals:
+        key = (sig.variety_id, sig.neutralized_segment, sig.alternating_segment)
+        seen_keys.add(key)
+        signals.append(
+            {
+                "variety_id": sig.variety_id,
+                "position": sig.position,
+                "citation_final": sig.neutralized_segment,
+                "inflected_stem_final": sig.alternating_segment,
+                "proposed_underlying_segment": sig.proposed_underlying_segment,
+                "alternating_count": sig.alternating_count,
+                "non_alternating_count": sig.non_alternating_count,
+                "fisher_p_value": sig.fisher_p_value,
+                "log_bayes_factor": sig.log_bayes_factor,
+                "inferred_direction": sig.directionality_evidence,
+            }
+        )
+
     for paradigm in wl.paradigms:
         if len(paradigm.cells) < 2:
             continue
@@ -2391,15 +2448,16 @@ def _extract_paradigm_ir_signals(
             if len(cell_segs) > len(cit_segs) and cell_segs[: len(cit_segs) - 1] == cit_segs[:-1]:
                 stem_final = cell_segs[len(cit_segs) - 1]
                 if stem_final != cit_final and _VOICED_TO_VOICELESS.get(stem_final) == cit_final:
-                    signals.append(
-                        {
-                            "variety_id": paradigm.variety_id,
-                            "concept_id": paradigm.concept_id,
-                            "citation_final": cit_final,
-                            "inflected_stem_final": stem_final,
-                            "inferred_direction": f"*{stem_final} > {cit_final} / _ # (final devoicing neutralized in citation)",
-                        }
-                    )
+                    if (paradigm.variety_id, cit_final, stem_final) not in seen_keys:
+                        signals.append(
+                            {
+                                "variety_id": paradigm.variety_id,
+                                "concept_id": paradigm.concept_id,
+                                "citation_final": cit_final,
+                                "inflected_stem_final": stem_final,
+                                "inferred_direction": f"*{stem_final} > {cit_final} / _ # (final devoicing neutralized in citation)",
+                            }
+                        )
                     break
     return signals
 
@@ -3067,6 +3125,8 @@ def revert_workspace(
             "root_ambiguity_declared": target_snap.root_ambiguity_declared,
             "active_alignment_overlay_id": target_snap.active_alignment_overlay_id,
             "active_segmentation_overlay_id": target_snap.active_segmentation_overlay_id,
+            "segmentation_overlays": dict(target_snap.segmentation_overlays),
+            "alignment_overlays": dict(target_snap.alignment_overlays),
         }
 
     commit = workspace.commit_mutation(
