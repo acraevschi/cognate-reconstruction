@@ -9,15 +9,22 @@ Follows strict rationale-first Pydantic field ordering:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import ConfigDict, Field, model_validator
 
 from cognate_reconstruction.agent.error_codes import ToolInputError
 from cognate_reconstruction.agent.tools.registry import ToolRegistry, ToolSpec
+from cognate_reconstruction.evaluation.substance_critic import (
+    RealRunSubstanceV2Report,
+    SubstanceV2Finding,
+    evaluate_real_run_substance_v2,
+)
 from cognate_reconstruction.schemas.common import (
     MinLen10Str,
     MinLen12Str,
+    MinLen16Str,
     NonEmptyStr,
     WorkbenchModel,
     order_json_schema_properties,
@@ -154,6 +161,48 @@ class CompactContextResult(WorkbenchModel):
     summary: NonEmptyStr
 
 
+class FinalizeReconstructionArgs(WorkbenchModel):
+    """Terminal Class-B tool auditing workspace substance (R07 v2) and finalizing reconstruction."""
+
+    model_config = ConfigDict(
+        json_schema_extra=order_json_schema_properties(
+            ("rationale", "summary_notes", "declared_ambiguities")
+        )
+    )
+
+    rationale: MinLen16Str = Field(
+        description=(
+            "Strictly key #1: comparative justification that topology, rooting, ordered branch "
+            "chronologies, lexical annotations, and proto-lexicons have converged."
+        ),
+    )
+    summary_notes: str = Field(
+        default="",
+        description="Optional concise narrative summary of the finalized family reconstruction.",
+    )
+    declared_ambiguities: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Optional list of genuinely underdetermined splits, root ties, or shift directions.",
+    )
+
+
+class FinalizeReconstructionResult(WorkbenchModel):
+    """Audit-backed outcome returned by terminal ``finalize_reconstruction``."""
+
+    rev: int = Field(ge=0)
+    accepted: bool
+    status: Literal["finalized", "rejected"]
+    finalized_node_ids: tuple[NonEmptyStr, ...] = ()
+    missing_proto_node_ids: tuple[NonEmptyStr, ...] = ()
+    blocking_defects: tuple[SubstanceV2Finding, ...] = ()
+    advisory_warnings: tuple[SubstanceV2Finding, ...] = ()
+    substance_v2_report: RealRunSubstanceV2Report
+    submission_path: str | None = None
+    audit_report_path: str | None = None
+    summary: NonEmptyStr
+    board_delta: BoardDelta | None = None
+
+
 def _resolve_workspace(context: Any) -> FamilyWorkspace:
     if isinstance(context, FamilyWorkspace):
         return context
@@ -187,6 +236,12 @@ def read_working_board(
     )
     if not arguments.include_overflow_hints and board.overflow_hints:
         board = board.model_copy(update={"overflow_hints": ()})
+    if workspace._event_listeners:
+        workspace.emit_board_snapshot(
+            tool_name="read_working_board",
+            summary=f"WorkingBoard inspected at rev={workspace.rev}",
+            board=board,
+        )
     return board
 
 
@@ -326,6 +381,144 @@ def compact_context(
     )
 
 
+def finalize_reconstruction(
+    raw_arguments: WorkbenchModel,
+    context: Any,
+    call_id: str,
+) -> FinalizeReconstructionResult:
+    """Audit workspace via ``R07 real_run_substance_v2`` and finalize all internal proto-lexicons."""
+    del call_id
+    args = FinalizeReconstructionArgs.model_validate(raw_arguments)
+    workspace = _resolve_workspace(context)
+    snap = workspace.current_snapshot
+
+    internal_nodes = sorted(
+        nid for nid, node in snap.nodes.items() if not node.is_leaf
+    )
+    missing_nodes = tuple(
+        nid
+        for nid in internal_nodes
+        if nid not in snap.node_proto_lexicons
+        or not snap.node_proto_lexicons[nid].proto_forms_by_concept
+    )
+
+    report = evaluate_real_run_substance_v2(workspace)
+    blocking = tuple(f for f in report.findings if f.severity == "blocking")
+    advisories = tuple(f for f in report.findings if f.severity == "advisory")
+
+    if missing_nodes or blocking:
+        parts: list[str] = []
+        if missing_nodes:
+            parts.append(
+                f"missing committed proto-lexicons for internal node(s): {list(missing_nodes)}"
+            )
+        if blocking:
+            parts.append(
+                f"{len(blocking)} R07 real_run_substance_v2 Tier-1 blocking defect(s): "
+                + "; ".join(f"{f.check_kind}({f.subject_id or f.node_id or 'ws'})" for f in blocking[:6])
+            )
+        return FinalizeReconstructionResult(
+            rev=workspace.rev,
+            accepted=False,
+            status="rejected",
+            finalized_node_ids=(),
+            missing_proto_node_ids=missing_nodes,
+            blocking_defects=blocking,
+            advisory_warnings=advisories,
+            substance_v2_report=report,
+            summary="Finalization rejected: " + "; ".join(parts),
+        )
+
+    def _mark_finalized(cur_snap: Any, _alloc: Any) -> dict[str, Any]:
+        updated_lex = {
+            nid: lex.model_copy(update={"status": "finalized"})
+            for nid, lex in cur_snap.node_proto_lexicons.items()
+        }
+        return {"node_proto_lexicons": updated_lex}
+
+    commit = workspace.commit_mutation(
+        "finalize_reconstruction",
+        args.rationale,
+        _mark_finalized,
+        summary=(
+            f"Finalized reconstruction for {workspace.dataset_id} "
+            f"({len(internal_nodes)} internal nodes, 0 R07 v2 blocking defects)"
+            + (f" — {args.summary_notes.strip()}" if args.summary_notes.strip() else "")
+        ),
+    )
+    final_report = report.model_copy(update={"rev": workspace.rev})
+
+    submission_path_str: str | None = None
+    audit_path_str: str | None = None
+    run_dir = getattr(context, "run_dir", None)
+    if run_dir is not None:
+        from cognate_reconstruction.evaluation.synthphylo_eval import (
+            workspace_to_synthphylo_submission,
+        )
+
+        out_dir = Path(run_dir).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        submission = workspace_to_synthphylo_submission(workspace)
+        sub_path = out_dir / "synthphylo_submission.json"
+        sub_path.write_text(
+            submission.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+        audit_path = out_dir / "substance_v2_audit.json"
+        audit_path.write_text(
+            final_report.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+        submission_path_str = str(sub_path)
+        audit_path_str = str(audit_path)
+
+    if not getattr(context, "_orchestrator_emits_finalized", False):
+        workspace.emit_event(
+            "session_finalized",
+            tool_name="finalize_reconstruction",
+            summary=commit.summary,
+            board=workspace._live_board_for_event(),
+            payload_excerpt={
+                "finalized_node_ids": internal_nodes,
+                "advisory_count": len(advisories),
+                "submission_path": submission_path_str,
+            },
+        )
+
+    return FinalizeReconstructionResult(
+        rev=commit.rev,
+        accepted=True,
+        status="finalized",
+        finalized_node_ids=tuple(internal_nodes),
+        missing_proto_node_ids=(),
+        blocking_defects=(),
+        advisory_warnings=advisories,
+        substance_v2_report=final_report,
+        submission_path=submission_path_str,
+        audit_report_path=audit_path_str,
+        summary=commit.summary,
+        board_delta=commit.board_delta,
+    )
+
+
+def finalize_reconstruction_tool_spec() -> ToolSpec:
+    """Return the terminal Class-B ``ToolSpec`` for ``finalize_reconstruction``."""
+    return ToolSpec(
+        name="finalize_reconstruction",
+        description=(
+            "Terminal Class-B tool auditing the converged workspace with R07 real_run_substance_v2, "
+            "verifying all internal clades and Root have committed proto-lexicons, transitioning "
+            "statuses to finalized, and ending the session cleanly (rationale strictly first)."
+        ),
+        args_model=FinalizeReconstructionArgs,
+        handler=finalize_reconstruction,
+    )
+
+
+def register_finalize_tool(registry: ToolRegistry) -> ToolRegistry:
+    """Register ``finalize_reconstruction`` into ``registry``."""
+    registry.register(finalize_reconstruction_tool_spec())
+    return registry
+
+
 def workspace_tool_specs() -> tuple[ToolSpec, ...]:
     """Return ToolSpecs for the 4 M2 workspace board, ledger, and compaction tools."""
     return (
@@ -380,6 +573,7 @@ def register_workspace_tools(registry: ToolRegistry) -> ToolRegistry:
 def default_workspace_tool_registry(
     *,
     include_paradigms: bool = False,
+    enable_ask_linguist: bool = False,
 ) -> ToolRegistry:
     """Create a fresh ``ToolRegistry`` pre-populated with all workspace tools.
 
@@ -391,10 +585,15 @@ def default_workspace_tool_registry(
     - 3 incremental borrowing, loan stratum & semantic shift tools
     - 2 blind cognacy discovery & cluster revision tools
     - 4 lexicon-wide morpheme pattern & ``attested``-only orthography repair tools
+    - 1 terminal ``finalize_reconstruction`` audit & commit tool
 
-    Strictly registers ``inspect_paradigms`` ONLY when ``include_paradigms=True``
-    (0 prompt tokens and 0 CPU when ``include_paradigms=False``).
+    Opt-in strictly gated registrations (0 schema tokens when False):
+    - ``inspect_paradigms`` ONLY when ``include_paradigms=True``
+    - ``ask_linguist`` ONLY when ``enable_ask_linguist=True``
     """
+    from cognate_reconstruction.agent.tools.ask_linguist import (
+        register_ask_linguist_tool,
+    )
     from cognate_reconstruction.agent.tools.chronology_tools import register_chronology_tools
     from cognate_reconstruction.agent.tools.cognacy_tools import register_cognacy_tools
     from cognate_reconstruction.agent.tools.contact_tools import register_contact_tools
@@ -415,14 +614,19 @@ def default_workspace_tool_registry(
     register_contact_tools(registry)
     register_cognacy_tools(registry)
     register_lexical_repair_tools(registry)
+    register_finalize_tool(registry)
     if include_paradigms:
         register_paradigm_tools(registry)
+    if enable_ask_linguist:
+        register_ask_linguist_tool(registry)
     return registry
 
 
 __all__ = [
     "CompactContextArgs",
     "CompactContextResult",
+    "FinalizeReconstructionArgs",
+    "FinalizeReconstructionResult",
     "QueryWorkspaceLedgerArgs",
     "QueryWorkspaceLedgerResult",
     "ReadWorkingBoardArgs",
@@ -430,8 +634,11 @@ __all__ = [
     "SetBoardFocusResult",
     "compact_context",
     "default_workspace_tool_registry",
+    "finalize_reconstruction",
+    "finalize_reconstruction_tool_spec",
     "query_workspace_ledger",
     "read_working_board",
+    "register_finalize_tool",
     "register_workspace_tools",
     "set_board_focus",
     "workspace_tool_specs",

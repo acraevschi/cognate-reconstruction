@@ -714,6 +714,7 @@ def verify_family_derivation(
     engine = ForwardRuleEngine(candidate_inventory=all_tokens)
     compiled_by_edge: dict[str, tuple[ParsedForwardRule, ...]] = {}
     branch_rollups: list[FamilyBranchRollup] = []
+    branch_results_by_edge: dict[str, VerifyBranchDerivationResult] = {}
     advisories: list[str] = []
 
     # BFS from Root to ensure topological parent -> child traversal.
@@ -776,6 +777,7 @@ def verify_family_derivation(
                         beneficial_swap_count=beneficial,
                     )
                 )
+                branch_results_by_edge[edge_key] = br_res
                 advisories.extend(br_res.advisories)
             except ToolInputError:
                 pass
@@ -884,6 +886,17 @@ def verify_family_derivation(
     open_resid_concepts = tuple(
         cid for cid, _cnt in residual_concept_counts.most_common(30)
     )
+
+    # Lightweight non-blocking R07 real_run_substance_v2 advisories (reusing branch results!)
+    from cognate_reconstruction.evaluation.substance_critic import (
+        evaluate_real_run_substance_v2,
+    )
+
+    substance_report = evaluate_real_run_substance_v2(
+        workspace,
+        precomputed_branch_verifications=branch_results_by_edge,
+    )
+    advisories.extend(substance_report.concise_advisories(max_items=8))
 
     return VerifyFamilyDerivationResult(
         rev=workspace.rev,

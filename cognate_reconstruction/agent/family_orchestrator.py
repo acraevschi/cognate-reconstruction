@@ -8,7 +8,8 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -59,10 +60,20 @@ from cognate_reconstruction.agent.schemas import (
     ProviderResponse,
     ToolExecutionResult,
 )
+from cognate_reconstruction.agent.tools.ask_linguist import (
+    DEFAULT_MAX_ASK_LINGUIST_CALLS,
+    DEFAULT_MIN_TURNS_BETWEEN_ASKS,
+    INITIAL_SURVEY_TOOL_NAMES,
+)
 from cognate_reconstruction.agent.tools.registry import ToolRegistry
 from cognate_reconstruction.agent.tools.workspace_tools import (
     CompactContextArgs,
     default_workspace_tool_registry,
+)
+from cognate_reconstruction.hitl.events import WorkspaceEventBus
+from cognate_reconstruction.hitl.intervention import (
+    AskLinguistResponder,
+    InterventionQueue,
 )
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.workspace import (
@@ -156,8 +167,10 @@ def build_initial_family_user_message(workspace: FamilyWorkspace) -> str:
         sections.append(
             f"[INITIAL_LINGUIST_PRIORS source={wl.prompt_priors.source_label}]\n"
             f"{wl.prompt_priors.free_text}\n"
-            "Translate explicit groupings or lexical notes into workspace tool calls "
-            "(tagging human-guided clades origin='human_steered') and test them against the data."
+            "Translate explicit groupings or lexical notes immediately on Turn 1 into "
+            "workspace tool calls (`propose_clade(..., origin=\"human_steered\")`, "
+            "`mark_borrowing(..., status=\"suspect\")`) before proceeding with correspondence "
+            "discovery, and test every prior empirically against the data."
         )
     return "\n\n".join(sections)
 
@@ -185,6 +198,12 @@ class FamilySessionContext:
         *,
         thresholds: CompactionThresholds,
         handles: ActiveRuntimeHandles | None = None,
+        enable_ask_linguist: bool = False,
+        max_ask_linguist_calls: int = DEFAULT_MAX_ASK_LINGUIST_CALLS,
+        min_turns_between_asks: int = DEFAULT_MIN_TURNS_BETWEEN_ASKS,
+        ask_linguist_responder: AskLinguistResponder | None = None,
+        intervention_queue: InterventionQueue | None = None,
+        run_dir: str | Path | None = None,
     ) -> None:
         self.workspace = workspace
         self.thresholds = thresholds
@@ -196,6 +215,18 @@ class FamilySessionContext:
         self.human_interventions_log: list[HumanInterventionMessage] = []
         self.finalized: bool = False
         self.finalize_payload: dict[str, Any] | None = None
+        self.enable_ask_linguist: bool = bool(enable_ask_linguist)
+        self.max_ask_linguist_calls: int = int(max_ask_linguist_calls)
+        self.min_turns_between_asks: int = int(min_turns_between_asks)
+        self.ask_linguist_calls_used: int = 0
+        self.last_ask_linguist_turn: int | None = None
+        self.initial_survey_tools_called: set[str] = set()
+        self.ask_linguist_responder: AskLinguistResponder | None = ask_linguist_responder
+        self.intervention_queue: InterventionQueue | None = intervention_queue
+        self.run_dir: Path | None = (
+            Path(run_dir).expanduser() if run_dir is not None else None
+        )
+        self._orchestrator_emits_finalized: bool = True
 
         initial_handles = handles or ActiveRuntimeHandles()
         self._live_hypothesis_ids: list[str] = list(initial_handles.live_hypothesis_ids)
@@ -339,13 +370,23 @@ class FamilySessionOrchestrator:
         stall_window_calls: int | None = None,
         max_truncated_responses: int = 3,
         hitl_drain_fn: HitlDrainFn | None = None,
+        intervention_queue: InterventionQueue | None = None,
         event_listener: EventListener | None = None,
+        event_bus: WorkspaceEventBus | None = None,
+        checkpoint_callback: Callable[[FamilySessionOrchestrator], None] | None = None,
+        enable_ask_linguist: bool = False,
+        ask_linguist_responder: AskLinguistResponder | None = None,
+        max_ask_linguist_calls: int = DEFAULT_MAX_ASK_LINGUIST_CALLS,
+        min_turns_between_asks: int = DEFAULT_MIN_TURNS_BETWEEN_ASKS,
+        run_dir: str | Path | None = None,
         run_id: str | None = None,
     ) -> None:
         self.provider = provider
         self.workspace = workspace
+        self.enable_ask_linguist = bool(enable_ask_linguist)
         self.registry = registry or default_workspace_tool_registry(
-            include_paradigms=workspace.wordlist_input.include_paradigms
+            include_paradigms=workspace.wordlist_input.include_paradigms,
+            enable_ask_linguist=self.enable_ask_linguist,
         )
         self.instructions = instructions
         self.thresholds = compute_compaction_thresholds(compaction_watermark_tokens)
@@ -370,17 +411,42 @@ class FamilySessionOrchestrator:
         )
         self.max_truncated_responses = max_truncated_responses
         self.hitl_drain_fn = hitl_drain_fn
+        self.intervention_queue = intervention_queue
+        self.event_bus = event_bus
+        self.checkpoint_callback = checkpoint_callback
+        self.run_dir: Path | None = (
+            Path(run_dir).expanduser() if run_dir is not None else None
+        )
         self.run_id = run_id or f"family-{uuid.uuid4()}"
 
         if event_listener is not None:
             self.workspace.add_event_listener(event_listener)
+        if event_bus is not None:
+            self.workspace.advance_event_counter(event_bus.max_event_id)
+            self.workspace.add_event_listener(event_bus)
+
+        if self.intervention_queue is not None:
+            self.intervention_queue.bind_id_allocator(
+                self.workspace.id_allocator.next_intervention_id,
+                on_observe_id=lambda eid: self.workspace.id_allocator.observe(
+                    "intervention", eid
+                ),
+            )
 
         self.session_context = FamilySessionContext(
-            self.workspace, thresholds=self.thresholds
+            self.workspace,
+            thresholds=self.thresholds,
+            enable_ask_linguist=self.enable_ask_linguist,
+            max_ask_linguist_calls=max_ask_linguist_calls,
+            min_turns_between_asks=min_turns_between_asks,
+            ask_linguist_responder=ask_linguist_responder,
+            intervention_queue=intervention_queue,
+            run_dir=self.run_dir,
         )
         self.tool_bpt_tracker = ToolBptTracker()
         self.telemetry = CompactionTelemetry()
         self.compaction_notebooks: list[CompactionNotebook] = []
+        self.workspace.set_board_telemetry_provider(self._current_board_telemetry)
 
         self._messages = _MessageLog()
         self._system_message = LLMMessage(
@@ -441,19 +507,89 @@ class FamilySessionOrchestrator:
                 f"Family session exceeded max_total_cost_usd (${self._total_cost_usd:.4f} >= ${self.max_total_cost_usd:.4f})"
             )
 
+    def _current_board_telemetry(self) -> dict[str, int]:
+        return {
+            "context_tokens_used": self._latest_prompt_tokens,
+            "context_ceiling_tokens": self.thresholds.ceiling_tokens,
+            "soft_compaction_watermark_tokens": self.thresholds.opportunistic_soft_watermark,
+            "hard_reserve_watermark_tokens": self.thresholds.hard_reserve_watermark,
+            "compaction_count": self.telemetry.total_compactions,
+        }
+
+    def _apply_pending_ui_focus_shift(self) -> None:
+        if self.intervention_queue is None:
+            return
+        requested = self.intervention_queue.consume_focus_shift()
+        if not requested:
+            return
+        valid = tuple(
+            nid for nid in requested if nid in self.workspace.current_snapshot.nodes
+        )
+        if valid and valid != self.workspace.current_snapshot.active_focus_node_ids:
+            self.workspace.set_board_focus(
+                "Human linguist shifted Live Board Tier-B focus.",
+                valid,
+            )
+
+    def _wait_if_paused_at_turn_boundary(self) -> bool:
+        """Pause cleanly at turn boundary (emit session_paused + checkpoint + 0-tok idle)."""
+        if self.intervention_queue is None:
+            return False
+        self._apply_pending_ui_focus_shift()
+
+        def _on_pause() -> None:
+            self._sync_context_telemetry()
+            self.workspace.emit_event(
+                "session_paused",
+                summary=f"Session paused at rev={self.workspace.rev}, turn={self._turn_count} (0-token idle)",
+                board=self.workspace._live_board_for_event(),
+                payload_excerpt={"turn_count": self._turn_count},
+            )
+            if self.checkpoint_callback is not None:
+                self.checkpoint_callback(self)
+
+        def _on_resume() -> None:
+            self._apply_pending_ui_focus_shift()
+            if not self.intervention_queue.stop_requested:
+                self.workspace.emit_event(
+                    "session_resumed",
+                    summary=f"Session resumed at rev={self.workspace.rev}, turn={self._turn_count}",
+                    board=self.workspace._live_board_for_event(),
+                    payload_excerpt={"turn_count": self._turn_count},
+                )
+
+        paused = self.intervention_queue.wait_if_paused_sync(
+            on_pause=_on_pause,
+            on_resume=_on_resume,
+        )
+        self._apply_pending_ui_focus_shift()
+        return paused
+
     def _drain_human_interventions(
         self,
         *,
         inject_into_prompt: bool,
         require_next_turn: bool = False,
     ) -> list[HumanInterventionMessage]:
-        if self.hitl_drain_fn is None:
-            return []
-        incoming = list(self.hitl_drain_fn() or ())
+        incoming: list[HumanInterventionMessage] = []
+        if self.intervention_queue is not None:
+            incoming.extend(self.intervention_queue.drain_now())
+        if self.hitl_drain_fn is not None:
+            incoming.extend(list(self.hitl_drain_fn() or ()))
         if not incoming:
             return []
         recorded: list[HumanInterventionMessage] = []
+        existing_ids = {
+            m.intervention_id for m in self.session_context.human_interventions_log
+        }
         for raw_msg in incoming:
+            if raw_msg.intervention_id and raw_msg.intervention_id in existing_ids:
+                continue
+            if raw_msg.intervention_id:
+                self.workspace.id_allocator.observe("intervention", raw_msg.intervention_id)
+                if self.intervention_queue is not None:
+                    self.intervention_queue.observe_id(raw_msg.intervention_id)
+                existing_ids.add(raw_msg.intervention_id)
             msg = (
                 raw_msg
                 if raw_msg.delivered_at_rev is not None
@@ -469,8 +605,15 @@ class FamilySessionOrchestrator:
             self.workspace.emit_event(
                 "human_intervention_injected",
                 summary=f"Human intervention {msg.intervention_id} received at rev={self.workspace.rev}",
-                payload_excerpt={"intervention_id": msg.intervention_id, "source": msg.source},
+                board=self.workspace._live_board_for_event(),
+                payload_excerpt={
+                    "intervention_id": msg.intervention_id,
+                    "source": msg.source,
+                    "text_preview": msg.text[:160],
+                },
             )
+        if not recorded:
+            return []
         self._human_reply_shield_active = True
         min_turn = self._turn_count + (1 if require_next_turn else 0)
         if self._human_shield_min_clear_turn is None or min_turn > self._human_shield_min_clear_turn:
@@ -554,10 +697,35 @@ class FamilySessionOrchestrator:
         finally:
             if staged:
                 self.session_context.end_staged_preview()
+        if outcome.ok and call.name in INITIAL_SURVEY_TOOL_NAMES:
+            self.session_context.initial_survey_tools_called.add(call.name)
         if outcome.ok and isinstance(outcome.result, Mapping):
             self.session_context.record_tool_handles(
                 call.name, call.call_id, outcome.result, staged=staged
             )
+        rationale_val = call.arguments.get("rationale")
+        excerpt: dict[str, Any] = {
+            "call_id": call.call_id,
+            "ok": outcome.ok,
+            "staged": staged,
+        }
+        if isinstance(rationale_val, str) and rationale_val.strip():
+            excerpt["rationale"] = rationale_val.strip()
+        if not outcome.ok and outcome.error is not None:
+            excerpt["error_code"] = outcome.error.code
+        self.workspace.emit_event(
+            "tool_called",
+            tool_name=call.name,
+            summary=(
+                f"{call.name}({call.call_id}) -> {'ok' if outcome.ok else 'error'}"
+                + (
+                    f" [{outcome.error.code}]"
+                    if (not outcome.ok and outcome.error is not None)
+                    else ""
+                )
+            ),
+            payload_excerpt=excerpt,
+        )
         result_json = outcome.model_dump_json()
         return outcome, result_json
 
@@ -614,6 +782,7 @@ class FamilySessionOrchestrator:
         self.workspace.emit_event(
             "compaction_prespill_paused" if reason == "prespill" else "compaction_triggered",
             summary=f"Compaction started (reason={reason}, tokens={tokens_before}, deferred={len(deferred_calls)})",
+            board=self.workspace._live_board_for_event(),
             payload_excerpt={
                 "reason": reason,
                 "tokens_before": tokens_before,
@@ -925,6 +1094,11 @@ class FamilySessionOrchestrator:
         )
 
         while True:
+            # Turn-boundary pause (checkpoint + 0-token idle until resumed) and stop check
+            self._wait_if_paused_at_turn_boundary()
+            if self.intervention_queue is not None and self.intervention_queue.stop_requested:
+                break
+
             if self.max_turns is not None and self._turn_count >= self.max_turns:
                 raise AgentLoopLimitError(
                     f"Family session reached max_turns={self.max_turns}"
@@ -1114,8 +1288,17 @@ class FamilySessionOrchestrator:
                             or ""
                         ).strip()
                         if reply_text:
+                            raw_hitl_id = outcome.result.get("intervention_id")
+                            hitl_id = (
+                                str(raw_hitl_id)
+                                if isinstance(raw_hitl_id, str) and raw_hitl_id.strip()
+                                else self.workspace.id_allocator.next_intervention_id()
+                            )
+                            self.workspace.id_allocator.observe("intervention", hitl_id)
+                            if self.intervention_queue is not None:
+                                self.intervention_queue.observe_id(hitl_id)
                             hitl_msg = HumanInterventionMessage(
-                                intervention_id=self.workspace.id_allocator.next_intervention_id(),
+                                intervention_id=hitl_id,
                                 timestamp_utc=str(
                                     outcome.result.get("timestamp_utc") or "1970-01-01T00:00:00Z"
                                 ),
@@ -1318,6 +1501,17 @@ class FamilySessionOrchestrator:
             compaction_watermark_tokens=self.thresholds.ceiling_tokens,
             human_reply_shield_active=self._human_reply_shield_active,
             finalized=self.session_context.finalized,
+            ask_linguist_calls_used=self.session_context.ask_linguist_calls_used,
+            last_ask_linguist_turn=self.session_context.last_ask_linguist_turn,
+            initial_survey_tools_called=tuple(
+                sorted(self.session_context.initial_survey_tools_called)
+            ),
+            last_event_id=self.workspace.last_event_id,
+            inbox_offset=(
+                self.intervention_queue.inbox_offset
+                if self.intervention_queue is not None
+                else 0
+            ),
             stored_node_hypotheses=stored_hyps,
             units_v3_id_maps=units_v3_maps,
         )
@@ -1338,7 +1532,15 @@ class FamilySessionOrchestrator:
         max_total_cost_usd: float | None = None,
         max_run_seconds: float | None = None,
         hitl_drain_fn: HitlDrainFn | None = None,
+        intervention_queue: InterventionQueue | None = None,
         event_listener: EventListener | None = None,
+        event_bus: WorkspaceEventBus | None = None,
+        checkpoint_callback: Callable[[FamilySessionOrchestrator], None] | None = None,
+        enable_ask_linguist: bool = False,
+        ask_linguist_responder: AskLinguistResponder | None = None,
+        max_ask_linguist_calls: int = DEFAULT_MAX_ASK_LINGUIST_CALLS,
+        min_turns_between_asks: int = DEFAULT_MIN_TURNS_BETWEEN_ASKS,
+        run_dir: str | Path | None = None,
         run_id: str | None = None,
     ) -> FamilySessionOrchestrator:
         """Resume a continuous family session seamlessly from a v4.0 checkpoint."""
@@ -1351,6 +1553,7 @@ class FamilySessionOrchestrator:
                 session_state, "stored_node_hypotheses", None
             ),
             units_v3_id_maps=getattr(session_state, "units_v3_id_maps", None),
+            last_event_id=int(getattr(session_state, "last_event_id", 0)),
         )
         effective_wm = (
             compaction_watermark_tokens
@@ -1370,18 +1573,57 @@ class FamilySessionOrchestrator:
             max_total_cost_usd=max_total_cost_usd,
             max_run_seconds=max_run_seconds,
             hitl_drain_fn=hitl_drain_fn,
+            intervention_queue=intervention_queue,
             event_listener=event_listener,
+            event_bus=event_bus,
+            checkpoint_callback=checkpoint_callback,
+            enable_ask_linguist=enable_ask_linguist,
+            ask_linguist_responder=ask_linguist_responder,
+            max_ask_linguist_calls=max_ask_linguist_calls,
+            min_turns_between_asks=min_turns_between_asks,
+            run_dir=run_dir,
             run_id=run_id,
         )
         orch.session_context = FamilySessionContext(
             workspace,
             thresholds=orch.thresholds,
             handles=session_state.active_runtime_handles,
+            enable_ask_linguist=enable_ask_linguist,
+            max_ask_linguist_calls=max_ask_linguist_calls,
+            min_turns_between_asks=min_turns_between_asks,
+            ask_linguist_responder=ask_linguist_responder,
+            intervention_queue=intervention_queue,
+            run_dir=run_dir,
         )
         orch.session_context.human_interventions_log = list(
             session_state.human_interventions_log
         )
+        for prior_hitl in orch.session_context.human_interventions_log:
+            orch.workspace.id_allocator.observe("intervention", prior_hitl.intervention_id)
+        if intervention_queue is not None:
+            saved_offset = int(getattr(session_state, "inbox_offset", 0))
+            if saved_offset > intervention_queue.inbox_offset:
+                intervention_queue.set_inbox_offset(saved_offset)
+            intervention_queue.bind_id_allocator(
+                orch.workspace.id_allocator.next_intervention_id,
+                on_observe_id=lambda eid: orch.workspace.id_allocator.observe(
+                    "intervention", eid
+                ),
+                existing_ids=[
+                    m.intervention_id
+                    for m in orch.session_context.human_interventions_log
+                ],
+            )
         orch.session_context.finalized = bool(session_state.finalized)
+        orch.session_context.ask_linguist_calls_used = int(
+            getattr(session_state, "ask_linguist_calls_used", 0)
+        )
+        orch.session_context.last_ask_linguist_turn = getattr(
+            session_state, "last_ask_linguist_turn", None
+        )
+        orch.session_context.initial_survey_tools_called = set(
+            getattr(session_state, "initial_survey_tools_called", ())
+        )
         orch.tool_bpt_tracker = ToolBptTracker(session_state.tool_bpt_state)
         orch.telemetry = copy.deepcopy(session_state.compaction_telemetry)
         orch.compaction_notebooks = list(session_state.compaction_notebooks)
@@ -1401,6 +1643,8 @@ class FamilySessionOrchestrator:
         orch.workspace.emit_event(
             "session_resumed",
             summary=f"Resumed family session {orch.run_id} at rev={workspace.rev}, turn={orch._turn_count}",
+            board=orch.workspace._live_board_for_event(),
+            payload_excerpt={"turn_count": orch._turn_count},
         )
         return orch
 

@@ -300,6 +300,7 @@ class FamilyWorkspace:
         board_renderer: WorkingBoardRenderer | None = None,
         id_counters: WorkspaceIdCounters | Mapping[str, int] | None = None,
         snapshot_store: WorkspaceSnapshotStore | None = None,
+        last_event_id: int = 0,
     ) -> None:
         self.wordlist_input = wordlist_input
         self.dataset_id: str = wordlist_input.dataset_id
@@ -310,7 +311,8 @@ class FamilyWorkspace:
         self._event_listeners: list[EventListener] = (
             [event_listener] if event_listener is not None else []
         )
-        self._event_counter: int = 0
+        self._event_counter: int = max(0, int(last_event_id))
+        self._board_telemetry_provider: Callable[[], Mapping[str, int]] | None = None
         self.board_renderer = board_renderer or WorkingBoardRenderer()
         self.id_allocator = WorkspaceIdAllocator(id_counters)
         # Runtime node-scoped caches for M4 multi-pass synthesis, units-v3 rebinding & overlays
@@ -495,9 +497,64 @@ class FamilyWorkspace:
                 ):
                     self._node_anomalies.pop(nid, None)
 
+    @property
+    def last_event_id(self) -> int:
+        """Monotonic counter of the most recently emitted ``WorkspaceEvent.event_id``."""
+        return self._event_counter
+
+    def advance_event_counter(self, min_event_id: int) -> None:
+        """Advance ``_event_counter`` monotonically (e.g. from persisted JSONL / v4.0 checkpoint)."""
+        if min_event_id > self._event_counter:
+            self._event_counter = int(min_event_id)
+
     def add_event_listener(self, listener: EventListener) -> None:
-        """Attach an optional WorkspaceEvent listener (e.g. M6 WorkspaceEventBus)."""
-        self._event_listeners.append(listener)
+        """Attach an optional WorkspaceEvent listener (e.g. WorkspaceEventBus)."""
+        if listener not in self._event_listeners:
+            self._event_listeners.append(listener)
+
+    def set_board_telemetry_provider(
+        self,
+        provider: Callable[[], Mapping[str, int]] | None,
+    ) -> None:
+        """Register an optional callback supplying live context-meter telemetry for emitted boards."""
+        self._board_telemetry_provider = provider
+
+    def _live_board_for_event(self) -> WorkingBoard:
+        if self._board_telemetry_provider is not None:
+            try:
+                tel = self._board_telemetry_provider()
+                return self.render_working_board(
+                    context_tokens_used=int(tel.get("context_tokens_used", 0)),
+                    context_ceiling_tokens=int(tel.get("context_ceiling_tokens", 400_000)),
+                    soft_compaction_watermark_tokens=int(
+                        tel.get("soft_compaction_watermark_tokens", 330_000)
+                    ),
+                    hard_reserve_watermark_tokens=int(
+                        tel.get("hard_reserve_watermark_tokens", 388_000)
+                    ),
+                    compaction_count=int(tel.get("compaction_count", 0)),
+                )
+            except Exception:
+                pass
+        return self.render_working_board()
+
+    def emit_board_snapshot(
+        self,
+        *,
+        summary: str | None = None,
+        tool_name: str | None = None,
+        board: WorkingBoard | None = None,
+        payload_excerpt: Mapping[str, Any] | None = None,
+    ) -> WorkspaceEvent:
+        """Emit a typed ``board_snapshot`` event carrying the current bounded Two-Tier ``WorkingBoard``."""
+        resolved_board = board if board is not None else self._live_board_for_event()
+        return self.emit_event(
+            "board_snapshot",
+            tool_name=tool_name,
+            summary=summary or f"WorkingBoard snapshot at rev={self.rev}",
+            board=resolved_board,
+            payload_excerpt=payload_excerpt,
+        )
 
     def emit_event(
         self,
@@ -726,13 +783,16 @@ class FamilyWorkspace:
         )
 
         if self._event_listeners:
-            event_board = self.render_working_board() if emit_board_in_event else None
+            event_board = self._live_board_for_event() if emit_board_in_event else None
             self.emit_event(
                 "workspace_mutated",
                 tool_name=clean_tool,
                 summary=commit_summary,
                 board=event_board,
-                payload_excerpt=board_delta.model_dump(mode="json"),
+                payload_excerpt={
+                    **board_delta.model_dump(mode="json"),
+                    "rationale": clean_rationale,
+                },
             )
 
         return MutationCommitResult(
@@ -1086,6 +1146,7 @@ class FamilyWorkspace:
         board_renderer: WorkingBoardRenderer | None = None,
         stored_node_hypotheses: Mapping[str, PersistedNodeHypothesis | Mapping[str, Any]] | None = None,
         units_v3_id_maps: Mapping[str, PersistedUnitsV3IdMap | Mapping[str, Any]] | None = None,
+        last_event_id: int = 0,
     ) -> FamilyWorkspace:
         """Rehydrate ``FamilyWorkspace`` (all revisions 0..R + monotonic counters + M4 runtime state) from checkpoint."""
         store = WorkspaceSnapshotStore.from_checkpoint(latest_snapshot, delta_journal)
@@ -1095,6 +1156,7 @@ class FamilyWorkspace:
             board_renderer=board_renderer,
             id_counters=id_counters,
             snapshot_store=store,
+            last_event_id=last_event_id,
         )
         ws.restore_runtime_state(
             stored_node_hypotheses=stored_node_hypotheses,

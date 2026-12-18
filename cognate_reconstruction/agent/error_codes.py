@@ -190,6 +190,11 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "orthography-emendation-forbidden-origin": ToolErrorCategory.PROTOCOL,
         "orthography-stale-read": ToolErrorCategory.PROTOCOL,
         "unknown-orthography-emendation": ToolErrorCategory.PROTOCOL,
+        # Opt-in HITL ask_linguist anti-overuse guardrail codes.
+        "ask-linguist-too-early": ToolErrorCategory.PROTOCOL,
+        "ask-linguist-budget-exhausted": ToolErrorCategory.PROTOCOL,
+        "ask-linguist-cooldown": ToolErrorCategory.PROTOCOL,
+        "ask-linguist-unavailable": ToolErrorCategory.PROTOCOL,
         # The model called a tool that is not registered.
         "unknown-tool": ToolErrorCategory.PROTOCOL,
         # No structural code was attached; see UNCLASSIFIED_ERROR_CODE.

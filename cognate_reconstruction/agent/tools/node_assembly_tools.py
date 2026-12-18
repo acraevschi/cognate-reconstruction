@@ -1765,38 +1765,8 @@ def workspace_test_proto_assembly(
         )
     )
 
-    # Lightweight live R07 pre-commit advisories.
-    advisories: list[str] = []
-    if res_policy == "retain_from_witness" and res_witness is not None:
-        cons_reports = compute_child_conservatism_reports(
-            {
-                cid: [f.segments for flist in resolved_by_child[cid].values() for f in flist]
-                for cid in child_ids
-            },
-            taxon_order=child_ids,
-        )
-        rep_by_id = {r.taxon_id: r for r in cons_reports}
-        w_rep = rep_by_id.get(res_witness)
-        best_rep = next((r for r in cons_reports if r.recommended_witness), None)
-        if w_rep is not None and w_rep.erosion_flags and best_rep is not None and best_rep.taxon_id != res_witness:
-            advisories.append(
-                f"eroding_residue_witness: Selected witness {res_witness!r} carries erosion flags "
-                f"{list(w_rep.erosion_flags)} while sister {best_rep.taxon_id!r} is more conservative."
-            )
-    prosodic_assocs = prosodic_context_association_pairs(aln_map, columns=child_ids, min_support=2)
-    for assoc in prosodic_assocs:
-        if assoc.tier == "prosodic":
-            p_a, p_b = assoc.set_ids
-            ca = claims_map.get(p_a)
-            cb = claims_map.get(p_b)
-            if ca and cb and ca.proto_segment == cb.proto_segment and not ca.conditioning and not cb.conditioning:
-                advisories.append(
-                    f"unconditioned_prosodic_merger: {p_a} and {p_b} merged to {ca.proto_segment!r} "
-                    f"without conditioning despite {assoc.condition} (Fisher p={assoc.fisher_p_value:.4g})."
-                )
-
     h_id = workspace.id_allocator.next_hypothesis_id()
-    workspace._node_hypotheses[h_id] = {
+    hyp_record: dict[str, Any] = {
         "hypothesis_id": h_id,
         "node_id": args.node_id,
         "child_ids": child_ids,
@@ -1816,6 +1786,21 @@ def workspace_test_proto_assembly(
         "tie_break_policy": args.tie_break_policy,
         "aligner_kind": args.aligner_kind,
     }
+    workspace._node_hypotheses[h_id] = hyp_record
+
+    # Lightweight non-blocking R07 real_run_substance_v2 pre-commit advisories.
+    from cognate_reconstruction.evaluation.substance_critic import (
+        evaluate_node_substance_v2_advisories,
+    )
+
+    advisories: list[str] = list(
+        evaluate_node_substance_v2_advisories(
+            workspace,
+            args.node_id,
+            hyp_record=hyp_record,
+            unaccounted_column_rate=unacc_rate,
+        )
+    )
 
     # Resolve detail mode: DELTA_AND_RESIDUALS automatically when base_hypothesis_id is supplied!
     effective_detail = (

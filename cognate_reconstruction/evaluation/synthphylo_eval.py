@@ -15,7 +15,7 @@ import itertools
 import math
 import random
 import statistics
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 import unicodedata
 
 from pydantic import Field
@@ -30,11 +30,15 @@ from cognate_reconstruction.evaluation.synthphylo_rules import (
     InferredBranchRule,
     PrecisionRecallF1,
     RuleChronologyEvaluation,
+    RuleFormChange,
     compute_prf,
     evaluate_branch_rules_axis,
     feature_normalized_edit_distance,
     hungarian_max_weight_matching,
 )
+
+if TYPE_CHECKING:
+    from cognate_reconstruction.workspace.state import FamilyWorkspace
 from cognate_reconstruction.ingestion.synthphylo import (
     DEFAULT_SYNTHPHYLO_REGIME,
     DEFAULT_SYNTHPHYLO_VIEW,
@@ -840,6 +844,29 @@ def _classify_borrowing_stratum(
     return "late_internal"
 
 
+def _build_inferred_parent_map(
+    inferred_newick: str,
+) -> tuple[dict[str, str], set[str]]:
+    """Return ``(child_id -> parent_id, leaf_ids)`` in normalized Newick node-ID namespace."""
+    inf_root = parse_newick(inferred_newick)
+    inf_id_map = assign_node_ids(inf_root)
+    parent_map: dict[str, str] = {}
+    leaf_ids: set[str] = set()
+
+    def _walk(node: TreeNode) -> None:
+        nid = inf_id_map[id(node)]
+        if node.is_leaf:
+            leaf_ids.add(nid)
+            return
+        for child in node.children:
+            cid = inf_id_map[id(child)]
+            parent_map[cid] = nid
+            _walk(child)
+
+    _walk(inf_root)
+    return parent_map, leaf_ids
+
+
 def _evaluate_borrowing_axis(
     *,
     truth: SynthPhyloTruthBundle,
@@ -847,7 +874,72 @@ def _evaluate_borrowing_axis(
     inf_node_leaves: Mapping[str, frozenset[str]],
     true_node_leaves: Mapping[str, frozenset[str]],
     rules_eval: RuleChronologyEvaluation,
+    root_alias_map: Mapping[str, str] | None = None,
 ) -> BorrowingEvaluation:
+    inf_parent_map, inf_leaf_ids = _build_inferred_parent_map(submission.inferred_newick)
+    alias_map = root_alias_map or {}
+
+    def _norm_node_id(nid: str) -> str:
+        stripped = truth.strip_family_prefix(nid)
+        return alias_map.get(stripped, stripped)
+
+    # Map true leaf ID -> solver inferred leaf node ID
+    true_leaf_to_inf_leaf: dict[str, str] = {}
+    for inf_nid in inf_leaf_ids:
+        lset = inf_node_leaves.get(inf_nid)
+        if lset and len(lset) == 1:
+            true_leaf_to_inf_leaf[next(iter(lset))] = inf_nid
+
+    def _ancestor_edges(start_inf_node: str | None) -> list[tuple[str, str]]:
+        edges: list[tuple[str, str]] = []
+        cur = start_inf_node
+        visited: set[str] = set()
+        while cur is not None and cur not in visited:
+            visited.add(cur)
+            parent = inf_parent_map.get(cur)
+            if parent is None:
+                break
+            edges.append((_norm_node_id(parent), _norm_node_id(cur)))
+            cur = parent
+        return edges
+
+    def _resolve_rule_timestamp(
+        rule_ref: str,
+        *,
+        recipient_true_leaf: str,
+        donor_raw: str,
+    ) -> float | None:
+        # 1. Explicit branch-qualified reference "Parent->Child:RuleId"
+        if ":" in rule_ref and "->" in rule_ref:
+            edge_part, rid_part = rule_ref.rsplit(":", 1)
+            p_raw, c_raw = edge_part.split("->", 1)
+            norm_qual = f"{_norm_node_id(p_raw)}->{_norm_node_id(c_raw)}:{rid_part}"
+            if norm_qual in rules_eval.inferred_to_true_rule_map:
+                mk = rules_eval.inferred_to_true_rule_map[norm_qual]
+                return rules_eval.true_rule_time_map.get(mk)
+
+        # 2. Walk recipient leaf's root-to-leaf lineage edges (most specific child edge first)
+        rec_inf_leaf = true_leaf_to_inf_leaf.get(recipient_true_leaf)
+        for p_id, c_id in _ancestor_edges(rec_inf_leaf):
+            qual_key = f"{p_id}->{c_id}:{rule_ref}"
+            if qual_key in rules_eval.inferred_to_true_rule_map:
+                mk = rules_eval.inferred_to_true_rule_map[qual_key]
+                return rules_eval.true_rule_time_map.get(mk)
+
+        # 3. Check donor lineage edges when donor is a resolved node in the inferred tree
+        if donor_raw not in ("?", "EXT_SUBSTRATE"):
+            donor_norm = _norm_node_id(donor_raw)
+            if donor_norm in inf_parent_map or donor_norm in inf_leaf_ids:
+                for p_id, c_id in _ancestor_edges(donor_norm):
+                    qual_key = f"{p_id}->{c_id}:{rule_ref}"
+                    if qual_key in rules_eval.inferred_to_true_rule_map:
+                        mk = rules_eval.inferred_to_true_rule_map[qual_key]
+                        return rules_eval.true_rule_time_map.get(mk)
+
+        # 4. Fallback to bare rule_id mapping
+        matched_key = rules_eval.inferred_to_true_rule_map.get(rule_ref, rule_ref)
+        return rules_eval.true_rule_time_map.get(matched_key)
+
     # Build lookup of borrowing events by event_id & raw_form_id
     borrow_events_by_id = {
         ev.event_id: ev
@@ -993,17 +1085,19 @@ def _evaluate_borrowing_axis(
                 t_after: float | None = None
                 t_before: float | None = None
                 if pred.after_rule is not None:
-                    matched_key = rules_eval.inferred_to_true_rule_map.get(
-                        pred.after_rule, pred.after_rule
+                    t_after = _resolve_rule_timestamp(
+                        pred.after_rule,
+                        recipient_true_leaf=rec_leaf,
+                        donor_raw=pred.donor,
                     )
-                    t_after = rules_eval.true_rule_time_map.get(matched_key)
                     if t_after is None or t_after > float(t_loan) + 1e-9:
                         ok = False
                 if pred.before_rule is not None:
-                    matched_key = rules_eval.inferred_to_true_rule_map.get(
-                        pred.before_rule, pred.before_rule
+                    t_before = _resolve_rule_timestamp(
+                        pred.before_rule,
+                        recipient_true_leaf=rec_leaf,
+                        donor_raw=pred.donor,
                     )
-                    t_before = rules_eval.true_rule_time_map.get(matched_key)
                     if t_before is None or float(t_loan) > t_before + 1e-9:
                         ok = False
                 if (
@@ -1788,6 +1882,7 @@ def evaluate_synthphylo_reconstruction(
         inf_node_leaves=inf_node_leaves,
         true_node_leaves=true_node_leaves,
         rules_eval=rules_eval,
+        root_alias_map=root_alias_map,
     )
 
     # Axis 4: Cognacy, Morphemes, Shifts & Orthography Restraint
@@ -1834,6 +1929,365 @@ def evaluate_synthphylo_reconstruction(
     )
 
 
+def _format_newick_label(label: str) -> str:
+    if any(ch in label for ch in ("(", ")", ",", ":", ";", "'", " ", "\t", "\n")):
+        return "'" + label.replace("'", "''") + "'"
+    return label
+
+
+def workspace_to_newick(workspace: FamilyWorkspace) -> str:
+    """Serialize ``FamilyWorkspace`` topology to Newick strictly WITHOUT numeric branch lengths.
+
+    Keeps solver taxon IDs (e.g. ``L01..LM``) and inferred internal clade IDs verbatim so
+    ``evaluate_synthphylo_reconstruction`` aligns clades via ``blind_leaf_id_map`` cleanly.
+    """
+    nodes = workspace.current_snapshot.nodes
+
+    def _emit(node_id: str) -> str:
+        node = nodes[node_id]
+        lbl = _format_newick_label(node_id)
+        if node.is_leaf:
+            return lbl
+        children_str = ",".join(_emit(cid) for cid in node.children)
+        return f"({children_str}){lbl}"
+
+    return _emit("Root") + ";"
+
+
+def _extract_morpheme_boundary_positions(segments: Sequence[str]) -> tuple[int, ...]:
+    """Return sorted 0-based phonetic indices immediately preceding ``+`` / ``-`` boundaries."""
+    positions: list[int] = []
+    phon_pos = 0
+    for tok in segments:
+        if tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            if phon_pos > 0:
+                positions.append(phon_pos - 1)
+        else:
+            phon_pos += 1
+    return tuple(sorted(set(positions)))
+
+
+def _infer_rule_change_segments(
+    before_tokens: tuple[str, ...],
+    after_tokens: tuple[str, ...],
+    step: object,
+) -> tuple[str, str]:
+    """Extract concise ``(source_segment, target_segment)`` pair for ``RuleFormChange``."""
+    locs = getattr(step, "locations", ())
+    if locs:
+        first = locs[0]
+        start = getattr(first, "start_token", None)
+        end = getattr(first, "end_token", None)
+        rep_len = getattr(first, "replacement_length", None)
+        anchor = getattr(first, "insertion_anchor", None)
+        if (
+            isinstance(start, int)
+            and isinstance(end, int)
+            and isinstance(rep_len, int)
+        ):
+            b_slice = before_tokens[start:end]
+            a_start = anchor if (start == end and isinstance(anchor, int)) else start
+            a_slice = after_tokens[a_start : a_start + rep_len]
+            src = " ".join(b_slice) if b_slice else "Ø"
+            tgt = " ".join(a_slice) if a_slice else "Ø"
+            return src, tgt
+    # Minimal prefix/suffix diff fallback
+    pref = 0
+    limit = min(len(before_tokens), len(after_tokens))
+    while pref < limit and before_tokens[pref] == after_tokens[pref]:
+        pref += 1
+    suff = 0
+    while (
+        suff < (limit - pref)
+        and before_tokens[len(before_tokens) - 1 - suff]
+        == after_tokens[len(after_tokens) - 1 - suff]
+    ):
+        suff += 1
+    b_mid = before_tokens[pref : len(before_tokens) - suff]
+    a_mid = after_tokens[pref : len(after_tokens) - suff]
+    return (" ".join(b_mid) if b_mid else "Ø"), (" ".join(a_mid) if a_mid else "Ø")
+
+
+def workspace_to_synthphylo_submission(
+    workspace: FamilyWorkspace,
+) -> SynthPhyloRunSubmission:
+    """Export a ``FamilyWorkspace`` into a complete ``SynthPhyloRunSubmission``.
+
+    Preserves solver leaf IDs (``L01..LM``) and internal clade IDs, exports a
+    branch-length-free Newick tree, computes per-rule form-change extensions via
+    ``ForwardRuleEngine``, cascades ``Root`` proto-forms to leaves, and maps all
+    borrowings, cognate clusters, active morpheme boundaries, semantic shifts,
+    orthography emendations, and promoted proto-form revisions.
+    """
+    from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
+
+    snap = workspace.current_snapshot
+    inferred_newick = workspace_to_newick(workspace)
+
+    all_tokens = sorted(
+        {tok for f in workspace.wordlist_input.forms for tok in f.segments}
+        | {
+            tok
+            for lp in snap.node_proto_lexicons.values()
+            for segs in lp.proto_forms_by_concept.values()
+            for tok in segs
+        }
+    )
+    phoneme_classes: dict[str, tuple[str, ...]] = (
+        {
+            cls_spec.class_id: tuple(cls_spec.members)
+            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.classes
+        }
+        if workspace.wordlist_input.leaf_phoneme_classes is not None
+        else {}
+    )
+    engine = ForwardRuleEngine(
+        phoneme_classes=phoneme_classes or None,
+        candidate_inventory=all_tokens,
+    )
+
+    # 1. Traverse directed edges in BFS order and compute InferredBranchRule + RuleFormChanges
+    edges_bfs: list[tuple[str, str]] = []
+    bfs_q: deque[str] = deque(["Root"])
+    while bfs_q:
+        parent = bfs_q.popleft()
+        for child in snap.nodes[parent].children:
+            edges_bfs.append((parent, child))
+            if not snap.nodes[child].is_leaf:
+                bfs_q.append(child)
+
+    compiled_by_edge: dict[str, tuple[object, ...]] = {}
+    inferred_rules: list[InferredBranchRule] = []
+    for parent_id, child_id in edges_bfs:
+        edge_key = f"{parent_id}->{child_id}"
+        raw_rules = snap.branch_rules.get(edge_key, ())
+        parent_lex = snap.node_proto_lexicons.get(parent_id)
+        cur_forms: dict[str, tuple[str, ...]] = (
+            {
+                cid: tuple(segs)
+                for cid, segs in sorted(parent_lex.proto_forms_by_concept.items())
+                if segs
+            }
+            if parent_lex is not None
+            else {}
+        )
+        compiled_edge_rules: list[object] = []
+        for step_order, rule in enumerate(raw_rules):
+            parsed = None
+            try:
+                parsed = engine.parse(
+                    rule.dsl,
+                    operation=rule.operation,
+                    rule_id=rule.rule_id,
+                    tier=rule.tier,
+                    notes=rule.notes,
+                )
+                compiled_edge_rules.append(parsed)
+            except ValueError:
+                parsed = None
+
+            target_syms: list[str] = []
+            output_syms: list[str] = []
+            ref_classes: list[str] = []
+            nat_members: list[str] = []
+            changes: list[RuleFormChange] = []
+
+            if parsed is not None:
+                for matcher in parsed.targets:
+                    if matcher.literals:
+                        target_syms.extend(matcher.literals)
+                    if matcher.class_id:
+                        ref_classes.append(matcher.class_id)
+                        nat_members.extend(phoneme_classes.get(matcher.class_id, ()))
+                for ctx_matcher in (*parsed.left_context, *parsed.right_context):
+                    if ctx_matcher.class_id:
+                        ref_classes.append(ctx_matcher.class_id)
+                for rep in parsed.replacements:
+                    if rep.literal:
+                        output_syms.append(rep.literal)
+
+                for cid in sorted(cur_forms):
+                    before_segs = cur_forms[cid]
+                    step = engine.apply_rule(
+                        parsed,
+                        before_segs,
+                        form_id=f"{parent_id}:{cid}",
+                    )
+                    if step.applied and step.output_segments != step.input_segments:
+                        src_seg, tgt_seg = _infer_rule_change_segments(
+                            step.input_segments, step.output_segments, step
+                        )
+                        changes.append(
+                            RuleFormChange(
+                                concept_id=cid,
+                                before_tokens=step.input_segments,
+                                after_tokens=step.output_segments,
+                                source_segment=src_seg,
+                                target_segment=tgt_seg,
+                            )
+                        )
+                        cur_forms[cid] = step.output_segments
+
+            inferred_rules.append(
+                InferredBranchRule(
+                    rule_id=rule.rule_id,
+                    parent_id=parent_id,
+                    child_id=child_id,
+                    step_order=step_order,
+                    operation=rule.operation,
+                    dsl=rule.dsl,
+                    target_symbols=tuple(dict.fromkeys(target_syms)),
+                    output_symbols=tuple(dict.fromkeys(output_syms)),
+                    affected_form_changes=tuple(changes),
+                    referenced_class_ids=tuple(dict.fromkeys(ref_classes)),
+                    natural_class_members=tuple(dict.fromkeys(nat_members)),
+                )
+            )
+        compiled_by_edge[edge_key] = tuple(compiled_edge_rules)
+
+    # 2. Node proto-forms & top-K proto candidates
+    node_proto_forms: dict[str, dict[str, tuple[str, ...]]] = {}
+    node_proto_candidates: dict[str, dict[str, tuple[tuple[str, ...], ...]]] = {}
+    for nid, lex in sorted(snap.node_proto_lexicons.items()):
+        forms_map: dict[str, tuple[str, ...]] = {}
+        cands_map: dict[str, tuple[tuple[str, ...], ...]] = {}
+        for cid, segs in sorted(lex.proto_forms_by_concept.items()):
+            if not segs:
+                continue
+            t_segs = tuple(segs)
+            forms_map[cid] = t_segs
+            raw_beam = lex.beam_candidates_by_concept.get(cid, ())
+            beam_seqs = tuple(
+                dict.fromkeys(tuple(s) for s, _prob in raw_beam if s)
+            )
+            cands_map[cid] = beam_seqs if beam_seqs else (t_segs,)
+        if forms_map:
+            node_proto_forms[nid] = forms_map
+            node_proto_candidates[nid] = cands_map
+
+    # 3. Forward leaf predictions cascaded from Root
+    forward_leaf_predictions: dict[str, dict[str, tuple[str, ...]]] = {}
+    root_lex = snap.node_proto_lexicons.get("Root")
+    if root_lex is not None and root_lex.proto_forms_by_concept:
+        leaf_ids = sorted(nid for nid, node in snap.nodes.items() if node.is_leaf)
+        for lid in leaf_ids:
+            path_edges: list[str] = []
+            cur = lid
+            while cur != "Root":
+                parent = snap.nodes[cur].parent_id
+                if parent is None:
+                    break
+                path_edges.append(f"{parent}->{cur}")
+                cur = parent
+            path_edges.reverse()
+            preds: dict[str, tuple[str, ...]] = {}
+            for cid, root_segs in sorted(root_lex.proto_forms_by_concept.items()):
+                if not root_segs:
+                    continue
+                cur_segs = tuple(root_segs)
+                for ek in path_edges:
+                    e_rules = compiled_by_edge.get(ek, ())
+                    if e_rules:
+                        cur_segs = engine.apply_cascade(
+                            e_rules,  # type: ignore[arg-type]
+                            cur_segs,
+                            concept_id=cid,
+                        ).predicted_segments
+                preds[cid] = cur_segs
+            if preds:
+                forward_leaf_predictions[lid] = preds
+
+    # 4. Borrowings, cognate clusters, morpheme boundaries, semantic shifts, emendations, promoted revisions
+    borrowings = tuple(
+        InferredBorrowing(
+            form_id=b.form_id,
+            status=b.status,
+            donor=b.donor,
+            after_rule=b.after_rule,
+            before_rule=b.before_rule,
+            stratum_label=b.stratum_label,
+        )
+        for _fid, b in sorted(snap.borrowings.items())
+    )
+
+    cognate_clusters: dict[str, tuple[str, ...]] = {
+        cg_id: tuple(cg.form_ids)
+        for cg_id, cg in sorted(snap.cognate_clusters.items())
+        if cg.form_ids
+    }
+
+    morpheme_boundaries: dict[str, tuple[int, ...]] = {}
+    active_seg_overlay: Mapping[str, tuple[str, ...]] = (
+        workspace._segmentation_overlays.get(snap.active_segmentation_overlay_id, {})
+        if snap.active_segmentation_overlay_id
+        else {}
+    )
+    for fid, segs in sorted(active_seg_overlay.items()):
+        bounds = _extract_morpheme_boundary_positions(segs)
+        if bounds:
+            morpheme_boundaries[fid] = bounds
+    # Also include explicit boundaries from raw or emended forms not overwritten by overlay
+    for fid, raw_form in sorted(workspace.forms_by_id.items()):
+        if fid in morpheme_boundaries:
+            continue
+        em = snap.orthography_emendations.get(fid)
+        segs = em.emended_segments if em is not None else raw_form.segments
+        bounds = _extract_morpheme_boundary_positions(segs)
+        if bounds:
+            morpheme_boundaries[fid] = bounds
+
+    semantic_shifts = tuple(
+        InferredSemanticShift(
+            source_concept_id=s.source_concept_id,
+            target_concept_id=s.target_concept_id,
+            linked_form_ids=tuple(s.linked_form_ids),
+            root_concept_candidates=tuple(s.root_concept_candidates),
+            preferred_root_concept_id=s.preferred_root_concept_id,
+        )
+        for s in snap.semantic_shifts
+    )
+
+    orthography_emendations = tuple(
+        InferredOrthographyEmendation(
+            form_id=e.form_id,
+            original_segments=tuple(e.original_segments),
+            emended_segments=tuple(e.emended_segments),
+        )
+        for _fid, e in sorted(snap.orthography_emendations.items())
+    )
+
+    promoted_proto_revisions = tuple(
+        InferredPromotedProtoRevision(
+            taxon_id=pr.taxon_id,
+            concept_id=pr.concept_id,
+            member_leaf_ids=tuple(workspace.taxa_by_id[pr.taxon_id].member_leaf_ids),
+            before_segments=tuple(pr.original_segments),
+            after_segments=tuple(pr.revised_segments),
+        )
+        for _key, pr in sorted(snap.promoted_proto_revisions.items())
+        if pr.taxon_id in workspace.taxa_by_id
+        and len(workspace.taxa_by_id[pr.taxon_id].member_leaf_ids) >= 2
+    )
+
+    return SynthPhyloRunSubmission(
+        dataset_id=workspace.dataset_id,
+        inferred_newick=inferred_newick,
+        root_ambiguity_declared=workspace.root_ambiguity_declared,
+        branch_rules=tuple(inferred_rules),
+        node_proto_forms=node_proto_forms,
+        node_proto_candidates=node_proto_candidates,
+        forward_leaf_predictions=forward_leaf_predictions,
+        borrowings=borrowings,
+        cognate_clusters=cognate_clusters,
+        span_cognate_clusters={},
+        morpheme_boundaries=morpheme_boundaries,
+        semantic_shifts=semantic_shifts,
+        orthography_emendations=orthography_emendations,
+        promoted_proto_revisions=promoted_proto_revisions,
+        include_paradigms=workspace.wordlist_input.include_paradigms,
+    )
+
+
 __all__ = [
     "BORROWING_STRATA",
     "SYNTHPHYLO_EVAL_SCHEMA_VERSION",
@@ -1855,4 +2309,6 @@ __all__ = [
     "SynthPhyloRunSubmission",
     "compare_paired_paradigm_runs",
     "evaluate_synthphylo_reconstruction",
+    "workspace_to_newick",
+    "workspace_to_synthphylo_submission",
 ]

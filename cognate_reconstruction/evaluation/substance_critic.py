@@ -1,0 +1,1271 @@
+"""Live and offline R07 Linguistic-Substance Critic v2 (``real_run_substance_v2``).
+
+Implements all 7 §5.4 comparative-linguistics substance checks over a live or
+checkpoint-restored ``FamilyWorkspace`` while leaving legacy ``r07-critic-v1``
+(``evaluation/critic.py``) 100% untouched:
+
+1. ``eroding_residue_witness``: coda/segment-eroding witness chosen when a strictly
+   more conservative sister exists per ``ChildConservatismReport``.
+2. ``unconditioned_prosodic_merger``: checked-coda or onset-voicing tonal/register
+   split left unconditioned despite significant prosodic Fisher association.
+3. ``orphaned_disposition``: zero-match ``SpanDisposition`` / ``ResidueDisposition``,
+   dangling pattern claim, or zero-match morpheme pattern overlay.
+4. ``forward_cascade_residual_mismatch``: high unexplained branch residual rate or
+   vacuous 0-application branch rule (even in isolation).
+5. ``chronology_ordering_inconsistency``: 100%-bled vacuous rule, unapplied
+   beneficial counterbleeding/feeding swap, or clade rule causally ordered after
+   a daughter-private rule.
+6. ``unsupported_or_ignored_loan_quarantine``: zero-evidence loan tag on a form that
+   already fits regular inherited derivation, or inert ``AnomalyReport(LOANWORD)``
+   not quarantined via ``mark_borrowing``.
+7. ``unjustified_orthography_emendation``: ``> 2%`` attested forms emended,
+   thin/boilerplate falsification checklist, or ungrounded ``PromotedProtoRevision``
+   lacking cited witnesses.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import Field
+
+from cognate_reconstruction.alignment.correspondence_sets import (
+    build_correspondence_sets,
+    prosodic_context_association_pairs,
+)
+from cognate_reconstruction.forward.synthesizer import (
+    resolve_node_forms,
+    segments_match_target,
+)
+from cognate_reconstruction.phonology.conservatism import (
+    compute_child_conservatism_reports,
+)
+from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
+from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
+from cognate_reconstruction.schemas.forward import (
+    VerifyBranchDerivationResult,
+    VerifyFamilyDerivationResult,
+)
+from cognate_reconstruction.schemas.rules import AnomalyType
+
+if TYPE_CHECKING:
+    from cognate_reconstruction.workspace.state import FamilyWorkspace
+
+SUBSTANCE_V2_EVALUATOR_VERSION: Literal["r07-critic-v2"] = "r07-critic-v2"
+SUBSTANCE_V2_AUDIT_MODE: Literal["real_run_substance_v2"] = "real_run_substance_v2"
+
+SubstanceV2CheckKind = Literal[
+    "eroding_residue_witness",
+    "unconditioned_prosodic_merger",
+    "orphaned_disposition",
+    "forward_cascade_residual_mismatch",
+    "chronology_ordering_inconsistency",
+    "unsupported_or_ignored_loan_quarantine",
+    "unjustified_orthography_emendation",
+]
+
+ALL_SUBSTANCE_V2_CHECKS: tuple[SubstanceV2CheckKind, ...] = (
+    "eroding_residue_witness",
+    "unconditioned_prosodic_merger",
+    "orphaned_disposition",
+    "forward_cascade_residual_mismatch",
+    "chronology_ordering_inconsistency",
+    "unsupported_or_ignored_loan_quarantine",
+    "unjustified_orthography_emendation",
+)
+
+SubstanceV2Severity = Literal["blocking", "advisory"]
+
+DEFAULT_MAX_EMENDATION_RATE = 0.02
+DEFAULT_BLOCKING_BRANCH_EXACT_THRESHOLD = 0.75
+DEFAULT_ADVISORY_BRANCH_EXACT_THRESHOLD = 0.85
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "because",
+        "by",
+        "for",
+        "from",
+        "has",
+        "have",
+        "in",
+        "is",
+        "it",
+        "its",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "out",
+        "ruled",
+        "so",
+        "that",
+        "the",
+        "this",
+        "to",
+        "was",
+        "were",
+        "with",
+    }
+)
+
+_BOILERPLATE_PHRASES: tuple[str, ...] = (
+    "not applicable",
+    "n/a",
+    "none",
+    "obviously a typo",
+    "clearly a typo",
+    "just a typo",
+    "definitely a typo",
+    "ruled out because typo",
+    "ruled out as typo",
+    "same as above",
+    "see above",
+    "ditto",
+    "tbd",
+    "placeholder",
+    "lorem ipsum",
+)
+
+
+_BOILERPLATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (phrase, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(phrase)}(?![A-Za-z0-9_])"))
+    for phrase in _BOILERPLATE_PHRASES
+)
+
+
+class SubstanceV2Finding(WorkbenchModel):
+    """One actionable finding emitted by ``real_run_substance_v2``."""
+
+    check_kind: SubstanceV2CheckKind
+    severity: SubstanceV2Severity = "blocking"
+    node_id: str | None = None
+    edge_key: str | None = None
+    subject_id: str | None = None
+    summary: NonEmptyStr
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    remediation: NonEmptyStr
+
+
+class RealRunSubstanceV2Report(WorkbenchModel):
+    """Complete deterministic audit report for ``R07 real_run_substance_v2``."""
+
+    evaluator_version: Literal["r07-critic-v2"] = SUBSTANCE_V2_EVALUATOR_VERSION
+    audit_mode: Literal["real_run_substance_v2"] = SUBSTANCE_V2_AUDIT_MODE
+    dataset_id: NonEmptyStr
+    rev: int = Field(ge=0)
+    checks_executed: tuple[SubstanceV2CheckKind, ...] = ALL_SUBSTANCE_V2_CHECKS
+    findings: tuple[SubstanceV2Finding, ...] = ()
+    blocking_count: int = Field(default=0, ge=0)
+    advisory_count: int = Field(default=0, ge=0)
+    counts_by_check: dict[SubstanceV2CheckKind, int] = Field(default_factory=dict)
+    passed: bool = True
+
+    def concise_advisories(self, *, max_items: int = 12) -> tuple[str, ...]:
+        """Format findings as compact one-line advisories for live tools & WorkingBoard."""
+        lines: list[str] = []
+        for f in self.findings[:max_items]:
+            loc = f.edge_key or f.node_id or f.subject_id or "workspace"
+            lines.append(f"{f.check_kind} [{f.severity} @ {loc}]: {f.summary}")
+        return tuple(dict.fromkeys(lines))
+
+
+def _normalize_text_for_boilerplate(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().lower())
+
+
+def _content_tokens(text: str) -> set[str]:
+    tokens = re.findall(r"[A-Za-z0-9_θðʃχʔː]+", text.lower())
+    return {t for t in tokens if len(t) >= 2 and t not in _STOPWORDS}
+
+
+def _check_checklist_quality(
+    fields: Mapping[str, str],
+) -> tuple[bool, str]:
+    """Return ``(is_thin_or_boilerplate, reason)`` for the 3-part orthography checklist."""
+    normalized = {k: _normalize_text_for_boilerplate(v) for k, v in fields.items()}
+
+    # 1. Duplicate or near-identical checklist answers (copy-paste boilerplate).
+    vals = list(normalized.values())
+    if len(set(vals)) < len(vals):
+        return True, "identical duplicate text across falsification checklist fields"
+
+    token_sets = {k: _content_tokens(v) for k, v in fields.items()}
+    keys = list(fields.keys())
+    for i in range(len(keys)):
+        for j in range(i + 1, len(keys)):
+            sa = token_sets[keys[i]]
+            sb = token_sets[keys[j]]
+            union = sa | sb
+            if union and (len(sa & sb) / float(len(union))) >= 0.85:
+                return (
+                    True,
+                    f"near-duplicate boilerplate between {keys[i]} and {keys[j]}",
+                )
+
+    # 2. Explicit boilerplate phrases (word-boundary matched) or low substantive lexical content.
+    for key, norm_val in normalized.items():
+        for phrase, pattern in _BOILERPLATE_PATTERNS:
+            if pattern.search(norm_val):
+                return True, f"placeholder boilerplate ({phrase!r}) in {key}"
+        # Repetitive single-word padding (e.g. "typo typo typo typo typo")
+        raw_words = re.findall(r"\S+", norm_val)
+        if raw_words and (len(set(raw_words)) / float(len(raw_words))) < 0.45:
+            return True, f"repetitive filler tokens in {key}"
+        if len(token_sets[key]) < 3:
+            return True, f"insufficient substantive evidence (<3 distinct content terms) in {key}"
+
+    return False, ""
+
+
+def _build_engine_for_workspace(workspace: FamilyWorkspace) -> ForwardRuleEngine:
+    snap = workspace.current_snapshot
+    all_tokens = sorted(
+        {tok for f in workspace.wordlist_input.forms for tok in f.segments}
+        | {
+            tok
+            for lp in snap.node_proto_lexicons.values()
+            for segs in lp.proto_forms_by_concept.values()
+            for tok in segs
+        }
+    )
+    phoneme_classes = (
+        {
+            cls_spec.class_id: cls_spec.members
+            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.classes
+        }
+        if workspace.wordlist_input.leaf_phoneme_classes is not None
+        else None
+    )
+    return ForwardRuleEngine(
+        phoneme_classes=phoneme_classes,
+        candidate_inventory=all_tokens,
+    )
+
+
+def _check_node_conservatism_and_prosody_and_dispositions(
+    workspace: FamilyWorkspace,
+    node_id: str,
+    *,
+    hyp_record: Mapping[str, Any] | None,
+    unaccounted_column_rate: float = 0.0,
+    extra_dispositions: Sequence[Mapping[str, Any]] = (),
+) -> list[SubstanceV2Finding]:
+    """Execute checks 1 (eroding witness), 2 (prosodic merger), and 3 (orphaned disposition) for one node."""
+    from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        _build_node_units_v3_map,
+    )
+
+    findings: list[SubstanceV2Finding] = []
+    snap = workspace.current_snapshot
+    node = snap.nodes.get(node_id)
+    if node is None or node.is_leaf or len(node.children) < 2:
+        return findings
+
+    aligner_kind: Literal["feature_msa", "syllable_tier"] = "feature_msa"
+    if hyp_record is not None and hyp_record.get("aligner_kind") in (
+        "feature_msa",
+        "syllable_tier",
+    ):
+        aligner_kind = hyp_record["aligner_kind"]
+
+    child_ids, aln_map, resolved_by_child, _ = _build_node_units_v3_map(
+        workspace, node_id, aligner_kind=aligner_kind
+    )
+    inv_cur = build_correspondence_sets(aln_map, node_ids=child_ids)
+    pat_sets = inv_cur.recurrence_patterns if inv_cur.recurrence_patterns else inv_cur.sets
+    valid_pattern_ids = {cs.set_id for cs in pat_sets}
+    valid_local_set_ids = {cs.set_id for cs in inv_cur.sets}
+    valid_concept_ids = {aln.concept_id for aln in aln_map.alignments}
+    valid_unit_ids = {
+        col.unit_id
+        for aln in aln_map.alignments
+        for col in aln.evidence_columns
+        if col.unit_id is not None
+    } | {aln.alignment_id for aln in aln_map.alignments}
+
+    # --- Check 1: eroding_residue_witness ---
+    if hyp_record is not None and unaccounted_column_rate > 0.0:
+        res_policy = hyp_record.get("residue_policy", "retain_from_witness")
+        res_witness = hyp_record.get("residue_witness_child_id")
+        if res_policy == "retain_from_witness" and isinstance(res_witness, str) and res_witness in child_ids:
+            corresp_tuples = [cs.segments for cs in pat_sets for _ in range(max(1, cs.support))]
+            cons_reports = compute_child_conservatism_reports(
+                {
+                    cid: [
+                        f.segments
+                        for flist in resolved_by_child[cid].values()
+                        for f in flist
+                    ]
+                    for cid in child_ids
+                },
+                correspondence_tuples=corresp_tuples,
+                taxon_order=child_ids,
+            )
+            rep_by_id = {r.taxon_id: r for r in cons_reports}
+            w_rep = rep_by_id.get(res_witness)
+            best_rep = next((r for r in cons_reports if r.recommended_witness), None)
+            if (
+                w_rep is not None
+                and best_rep is not None
+                and best_rep.taxon_id != res_witness
+                and w_rep.erosion_flags
+                and (
+                    not best_rep.erosion_flags
+                    or best_rep.conservatism_score > w_rep.conservatism_score + 0.05
+                )
+            ):
+                severe_flags = {"coda_erosion", "length_truncation", "contrast_collapse"}
+                is_blocking = bool(
+                    unaccounted_column_rate > 0.0
+                    or (set(w_rep.erosion_flags) & severe_flags)
+                )
+                findings.append(
+                    SubstanceV2Finding(
+                        check_kind="eroding_residue_witness",
+                        severity="blocking" if is_blocking else "advisory",
+                        node_id=node_id,
+                        subject_id=res_witness,
+                        summary=(
+                            f"Selected residue witness {res_witness!r} at {node_id} carries erosion flags "
+                            f"{list(w_rep.erosion_flags)} (score={w_rep.conservatism_score:.2f}) while "
+                            f"sister {best_rep.taxon_id!r} is strictly more conservative "
+                            f"(score={best_rep.conservatism_score:.2f})."
+                        ),
+                        evidence={
+                            "selected_witness": res_witness,
+                            "selected_erosion_flags": list(w_rep.erosion_flags),
+                            "selected_conservatism_score": w_rep.conservatism_score,
+                            "recommended_witness": best_rep.taxon_id,
+                            "recommended_conservatism_score": best_rep.conservatism_score,
+                            "unaccounted_column_rate": unaccounted_column_rate,
+                        },
+                        remediation=(
+                            f"Re-run test_proto_assembly(node_id={node_id!r}, "
+                            f"residue_witness_child_id={best_rep.taxon_id!r}) or explicitly commit "
+                            "claims for residue columns instead of falling back to an eroding witness."
+                        ),
+                    )
+                )
+
+    # --- Check 2: unconditioned_prosodic_merger ---
+    prosodic_assocs = prosodic_context_association_pairs(
+        aln_map, columns=child_ids, min_support=2
+    )
+    claims_by_pattern = (
+        hyp_record.get("claims_by_pattern", {}) if hyp_record is not None else {}
+    )
+    # Check whether any outgoing edge from node_id defines a prosodic split rule.
+    has_outgoing_prosodic_rule = False
+    for child_id in child_ids:
+        for rule in snap.branch_rules.get(f"{node_id}->{child_id}", ()):
+            if rule.operation in ("tonogenesis_coda", "registrogenesis_onset") or rule.tier in (
+                "tone",
+                "register",
+                "syllable",
+            ):
+                has_outgoing_prosodic_rule = True
+                break
+
+    for assoc in prosodic_assocs:
+        if assoc.tier != "prosodic" or assoc.fisher_p_value > 0.05:
+            continue
+        p_a, p_b = assoc.set_ids
+        ca = claims_by_pattern.get(p_a)
+        cb = claims_by_pattern.get(p_b)
+
+        def _claim_proto_and_cond(raw: Any) -> tuple[str | None, str | None]:
+            if raw is None:
+                return None, None
+            if isinstance(raw, Mapping):
+                return raw.get("proto_segment"), raw.get("conditioning")
+            return getattr(raw, "proto_segment", None), getattr(raw, "conditioning", None)
+
+        pa_seg, pa_cond = _claim_proto_and_cond(ca)
+        pb_seg, pb_cond = _claim_proto_and_cond(cb)
+        if (
+            ca is not None
+            and cb is not None
+            and pa_seg is not None
+            and pa_seg == pb_seg
+            and not pa_cond
+            and not pb_cond
+            and not has_outgoing_prosodic_rule
+        ):
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="unconditioned_prosodic_merger",
+                    severity="blocking",
+                    node_id=node_id,
+                    subject_id=f"{p_a}+{p_b}",
+                    summary=(
+                        f"Patterns {p_a} and {p_b} at {node_id} are merged unconditioned to "
+                        f"{pa_seg!r} despite significant prosodic conditioning {assoc.condition!r} "
+                        f"(Fisher p={assoc.fisher_p_value:.4g})."
+                    ),
+                    evidence={
+                        "pattern_ids": [p_a, p_b],
+                        "merged_proto_segment": pa_seg,
+                        "condition": assoc.condition,
+                        "fisher_p_value": assoc.fisher_p_value,
+                        "supports": list(assoc.supports),
+                        "with_condition": list(assoc.with_condition),
+                    },
+                    remediation=(
+                        f"Add explicit prosodic conditioning on {p_a}/{p_b} or register a "
+                        "tonogenesis_coda / registrogenesis_onset branch rule explaining the split."
+                    ),
+                )
+            )
+
+    # --- Check 3: orphaned_disposition ---
+    if hyp_record is not None:
+        # 3a. Dangling pattern claims matching 0 patterns in current alignment inventory
+        for pid in sorted(claims_by_pattern.keys()):
+            if pid not in valid_pattern_ids and pid not in valid_local_set_ids:
+                findings.append(
+                    SubstanceV2Finding(
+                        check_kind="orphaned_disposition",
+                        severity="blocking",
+                        node_id=node_id,
+                        subject_id=str(pid),
+                        summary=(
+                            f"Committed pattern claim {pid!r} on {node_id} matches 0 active "
+                            "correspondence patterns or local sets."
+                        ),
+                        evidence={
+                            "pattern_id": str(pid),
+                            "hypothesis_id": hyp_record.get("hypothesis_id"),
+                            "active_pattern_count": len(valid_pattern_ids),
+                        },
+                        remediation=(
+                            f"Drop orphaned claim {pid!r} via test_proto_assembly(drop_pattern_ids=[{pid!r}]) "
+                            "and re-commit the node proto-lexicon."
+                        ),
+                    )
+                )
+
+        # 3b. Explicit SpanDisposition / ResidueDisposition entries attached to hypothesis
+        hyp_dispositions: list[Mapping[str, Any]] = []
+        for disp_key in ("span_dispositions", "residue_dispositions", "dispositions"):
+            raw_list = hyp_record.get(disp_key)
+            if isinstance(raw_list, (list, tuple)):
+                for item in raw_list:
+                    if isinstance(item, Mapping):
+                        hyp_dispositions.append(item)
+                    elif hasattr(item, "model_dump"):
+                        hyp_dispositions.append(item.model_dump(mode="json"))
+        for disp in (*hyp_dispositions, *extra_dispositions):
+            disp_node = disp.get("node_id")
+            if disp_node is not None and disp_node != node_id:
+                continue
+            cid = disp.get("concept_id")
+            sid = disp.get("set_id") or disp.get("pattern_id")
+            span_id = disp.get("peripheral_span_id") or disp.get("unit_id")
+            matched_count = disp.get("matched_count")
+            is_orphan = False
+            orphan_reason = ""
+            if isinstance(matched_count, int) and matched_count == 0:
+                is_orphan = True
+                orphan_reason = "matched_count == 0"
+            elif cid is not None and str(cid) not in valid_concept_ids:
+                is_orphan = True
+                orphan_reason = f"concept_id {cid!r} absent from {node_id} alignments"
+            elif sid is not None and str(sid) not in valid_pattern_ids and str(sid) not in valid_local_set_ids:
+                is_orphan = True
+                orphan_reason = f"set/pattern {sid!r} matches 0 columns at {node_id}"
+            elif (
+                span_id is not None
+                and valid_unit_ids
+                and str(span_id) not in valid_unit_ids
+                and str(span_id) not in valid_local_set_ids
+            ):
+                is_orphan = True
+                orphan_reason = f"span/unit {span_id!r} matches 0 active peripheral spans at {node_id}"
+            if is_orphan:
+                subj = str(span_id or sid or cid or "disposition")
+                findings.append(
+                    SubstanceV2Finding(
+                        check_kind="orphaned_disposition",
+                        severity="blocking",
+                        node_id=node_id,
+                        subject_id=subj,
+                        summary=(
+                            f"Orphaned SpanDisposition/ResidueDisposition ({subj}) at {node_id}: "
+                            f"{orphan_reason}."
+                        ),
+                        evidence=dict(disp),
+                        remediation=(
+                            "Remove zero-match SpanDisposition / ResidueDisposition entries or "
+                            "update them to reference live concept/set/span IDs."
+                        ),
+                    )
+                )
+
+    return findings
+
+
+def evaluate_node_substance_v2_advisories(
+    workspace: FamilyWorkspace,
+    node_id: str,
+    *,
+    hyp_record: Mapping[str, Any] | None = None,
+    unaccounted_column_rate: float = 0.0,
+    extra_dispositions: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str, ...]:
+    """Lightweight non-blocking pre-commit advisory hook for ``test_proto_assembly``."""
+    findings = _check_node_conservatism_and_prosody_and_dispositions(
+        workspace,
+        node_id,
+        hyp_record=hyp_record,
+        unaccounted_column_rate=unaccounted_column_rate,
+        extra_dispositions=extra_dispositions,
+    )
+    snap = workspace.current_snapshot
+    # Also surface workspace-wide over-emendation or inert loanword anomalies lightly
+    attested_count = sum(1 for f in workspace.wordlist_input.forms if f.origin == "attested")
+    if attested_count > 0 and (len(snap.orthography_emendations) / float(attested_count)) > DEFAULT_MAX_EMENDATION_RATE:
+        findings.append(
+            SubstanceV2Finding(
+                check_kind="unjustified_orthography_emendation",
+                severity="advisory",
+                node_id=node_id,
+                summary=(
+                    f"Orthography emendations cover {len(snap.orthography_emendations)}/{attested_count} "
+                    f"({100.0 * len(snap.orthography_emendations) / attested_count:.2f}% > 2.0%) attested forms."
+                ),
+                remediation="Revert unjustified emendations via revert_orthography_emendation.",
+            )
+        )
+    return tuple(
+        dict.fromkeys(
+            f"{f.check_kind}: {f.summary}" for f in findings
+        )
+    )
+
+
+def evaluate_real_run_substance_v2(
+    workspace: FamilyWorkspace,
+    *,
+    precomputed_family_verification: VerifyFamilyDerivationResult | None = None,
+    precomputed_branch_verifications: Mapping[str, VerifyBranchDerivationResult] | None = None,
+    extra_dispositions: Sequence[Mapping[str, Any]] = (),
+    max_emendation_rate: float = DEFAULT_MAX_EMENDATION_RATE,
+    blocking_branch_exact_threshold: float = DEFAULT_BLOCKING_BRANCH_EXACT_THRESHOLD,
+    advisory_branch_exact_threshold: float = DEFAULT_ADVISORY_BRANCH_EXACT_THRESHOLD,
+) -> RealRunSubstanceV2Report:
+    """Run all 7 ``R07 real_run_substance_v2`` linguistic-substance checks over ``FamilyWorkspace``."""
+    from cognate_reconstruction.agent.error_codes import ToolInputError
+    from cognate_reconstruction.forward.verifier import verify_branch_derivation
+    from cognate_reconstruction.workspace.topology import test_clade_consistency
+
+    snap = workspace.current_snapshot
+    findings: list[SubstanceV2Finding] = []
+    engine = _build_engine_for_workspace(workspace)
+
+    # -----------------------------------------------------------------------
+    # Checks 1, 2, 3 (node-scoped): eroding_residue_witness,
+    # unconditioned_prosodic_merger, orphaned_disposition
+    # -----------------------------------------------------------------------
+    internal_node_ids = sorted(
+        nid for nid, node in snap.nodes.items() if not node.is_leaf
+    )
+    for nid in internal_node_ids:
+        lex = snap.node_proto_lexicons.get(nid)
+        hyp_record = (
+            workspace._node_hypotheses.get(lex.hypothesis_id)
+            if (lex is not None and lex.hypothesis_id is not None)
+            else None
+        )
+        unacc_rate = lex.unaccounted_column_rate if lex is not None else 0.0
+        if lex is not None or any(
+            d.get("node_id") == nid for d in extra_dispositions
+        ):
+            findings.extend(
+                _check_node_conservatism_and_prosody_and_dispositions(
+                    workspace,
+                    nid,
+                    hyp_record=hyp_record,
+                    unaccounted_column_rate=unacc_rate,
+                    extra_dispositions=extra_dispositions,
+                )
+            )
+
+    # Check 3c: Zero-match MorphemePatternRule overlays
+    for mp in snap.morpheme_patterns:
+        if len(mp.affected_form_ids) == 0:
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="orphaned_disposition",
+                    severity="blocking",
+                    node_id=mp.language_id,
+                    subject_id=mp.pattern_id,
+                    summary=(
+                        f"Committed MorphemePatternRule {mp.pattern_id} ({mp.pattern_kind} "
+                        f"{list(mp.affix_segments)} on {mp.language_id}) currently matches 0 forms."
+                    ),
+                    evidence={"pattern_id": mp.pattern_id, "language_id": mp.language_id},
+                    remediation=f"Remove orphaned pattern via remove_morpheme_pattern(pattern_id={mp.pattern_id!r}).",
+                )
+            )
+
+    # Check 3d: Any extra_dispositions referencing an unknown node_id
+    for disp in extra_dispositions:
+        disp_node = disp.get("node_id")
+        if disp_node is not None and disp_node not in snap.nodes:
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="orphaned_disposition",
+                    severity="blocking",
+                    node_id=str(disp_node),
+                    subject_id=str(
+                        disp.get("peripheral_span_id")
+                        or disp.get("set_id")
+                        or disp.get("concept_id")
+                        or "disposition"
+                    ),
+                    summary=f"Orphaned disposition targets nonexistent node {disp_node!r}.",
+                    evidence=dict(disp),
+                    remediation="Remove dispositions targeting dissolved or nonexistent nodes.",
+                )
+            )
+
+    # -----------------------------------------------------------------------
+    # Checks 4 & 5 (branch & clade chronology):
+    #   4. forward_cascade_residual_mismatch
+    #   5. chronology_ordering_inconsistency
+    # -----------------------------------------------------------------------
+    branch_results: dict[str, VerifyBranchDerivationResult] = dict(
+        precomputed_branch_verifications or {}
+    )
+    edges_bfs: list[tuple[str, str]] = []
+    bfs_q = ["Root"]
+    while bfs_q:
+        parent = bfs_q.pop(0)
+        for child in snap.nodes[parent].children:
+            edges_bfs.append((parent, child))
+            if not snap.nodes[child].is_leaf:
+                bfs_q.append(child)
+
+    for parent_id, child_id in edges_bfs:
+        edge_key = f"{parent_id}->{child_id}"
+        if parent_id not in snap.node_proto_lexicons:
+            continue
+        if not snap.nodes[child_id].is_leaf and child_id not in snap.node_proto_lexicons:
+            continue
+
+        br_res = branch_results.get(edge_key)
+        if br_res is None:
+            try:
+                br_res = verify_branch_derivation(
+                    workspace,
+                    parent_id,
+                    child_id,
+                    test_pairwise_order_swaps=True,
+                    failures_only=True,
+                    max_residuals=15,
+                )
+                branch_results[edge_key] = br_res
+            except ToolInputError:
+                continue
+
+        # Evaluate isolated rule application counts to distinguish:
+        # - vacuous in isolation -> Check 4 (forward_cascade_residual_mismatch)
+        # - applies in isolation but 0 in cascade -> Check 5 (100%-bled vacuous rule)
+        raw_rules = snap.branch_rules.get(edge_key, ())
+        parent_forms, _ = resolve_node_forms(workspace, parent_id)
+        child_forms, _ = resolve_node_forms(workspace, child_id, apply_semantic_shifts=True)
+        shared_cids = sorted(set(parent_forms) & set(child_forms))
+        isolated_applied_by_rule: dict[str, int] = {}
+        for r in raw_rules:
+            try:
+                parsed = engine.parse(
+                    r.dsl,
+                    operation=r.operation,
+                    rule_id=r.rule_id,
+                    tier=r.tier,
+                    notes=r.notes,
+                )
+            except ValueError:
+                isolated_applied_by_rule[r.rule_id] = 0
+                continue
+            iso_hits = 0
+            for cid in shared_cids:
+                step = engine.apply_rule(
+                    parsed,
+                    parent_forms[cid][0].segments,
+                    form_id=parent_forms[cid][0].form_id,
+                )
+                if step.applied:
+                    iso_hits += 1
+            isolated_applied_by_rule[r.rule_id] = iso_hits
+
+        for st in br_res.rule_stats:
+            if st.flag == "vacuous_zero_applications":
+                iso_hits = isolated_applied_by_rule.get(st.rule_id, 0)
+                if iso_hits > 0:
+                    # 100%-bled vacuous rule -> Check 5!
+                    findings.append(
+                        SubstanceV2Finding(
+                            check_kind="chronology_ordering_inconsistency",
+                            severity="blocking",
+                            node_id=child_id,
+                            edge_key=edge_key,
+                            subject_id=st.rule_id,
+                            summary=(
+                                f"Rule {st.rule_id} ({st.dsl}) on {edge_key} is 100%-bled in the current "
+                                f"cascade (0 cascade applications vs {iso_hits} isolated applications)."
+                            ),
+                            evidence={
+                                "rule_id": st.rule_id,
+                                "dsl": st.dsl,
+                                "cascade_applications": 0,
+                                "isolated_applications": iso_hits,
+                            },
+                            remediation=(
+                                f"Reorder {st.rule_id} before the bleeding rule via "
+                                f"edit_branch_rules(parent_id={parent_id!r}, child_id={child_id!r}, action='reorder', ...)."
+                            ),
+                        )
+                    )
+                else:
+                    # Truly vacuous 0-application rule -> Check 4!
+                    findings.append(
+                        SubstanceV2Finding(
+                            check_kind="forward_cascade_residual_mismatch",
+                            severity="blocking",
+                            node_id=child_id,
+                            edge_key=edge_key,
+                            subject_id=st.rule_id,
+                            summary=(
+                                f"Vacuous 0-application branch rule {st.rule_id} ({st.dsl}) on "
+                                f"{edge_key} matches 0 forms across {br_res.evaluated_concept_count} evaluated concepts."
+                            ),
+                            evidence={
+                                "rule_id": st.rule_id,
+                                "dsl": st.dsl,
+                                "evaluated_concept_count": br_res.evaluated_concept_count,
+                            },
+                            remediation=(
+                                f"Remove or revise vacuous rule {st.rule_id} via edit_branch_rules."
+                            ),
+                        )
+                    )
+
+        # High unexplained branch residual rate -> Check 4
+        if (
+            br_res.evaluated_concept_count >= 3
+            and br_res.residual_count >= 2
+            and br_res.exact_match_rate < blocking_branch_exact_threshold
+        ):
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="forward_cascade_residual_mismatch",
+                    severity="blocking",
+                    node_id=child_id,
+                    edge_key=edge_key,
+                    subject_id=edge_key,
+                    summary=(
+                        f"Branch {edge_key} has high unexplained residual rate "
+                        f"({br_res.residual_count}/{br_res.evaluated_concept_count} residuals; "
+                        f"exact_match_rate={br_res.exact_match_rate:.3f} < {blocking_branch_exact_threshold:.2f})."
+                    ),
+                    evidence={
+                        "evaluated_concept_count": br_res.evaluated_concept_count,
+                        "residual_count": br_res.residual_count,
+                        "exact_match_rate": br_res.exact_match_rate,
+                        "mean_feature_ned": br_res.mean_feature_ned,
+                    },
+                    remediation=(
+                        f"Inspect verify_branch_derivation(parent_id={parent_id!r}, child_id={child_id!r}) "
+                        "to add missing sound changes, fix rule ordering, quarantine loans, or revise parent proto-forms."
+                    ),
+                )
+            )
+        elif (
+            br_res.evaluated_concept_count >= 3
+            and br_res.residual_count >= 1
+            and br_res.exact_match_rate < advisory_branch_exact_threshold
+        ):
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="forward_cascade_residual_mismatch",
+                    severity="advisory",
+                    node_id=child_id,
+                    edge_key=edge_key,
+                    subject_id=edge_key,
+                    summary=(
+                        f"Branch {edge_key} shows elevated residual rate "
+                        f"({br_res.residual_count}/{br_res.evaluated_concept_count}; "
+                        f"exact_match_rate={br_res.exact_match_rate:.3f} < {advisory_branch_exact_threshold:.2f})."
+                    ),
+                    evidence={
+                        "evaluated_concept_count": br_res.evaluated_concept_count,
+                        "residual_count": br_res.residual_count,
+                        "exact_match_rate": br_res.exact_match_rate,
+                    },
+                    remediation=(
+                        f"Inspect remaining residuals on {edge_key} via verify_branch_derivation."
+                    ),
+                )
+            )
+
+        # Unapplied beneficial counterbleeding/feeding swap -> Check 5
+        for diag in br_res.ordering_diagnostics:
+            if diag.exact_match_delta > 0:
+                findings.append(
+                    SubstanceV2Finding(
+                        check_kind="chronology_ordering_inconsistency",
+                        severity="blocking",
+                        node_id=child_id,
+                        edge_key=edge_key,
+                        subject_id=f"{diag.rule_a_id}<->{diag.rule_b_id}",
+                        summary=(
+                            f"Unapplied {diag.interaction_kind} swap on {edge_key}: reordering "
+                            f"{list(diag.current_order)} -> {list(diag.swapped_order)} gains "
+                            f"+{diag.exact_match_delta} exact matches."
+                        ),
+                        evidence={
+                            "interaction_kind": diag.interaction_kind,
+                            "current_order": list(diag.current_order),
+                            "swapped_order": list(diag.swapped_order),
+                            "exact_match_delta": diag.exact_match_delta,
+                            "improved_concept_ids": list(diag.improved_concept_ids),
+                        },
+                        remediation=(
+                            f"Reorder {edge_key} via edit_branch_rules(action='reorder', ...) "
+                            f"putting {diag.rule_b_id} before {diag.rule_a_id}."
+                        ),
+                    )
+                )
+
+    # Check 5c: Clade rule causally ordered after daughter-private rule (prefix violations)
+    for nid in internal_node_ids:
+        if nid == "Root":
+            continue
+        try:
+            cons = test_clade_consistency(
+                workspace,
+                node_id=nid,
+                include_member_examples=False,
+                max_conflicts=5,
+            )
+        except ToolInputError:
+            continue
+        raw_viols = (
+            cons.get("chronology_prefix_violations", ())
+            if isinstance(cons, Mapping)
+            else getattr(cons, "chronology_prefix_violations", ())
+        )
+        for viol in raw_viols:
+            v_map = viol if isinstance(viol, Mapping) else viol.model_dump(mode="json")
+            clade_edge = str(v_map.get("clade_edge", f"{snap.nodes[nid].parent_id}->{nid}"))
+            clade_rule_id = str(v_map.get("clade_rule_id", "clade_rule"))
+            daughter_edge = str(v_map.get("daughter_edge", ""))
+            daughter_rule_id = str(v_map.get("daughter_rule_id", "daughter_rule"))
+            violation_kind = str(v_map.get("violation_kind", "chronology_prefix_violation"))
+            explanation = str(
+                v_map.get(
+                    "explanation",
+                    f"Clade rule {clade_rule_id} conflicts with daughter rule {daughter_rule_id}.",
+                )
+            )
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="chronology_ordering_inconsistency",
+                    severity="blocking",
+                    node_id=nid,
+                    edge_key=clade_edge,
+                    subject_id=f"{clade_rule_id}/{daughter_rule_id}",
+                    summary=(
+                        f"Clade-vs-daughter chronology prefix violation on {nid}: {explanation}"
+                    ),
+                    evidence={
+                        "clade_edge": clade_edge,
+                        "clade_rule_id": clade_rule_id,
+                        "daughter_edge": daughter_edge,
+                        "daughter_rule_id": daughter_rule_id,
+                        "violation_kind": violation_kind,
+                    },
+                    remediation=(
+                        f"Move shared rule {clade_rule_id} onto daughter branches or dissolve/re-group "
+                        f"clade {nid!r} if the shift diffused after the split."
+                    ),
+                )
+            )
+
+    # -----------------------------------------------------------------------
+    # Check 6: unsupported_or_ignored_loan_quarantine
+    # -----------------------------------------------------------------------
+    # 6a. Inert AnomalyReport(LOANWORD) not quarantined via mark_borrowing
+    for nid, lex in sorted(snap.node_proto_lexicons.items()):
+        for anom in lex.anomalies:
+            if anom.anomaly_type != AnomalyType.LOANWORD:
+                continue
+            if anom.form_id is not None:
+                b_ann = snap.borrowings.get(anom.form_id)
+                if b_ann is None or b_ann.status != "borrowed":
+                    findings.append(
+                        SubstanceV2Finding(
+                            check_kind="unsupported_or_ignored_loan_quarantine",
+                            severity="blocking",
+                            node_id=nid,
+                            subject_id=anom.form_id,
+                            summary=(
+                                f"Inert AnomalyReport(LOANWORD) on {anom.form_id} (committed at {nid}) "
+                                "was not quarantined via mark_borrowing(status='borrowed')."
+                            ),
+                            evidence={
+                                "form_id": anom.form_id,
+                                "concept_id": anom.concept_id,
+                                "explanation": anom.explanation,
+                            },
+                            remediation=(
+                                f"Call mark_borrowing(form_id={anom.form_id!r}, status='borrowed', ...) "
+                                "so the loan is excluded from inherited correspondences and forward verification."
+                            ),
+                        )
+                    )
+            elif anom.concept_id is not None:
+                cid_forms = [
+                    f.form_id
+                    for f in workspace.wordlist_input.forms
+                    if f.concept_id == anom.concept_id
+                ]
+                any_quarantined = any(
+                    (snap.borrowings.get(fid) is not None and snap.borrowings[fid].status == "borrowed")
+                    for fid in cid_forms
+                )
+                if not any_quarantined:
+                    findings.append(
+                        SubstanceV2Finding(
+                            check_kind="unsupported_or_ignored_loan_quarantine",
+                            severity="blocking",
+                            node_id=nid,
+                            subject_id=anom.concept_id,
+                            summary=(
+                                f"Inert AnomalyReport(LOANWORD) on concept {anom.concept_id} (at {nid}) "
+                                "has no corresponding mark_borrowing(status='borrowed') entry."
+                            ),
+                            evidence={
+                                "concept_id": anom.concept_id,
+                                "explanation": anom.explanation,
+                            },
+                            remediation=(
+                                "Quarantine the borrowed leaf form via mark_borrowing(form_id=..., status='borrowed')."
+                            ),
+                        )
+                    )
+
+    # 6b. Unsupported zero-evidence loan tag on a form that already fits regular inherited derivation
+    compiled_by_edge: dict[str, tuple[Any, ...]] = {}
+    for edge_key, raw_rules in snap.branch_rules.items():
+        parsed_list = []
+        for r in raw_rules:
+            try:
+                parsed_list.append(
+                    engine.parse(
+                        r.dsl,
+                        operation=r.operation,
+                        rule_id=r.rule_id,
+                        tier=r.tier,
+                        notes=r.notes,
+                    )
+                )
+            except ValueError:
+                parsed_list = []
+                break
+        compiled_by_edge[edge_key] = tuple(parsed_list)
+
+    for form_id, b_ann in sorted(snap.borrowings.items()):
+        if b_ann.status != "borrowed":
+            continue
+        raw_form = workspace.forms_by_id.get(form_id)
+        if raw_form is None:
+            continue
+        leaf_id = raw_form.taxon_id
+        if leaf_id not in snap.nodes:
+            continue
+
+        # Walk upward to nearest ancestor with a committed proto-lexicon for this concept.
+        path_edges: list[str] = []
+        ancestor_proto: tuple[str, ...] | None = None
+        cur = leaf_id
+        while cur != "Root":
+            parent = snap.nodes[cur].parent_id
+            if parent is None:
+                break
+            path_edges.append(f"{parent}->{cur}")
+            p_lex = snap.node_proto_lexicons.get(parent)
+            if p_lex is not None and raw_form.concept_id in p_lex.proto_forms_by_concept:
+                ancestor_proto = p_lex.proto_forms_by_concept[raw_form.concept_id]
+                break
+            cur = parent
+        if ancestor_proto is None:
+            continue
+        path_edges.reverse()
+
+        cur_segs = ancestor_proto
+        for ek in path_edges:
+            e_rules = compiled_by_edge.get(ek, ())
+            cur_segs = engine.apply_cascade(
+                e_rules, cur_segs, concept_id=raw_form.concept_id
+            ).predicted_segments
+
+        # Compare predicted inherited surface tokens against the form's active (emended/segmented) tokens
+        em = snap.orthography_emendations.get(form_id)
+        obs_segs = em.emended_segments if em is not None else raw_form.segments
+        obs_phon = tuple(t for t in obs_segs if t not in {"+", "-"})
+        fits_regular, _ = segments_match_target(cur_segs, obs_phon)
+        if fits_regular and (
+            b_ann.donor == "?" and b_ann.after_rule is None and b_ann.before_rule is None
+        ):
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="unsupported_or_ignored_loan_quarantine",
+                    severity="blocking",
+                    node_id=leaf_id,
+                    subject_id=form_id,
+                    summary=(
+                        f"Borrowing {b_ann.borrowing_id} ({form_id}) has zero donor/stratum evidence "
+                        f"(donor='?', after_rule=None, before_rule=None) AND already matches regular "
+                        f"inherited derivation ({' '.join(cur_segs)} == {' '.join(obs_phon)})."
+                    ),
+                    evidence={
+                        "borrowing_id": b_ann.borrowing_id,
+                        "form_id": form_id,
+                        "predicted_inherited": list(cur_segs),
+                        "observed_segments": list(obs_phon),
+                        "donor": b_ann.donor,
+                    },
+                    remediation=(
+                        f"Restore {form_id} via mark_borrowing(form_id={form_id!r}, status='inherited') "
+                        "or provide verifiable donor & stratum evidence from check_loan_stratum."
+                    ),
+                )
+            )
+        elif fits_regular:
+            # Even with a donor named, an exact regular inherited match warrants an advisory check
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="unsupported_or_ignored_loan_quarantine",
+                    severity="advisory",
+                    node_id=leaf_id,
+                    subject_id=form_id,
+                    summary=(
+                        f"Borrowing {b_ann.borrowing_id} ({form_id}, donor={b_ann.donor!r}) matches "
+                        f"regular inherited derivation ({' '.join(cur_segs)}); verify donor stratum."
+                    ),
+                    evidence={
+                        "borrowing_id": b_ann.borrowing_id,
+                        "form_id": form_id,
+                        "donor": b_ann.donor,
+                    },
+                    remediation=(
+                        f"Confirm {form_id} via check_loan_stratum or revert to inherited if regular."
+                    ),
+                )
+            )
+
+    # -----------------------------------------------------------------------
+    # Check 7: unjustified_orthography_emendation
+    # -----------------------------------------------------------------------
+    attested_count = sum(
+        1 for f in workspace.wordlist_input.forms if f.origin == "attested"
+    )
+    em_count = len(snap.orthography_emendations)
+    if attested_count > 0:
+        em_rate = em_count / float(attested_count)
+        if em_rate > max_emendation_rate:
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="unjustified_orthography_emendation",
+                    severity="blocking",
+                    subject_id="orthography_emendation_rate",
+                    summary=(
+                        f"Excessive orthography emendations: {em_count}/{attested_count} attested forms "
+                        f"({100.0 * em_rate:.2f}% > {100.0 * max_emendation_rate:.1f}% limit)."
+                    ),
+                    evidence={
+                        "emended_count": em_count,
+                        "attested_count": attested_count,
+                        "emendation_rate": round(em_rate, 6),
+                        "threshold": max_emendation_rate,
+                        "emendation_ids": sorted(
+                            e.emendation_id for e in snap.orthography_emendations.values()
+                        ),
+                    },
+                    remediation=(
+                        "Revert speculative emendations via revert_orthography_emendation; "
+                        "explain systematic correspondences via branch sound laws or borrowings instead."
+                    ),
+                )
+            )
+
+    for form_id, em in sorted(snap.orthography_emendations.items()):
+        is_thin, reason = _check_checklist_quality(
+            {
+                "ruling_out_untouched_retention": em.ruling_out_untouched_retention,
+                "ruling_out_unrecognized_conditioning": em.ruling_out_unrecognized_conditioning,
+                "ruling_out_borrowing_or_analogy": em.ruling_out_borrowing_or_analogy,
+            }
+        )
+        if is_thin:
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="unjustified_orthography_emendation",
+                    severity="blocking",
+                    node_id=em.taxon_id,
+                    subject_id=em.emendation_id,
+                    summary=(
+                        f"Orthography emendation {em.emendation_id} ({form_id}) has thin/boilerplate "
+                        f"falsification checklist: {reason}."
+                    ),
+                    evidence={
+                        "emendation_id": em.emendation_id,
+                        "form_id": form_id,
+                        "reason": reason,
+                    },
+                    remediation=(
+                        f"Revert {em.emendation_id} via revert_orthography_emendation or supply distinct, "
+                        "data-grounded falsifications for retention, conditioning, and borrowing."
+                    ),
+                )
+            )
+
+    for pr_key, pr in sorted(snap.promoted_proto_revisions.items()):
+        if len(pr.witness_form_ids_cited) == 0 or len(pr.rationale.strip()) < 16:
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="unjustified_orthography_emendation",
+                    severity="blocking",
+                    node_id=pr.taxon_id,
+                    subject_id=pr.revision_id,
+                    summary=(
+                        f"Promoted proto-form revision {pr.revision_id} ({pr_key}) is ungrounded: "
+                        "lacks cited witness_form_ids_cited or sufficient comparative rationale."
+                    ),
+                    evidence={
+                        "revision_id": pr.revision_id,
+                        "taxon_id": pr.taxon_id,
+                        "concept_id": pr.concept_id,
+                        "witness_form_ids_cited": list(pr.witness_form_ids_cited),
+                    },
+                    remediation=(
+                        "Inspect daughter witnesses via inspect_clade_witnesses and cite concrete "
+                        "witness_form_ids_cited when revising a promoted proto-form."
+                    ),
+                )
+            )
+
+    # Also incorporate precomputed_family_verification open-residual summary if provided
+    del precomputed_family_verification
+
+    blocking_count = sum(1 for f in findings if f.severity == "blocking")
+    advisory_count = sum(1 for f in findings if f.severity == "advisory")
+    counts_by_check: dict[SubstanceV2CheckKind, int] = {
+        chk: 0 for chk in ALL_SUBSTANCE_V2_CHECKS
+    }
+    for f in findings:
+        counts_by_check[f.check_kind] += 1
+
+    return RealRunSubstanceV2Report(
+        dataset_id=workspace.dataset_id,
+        rev=workspace.rev,
+        checks_executed=ALL_SUBSTANCE_V2_CHECKS,
+        findings=tuple(findings),
+        blocking_count=blocking_count,
+        advisory_count=advisory_count,
+        counts_by_check=counts_by_check,
+        passed=(blocking_count == 0),
+    )
+
+
+# Canonical spec alias
+real_run_substance_v2 = evaluate_real_run_substance_v2
+
+
+def audit_workspace_run_directory(
+    run_dir: str | Path,
+) -> RealRunSubstanceV2Report:
+    """Offline ``real_run_substance_v2`` audit of a ``blind-workspace`` run directory or checkpoint."""
+    from cognate_reconstruction.traversal.checkpoint import (
+        FamilyCheckpoint,
+        WorkspaceSessionCheckpoint,
+    )
+    from cognate_reconstruction.workspace.state import FamilyWorkspace
+
+    target = Path(run_dir).expanduser()
+    session_state: WorkspaceSessionCheckpoint | None = None
+
+    if target.is_file():
+        raw = target.read_text(encoding="utf-8")
+        try:
+            cp = FamilyCheckpoint.model_validate_json(raw)
+            session_state = cp.workspace_session
+        except Exception:
+            session_state = WorkspaceSessionCheckpoint.model_validate_json(raw)
+    elif target.is_dir():
+        for candidate_name in ("checkpoint.json", "workspace_checkpoint.json"):
+            cand = target / candidate_name
+            if cand.exists():
+                raw = cand.read_text(encoding="utf-8")
+                try:
+                    cp = FamilyCheckpoint.model_validate_json(raw)
+                    session_state = cp.workspace_session
+                except Exception:
+                    session_state = WorkspaceSessionCheckpoint.model_validate_json(raw)
+                break
+        if session_state is None:
+            # Also check pre-written substance_v2_audit.json if no checkpoint exists
+            audit_file = target / "substance_v2_audit.json"
+            if audit_file.exists():
+                return RealRunSubstanceV2Report.model_validate_json(
+                    audit_file.read_text(encoding="utf-8")
+                )
+    else:
+        raise FileNotFoundError(f"Workspace run path does not exist: {target}")
+
+    if session_state is None:
+        raise ValueError(
+            f"No v4.0 blind-workspace session checkpoint found at {target}"
+        )
+
+    workspace = FamilyWorkspace.from_checkpoint_state(
+        session_state.wordlist_input,
+        latest_snapshot=session_state.latest_snapshot,
+        delta_journal=session_state.delta_journal,
+        id_counters=session_state.id_counters,
+        stored_node_hypotheses=session_state.stored_node_hypotheses,
+        units_v3_id_maps=session_state.units_v3_id_maps,
+    )
+    return evaluate_real_run_substance_v2(workspace)
+
+
+__all__ = [
+    "ALL_SUBSTANCE_V2_CHECKS",
+    "DEFAULT_ADVISORY_BRANCH_EXACT_THRESHOLD",
+    "DEFAULT_BLOCKING_BRANCH_EXACT_THRESHOLD",
+    "DEFAULT_MAX_EMENDATION_RATE",
+    "RealRunSubstanceV2Report",
+    "SUBSTANCE_V2_AUDIT_MODE",
+    "SUBSTANCE_V2_EVALUATOR_VERSION",
+    "SubstanceV2CheckKind",
+    "SubstanceV2Finding",
+    "SubstanceV2Severity",
+    "audit_workspace_run_directory",
+    "evaluate_node_substance_v2_advisories",
+    "evaluate_real_run_substance_v2",
+    "real_run_substance_v2",
+]

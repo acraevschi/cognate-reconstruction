@@ -42,6 +42,13 @@ from cognate_reconstruction.agent.tools.registry import ToolRegistry, ToolSpec
 from cognate_reconstruction.agent.tools.segment_morphemes import segment_morphemes
 from cognate_reconstruction.agent.tools.test_sound_law import test_sound_law
 from cognate_reconstruction.agent.tools.test_rule_cascade import test_rule_cascade
+from cognate_reconstruction.agent.tools.ask_linguist import (
+    AskLinguistArgs,
+    AskLinguistResult,
+    ask_linguist,
+    ask_linguist_tool_spec,
+    register_ask_linguist_tool,
+)
 from cognate_reconstruction.agent.tools.chronology_tools import (
     chronology_tool_specs,
     register_chronology_tools,
@@ -71,7 +78,12 @@ from cognate_reconstruction.agent.tools.topology_tools import (
     topology_tool_specs,
 )
 from cognate_reconstruction.agent.tools.workspace_tools import (
+    FinalizeReconstructionArgs,
+    FinalizeReconstructionResult,
     default_workspace_tool_registry,
+    finalize_reconstruction,
+    finalize_reconstruction_tool_spec,
+    register_finalize_tool,
     register_workspace_tools,
     workspace_tool_specs,
 )
@@ -243,23 +255,33 @@ def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> T
 
 
 __all__ = [
+    "AskLinguistArgs",
+    "AskLinguistResult",
+    "FinalizeReconstructionArgs",
+    "FinalizeReconstructionResult",
     "ToolInputError",
     "ToolRegistry",
     "ToolSpec",
+    "ask_linguist",
+    "ask_linguist_tool_spec",
     "chronology_tool_specs",
     "cognacy_tool_specs",
     "contact_tool_specs",
     "default_tool_registry",
     "default_workspace_tool_registry",
     "describe_session_validations",
+    "finalize_reconstruction",
+    "finalize_reconstruction_tool_spec",
     "inspect_paradigms_tool_spec",
     "lexical_repair_tool_specs",
     "node_assembly_tool_specs",
     "polarize",
     "realign",
+    "register_ask_linguist_tool",
     "register_chronology_tools",
     "register_cognacy_tools",
     "register_contact_tools",
+    "register_finalize_tool",
     "register_lexical_repair_tools",
     "register_node_assembly_tools",
     "register_paradigm_tools",

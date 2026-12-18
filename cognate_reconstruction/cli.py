@@ -135,7 +135,16 @@ from cognate_reconstruction.schemas.phoneme_classes import (
     load_phoneme_classes_file,
 )
 from cognate_reconstruction.schemas.rules import AnchorPolicy
+from cognate_reconstruction.evaluation.synthphylo_eval import (
+    workspace_to_synthphylo_submission,
+)
+from cognate_reconstruction.hitl import (
+    CliLiveDashboard,
+    InterventionQueue,
+    WorkspaceEventBus,
+)
 from cognate_reconstruction.schemas.wordlist_input import (
+    InitialPromptPriors,
     WordlistInput,
     lexicons_to_wordlist_input,
 )
@@ -1861,6 +1870,30 @@ def _load_wordlist_input_for_cli(input_path: Path) -> tuple[WordlistInput, str]:
         return wl, raw_text
 
 
+def _resolve_initial_prompt_priors(
+    args: argparse.Namespace,
+) -> InitialPromptPriors | None:
+    """Resolve optional ``--initial-prior`` / ``--initial-prior-file`` flags into ``InitialPromptPriors``."""
+    raw_text = getattr(args, "initial_prior", None)
+    raw_file = getattr(args, "initial_prior_file", None)
+    if raw_text is not None and raw_file is not None:
+        raise ValueError("Pass at most one of --initial-prior or --initial-prior-file")
+    if raw_text is not None:
+        cleaned = str(raw_text).strip()
+        if not cleaned:
+            raise ValueError("--initial-prior must be non-empty text")
+        return InitialPromptPriors(free_text=cleaned, source_label="cli_initial_prior")
+    if raw_file is not None:
+        path = Path(raw_file).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"--initial-prior-file not found: {path}")
+        cleaned = path.read_text(encoding="utf-8").strip()
+        if not cleaned:
+            raise ValueError(f"--initial-prior-file is empty: {path}")
+        return InitialPromptPriors(free_text=cleaned, source_label=f"file:{path.name}")
+    return None
+
+
 def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
     """Execute or resume a unified FamilyWorkspace session under ``--mode blind-workspace``."""
     explicit: set[str] = set(getattr(args, "_explicit_cli_flags", ()))
@@ -1884,8 +1917,29 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
         raise ValueError("--resume-max-turns and --resume-max-tool-calls require --resume")
 
     wordlist_input, input_text = _load_wordlist_input_for_cli(Path(args.input).expanduser())
+    prompt_priors = _resolve_initial_prompt_priors(args)
+    if prompt_priors is not None:
+        wordlist_input = wordlist_input.model_copy(update={"prompt_priors": prompt_priors})
+        input_text = wordlist_input.model_dump_json(indent=2)
     input_sha256 = _hash_text(input_text)
     tree_sha256 = _hash_text("blind-polytomy-v1")
+
+    output_path = Path(args.output).expanduser()
+    output_dir = output_path.parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    event_bus = WorkspaceEventBus(jsonl_path=output_dir / "workspace_events.jsonl")
+    enable_ask_linguist = bool(getattr(args, "enable_ask_linguist", False))
+    max_ask_linguist_calls = int(getattr(args, "max_ask_linguist_calls", 3))
+    min_turns_between_asks = int(getattr(args, "min_turns_between_asks", 5))
+    if max_ask_linguist_calls < 1:
+        raise ValueError(
+            f"--max-ask-linguist-calls must be >= 1, got {max_ask_linguist_calls}"
+        )
+    if min_turns_between_asks < 0:
+        raise ValueError(
+            f"--min-turns-between-asks must be >= 0, got {min_turns_between_asks}"
+        )
+    live_board_enabled = bool(getattr(args, "live_board", False))
 
     checkpoint_store = CheckpointStore(args.checkpoint) if args.checkpoint else None
     checkpoint: FamilyCheckpoint | None = None
@@ -1895,6 +1949,16 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
         if checkpoint_store is None:
             raise ValueError("--resume requires --checkpoint")
         checkpoint = checkpoint_store.load()
+
+    resumed_inbox_offset = (
+        int(getattr(checkpoint.workspace_session, "inbox_offset", 0))
+        if (args.resume and checkpoint is not None and checkpoint.workspace_session is not None)
+        else 0
+    )
+    intervention_queue = InterventionQueue(
+        inbox_path=output_dir / "interventions_inbox.jsonl",
+        initial_inbox_offset=resumed_inbox_offset,
+    )
 
     config_args = args
     if args.resume and checkpoint is not None:
@@ -1959,6 +2023,14 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
     if resume_max_tool_calls is not None:
         eff_max_tool_calls = None if resume_max_tool_calls == 0 else resume_max_tool_calls
 
+    def _save_pause_checkpoint(active_orch: FamilySessionOrchestrator) -> None:
+        nonlocal checkpoint
+        if checkpoint_store is not None and checkpoint is not None:
+            checkpoint = checkpoint.with_workspace_session(
+                active_orch.export_workspace_checkpoint_state()
+            )
+            checkpoint_store.save(checkpoint)
+
     if args.resume and checkpoint is not None:
         mismatches = _resume_mismatches(
             checkpoint,
@@ -1988,6 +2060,13 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_tool_calls_explicit=True,
             max_total_cost_usd=args.max_total_cost_usd,
             max_run_seconds=args.max_run_seconds,
+            intervention_queue=intervention_queue,
+            event_bus=event_bus,
+            checkpoint_callback=_save_pause_checkpoint,
+            enable_ask_linguist=enable_ask_linguist,
+            max_ask_linguist_calls=max_ask_linguist_calls,
+            min_turns_between_asks=min_turns_between_asks,
+            run_dir=output_dir,
             run_id=run_id,
         )
     else:
@@ -2008,6 +2087,13 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_tool_calls_explicit=True,
             max_total_cost_usd=args.max_total_cost_usd,
             max_run_seconds=args.max_run_seconds,
+            intervention_queue=intervention_queue,
+            event_bus=event_bus,
+            checkpoint_callback=_save_pause_checkpoint,
+            enable_ask_linguist=enable_ask_linguist,
+            max_ask_linguist_calls=max_ask_linguist_calls,
+            min_turns_between_asks=min_turns_between_asks,
+            run_dir=output_dir,
             run_id=run_id,
         )
         if checkpoint_store is not None:
@@ -2032,14 +2118,27 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             )
             checkpoint_store.save(checkpoint)
 
+    dashboard: CliLiveDashboard | None = None
+    if live_board_enabled:
+        dashboard = CliLiveDashboard(event_bus, intervention_queue)
+        dashboard.start()
+
     try:
         session_result = orch.run()
     finally:
+        if dashboard is not None:
+            dashboard.stop()
         if checkpoint_store is not None and checkpoint is not None:
             checkpoint = checkpoint.with_workspace_session(
                 orch.export_workspace_checkpoint_state()
             )
             checkpoint_store.save(checkpoint)
+
+    if session_result.finalized:
+        sub_path = output_dir / "synthphylo_submission.json"
+        if not sub_path.exists():
+            submission = workspace_to_synthphylo_submission(orch.workspace)
+            _write_json(str(sub_path), submission.model_dump_json(indent=2))
 
     _write_json(args.output, session_result.model_dump_json(indent=2))
     summary_path = Path(args.output).expanduser().with_name("run_summary.json")
@@ -2070,6 +2169,21 @@ def _command_infer(args: argparse.Namespace) -> None:
     if mode == "blind-workspace":
         _command_infer_blind_workspace(args)
         return
+    blind_only_flags = [
+        flag
+        for flag, active in (
+            ("--initial-prior", getattr(args, "initial_prior", None) is not None),
+            ("--initial-prior-file", getattr(args, "initial_prior_file", None) is not None),
+            ("--live-board", bool(getattr(args, "live_board", False))),
+            ("--enable-ask-linguist", bool(getattr(args, "enable_ask_linguist", False))),
+        )
+        if active
+    ]
+    if blind_only_flags:
+        raise ValueError(
+            f"{', '.join(blind_only_flags)} require --mode blind-workspace "
+            "(not supported under legacy --mode fixed-tree)"
+        )
     if args.allow_truncation_backoff and args.truncation_max_tokens_ceiling is None:
         raise ValueError(
             "--allow-truncation-backoff requires "
@@ -3363,6 +3477,56 @@ def _parser() -> argparse.ArgumentParser:
             "replay) or 'blind-workspace' (unified continuous FamilyWorkspace session "
             "with Two-Tier WorkingBoard and pre-spill structured compaction)."
         ),
+    )
+    infer.add_argument(
+        "--initial-prior",
+        type=str,
+        default=None,
+        help=(
+            "Optional unstructured free-text initial linguist priors (blind-workspace mode; "
+            "injected on Turn 1 as [INITIAL_LINGUIST_PRIORS] so explicit groupings become "
+            "origin='human_steered' clades)."
+        ),
+    )
+    infer.add_argument(
+        "--initial-prior-file",
+        type=str,
+        default=None,
+        help=(
+            "Path to a UTF-8 text file of unstructured initial linguist priors "
+            "(blind-workspace mode; mutually exclusive with --initial-prior)."
+        ),
+    )
+    infer.add_argument(
+        "--live-board",
+        action="store_true",
+        default=False,
+        help=(
+            "Render live split-pane Two-Tier WorkingBoard & HITL steering dashboard "
+            "(blind-workspace mode; zero extra terminal dependencies required)."
+        ),
+    )
+    infer.add_argument(
+        "--enable-ask-linguist",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in interactive mode registering the ask_linguist tool in blind-workspace "
+            "mode (default False: strictly unregistered with 0 schema tokens on autonomous "
+            "and blind benchmark runs)."
+        ),
+    )
+    infer.add_argument(
+        "--max-ask-linguist-calls",
+        type=int,
+        default=3,
+        help="Hard per-session cap for ask_linguist when --enable-ask-linguist is set (default 3).",
+    )
+    infer.add_argument(
+        "--min-turns-between-asks",
+        type=int,
+        default=5,
+        help="Minimum turns cooldown between ask_linguist calls when --enable-ask-linguist is set (default 5).",
     )
     infer.add_argument("--timeout", type=float, default=300.0)
     infer.add_argument(

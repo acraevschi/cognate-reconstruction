@@ -612,6 +612,7 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         InterruptibilityClass,
         classify_tool_interruptibility,
     )
+    from cognate_reconstruction.agent.tools.ask_linguist import AskLinguistArgs
     from cognate_reconstruction.agent.tools.chronology_tools import (
         EditBranchRulesArgs,
         WorkspaceTestRuleCascadeArgs,
@@ -644,6 +645,9 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         EmendFormOrthographyArgs,
         RemoveMorphemePatternArgs,
         RevertOrthographyEmendationArgs,
+    )
+    from cognate_reconstruction.agent.tools.workspace_tools import (
+        FinalizeReconstructionArgs,
     )
     from cognate_reconstruction.schemas.workspace import (
         VerifyBranchDerivationArgs,
@@ -806,6 +810,11 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
             12,
             ("rationale", "emendation_id"),
         ),
+        "finalize_reconstruction": (
+            FinalizeReconstructionArgs,
+            16,
+            ("rationale", "summary_notes", "declared_ambiguities"),
+        ),
     }
     expected_read_only: dict[str, type[Any]] = {
         "read_working_board": ReadWorkingBoardArgs,
@@ -825,9 +834,10 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         "inspect_cognate_candidates": InspectCognateCandidatesArgs,
     }
 
-    # Verify complete coverage of EVERY tool registered in default_workspace_tool_registry(include_paradigms=False)
+    # Verify complete coverage of EVERY tool registered in default_workspace_tool_registry(include_paradigms=False, enable_ask_linguist=False)
     assert set(defs_by_name) == set(expected_mutating) | set(expected_read_only)
     assert "inspect_paradigms" not in defs_by_name
+    assert "ask_linguist" not in defs_by_name
 
     # Opt-in include_paradigms=True registers strictly inspect_paradigms (read-only, no rationale)
     ws_registry_paradigms = default_workspace_tool_registry(include_paradigms=True)
@@ -839,6 +849,28 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         _prepare_gemini_tool_parameters(paradigm_defs["inspect_paradigms"]),
     ):
         assert "rationale" not in schema["properties"]
+
+    # Opt-in enable_ask_linguist=True registers strictly ask_linguist (Class B, rationale key #1, minLength=16)
+    ws_registry_ask = default_workspace_tool_registry(enable_ask_linguist=True)
+    ask_defs = {d.name: d.parameters for d in ws_registry_ask.definitions()}
+    assert set(ask_defs) == set(defs_by_name) | {"ask_linguist"}
+    ask_expected = (
+        "rationale",
+        "what_was_checked_already",
+        "question_category",
+        "candidate_options",
+        "question",
+    )
+    for schema in (
+        AskLinguistArgs.model_json_schema(),
+        ask_defs["ask_linguist"],
+        _prepare_gemini_tool_parameters(ask_defs["ask_linguist"]),
+    ):
+        assert list(schema["properties"].keys()) == list(ask_expected)
+        assert schema["required"][0] == "rationale"
+        assert schema["properties"]["rationale"]["minLength"] == 16
+        assert schema["properties"]["what_was_checked_already"]["minLength"] == 24
+        assert schema["properties"]["question"]["minLength"] == 12
 
     # Legacy fixed-tree default_tool_registry() remains completely separate & SHA-256 unchanged!
     fixed_tree_defs = default_tool_registry().definitions()
@@ -910,6 +942,8 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         assert classify_tool_interruptibility(a2_tool) is InterruptibilityClass.A2
     for c_tool in ("check_loan_stratum", "inspect_cognate_candidates"):
         assert classify_tool_interruptibility(c_tool) is InterruptibilityClass.C
+    for b_tool in ("ask_linguist", "finalize_reconstruction"):
+        assert classify_tool_interruptibility(b_tool) is InterruptibilityClass.B
 
     # Runtime min_length enforcement on mutating schemas
     with pytest.raises(ValidationError):

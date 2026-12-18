@@ -14,12 +14,64 @@ from cognate_reconstruction.evaluation.synthphylo_eval import (
     SynthPhyloRunSubmission,
     compare_paired_paradigm_runs,
     evaluate_synthphylo_reconstruction,
+    workspace_to_synthphylo_submission,
 )
 from cognate_reconstruction.ingestion.synthphylo import (
     DEFAULT_SYNTHPHYLO_REGIME,
     DEFAULT_SYNTHPHYLO_VIEW,
     load_synthphylo_truth_bundle,
 )
+from cognate_reconstruction.traversal.checkpoint import (
+    FamilyCheckpoint,
+    WorkspaceSessionCheckpoint,
+)
+from cognate_reconstruction.workspace.state import FamilyWorkspace
+
+
+def load_submission_or_workspace_run(path: Path) -> SynthPhyloRunSubmission:
+    """Load a ``SynthPhyloRunSubmission`` JSON, a finalized blind-workspace run dir, or a v4.0 checkpoint."""
+    target = path.expanduser()
+    if target.is_dir():
+        direct = target / "synthphylo_submission.json"
+        if direct.exists():
+            return SynthPhyloRunSubmission.model_validate_json(
+                direct.read_text(encoding="utf-8")
+            )
+        for cp_name in ("checkpoint.json", "workspace_checkpoint.json"):
+            cp_path = target / cp_name
+            if cp_path.exists():
+                return load_submission_or_workspace_run(cp_path)
+        raise FileNotFoundError(
+            f"Directory {target} contains neither synthphylo_submission.json nor checkpoint.json"
+        )
+
+    raw_text = target.read_text(encoding="utf-8")
+    try:
+        return SynthPhyloRunSubmission.model_validate_json(raw_text)
+    except Exception:
+        pass
+
+    session_state: WorkspaceSessionCheckpoint | None = None
+    try:
+        cp = FamilyCheckpoint.model_validate_json(raw_text)
+        session_state = cp.workspace_session
+    except Exception:
+        session_state = WorkspaceSessionCheckpoint.model_validate_json(raw_text)
+
+    if session_state is None:
+        raise ValueError(
+            f"Checkpoint {target} has no blind-workspace workspace_session to export"
+        )
+
+    workspace = FamilyWorkspace.from_checkpoint_state(
+        session_state.wordlist_input,
+        latest_snapshot=session_state.latest_snapshot,
+        delta_journal=session_state.delta_journal,
+        id_counters=session_state.id_counters,
+        stored_node_hypotheses=session_state.stored_node_hypotheses,
+        units_v3_id_maps=session_state.units_v3_id_maps,
+    )
+    return workspace_to_synthphylo_submission(workspace)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,15 +92,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--submission",
         required=True,
         type=Path,
-        help="Path to the solver SynthPhyloRunSubmission JSON file.",
+        help=(
+            "Path to a solver SynthPhyloRunSubmission JSON file, a finalized "
+            "blind-workspace run directory, or a v4.0 FamilyCheckpoint JSON."
+        ),
     )
     parser.add_argument(
         "--paired-with-paradigms",
         type=Path,
         default=None,
         help=(
-            "Optional second SynthPhyloRunSubmission JSON (include_paradigms=True) on the "
-            "identical blind bundle for Axis 6 paired paradigm ablation."
+            "Optional second SynthPhyloRunSubmission JSON / blind-workspace run dir / "
+            "v4.0 checkpoint (include_paradigms=True) on the identical blind bundle for "
+            "Axis 6 paired paradigm ablation."
         ),
     )
     parser.add_argument(
@@ -91,9 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         regime=args.regime,
         view=args.view,
     )
-    submission = SynthPhyloRunSubmission.model_validate_json(
-        args.submission.read_text(encoding="utf-8")
-    )
+    submission = load_submission_or_workspace_run(args.submission)
     report = evaluate_synthphylo_reconstruction(
         truth,
         submission,
@@ -108,9 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     if args.paired_with_paradigms is not None:
-        paired_sub = SynthPhyloRunSubmission.model_validate_json(
-            args.paired_with_paradigms.read_text(encoding="utf-8")
-        )
+        paired_sub = load_submission_or_workspace_run(args.paired_with_paradigms)
         paired_report = evaluate_synthphylo_reconstruction(
             truth,
             paired_sub,
