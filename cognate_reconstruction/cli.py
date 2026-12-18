@@ -37,7 +37,16 @@ from cognate_reconstruction.agent import (
 )
 from cognate_reconstruction.agent.context import ALLOWED_REPORT_EXTENSIONS
 from cognate_reconstruction.agent.events import AgentEventKind
-from cognate_reconstruction.agent.orchestrator import validate_unknown_cost_reserve_usd
+from cognate_reconstruction.agent.orchestrator import (
+    DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+    validate_unknown_cost_reserve_usd,
+)
+from cognate_reconstruction.agent.family_orchestrator import (
+    DEFAULT_FAMILY_MAX_TOOL_CALLS,
+    DEFAULT_FAMILY_MAX_TURNS,
+    FamilySessionOrchestrator,
+    resolve_family_session_budgets,
+)
 from cognate_reconstruction.agent.providers.chat_template import (
     analyze_template, locate_lm_studio_template, probe_reasoning_consumption,
 )
@@ -89,13 +98,16 @@ from cognate_reconstruction.synthesis import generate_family, score_run
 from cognate_reconstruction.agent.provider_config import (
     api_key_from_environment,
     load_provider_options,
+    load_provider_options_and_harness,
 )
 from cognate_reconstruction.ingestion import (
     DEFAULT_SYNTHPHYLO_REGIME,
     DEFAULT_SYNTHPHYLO_VIEW,
     ingest_payload,
     load_cldf_dataset,
+    load_cldf_wordlist_input,
     load_synthphylo_bundle,
+    load_synthphylo_solver_input,
 )
 from cognate_reconstruction.inspect_run import DEFAULT_FORM_LIMIT, inspect_run
 from cognate_reconstruction.ingestion.historical import (
@@ -123,12 +135,18 @@ from cognate_reconstruction.schemas.phoneme_classes import (
     load_phoneme_classes_file,
 )
 from cognate_reconstruction.schemas.rules import AnchorPolicy
+from cognate_reconstruction.schemas.wordlist_input import (
+    WordlistInput,
+    lexicons_to_wordlist_input,
+)
 from cognate_reconstruction.traversal import (
     CheckpointStore,
     FamilyCheckpoint,
     PlannedStop,
     RuleBasedReconstructor,
 )
+from cognate_reconstruction.traversal.checkpoint import CHECKPOINT_SCHEMA_VERSION_V4
+from cognate_reconstruction.workspace import FamilyWorkspace
 
 DEFAULT_LM_STUDIO_BASE = "http://localhost:1234/v1"
 DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -901,7 +919,10 @@ GIVE_UP_COMPONENT = "the give-up thresholds"
 """Name under which the give-up thresholds are recorded in a checkpoint."""
 
 RETRY_COMPONENT = "the operational retry settings"
-ADVISORY_CONFIGURATION_COMPONENTS = frozenset({GIVE_UP_COMPONENT, RETRY_COMPONENT})
+COMPACTION_COMPONENT = "the context compaction thresholds"
+ADVISORY_CONFIGURATION_COMPONENTS = frozenset(
+    {GIVE_UP_COMPONENT, RETRY_COMPONENT, COMPACTION_COMPONENT}
+)
 """Configuration components recorded in a checkpoint but *not* hashed into it.
 
 These decide when the harness stops trying, and nothing else: they cannot
@@ -1018,6 +1039,32 @@ def _beam_policy_and_extensions_from_args(
     return policy, report_extensions
 
 
+def _parse_cli_loop_limit(raw: str) -> int | None:
+    """Parse ``--max-turns`` / ``--max-tool-calls`` accepting positive ints, ``0``, or ``none``."""
+    stripped = str(raw).strip().lower()
+    if stripped in {"none", "unlimited"}:
+        return None
+    try:
+        value = int(stripped)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            f"expected an integer or 'none', got {raw!r}"
+        ) from error
+    return value
+
+
+def _validate_compaction_watermark_tokens(
+    value: int | None,
+    *,
+    flag_name: str = "--compaction-watermark-tokens",
+) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 8192:
+        raise ValueError(f"{flag_name} must be an integer >= 8192")
+    return value
+
+
 def _provider_and_configuration(
     args: argparse.Namespace,
     *, compatibility_policy: str = "operational-retry-v1",
@@ -1033,17 +1080,39 @@ def _provider_and_configuration(
     tied_confidence_threshold = getattr(args, "tied_confidence_threshold", None)
     if tied_confidence_threshold is not None:
         tied_confidence_threshold = float(tied_confidence_threshold)
-    compaction_watermark_tokens = getattr(args, "compaction_watermark_tokens", None)
-    if compaction_watermark_tokens is not None:
-        if (
-            isinstance(compaction_watermark_tokens, bool)
-            or not isinstance(compaction_watermark_tokens, int)
-            or compaction_watermark_tokens < 8192
-        ):
-            raise ValueError(
-                "--compaction-watermark-tokens must be an integer >= 8192"
-            )
-    options = load_provider_options(args.provider_config)
+    compaction_watermark_tokens = _validate_compaction_watermark_tokens(
+        getattr(args, "compaction_watermark_tokens", None),
+        flag_name="--compaction-watermark-tokens",
+    )
+    resume_compaction_watermark_tokens = _validate_compaction_watermark_tokens(
+        getattr(args, "resume_compaction_watermark_tokens", None),
+        flag_name="--resume-compaction-watermark-tokens",
+    )
+    options, harness_config = load_provider_options_and_harness(args.provider_config)
+    effective_compaction_watermark_tokens = (
+        resume_compaction_watermark_tokens
+        if resume_compaction_watermark_tokens is not None
+        else compaction_watermark_tokens
+    )
+    if (
+        effective_compaction_watermark_tokens is None
+        and harness_config is not None
+        and harness_config.default_compaction_watermark_tokens is not None
+    ):
+        effective_compaction_watermark_tokens = (
+            harness_config.default_compaction_watermark_tokens
+        )
+    if harness_config is not None and effective_compaction_watermark_tokens is not None:
+        raw_max_tok = options.get("max_tokens")
+        max_tok = (
+            int(raw_max_tok)
+            if isinstance(raw_max_tok, int) and not isinstance(raw_max_tok, bool)
+            else None
+        )
+        harness_config.validate_watermark(
+            effective_compaction_watermark_tokens,
+            max_tokens=max_tok,
+        )
     preset = "lm-studio" if args.lm_studio else args.preset
     api_key_env = args.api_key_env
     if preset == "gemini" and api_key_env is None:
@@ -1193,6 +1262,9 @@ def _provider_and_configuration(
         settings["report_extensions"] = list(report_extensions)
     if compaction_watermark_tokens is not None:
         settings["compaction_watermark_tokens"] = compaction_watermark_tokens
+    mode = getattr(args, "mode", "fixed-tree") or "fixed-tree"
+    if mode != "fixed-tree":
+        settings["mode"] = mode
     if phoneme_class_mode != "off":
         settings["phoneme_class_mode"] = phoneme_class_mode
         if phoneme_classes_file_sha256 is not None:
@@ -1233,6 +1305,9 @@ def _provider_and_configuration(
     }
     if compatibility_policy != "strict-v1":
         components[RETRY_COMPONENT] = _hash_json(retry_settings)
+        components[COMPACTION_COMPONENT] = _hash_json(
+            {"compaction_watermark_tokens": effective_compaction_watermark_tokens}
+        )
     return provider, _hash_json(public), public, components
 
 
@@ -1506,10 +1581,15 @@ def _with_runtime_metadata(
     beam_policy, report_extensions = _beam_policy_and_extensions_from_args(
         args, compatibility_policy=compatibility_policy
     )
+    effective_compaction_wm = getattr(
+        orchestrator, "compaction_watermark_tokens", None
+    )
+    if effective_compaction_wm is None:
+        effective_compaction_wm = getattr(args, "compaction_watermark_tokens", None)
     metadata = {
         **enriched,
         "tied_confidence_threshold": getattr(args, "tied_confidence_threshold", None),
-        "compaction_watermark_tokens": getattr(args, "compaction_watermark_tokens", None),
+        "compaction_watermark_tokens": effective_compaction_wm,
         "compaction": orchestrator.compaction_summary(),
         "effective_run_caps": {
             "max_run_seconds": args.max_run_seconds,
@@ -1760,7 +1840,236 @@ def _resolve_resume_loop_limit(
     return None if resume_override == 0 else resume_override
 
 
+def _load_wordlist_input_for_cli(input_path: Path) -> tuple[WordlistInput, str]:
+    if input_path.is_dir():
+        if (input_path / "solver_input" / "blind_manifest.json").exists():
+            wl = load_synthphylo_solver_input(input_path)
+            return wl, wl.model_dump_json(indent=2)
+        wl = load_cldf_wordlist_input(input_path)
+        return wl, wl.model_dump_json(indent=2)
+    raw_text = input_path.read_text(encoding="utf-8")
+    try:
+        return WordlistInput.model_validate_json(raw_text), raw_text
+    except Exception:
+        payload = WorkbenchPayload.model_validate_json(raw_text)
+        dataset = ingest_payload(payload)
+        dataset_id = (
+            next((lex.dataset_id for lex in dataset.lexicons if lex.dataset_id), None)
+            or input_path.stem
+        )
+        wl = lexicons_to_wordlist_input(dataset_id, dataset.lexicons)
+        return wl, raw_text
+
+
+def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
+    """Execute or resume a unified FamilyWorkspace session under ``--mode blind-workspace``."""
+    explicit: set[str] = set(getattr(args, "_explicit_cli_flags", ()))
+    resume_compaction_wm = _validate_compaction_watermark_tokens(
+        getattr(args, "resume_compaction_watermark_tokens", None),
+        flag_name="--resume-compaction-watermark-tokens",
+    )
+    if resume_compaction_wm is not None and not args.resume:
+        raise ValueError("--resume-compaction-watermark-tokens requires --resume")
+    resume_max_turns = _validate_resume_loop_limit(
+        getattr(args, "resume_max_turns", None),
+        flag_name="--resume-max-turns",
+        limit_label="family session turn limit",
+    )
+    resume_max_tool_calls = _validate_resume_loop_limit(
+        getattr(args, "resume_max_tool_calls", None),
+        flag_name="--resume-max-tool-calls",
+        limit_label="family session tool-call limit",
+    )
+    if (resume_max_turns is not None or resume_max_tool_calls is not None) and not args.resume:
+        raise ValueError("--resume-max-turns and --resume-max-tool-calls require --resume")
+
+    wordlist_input, input_text = _load_wordlist_input_for_cli(Path(args.input).expanduser())
+    input_sha256 = _hash_text(input_text)
+    tree_sha256 = _hash_text("blind-polytomy-v1")
+
+    checkpoint_store = CheckpointStore(args.checkpoint) if args.checkpoint else None
+    checkpoint: FamilyCheckpoint | None = None
+    if args.resume:
+        if args.run_id is not None:
+            raise ValueError("--run-id cannot be changed during --resume")
+        if checkpoint_store is None:
+            raise ValueError("--resume requires --checkpoint")
+        checkpoint = checkpoint_store.load()
+
+    config_args = args
+    if args.resume and checkpoint is not None:
+        op = checkpoint.operational_settings
+        overrides: dict[str, Any] = {}
+        for cap_key in ("max_run_seconds", "max_total_cost_usd", "compaction_watermark_tokens"):
+            if cap_key in op and getattr(args, cap_key, None) != op[cap_key]:
+                if cap_key != "compaction_watermark_tokens" and op[cap_key] is not None and getattr(args, cap_key, None) is None:
+                    continue
+                overrides[cap_key] = op[cap_key]
+        if overrides:
+            config_args = copy.copy(args)
+            for k, v in overrides.items():
+                setattr(config_args, k, v)
+
+    provider, configuration_sha256, _, components = _provider_and_configuration(
+        config_args,
+        compatibility_policy=(checkpoint.compatibility_policy if checkpoint else "operational-retry-v1"),
+    )
+    _, harness_cfg = load_provider_options_and_harness(args.provider_config)
+
+    resumed_ws_watermark = (
+        checkpoint.workspace_session.compaction_watermark_tokens
+        if (args.resume and checkpoint is not None and checkpoint.workspace_session is not None)
+        else None
+    )
+    effective_watermark = (
+        resume_compaction_wm
+        if resume_compaction_wm is not None
+        else (
+            args.compaction_watermark_tokens
+            if args.compaction_watermark_tokens is not None
+            else (
+                resumed_ws_watermark
+                if resumed_ws_watermark is not None
+                else (
+                    harness_cfg.default_compaction_watermark_tokens
+                    if harness_cfg is not None
+                    and harness_cfg.default_compaction_watermark_tokens is not None
+                    else DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS
+                )
+            )
+        )
+    )
+    if harness_cfg is not None:
+        max_tok = provider.completion_kwargs.get("max_tokens")
+        harness_cfg.validate_watermark(
+            effective_watermark,
+            max_tokens=int(max_tok) if isinstance(max_tok, int) and not isinstance(max_tok, bool) else None,
+        )
+
+    eff_max_turns, eff_max_tool_calls = resolve_family_session_budgets(
+        max_turns=args.max_turns,
+        max_turns_explicit="max_turns" in explicit,
+        max_tool_calls=args.max_tool_calls,
+        max_tool_calls_explicit="max_tool_calls" in explicit,
+        max_total_cost_usd=args.max_total_cost_usd,
+        max_run_seconds=args.max_run_seconds,
+    )
+    if resume_max_turns is not None:
+        eff_max_turns = None if resume_max_turns == 0 else resume_max_turns
+    if resume_max_tool_calls is not None:
+        eff_max_tool_calls = None if resume_max_tool_calls == 0 else resume_max_tool_calls
+
+    if args.resume and checkpoint is not None:
+        mismatches = _resume_mismatches(
+            checkpoint,
+            input_sha256=input_sha256,
+            tree_sha256=tree_sha256,
+            configuration_sha256=configuration_sha256,
+            components=components,
+        )
+        if mismatches:
+            raise ValueError(
+                "checkpoint cannot be resumed because these changed: "
+                + ", ".join(mismatches)
+            )
+        if checkpoint.workspace_session is None:
+            raise ValueError(
+                "cannot resume fixed-tree checkpoint under --mode blind-workspace; "
+                "use --mode fixed-tree for v3 fixed-tree checkpoints"
+            )
+        run_id = checkpoint.run_id
+        orch = FamilySessionOrchestrator.from_workspace_checkpoint_state(
+            provider,
+            checkpoint.workspace_session,
+            compaction_watermark_tokens=effective_watermark,
+            max_turns=eff_max_turns,
+            max_turns_explicit=True,
+            max_tool_calls=eff_max_tool_calls,
+            max_tool_calls_explicit=True,
+            max_total_cost_usd=args.max_total_cost_usd,
+            max_run_seconds=args.max_run_seconds,
+            run_id=run_id,
+        )
+    else:
+        if checkpoint_store is not None and checkpoint_store.path.exists():
+            raise ValueError(
+                f"checkpoint already exists: {checkpoint_store.path}; use "
+                "--resume or choose a new checkpoint path"
+            )
+        run_id = args.run_id or f"run-{uuid.uuid4()}"
+        workspace = FamilyWorkspace(wordlist_input)
+        orch = FamilySessionOrchestrator(
+            provider,
+            workspace,
+            compaction_watermark_tokens=effective_watermark,
+            max_turns=eff_max_turns,
+            max_turns_explicit=True,
+            max_tool_calls=eff_max_tool_calls,
+            max_tool_calls_explicit=True,
+            max_total_cost_usd=args.max_total_cost_usd,
+            max_run_seconds=args.max_run_seconds,
+            run_id=run_id,
+        )
+        if checkpoint_store is not None:
+            checkpoint = FamilyCheckpoint(
+                schema_version=CHECKPOINT_SCHEMA_VERSION_V4,
+                compatibility_policy="operational-retry-v1",
+                run_id=run_id,
+                input_sha256=input_sha256,
+                configuration_sha256=configuration_sha256,
+                normalized_tree_sha256=tree_sha256,
+                configuration_components=components,
+                operational_settings={
+                    "max_retries": args.max_retries,
+                    "retry_backoff_seconds": args.retry_backoff_seconds,
+                    "max_retry_seconds": args.max_retry_seconds,
+                    "retry_max_delay_seconds": args.retry_max_delay_seconds,
+                    "max_run_seconds": args.max_run_seconds,
+                    "max_total_cost_usd": args.max_total_cost_usd,
+                    "compaction_watermark_tokens": args.compaction_watermark_tokens,
+                },
+                workspace_session=orch.export_workspace_checkpoint_state(),
+            )
+            checkpoint_store.save(checkpoint)
+
+    try:
+        session_result = orch.run()
+    finally:
+        if checkpoint_store is not None and checkpoint is not None:
+            checkpoint = checkpoint.with_workspace_session(
+                orch.export_workspace_checkpoint_state()
+            )
+            checkpoint_store.save(checkpoint)
+
+    _write_json(args.output, session_result.model_dump_json(indent=2))
+    summary_path = Path(args.output).expanduser().with_name("run_summary.json")
+    summary_payload = {
+        "mode": "blind-workspace",
+        "run_id": run_id,
+        "dataset_id": wordlist_input.dataset_id,
+        "configuration_sha256": configuration_sha256,
+        "final_rev": session_result.final_rev,
+        "turn_count": session_result.turn_count,
+        "tool_call_count": session_result.tool_call_count,
+        "finalized": session_result.finalized,
+        "compaction_watermark_tokens": effective_watermark,
+        "compaction": session_result.compaction_telemetry.model_dump(mode="json"),
+        "tool_bpt_state": session_result.tool_bpt_state.model_dump(mode="json"),
+        "effective_limits": {
+            "max_turns": eff_max_turns,
+            "max_tool_calls": eff_max_tool_calls,
+            "max_run_seconds": args.max_run_seconds,
+            "max_total_cost_usd": args.max_total_cost_usd,
+        },
+    }
+    _write_json(str(summary_path), json.dumps(summary_payload, indent=2))
+
+
 def _command_infer(args: argparse.Namespace) -> None:
+    mode = getattr(args, "mode", "fixed-tree") or "fixed-tree"
+    if mode == "blind-workspace":
+        _command_infer_blind_workspace(args)
+        return
     if args.allow_truncation_backoff and args.truncation_max_tokens_ceiling is None:
         raise ValueError(
             "--allow-truncation-backoff requires "
@@ -1773,6 +2082,12 @@ def _command_infer(args: argparse.Namespace) -> None:
         getattr(args, "unknown_cost_reserve_usd", None),
         name="--unknown-cost-reserve-usd",
     )
+    resume_compaction_watermark_tokens = _validate_compaction_watermark_tokens(
+        getattr(args, "resume_compaction_watermark_tokens", None),
+        flag_name="--resume-compaction-watermark-tokens",
+    )
+    if resume_compaction_watermark_tokens is not None and not args.resume:
+        raise ValueError("--resume-compaction-watermark-tokens requires --resume")
     resume_max_turns = getattr(args, "resume_max_turns", None)
     resume_max_tool_calls = getattr(args, "resume_max_tool_calls", None)
     if (
@@ -1792,6 +2107,11 @@ def _command_infer(args: argparse.Namespace) -> None:
     effective_max_turns = _resolve_resume_loop_limit(args.max_turns, resume_max_turns)
     effective_max_tool_calls = _resolve_resume_loop_limit(
         args.max_tool_calls, resume_max_tool_calls
+    )
+    effective_compaction_watermark_tokens = (
+        resume_compaction_watermark_tokens
+        if resume_compaction_watermark_tokens is not None
+        else getattr(args, "compaction_watermark_tokens", None)
     )
     input_path = Path(args.input).expanduser()
     if input_path.is_dir():
@@ -1841,6 +2161,11 @@ def _command_infer(args: argparse.Namespace) -> None:
                 if curr_val != orig_val:
                     cap_overrides[cap_key] = orig_val
                     changed_run_caps = True
+        if "compaction_watermark_tokens" in op:
+            orig_wm = op["compaction_watermark_tokens"]
+            curr_wm = getattr(args, "compaction_watermark_tokens", None)
+            if curr_wm != orig_wm:
+                cap_overrides["compaction_watermark_tokens"] = orig_wm
         if cap_overrides:
             config_args = copy.copy(args)
             for cap_key, orig_val in cap_overrides.items():
@@ -1848,6 +2173,14 @@ def _command_infer(args: argparse.Namespace) -> None:
     provider, configuration_sha256, _, components = _provider_and_configuration(
         config_args, compatibility_policy=checkpoint.compatibility_policy if checkpoint else "operational-retry-v1",
     )
+    if (
+        checkpoint is not None
+        and checkpoint.compatibility_policy != "strict-v1"
+        and effective_compaction_watermark_tokens != getattr(config_args, "compaction_watermark_tokens", None)
+    ):
+        components[COMPACTION_COMPONENT] = _hash_json(
+            {"compaction_watermark_tokens": effective_compaction_watermark_tokens}
+        )
     decision = getattr(provider, "reasoning_decision", None)
     seed_trajectories: tuple[AgentTrajectory, ...] = ()
     input_sha256 = _hash_text(input_text)
@@ -1931,6 +2264,7 @@ def _command_infer(args: argparse.Namespace) -> None:
                     "retry_max_delay_seconds": args.retry_max_delay_seconds,
                     "max_run_seconds": args.max_run_seconds,
                     "max_total_cost_usd": args.max_total_cost_usd,
+                    "compaction_watermark_tokens": args.compaction_watermark_tokens,
                     REQUEST_JOURNAL_SETTING: REQUEST_JOURNAL_VERSION,
                 },
             )
@@ -1965,7 +2299,7 @@ def _command_infer(args: argparse.Namespace) -> None:
         max_truncated_responses=args.max_truncated_responses,
         allow_truncation_backoff=args.allow_truncation_backoff,
         truncation_max_tokens_ceiling=args.truncation_max_tokens_ceiling,
-        compaction_watermark_tokens=args.compaction_watermark_tokens,
+        compaction_watermark_tokens=effective_compaction_watermark_tokens,
         trajectory_sink=JsonlTrajectorySink(args.trajectories),
         event_sink=_event_sink(args),
         run_id=run_id,
@@ -2066,6 +2400,24 @@ def _command_infer(args: argparse.Namespace) -> None:
                 "unknown-cost reserve enabled on resume",
                 component="unknown-cost reserve",
                 unknown_cost_reserve_usd=unknown_cost_reserve_usd,
+            )
+        if resume_compaction_watermark_tokens is not None:
+            print(
+                "note: resuming with overridden compaction watermark "
+                f"({getattr(args, 'compaction_watermark_tokens', None)} -> "
+                f"{effective_compaction_watermark_tokens}) while keeping the original "
+                "checkpoint configuration digest.",
+                file=sys.stderr,
+            )
+            orchestrator._emit(
+                AgentEventKind.RESUME_SETTINGS_CHANGED,
+                "run",
+                "compaction watermark overridden on resume",
+                component=COMPACTION_COMPONENT,
+                original_compaction_watermark_tokens=getattr(
+                    args, "compaction_watermark_tokens", None
+                ),
+                current_compaction_watermark_tokens=effective_compaction_watermark_tokens,
             )
         if resume_max_turns is not None or resume_max_tool_calls is not None:
             turns_label = (
@@ -3001,8 +3353,29 @@ def _parser() -> argparse.ArgumentParser:
             "below 1.0 and the default is 1.0."
         ),
     )
+    infer.add_argument(
+        "--mode",
+        action=_TrackExplicitStoreAction,
+        choices=("fixed-tree", "blind-workspace"),
+        default="fixed-tree",
+        help=(
+            "Execution mode: 'fixed-tree' (default for legacy per-node TreeTraverser "
+            "replay) or 'blind-workspace' (unified continuous FamilyWorkspace session "
+            "with Two-Tier WorkingBoard and pre-spill structured compaction)."
+        ),
+    )
     infer.add_argument("--timeout", type=float, default=300.0)
-    infer.add_argument("--max-turns", type=int, default=24)
+    infer.add_argument(
+        "--max-turns",
+        action=_TrackExplicitStoreAction,
+        type=_parse_cli_loop_limit,
+        default=24,
+        help=(
+            "Maximum model turns (default 24 in fixed-tree mode; default 120 in "
+            "blind-workspace mode, or unlimited when --max-total-cost-usd / "
+            "--max-run-seconds is set; 0 or 'none' removes the cap in blind-workspace mode)."
+        ),
+    )
     infer.add_argument("--agent-instructions", help="Explicit system-text arm; content is hashed. Default: packaged corrected instructions.")
     infer.add_argument(
         "--inventory-protocol",
@@ -3010,7 +3383,16 @@ def _parser() -> argparse.ArgumentParser:
         default="stored-hypothesis",
         help="Select compact choices/immutable handles with incremental patching (stored-hypothesis, default; stored-hypothesis-v2 accepted as a backwards-compatible alias) or full inventory payloads (full-payload); both commit shapes remain supported.",
     )
-    infer.add_argument("--max-tool-calls", type=int, default=64)
+    infer.add_argument(
+        "--max-tool-calls",
+        action=_TrackExplicitStoreAction,
+        type=_parse_cli_loop_limit,
+        default=64,
+        help=(
+            "Maximum tool calls (default 64 per node in fixed-tree mode; default 320 "
+            "in blind-workspace mode; 0 or 'none' removes the cap in blind-workspace mode)."
+        ),
+    )
     infer.add_argument("--max-retries", type=int, default=6)
     infer.add_argument("--retry-backoff-seconds", type=float, default=10.0)
     infer.add_argument("--max-retry-seconds", type=float, default=300.0, help="Elapsed cap per rejected request, including attempts/backoff.")
@@ -3180,10 +3562,19 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Optional prompt-token watermark (>= 8192; e.g. 256000 for Gemini, "
-            "96000 for local Qwen) gating stub compaction of older accepted "
-            "preview tool results (R03 §19.4). Preserves prefix caches below "
-            "the watermark and joins configuration_sha256 only when set."
+            "Optional prompt-token watermark (>= 8192; e.g. 400000 default for cloud "
+            "blind-workspace sessions, 256000 for legacy fixed-tree replay, 96000 for "
+            "local Qwen). Preserves prefix caches below the watermark."
+        ),
+    )
+    infer.add_argument(
+        "--resume-compaction-watermark-tokens",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only advisory override for prompt-token compaction watermark "
+            "(>= 8192, e.g. 400000 to resume a legacy v3 256000 checkpoint at 400k). "
+            "Requires --resume and keeps the checkpoint's configuration_sha256."
         ),
     )
     infer.add_argument(

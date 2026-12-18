@@ -1,0 +1,794 @@
+"""Versioned FamilyWorkspace state machine consuming WordlistInput directly."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any
+
+from cognate_reconstruction.alignment.short_ids import (
+    WorkspaceIdAllocator,
+    WorkspaceIdCounters,
+    is_branch_rule_id,
+)
+from cognate_reconstruction.schemas.wordlist_input import (
+    InputForm,
+    PartialStructuredPriors,
+    TaxonSpec,
+    WordlistInput,
+)
+from cognate_reconstruction.schemas.workspace import (
+    ArchivedCladeRecord,
+    BoardDelta,
+    BorrowingAnnotation,
+    CognateClusterState,
+    LedgerKind,
+    MutationCommitResult,
+    OrderedSoundRule,
+    TreeNodeState,
+    WorkingBoard,
+    WorkspaceDeltaEntry,
+    WorkspaceEvent,
+    WorkspaceSnapshot,
+)
+from cognate_reconstruction.tree import TreeNode, parse_newick, validate_unique_leaf_labels
+from cognate_reconstruction.workspace.board import (
+    WorkingBoardRenderer,
+    render_topology_ascii,
+)
+from cognate_reconstruction.workspace.snapshots import WorkspaceSnapshotStore
+
+EventListener = Callable[[WorkspaceEvent], None]
+DeltaFn = Callable[
+    [WorkspaceSnapshot, WorkspaceIdAllocator],
+    WorkspaceSnapshot | Mapping[str, Any],
+]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _build_initial_nodes_from_priors(
+    wordlist_input: WordlistInput,
+    priors: PartialStructuredPriors | None,
+) -> tuple[dict[str, TreeNodeState], dict[str, tuple[OrderedSoundRule, ...]]]:
+    taxon_ids = wordlist_input.taxon_ids
+    taxon_set = set(taxon_ids)
+
+    if priors is None or priors.initial_tree_newick is None:
+        nodes: dict[str, TreeNodeState] = {
+            "Root": TreeNodeState(
+                node_id="Root",
+                rationale="Initial flat root polytomy (zero prior topology).",
+                parent_id=None,
+                children=taxon_ids,
+                is_leaf=False,
+                created_at_rev=0,
+                origin="initial_polytomy",
+            )
+        }
+        for tid in taxon_ids:
+            nodes[tid] = TreeNodeState(
+                node_id=tid,
+                rationale="",
+                parent_id="Root",
+                children=(),
+                is_leaf=True,
+                created_at_rev=0,
+                origin="initial_polytomy",
+            )
+        edges = {f"Root->{tid}": () for tid in taxon_ids}
+        return nodes, edges
+
+    # Parse partial/full initial Newick topology strictly stripping branch lengths!
+    parsed_root = parse_newick(priors.initial_tree_newick)
+    validate_unique_leaf_labels(parsed_root)
+    parsed_leaves = parsed_root.get_leaf_labels()
+    unknown_leaves = sorted(parsed_leaves - taxon_set)
+    if unknown_leaves:
+        raise ValueError(
+            f"PartialStructuredPriors.initial_tree_newick contains unknown taxa: {unknown_leaves}"
+        )
+
+    nodes = {}
+    used_ids: set[str] = set()
+    auto_clade_counter = 0
+
+    def _next_clade_name() -> str:
+        nonlocal auto_clade_counter
+        while True:
+            auto_clade_counter += 1
+            candidate = f"Clade_{auto_clade_counter}"
+            if candidate not in used_ids and candidate not in taxon_set and candidate != "Root":
+                return candidate
+
+    def _register(tree_node: TreeNode, parent_id: str | None) -> str:
+        if tree_node.is_leaf:
+            assert tree_node.label is not None
+            nid = tree_node.label
+            used_ids.add(nid)
+            nodes[nid] = TreeNodeState(
+                node_id=nid,
+                rationale="",
+                parent_id=parent_id,
+                children=(),
+                is_leaf=True,
+                created_at_rev=0,
+                origin="human_steered",
+            )
+            return nid
+
+        if parent_id is None:
+            nid = "Root"
+        else:
+            raw_label = (tree_node.label or "").strip()
+            if not raw_label or raw_label == "Root" or raw_label in used_ids or raw_label in taxon_set:
+                nid = _next_clade_name()
+            else:
+                nid = raw_label
+        used_ids.add(nid)
+
+        # Collapse unary internal wrappers cleanly
+        effective_children: list[TreeNode] = list(tree_node.children)
+        if len(effective_children) == 1 and parent_id is not None:
+            return _register(effective_children[0], parent_id)
+
+        child_ids: list[str] = []
+        for child in effective_children:
+            child_ids.append(_register(child, nid))
+
+        # Attach any unmentioned taxa from WordlistInput directly under Root polytomy
+        if nid == "Root":
+            for tid in taxon_ids:
+                if tid not in parsed_leaves:
+                    used_ids.add(tid)
+                    nodes[tid] = TreeNodeState(
+                        node_id=tid,
+                        rationale="",
+                        parent_id="Root",
+                        children=(),
+                        is_leaf=True,
+                        created_at_rev=0,
+                        origin="initial_polytomy",
+                    )
+                    child_ids.append(tid)
+
+        nodes[nid] = TreeNodeState(
+            node_id=nid,
+            rationale="Seeded from PartialStructuredPriors.initial_tree_newick (topology only).",
+            parent_id=parent_id,
+            children=tuple(child_ids),
+            is_leaf=False,
+            created_at_rev=0,
+            origin="human_steered",
+        )
+        return nid
+
+    _register(parsed_root, None)
+    edges: dict[str, tuple[OrderedSoundRule, ...]] = {}
+    for nid, node in nodes.items():
+        if not node.is_leaf:
+            for child_id in node.children:
+                edges[f"{nid}->{child_id}"] = ()
+    return nodes, edges
+
+
+def _validate_workspace_invariants(
+    snapshot: WorkspaceSnapshot,
+    *,
+    taxa_by_id: Mapping[str, TaxonSpec],
+    forms_by_id: Mapping[str, InputForm],
+) -> None:
+    """Validate structural topology, edge consistency, compact IDs, and epistemic guards."""
+    nodes = snapshot.nodes
+    if "Root" not in nodes:
+        raise ValueError("Workspace must contain 'Root' node")
+    root = nodes["Root"]
+    if root.parent_id is not None or root.is_leaf:
+        raise ValueError("Root must be an internal node with parent_id=None")
+
+    # Tree reachability, acyclicity, bidirectional parent<->child links
+    visited: set[str] = set()
+    stack: list[tuple[str, str | None]] = [("Root", None)]
+    valid_edges: set[str] = set()
+    while stack:
+        nid, expected_parent = stack.pop()
+        if nid in visited:
+            raise ValueError(f"Cycle or shared child detected at node {nid!r}")
+        node = nodes.get(nid)
+        if node is None:
+            raise ValueError(f"Referenced child node {nid!r} missing from nodes")
+        if node.parent_id != expected_parent:
+            raise ValueError(
+                f"Node {nid!r} parent_id={node.parent_id!r} disagrees with parent {expected_parent!r}"
+            )
+        visited.add(nid)
+        if not node.is_leaf:
+            for child_id in node.children:
+                valid_edges.add(f"{nid}->{child_id}")
+                stack.append((child_id, nid))
+
+    unreachable = set(nodes.keys()) - visited
+    if unreachable:
+        raise ValueError(f"Disconnected workspace nodes: {sorted(unreachable)}")
+
+    leaf_ids = {nid for nid, node in nodes.items() if node.is_leaf}
+    expected_taxa = set(taxa_by_id.keys())
+    if leaf_ids != expected_taxa:
+        raise ValueError(
+            f"Workspace leaves {sorted(leaf_ids)} do not match input taxa {sorted(expected_taxa)}"
+        )
+
+    # Focus nodes must be non-empty (1..4) and exist in workspace nodes
+    if not (1 <= len(snapshot.active_focus_node_ids) <= 4):
+        raise ValueError(
+            f"active_focus_node_ids must have 1..4 entries, got {len(snapshot.active_focus_node_ids)}"
+        )
+    unknown_focus = [nid for nid in snapshot.active_focus_node_ids if nid not in nodes]
+    if unknown_focus:
+        raise ValueError(
+            f"active_focus_node_ids reference unknown nodes: {unknown_focus}"
+        )
+
+    # Branch rules edges & rule IDs
+    for edge_key, rules in snapshot.branch_rules.items():
+        if edge_key not in valid_edges:
+            raise ValueError(f"branch_rules references non-existent edge {edge_key!r}")
+        seen_rule_ids: set[str] = set()
+        for rule in rules:
+            if not is_branch_rule_id(rule.rule_id):
+                raise ValueError(f"Invalid branch rule_id {rule.rule_id!r}")
+            if rule.rule_id in seen_rule_ids:
+                raise ValueError(f"Duplicate rule_id {rule.rule_id!r} on edge {edge_key!r}")
+            seen_rule_ids.add(rule.rule_id)
+
+    # Epistemic guard: orthography emendations strictly for origin == "attested"
+    for form_id, em in snapshot.orthography_emendations.items():
+        form = forms_by_id.get(form_id)
+        if form is None:
+            raise ValueError(f"OrthographyEmendation references unknown form_id {form_id!r}")
+        if form.origin != "attested":
+            raise ValueError(
+                f"emend_form_orthography is restricted strictly to origin='attested' forms; "
+                f"{form_id!r} has origin={form.origin!r}. Use revise_promoted_proto_form instead."
+            )
+        if em.form_id != form_id:
+            raise ValueError(f"OrthographyEmendation key {form_id!r} != form_id {em.form_id!r}")
+
+    # Epistemic guard: promoted proto revisions strictly for origin == "llm_reconstructed"
+    for rev_key, pr in snapshot.promoted_proto_revisions.items():
+        taxon = taxa_by_id.get(pr.taxon_id)
+        if taxon is None:
+            raise ValueError(f"PromotedProtoRevision references unknown taxon {pr.taxon_id!r}")
+        if taxon.origin != "llm_reconstructed":
+            raise ValueError(
+                f"revise_promoted_proto_form is restricted strictly to origin='llm_reconstructed' taxa; "
+                f"{pr.taxon_id!r} has origin={taxon.origin!r}."
+            )
+        expected_key = f"{pr.taxon_id}:{pr.concept_id}"
+        if rev_key != expected_key:
+            raise ValueError(
+                f"PromotedProtoRevision key {rev_key!r} must equal {expected_key!r}"
+            )
+
+    # Borrowings reference valid forms
+    for form_id, b in snapshot.borrowings.items():
+        if form_id not in forms_by_id:
+            raise ValueError(f"BorrowingAnnotation references unknown form_id {form_id!r}")
+        if b.form_id != form_id:
+            raise ValueError(f"BorrowingAnnotation key {form_id!r} != form_id {b.form_id!r}")
+
+
+class FamilyWorkspace:
+    """Mutable versioned family reconstruction state machine (rev = 0, 1, 2, ...).
+
+    Stores 100% of ledgers in Python at 0 prompt tokens while projecting a bounded
+    Two-Tier ``WorkingBoard`` (<= 3,500 tokens) via ``WorkingBoardRenderer``.
+    """
+
+    def __init__(
+        self,
+        wordlist_input: WordlistInput,
+        *,
+        event_listener: EventListener | None = None,
+        board_renderer: WorkingBoardRenderer | None = None,
+        id_counters: WorkspaceIdCounters | Mapping[str, int] | None = None,
+        snapshot_store: WorkspaceSnapshotStore | None = None,
+    ) -> None:
+        self.wordlist_input = wordlist_input
+        self.dataset_id: str = wordlist_input.dataset_id
+        self.taxa_by_id: dict[str, TaxonSpec] = dict(wordlist_input.taxa_by_id)
+        self.forms_by_id: dict[str, InputForm] = {
+            form.form_id: form for form in wordlist_input.forms
+        }
+        self._event_listeners: list[EventListener] = (
+            [event_listener] if event_listener is not None else []
+        )
+        self._event_counter: int = 0
+        self.board_renderer = board_renderer or WorkingBoardRenderer()
+        self.id_allocator = WorkspaceIdAllocator(id_counters)
+
+        if snapshot_store is not None:
+            self._snapshots = snapshot_store
+            self._sync_allocator_from_snapshot(self._snapshots.latest)
+            _validate_workspace_invariants(
+                self._snapshots.latest,
+                taxa_by_id=self.taxa_by_id,
+                forms_by_id=self.forms_by_id,
+            )
+            return
+
+        priors = wordlist_input.partial_priors
+        initial_nodes, initial_edges = _build_initial_nodes_from_priors(
+            wordlist_input, priors
+        )
+
+        initial_clusters: dict[str, CognateClusterState] = {}
+        initial_borrowings: dict[str, BorrowingAnnotation] = {}
+        if priors is not None:
+            for concept_id, form_ids in sorted(priors.cognate_clusters.items()):
+                if not form_ids:
+                    continue
+                missing = [fid for fid in form_ids if fid not in self.forms_by_id]
+                if missing:
+                    raise ValueError(
+                        f"PartialStructuredPriors.cognate_clusters[{concept_id!r}] "
+                        f"references unknown form_ids: {missing}"
+                    )
+                cg_id = self.id_allocator.next_cognate_cluster_id()
+                initial_clusters[cg_id] = CognateClusterState(
+                    cluster_id=cg_id,
+                    concept_id=concept_id,
+                    form_ids=tuple(form_ids),
+                    origin="human_steered",
+                    rationale="Seeded from PartialStructuredPriors.cognate_clusters.",
+                    updated_at_rev=0,
+                )
+            for form_id in sorted(priors.known_loan_form_ids):
+                form = self.forms_by_id.get(form_id)
+                if form is None:
+                    raise ValueError(
+                        f"PartialStructuredPriors.known_loan_form_ids references unknown form_id {form_id!r}"
+                    )
+                b_id = self.id_allocator.next_borrowing_id()
+                initial_borrowings[form_id] = BorrowingAnnotation(
+                    borrowing_id=b_id,
+                    form_id=form_id,
+                    taxon_id=form.taxon_id,
+                    concept_id=form.concept_id,
+                    status="borrowed",
+                    donor="?",
+                    rationale="Seeded from PartialStructuredPriors.known_loan_form_ids.",
+                    created_at_rev=0,
+                    updated_at_rev=0,
+                )
+
+        rev0 = WorkspaceSnapshot(
+            rev=0,
+            trigger_tool="init_workspace",
+            trigger_rationale=(
+                "Initialized from WordlistInput with PartialStructuredPriors."
+                if priors is not None
+                else "Initialized rev=0 flat root polytomy from WordlistInput."
+            ),
+            nodes=initial_nodes,
+            active_focus_node_ids=("Root",),
+            branch_rules=initial_edges,
+            cognate_clusters=initial_clusters,
+            borrowings=initial_borrowings,
+        )
+        _validate_workspace_invariants(
+            rev0, taxa_by_id=self.taxa_by_id, forms_by_id=self.forms_by_id
+        )
+        self._snapshots = WorkspaceSnapshotStore(rev0)
+
+    def _sync_allocator_from_snapshot(self, snapshot: WorkspaceSnapshot) -> None:
+        for rules in snapshot.branch_rules.values():
+            for rule in rules:
+                self.id_allocator.observe("branch_rule", rule.rule_id)
+        for cg_id in snapshot.cognate_clusters:
+            self.id_allocator.observe("cognate_cluster", cg_id)
+        for b in snapshot.borrowings.values():
+            self.id_allocator.observe("borrowing", b.borrowing_id)
+        for s in snapshot.semantic_shifts:
+            self.id_allocator.observe("semantic_shift", s.shift_id)
+        for mp in snapshot.morpheme_patterns:
+            self.id_allocator.observe("morpheme_pattern", mp.pattern_id)
+        for em in snapshot.orthography_emendations.values():
+            self.id_allocator.observe("orthography_emendation", em.emendation_id)
+        for pr in snapshot.promoted_proto_revisions.values():
+            self.id_allocator.observe("promoted_revision", pr.revision_id)
+        for arch in snapshot.archived_clades:
+            self.id_allocator.observe("archived_clade", arch.archive_id)
+        if snapshot.active_segmentation_overlay_id:
+            self.id_allocator.observe("seg_overlay", snapshot.active_segmentation_overlay_id)
+        if snapshot.active_alignment_overlay_id:
+            self.id_allocator.observe("aln_overlay", snapshot.active_alignment_overlay_id)
+        for proto in snapshot.node_proto_lexicons.values():
+            if proto.hypothesis_id:
+                self.id_allocator.observe("hypothesis", proto.hypothesis_id)
+
+    def add_event_listener(self, listener: EventListener) -> None:
+        """Attach an optional WorkspaceEvent listener (e.g. M6 WorkspaceEventBus)."""
+        self._event_listeners.append(listener)
+
+    def emit_event(
+        self,
+        kind: WorkspaceEvent.__annotations__["kind"] | Any,
+        *,
+        summary: str,
+        tool_name: str | None = None,
+        board: WorkingBoard | None = None,
+        payload_excerpt: Mapping[str, Any] | None = None,
+    ) -> WorkspaceEvent:
+        self._event_counter += 1
+        event = WorkspaceEvent(
+            event_id=self._event_counter,
+            timestamp_utc=_utc_now_iso(),
+            rev=self.rev,
+            kind=kind,
+            tool_name=tool_name,
+            summary=summary,
+            board=board,
+            payload_excerpt=dict(payload_excerpt or {}),
+        )
+        for listener in tuple(self._event_listeners):
+            listener(event)
+        return event
+
+    @property
+    def rev(self) -> int:
+        return self._snapshots.latest_rev
+
+    @property
+    def current_snapshot(self) -> WorkspaceSnapshot:
+        return self._snapshots.latest
+
+    @property
+    def snapshots(self) -> WorkspaceSnapshotStore:
+        return self._snapshots
+
+    def get_snapshot(self, rev: int) -> WorkspaceSnapshot:
+        return self._snapshots.get(rev)
+
+    def id_counters(self) -> WorkspaceIdCounters:
+        return self.id_allocator.snapshot()
+
+    def check_archived_clade_duplicate(
+        self,
+        children: Sequence[str],
+        *,
+        reopen_archived_id: str | None = None,
+    ) -> ArchivedCladeRecord | None:
+        """Zero-token Python duplicate guard checking ``frozenset(children)`` against all archived clades.
+
+        Returns the blocking ``ArchivedCladeRecord`` if ``frozenset(children)`` matches a
+        previously dissolved clade and ``reopen_archived_id`` does not explicitly match it.
+        """
+        target = frozenset(children)
+        for rec in self.current_snapshot.archived_clades:
+            if frozenset(rec.member_children) == target:
+                if reopen_archived_id == rec.archive_id:
+                    return None
+                return rec
+        return None
+
+    def commit_mutation(
+        self,
+        tool_name: str,
+        rationale: str,
+        delta_fn: DeltaFn,
+        *,
+        auto_focus_node_ids: Sequence[str] | None = None,
+        summary: str | None = None,
+        diagnostics: Sequence[str] = (),
+        emit_board_in_event: bool = True,
+    ) -> MutationCommitResult:
+        """Atomically validate, apply, snapshot, and emit a compact delta for one mutation.
+
+        On any validation error inside ``delta_fn`` or invariant checking, ``self.rev``,
+        ``self.current_snapshot``, and ``self.id_allocator`` remain 100% untouched.
+        """
+        clean_tool = (tool_name or "").strip()
+        if not clean_tool:
+            raise ValueError("tool_name must be non-empty")
+        clean_rationale = (rationale or "").strip()
+        if not clean_rationale:
+            raise ValueError("Mutating workspace commits require a non-empty rationale")
+
+        prev_snapshot = self.current_snapshot
+        staged_allocator = self.id_allocator.copy()
+        next_rev = prev_snapshot.rev + 1
+
+        raw_next = delta_fn(prev_snapshot, staged_allocator)
+        if isinstance(raw_next, WorkspaceSnapshot):
+            updates: dict[str, Any] = {
+                "rev": next_rev,
+                "trigger_tool": clean_tool,
+                "trigger_rationale": clean_rationale,
+            }
+            if auto_focus_node_ids is not None:
+                updates["active_focus_node_ids"] = tuple(auto_focus_node_ids)
+            candidate = raw_next.model_copy(update=updates)
+        elif isinstance(raw_next, Mapping):
+            updates = dict(raw_next)
+            updates["rev"] = next_rev
+            updates["trigger_tool"] = clean_tool
+            updates["trigger_rationale"] = clean_rationale
+            if auto_focus_node_ids is not None:
+                updates["active_focus_node_ids"] = tuple(auto_focus_node_ids)
+            # Re-validate via model constructor so strict WorkbenchModel validators run,
+            # then preserve exact copy-on-write references for unchanged fields.
+            merged = {
+                field_name: updates.get(field_name, getattr(prev_snapshot, field_name))
+                for field_name in WorkspaceSnapshot.model_fields
+            }
+            candidate = WorkspaceSnapshot(**merged)
+            cow_shared = {
+                field_name: getattr(prev_snapshot, field_name)
+                for field_name in WorkspaceSnapshot.model_fields
+                if field_name not in updates
+                and getattr(candidate, field_name) == getattr(prev_snapshot, field_name)
+            }
+            if cow_shared:
+                candidate = candidate.model_copy(update=cow_shared)
+        else:
+            raise TypeError(
+                "delta_fn must return a WorkspaceSnapshot or mapping of updated fields"
+            )
+
+        # Ensure strict copy-on-write safety: no newly committed dict shares a mutable dict object
+        # if the caller passed a modified copy, while unchanged fields keep their references.
+        _validate_workspace_invariants(
+            candidate, taxa_by_id=self.taxa_by_id, forms_by_id=self.forms_by_id
+        )
+
+        delta_entry = self._snapshots.record(candidate)
+        self.id_allocator.restore(staged_allocator.snapshot())
+
+        added_nodes = tuple(sorted(set(candidate.nodes) - set(prev_snapshot.nodes)))
+        removed_nodes = tuple(sorted(set(prev_snapshot.nodes) - set(candidate.nodes)))
+        topology_changed = candidate.nodes != prev_snapshot.nodes
+        updated_edges = tuple(
+            sorted(
+                edge
+                for edge in (set(candidate.branch_rules) | set(prev_snapshot.branch_rules))
+                if candidate.branch_rules.get(edge) != prev_snapshot.branch_rules.get(edge)
+            )
+        )
+        changed_fields = tuple(
+            f
+            for f in delta_entry.changed_fields
+            if f not in {"rev", "trigger_tool", "trigger_rationale"}
+        )
+        commit_summary = summary or (
+            f"{clean_tool} committed rev={next_rev} "
+            f"(changed: {', '.join(changed_fields) if changed_fields else 'none'})"
+        )
+        board_delta = BoardDelta(
+            from_rev=prev_snapshot.rev,
+            to_rev=next_rev,
+            trigger_tool=clean_tool,
+            changed_fields=changed_fields,
+            added_node_ids=added_nodes,
+            removed_node_ids=removed_nodes,
+            updated_edges=updated_edges,
+            active_focus_node_ids=candidate.active_focus_node_ids,
+            topology_changed=topology_changed,
+            topology_ascii=(
+                render_topology_ascii(candidate.nodes, self.taxa_by_id)
+                if topology_changed
+                else None
+            ),
+            summary=commit_summary,
+        )
+
+        if self._event_listeners:
+            event_board = self.render_working_board() if emit_board_in_event else None
+            self.emit_event(
+                "workspace_mutated",
+                tool_name=clean_tool,
+                summary=commit_summary,
+                board=event_board,
+                payload_excerpt=board_delta.model_dump(mode="json"),
+            )
+
+        return MutationCommitResult(
+            rev=next_rev,
+            status="committed",
+            summary=commit_summary,
+            board_delta=board_delta,
+            diagnostics=tuple(diagnostics),
+        )
+
+    def set_board_focus(
+        self,
+        rationale: str,
+        node_ids: Sequence[str],
+    ) -> MutationCommitResult:
+        """Update Tier-B ``active_focus_node_ids`` atomically."""
+        unique_ids = tuple(dict.fromkeys(node_ids))
+        if not (1 <= len(unique_ids) <= 4):
+            raise ValueError("active_focus_node_ids must contain 1..4 unique node IDs")
+        unknown = [nid for nid in unique_ids if nid not in self.current_snapshot.nodes]
+        if unknown:
+            raise ValueError(f"Unknown node_ids for set_board_focus: {unknown}")
+
+        return self.commit_mutation(
+            "set_board_focus",
+            rationale,
+            lambda snap, _alloc: {"active_focus_node_ids": unique_ids},
+            summary=f"Shifted WorkingBoard focus to {', '.join(unique_ids)}",
+        )
+
+    def render_working_board(
+        self,
+        *,
+        context_tokens_used: int = 0,
+        context_ceiling_tokens: int = 400_000,
+        soft_compaction_watermark_tokens: int = 330_000,
+        hard_reserve_watermark_tokens: int = 388_000,
+        compaction_count: int = 0,
+    ) -> WorkingBoard:
+        """Project a fresh deterministic Two-Tier WorkingBoard (<= 3,500 tokens)."""
+        return self.board_renderer.render(
+            self.current_snapshot,
+            dataset_id=self.dataset_id,
+            taxa_by_id=self.taxa_by_id,
+            total_concepts=len(self.wordlist_input.concept_ids),
+            forms_by_id=self.forms_by_id,
+            context_tokens_used=context_tokens_used,
+            context_ceiling_tokens=context_ceiling_tokens,
+            soft_compaction_watermark_tokens=soft_compaction_watermark_tokens,
+            hard_reserve_watermark_tokens=hard_reserve_watermark_tokens,
+            compaction_count=compaction_count,
+        )
+
+    def query_ledger(
+        self,
+        kind: LedgerKind,
+        *,
+        scope: str | None = None,
+        unresolved_only: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Pure read-only paginated inspection of all 9 FamilyWorkspace ledgers."""
+        snap = self.current_snapshot
+        items: list[dict[str, Any]] = []
+
+        def _taxon_for_form(fid: str) -> str | None:
+            if fid in self.forms_by_id:
+                return self.forms_by_id[fid].taxon_id
+            return fid.split(":", 1)[0] if ":" in fid else None
+
+        if kind == "branch_rules":
+            for edge_key, rules in sorted(snap.branch_rules.items()):
+                parent_id, _, child_id = edge_key.partition("->")
+                if scope and scope not in (edge_key, parent_id, child_id):
+                    continue
+                for idx, rule in enumerate(rules):
+                    if unresolved_only and rule.status != "needs_reorientation":
+                        continue
+                    items.append(
+                        {
+                            "edge": edge_key,
+                            "parent_id": parent_id,
+                            "child_id": child_id,
+                            "order_index": idx,
+                            **rule.model_dump(mode="json"),
+                        }
+                    )
+        elif kind == "borrowings":
+            for b in sorted(snap.borrowings.values(), key=lambda x: x.borrowing_id):
+                if scope and scope not in (b.taxon_id, b.donor, b.concept_id, b.form_id):
+                    continue
+                if unresolved_only and not (b.status == "borrowed" and b.donor == "?"):
+                    continue
+                items.append(b.model_dump(mode="json"))
+        elif kind == "semantic_shifts":
+            for s in snap.semantic_shifts:
+                touched_taxa = {
+                    tid for fid in s.linked_form_ids if (tid := _taxon_for_form(fid)) is not None
+                }
+                if scope and scope not in (
+                    s.source_concept_id,
+                    s.target_concept_id,
+                    *touched_taxa,
+                ):
+                    continue
+                if unresolved_only and s.preferred_root_concept_id is not None:
+                    continue
+                items.append(s.model_dump(mode="json"))
+        elif kind == "morpheme_patterns":
+            for mp in snap.morpheme_patterns:
+                if scope and scope != mp.language_id:
+                    continue
+                items.append(mp.model_dump(mode="json"))
+        elif kind == "orthography_emendations":
+            for em in sorted(
+                snap.orthography_emendations.values(), key=lambda x: x.emendation_id
+            ):
+                if scope and scope not in (em.taxon_id, em.concept_id, em.form_id):
+                    continue
+                items.append(em.model_dump(mode="json"))
+        elif kind == "promoted_proto_revisions":
+            for pr in sorted(
+                snap.promoted_proto_revisions.values(), key=lambda x: x.revision_id
+            ):
+                if scope and scope not in (pr.taxon_id, pr.concept_id):
+                    continue
+                items.append(pr.model_dump(mode="json"))
+        elif kind == "archived_clades":
+            for rec in snap.archived_clades:
+                if scope and scope not in (rec.dissolved_node_id, *rec.member_children):
+                    continue
+                items.append(rec.model_dump(mode="json"))
+        elif kind == "cognate_clusters":
+            for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+                touched_taxa = {
+                    tid for fid in cg.form_ids if (tid := _taxon_for_form(fid)) is not None
+                }
+                if scope and scope not in (cg.concept_id, cg.cluster_id, *touched_taxa):
+                    continue
+                if unresolved_only and len(cg.form_ids) > 1:
+                    continue
+                items.append(cg.model_dump(mode="json"))
+        elif kind == "reverted_history_notes":
+            for idx, note in enumerate(snap.reverted_history_notes):
+                if scope and scope not in note:
+                    continue
+                items.append({"index": idx, "note": note})
+        else:
+            raise ValueError(f"Unsupported workspace ledger kind: {kind!r}")
+
+        total_count = len(items)
+        page = items[offset : offset + limit]
+        next_offset = offset + len(page) if offset + len(page) < total_count else None
+        return {
+            "rev": snap.rev,
+            "kind": kind,
+            "scope": scope,
+            "unresolved_only": unresolved_only,
+            "total_count": total_count,
+            "offset": offset,
+            "limit": limit,
+            "next_offset": next_offset,
+            "items": page,
+        }
+
+    def export_checkpoint_state(
+        self,
+    ) -> tuple[WorkspaceSnapshot, tuple[WorkspaceDeltaEntry, ...], WorkspaceIdCounters]:
+        """Export copy-on-write persistence tuple for ``FamilyCheckpoint`` v4.0."""
+        latest, deltas = self._snapshots.export_checkpoint_pair()
+        return latest, deltas, self.id_counters()
+
+    @classmethod
+    def from_checkpoint_state(
+        cls,
+        wordlist_input: WordlistInput,
+        *,
+        latest_snapshot: WorkspaceSnapshot,
+        delta_journal: Sequence[WorkspaceDeltaEntry],
+        id_counters: WorkspaceIdCounters,
+        event_listener: EventListener | None = None,
+        board_renderer: WorkingBoardRenderer | None = None,
+    ) -> FamilyWorkspace:
+        """Rehydrate ``FamilyWorkspace`` (all revisions 0..R + monotonic counters) from checkpoint."""
+        store = WorkspaceSnapshotStore.from_checkpoint(latest_snapshot, delta_journal)
+        return cls(
+            wordlist_input,
+            event_listener=event_listener,
+            board_renderer=board_renderer,
+            id_counters=id_counters,
+            snapshot_store=store,
+        )
+
+
+__all__ = [
+    "DeltaFn",
+    "EventListener",
+    "FamilyWorkspace",
+]

@@ -1,0 +1,400 @@
+"""Workspace board, ledger query, and voluntary compaction tools.
+
+Follows strict rationale-first Pydantic field ordering:
+- Mutating / milestone tools (``set_board_focus``, ``compact_context``) declare
+  ``rationale`` strictly as key #1.
+- Pure read-only tools (``read_working_board``, ``query_workspace_ledger``)
+  strictly omit ``rationale``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import ConfigDict, Field, model_validator
+
+from cognate_reconstruction.agent.error_codes import ToolInputError
+from cognate_reconstruction.agent.tools.registry import ToolRegistry, ToolSpec
+from cognate_reconstruction.schemas.common import (
+    MinLen10Str,
+    MinLen12Str,
+    NonEmptyStr,
+    WorkbenchModel,
+    order_json_schema_properties,
+)
+from cognate_reconstruction.schemas.workspace import (
+    BoardDelta,
+    LedgerKind,
+    WorkingBoard,
+)
+from cognate_reconstruction.workspace.state import FamilyWorkspace
+
+
+class ReadWorkingBoardArgs(WorkbenchModel):
+    """Pure read-only inspection of the deterministic Two-Tier WorkingBoard (no rationale)."""
+
+    include_overflow_hints: bool = Field(
+        default=True,
+        description="Whether to include deterministic overflow_hints pointing to query_workspace_ledger.",
+    )
+
+
+class SetBoardFocusArgs(WorkbenchModel):
+    """Shift the WorkingBoard Tier-B Active Focus Lens (rationale strictly key #1)."""
+
+    model_config = ConfigDict(
+        json_schema_extra=order_json_schema_properties(("rationale", "node_ids"))
+    )
+
+    rationale: MinLen10Str = Field(
+        description="Why shifting the Tier-B Active Focus Lens to node_ids advances the current analysis.",
+    )
+    node_ids: tuple[NonEmptyStr, ...] = Field(
+        min_length=1,
+        max_length=4,
+        description="1 to 4 existing workspace node IDs to expand in Tier B.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_unique_node_ids(self) -> SetBoardFocusArgs:
+        if len(set(self.node_ids)) != len(self.node_ids):
+            raise ValueError(f"Duplicate node_ids in set_board_focus: {self.node_ids}")
+        return self
+
+
+class SetBoardFocusResult(WorkbenchModel):
+    """Compact cache-safe result for set_board_focus (returns board_delta, never full WorkingBoard)."""
+
+    rev: int = Field(ge=0)
+    status: Literal["committed"] = "committed"
+    active_focus_node_ids: tuple[NonEmptyStr, ...] = Field(min_length=1, max_length=4)
+    summary: NonEmptyStr
+    board_delta: BoardDelta
+
+
+class QueryWorkspaceLedgerArgs(WorkbenchModel):
+    """Pure read-only paginated inspection of full 0-token FamilyWorkspace ledgers (no rationale)."""
+
+    kind: LedgerKind = Field(
+        description="Target FamilyWorkspace ledger to query.",
+    )
+    scope: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional node_id, taxon_id, concept_id, form_id, or 'Parent->Child' edge filter.",
+    )
+    unresolved_only: bool = Field(
+        default=False,
+        description="Filter to unresolved items (e.g., donor=='?' loans or unpolarized semantic shifts).",
+    )
+    limit: int = Field(
+        default=50,
+        ge=1,
+        le=200,
+        description="Maximum ledger entries returned on this page (1..200).",
+    )
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description="0-based offset for pagination.",
+    )
+
+
+class QueryWorkspaceLedgerResult(WorkbenchModel):
+    """Paginated read-only slice of one FamilyWorkspace ledger."""
+
+    rev: int = Field(ge=0)
+    kind: LedgerKind
+    scope: NonEmptyStr | None = None
+    unresolved_only: bool = False
+    total_count: int = Field(ge=0)
+    offset: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    next_offset: int | None = Field(default=None, ge=0)
+    items: tuple[dict[str, Any], ...] = ()
+
+
+class CompactContextArgs(WorkbenchModel):
+    """Optional voluntary Class-A1 milestone tool to self-compact context at major phase boundaries."""
+
+    model_config = ConfigDict(
+        json_schema_extra=order_json_schema_properties(
+            ("rationale", "phase_completed", "next_phase_focus")
+        )
+    )
+
+    rationale: MinLen12Str = Field(
+        description="Why this phase boundary is a clean point to distill CompactionNotebook and reset prompt context.",
+    )
+    phase_completed: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional short description of the completed linguistic milestone (e.g., 'Proto_West converged').",
+    )
+    next_phase_focus: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        max_length=4,
+        description="Optional 1..4 node IDs to become active_focus_node_ids immediately after compaction.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_unique_next_focus(self) -> CompactContextArgs:
+        if len(set(self.next_phase_focus)) != len(self.next_phase_focus):
+            raise ValueError(
+                f"Duplicate node IDs in next_phase_focus: {self.next_phase_focus}"
+            )
+        return self
+
+
+class CompactContextResult(WorkbenchModel):
+    """Acknowledgement returned by voluntary compact_context prior to Phase A/B compaction."""
+
+    rev: int = Field(ge=0)
+    status: Literal["compaction_scheduled"] = "compaction_scheduled"
+    phase_completed: str | None = None
+    next_phase_focus: tuple[NonEmptyStr, ...] = ()
+    summary: NonEmptyStr
+
+
+def _resolve_workspace(context: Any) -> FamilyWorkspace:
+    if isinstance(context, FamilyWorkspace):
+        return context
+    workspace = getattr(context, "workspace", None)
+    if isinstance(workspace, FamilyWorkspace):
+        return workspace
+    raise TypeError(
+        "Workspace tool requires a FamilyWorkspace or session context exposing .workspace"
+    )
+
+
+def read_working_board(
+    raw_arguments: WorkbenchModel,
+    context: Any,
+    call_id: str,
+) -> WorkingBoard:
+    """Return a fresh deterministic Two-Tier WorkingBoard (<= 3,500 tokens)."""
+    del call_id
+    arguments = ReadWorkingBoardArgs.model_validate(raw_arguments)
+    workspace = _resolve_workspace(context)
+    board = workspace.render_working_board(
+        context_tokens_used=int(getattr(context, "context_tokens_used", 0)),
+        context_ceiling_tokens=int(getattr(context, "context_ceiling_tokens", 400_000)),
+        soft_compaction_watermark_tokens=int(
+            getattr(context, "soft_compaction_watermark_tokens", 330_000)
+        ),
+        hard_reserve_watermark_tokens=int(
+            getattr(context, "hard_reserve_watermark_tokens", 388_000)
+        ),
+        compaction_count=int(getattr(context, "compaction_count", 0)),
+    )
+    if not arguments.include_overflow_hints and board.overflow_hints:
+        board = board.model_copy(update={"overflow_hints": ()})
+    return board
+
+
+def set_board_focus(
+    raw_arguments: WorkbenchModel,
+    context: Any,
+    call_id: str,
+) -> SetBoardFocusResult:
+    """Shift Tier-B active_focus_node_ids atomically and return compact board_delta."""
+    del call_id
+    arguments = SetBoardFocusArgs.model_validate(raw_arguments)
+    workspace = _resolve_workspace(context)
+    unknown = [
+        nid for nid in arguments.node_ids if nid not in workspace.current_snapshot.nodes
+    ]
+    if unknown:
+        valid = sorted(workspace.current_snapshot.nodes.keys())
+        raise ToolInputError(
+            f"set_board_focus references unknown node_ids: {unknown}. Valid nodes: {valid}",
+            code="unknown-node",
+            remediation=f"Choose 1..4 node_ids from {valid}.",
+        )
+    commit = workspace.set_board_focus(arguments.rationale, arguments.node_ids)
+    return SetBoardFocusResult(
+        rev=commit.rev,
+        active_focus_node_ids=workspace.current_snapshot.active_focus_node_ids,
+        summary=commit.summary,
+        board_delta=commit.board_delta,
+    )
+
+
+def query_workspace_ledger(
+    raw_arguments: WorkbenchModel,
+    context: Any,
+    call_id: str,
+) -> QueryWorkspaceLedgerResult:
+    """Return a read-only paginated page from any of the 9 FamilyWorkspace ledgers."""
+    del call_id
+    arguments = QueryWorkspaceLedgerArgs.model_validate(raw_arguments)
+    workspace = _resolve_workspace(context)
+    data = workspace.query_ledger(
+        arguments.kind,
+        scope=arguments.scope,
+        unresolved_only=arguments.unresolved_only,
+        limit=arguments.limit,
+        offset=arguments.offset,
+    )
+    return QueryWorkspaceLedgerResult(
+        rev=data["rev"],
+        kind=data["kind"],
+        scope=data["scope"],
+        unresolved_only=data["unresolved_only"],
+        total_count=data["total_count"],
+        offset=data["offset"],
+        limit=data["limit"],
+        next_offset=data["next_offset"],
+        items=tuple(data["items"]),
+    )
+
+
+def compact_context(
+    raw_arguments: WorkbenchModel,
+    context: Any,
+    call_id: str,
+) -> CompactContextResult:
+    """Schedule voluntary Class-A1 milestone compaction with anti-thrash guardrails."""
+    del call_id
+    arguments = CompactContextArgs.model_validate(raw_arguments)
+    workspace = _resolve_workspace(context)
+
+    if arguments.next_phase_focus:
+        unknown = [
+            nid
+            for nid in arguments.next_phase_focus
+            if nid not in workspace.current_snapshot.nodes
+        ]
+        if unknown:
+            valid = sorted(workspace.current_snapshot.nodes.keys())
+            raise ToolInputError(
+                f"compact_context next_phase_focus references unknown node_ids: {unknown}",
+                code="unknown-node",
+                remediation=f"Choose valid node_ids from {valid}.",
+            )
+
+    current_turn = getattr(context, "current_turn", None)
+    last_compaction_turn = getattr(context, "last_compaction_turn", None)
+    if (
+        current_turn is not None
+        and last_compaction_turn is not None
+        and last_compaction_turn >= current_turn
+    ):
+        raise ToolInputError(
+            f"Cannot compact twice in the same turn (current_turn={current_turn}, "
+            f"last_compaction_turn={last_compaction_turn}).",
+            code="compaction-anti-thrash",
+            remediation="Continue analysis for at least one turn before compacting again.",
+        )
+
+    current_tokens = getattr(context, "context_tokens_used", None)
+    min_floor = getattr(context, "min_compaction_floor", 120_000)
+    if (
+        current_tokens is not None
+        and current_tokens < min_floor
+        and arguments.phase_completed is None
+    ):
+        raise ToolInputError(
+            f"Context usage ({current_tokens} tokens) is below min_compaction_floor "
+            f"({min_floor} tokens) and no major phase_completed milestone was declared.",
+            code="compaction-anti-thrash",
+            remediation=(
+                "Continue working without compacting, or declare phase_completed at a "
+                "genuine major phase boundary."
+            ),
+        )
+
+    if arguments.next_phase_focus and (
+        tuple(arguments.next_phase_focus)
+        != workspace.current_snapshot.active_focus_node_ids
+    ):
+        workspace.set_board_focus(
+            f"Compaction focus transition: {arguments.rationale}",
+            arguments.next_phase_focus,
+        )
+
+    if hasattr(context, "request_voluntary_compaction"):
+        context.request_voluntary_compaction(arguments)
+
+    summary = (
+        f"Voluntary compaction scheduled at rev={workspace.rev}"
+        + (f" ({arguments.phase_completed})" if arguments.phase_completed else "")
+    )
+    return CompactContextResult(
+        rev=workspace.rev,
+        phase_completed=arguments.phase_completed,
+        next_phase_focus=arguments.next_phase_focus,
+        summary=summary,
+    )
+
+
+def workspace_tool_specs() -> tuple[ToolSpec, ...]:
+    """Return ToolSpecs for the 4 M2 workspace board, ledger, and compaction tools."""
+    return (
+        ToolSpec(
+            name="read_working_board",
+            description=(
+                "Read the deterministic Two-Tier WorkingBoard (<= 3,500 tokens): Tier A Global "
+                "Family Map (topology + per-node rollups) and Tier B Active Focus Lens."
+            ),
+            args_model=ReadWorkingBoardArgs,
+            handler=read_working_board,
+        ),
+        ToolSpec(
+            name="set_board_focus",
+            description=(
+                "Shift the WorkingBoard Tier-B Active Focus Lens to 1..4 workspace node IDs "
+                "and return a compact board_delta (rationale strictly first)."
+            ),
+            args_model=SetBoardFocusArgs,
+            handler=set_board_focus,
+        ),
+        ToolSpec(
+            name="query_workspace_ledger",
+            description=(
+                "Read-only paginated inspection of any full 0-token FamilyWorkspace ledger "
+                "(branch_rules, borrowings, semantic_shifts, morpheme_patterns, "
+                "orthography_emendations, promoted_proto_revisions, archived_clades, "
+                "cognate_clusters, reverted_history_notes)."
+            ),
+            args_model=QueryWorkspaceLedgerArgs,
+            handler=query_workspace_ledger,
+        ),
+        ToolSpec(
+            name="compact_context",
+            description=(
+                "Optional Class-A1 milestone tool to voluntarily distill a CompactionNotebook "
+                "and reset prompt context at a major linguistic phase boundary (anti-thrash guarded)."
+            ),
+            args_model=CompactContextArgs,
+            handler=compact_context,
+        ),
+    )
+
+
+def register_workspace_tools(registry: ToolRegistry) -> ToolRegistry:
+    """Register all 4 workspace board/ledger/compaction tools into ``registry``."""
+    for spec in workspace_tool_specs():
+        registry.register(spec)
+    return registry
+
+
+def default_workspace_tool_registry() -> ToolRegistry:
+    """Create a fresh ``ToolRegistry`` pre-populated with the M2 workspace tools."""
+    return register_workspace_tools(ToolRegistry())
+
+
+__all__ = [
+    "CompactContextArgs",
+    "CompactContextResult",
+    "QueryWorkspaceLedgerArgs",
+    "QueryWorkspaceLedgerResult",
+    "ReadWorkingBoardArgs",
+    "SetBoardFocusArgs",
+    "SetBoardFocusResult",
+    "compact_context",
+    "default_workspace_tool_registry",
+    "query_workspace_ledger",
+    "read_working_board",
+    "register_workspace_tools",
+    "set_board_focus",
+    "workspace_tool_specs",
+]

@@ -1376,7 +1376,7 @@ def test_canonical_sha256_digests_unchanged_after_synthphylo_ingestion() -> None
     )
     assert (
         digests["the tool schemas"]
-        == "90cd49a26be0bb1e19a802df037cdf0ca16fd05764f7a85075e1cd2870484c3d"
+        == "2593562fcad3b6547af064a24934ae015063f83c32fb5bacf9adc969426e8834"
     )
 
     # Full-payload digests remain pinned too.
@@ -1399,7 +1399,7 @@ def test_canonical_sha256_digests_unchanged_after_synthphylo_ingestion() -> None
     )
     assert (
         fp_digests["the tool schemas"]
-        == "d250ab3ed0cb2b3a278d50a83b020b87f870049dc19a980e0d943cc5dfd2b8de"
+        == "7029413673a1791626306b0fae7c282d7b4d1962ff0dbcc51a51850c5e28a4d6"
     )
 
 

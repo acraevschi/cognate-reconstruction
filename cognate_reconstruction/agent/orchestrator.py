@@ -239,6 +239,12 @@ WATERMARK_COMPACTABLE_READ_ONLY_TOOLS: frozenset[str] = frozenset(
 MAX_PROMPT_CONCEPT_IDS: int = 100
 """Maximum total concepts listed inline in Turn-1 NodePromptPayload.concept_holdout."""
 
+DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS: int = 400_000
+"""Default cloud-model prompt-token compaction ceiling (C = 400,000)."""
+
+LOCAL_QWEN_WATERMARK_TOKENS: int = 96_000
+"""Default local open-weight (e.g. Qwen/Gemma) prompt-token compaction ceiling."""
+
 WATERMARK_READ_ONLY_KEEP_LIVE_PER_TOOL: int = 2
 """Newest accepted live pages per high-volume read-only tool kept verbatim above watermark."""
 

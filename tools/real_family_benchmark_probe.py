@@ -179,6 +179,7 @@ P3_CLADISTIC_TIE_BEAM_POLICY = BeamPolicy(
     peripheral_residue_policy="cladistic_tie",
 )
 COMPACTION_WATERMARK_TOKENS = 256_000
+DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS = 400_000
 LOCAL_QWEN_WATERMARK_TOKENS = 96_000
 MAX_TURNS = 36
 MAX_TOOL_CALLS = 64
@@ -1345,6 +1346,7 @@ def _common_semantic_infer_flags(
     beam_policy: BeamPolicy = DEFAULT_LIVE_BEAM_POLICY,
     phoneme_class_mode: str = "off",
     phoneme_classes_file: str | None = None,
+    compaction_watermark_tokens: int | None = None,
 ) -> list[str]:
     resolved_payload = payload_path or (inputs_dir / payload_filename)
     normalized_extensions = _normalize_report_extensions(report_extensions)
@@ -1407,7 +1409,11 @@ def _common_semantic_infer_flags(
         inventory_protocol,
         *threshold_flags,
         "--compaction-watermark-tokens",
-        str(COMPACTION_WATERMARK_TOKENS),
+        str(
+            compaction_watermark_tokens
+            if compaction_watermark_tokens is not None
+            else COMPACTION_WATERMARK_TOKENS
+        ),
         "--max-turns",
         str(MAX_TURNS),
         "--max-tool-calls",
@@ -1443,6 +1449,7 @@ def stage1_argv(
     beam_policy: BeamPolicy | None = None,
     phoneme_class_mode: str | None = None,
     phoneme_classes_file: str | None = None,
+    compaction_watermark_tokens: int | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1474,6 +1481,7 @@ def stage1_argv(
             beam_policy=profile.beam_policy,
             phoneme_class_mode=profile.phoneme_class_mode,
             phoneme_classes_file=profile.phoneme_classes_file,
+            compaction_watermark_tokens=compaction_watermark_tokens,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -1511,6 +1519,7 @@ def stage2_resume_argv(
     beam_policy: BeamPolicy | None = None,
     phoneme_class_mode: str | None = None,
     phoneme_classes_file: str | None = None,
+    compaction_watermark_tokens: int | None = None,
 ) -> list[str]:
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -1542,6 +1551,7 @@ def stage2_resume_argv(
             beam_policy=profile.beam_policy,
             phoneme_class_mode=profile.phoneme_class_mode,
             phoneme_classes_file=profile.phoneme_classes_file,
+            compaction_watermark_tokens=compaction_watermark_tokens,
         ),
         "--output",
         str(target_run / "result.json"),
@@ -2243,6 +2253,7 @@ def run_stage1(
     beam_policy: BeamPolicy | None = None,
     phoneme_class_mode: str | None = None,
     phoneme_classes_file: str | None = None,
+    compaction_watermark_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Launch Stage 1 (`--stop-after-node <gate_node_id>`) into a clean shared `run_dir`."""
     experiment_dir = experiment_dir.resolve()
@@ -2289,6 +2300,7 @@ def run_stage1(
         beam_policy=profile.beam_policy,
         phoneme_class_mode=profile.phoneme_class_mode,
         phoneme_classes_file=profile.phoneme_classes_file,
+        compaction_watermark_tokens=compaction_watermark_tokens,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -2488,9 +2500,14 @@ def run_stage2_resume(
     unknown_cost_reserve_usd: float | None = None,
     resume_max_turns: int | None = None,
     resume_max_tool_calls: int | None = None,
+    compaction_watermark_tokens: int | None = None,
+    resume_compaction_watermark_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Resume the Stage 1 checkpoint directory through the remaining family nodes."""
-    from cognate_reconstruction.cli import _validate_resume_loop_limit
+    from cognate_reconstruction.cli import (
+        _validate_compaction_watermark_tokens,
+        _validate_resume_loop_limit,
+    )
 
     unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
         unknown_cost_reserve_usd, name="--unknown-cost-reserve-usd"
@@ -2504,6 +2521,14 @@ def run_stage2_resume(
         resume_max_tool_calls,
         flag_name="--resume-max-tool-calls",
         limit_label="per-node tool-call limit",
+    )
+    compaction_watermark_tokens = _validate_compaction_watermark_tokens(
+        compaction_watermark_tokens,
+        flag_name="--compaction-watermark-tokens",
+    )
+    resume_compaction_watermark_tokens = _validate_compaction_watermark_tokens(
+        resume_compaction_watermark_tokens,
+        flag_name="--resume-compaction-watermark-tokens",
     )
     experiment_dir = experiment_dir.resolve()
     profile = resolve_benchmark_profile(
@@ -2574,6 +2599,7 @@ def run_stage2_resume(
         ("--unknown-cost-reserve-usd", unknown_cost_reserve_usd),
         ("--resume-max-turns", resume_max_turns),
         ("--resume-max-tool-calls", resume_max_tool_calls),
+        ("--resume-compaction-watermark-tokens", resume_compaction_watermark_tokens),
     ):
         if value is not None and not _has_cli_flag(forwarded_extra_args, flag):
             forwarded_extra_args.extend([flag, str(value)])
@@ -2592,6 +2618,7 @@ def run_stage2_resume(
         beam_policy=profile.beam_policy,
         phoneme_class_mode=profile.phoneme_class_mode,
         phoneme_classes_file=profile.phoneme_classes_file,
+        compaction_watermark_tokens=compaction_watermark_tokens,
     )
     if dry_run:
         return {"launched": False, "dry_run": True, "run_dir": str(target_run), "argv": argv}
@@ -4082,6 +4109,12 @@ def _build_parser() -> argparse.ArgumentParser:
     s1.add_argument("--run-dir", type=Path)
     s1.add_argument("--payload", type=Path)
     s1.add_argument("--dry-run", action="store_true")
+    s1.add_argument(
+        "--compaction-watermark-tokens",
+        type=int,
+        default=None,
+        help="Optional prompt-token compaction watermark forwarded to cli.py infer (>= 8192).",
+    )
     _add_profile_args(s1, include_protocol_and_tokens=True)
 
     g1 = sub.add_parser(
@@ -4126,6 +4159,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Resume-only override for per-node tool-call cap (0 = unlimited) "
             "forwarded to cli.py infer --resume."
+        ),
+    )
+    s2.add_argument(
+        "--compaction-watermark-tokens",
+        type=int,
+        default=None,
+        help="Optional prompt-token compaction watermark forwarded to cli.py infer (>= 8192).",
+    )
+    s2.add_argument(
+        "--resume-compaction-watermark-tokens",
+        type=int,
+        default=None,
+        help=(
+            "Resume-only advisory compaction watermark override (>= 8192, e.g. 400000 "
+            "to resume a legacy 256000 checkpoint at 400k) forwarded to cli.py infer --resume."
         ),
     )
     _add_profile_args(s2, include_protocol_and_tokens=True)
@@ -4255,6 +4303,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             beam_policy=_resolve_cli_beam_policy_override(args),
             phoneme_class_mode=args.phoneme_class_mode,
             phoneme_classes_file=args.phoneme_classes_file,
+            compaction_watermark_tokens=args.compaction_watermark_tokens,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):
@@ -4294,6 +4343,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             unknown_cost_reserve_usd=args.unknown_cost_reserve_usd,
             resume_max_turns=args.resume_max_turns,
             resume_max_tool_calls=args.resume_max_tool_calls,
+            compaction_watermark_tokens=args.compaction_watermark_tokens,
+            resume_compaction_watermark_tokens=args.resume_compaction_watermark_tokens,
         )
         print(json.dumps(out, indent=2))
         if out.get("refused") or (out.get("launched") and out.get("exit_code", 0) != 0):

@@ -1036,6 +1036,7 @@ class AssemblyDetail(StrEnum):
     """How much of an assembly preview's working trace comes back."""
 
     SUMMARY = "summary"
+    DELTA_AND_RESIDUALS = "delta_and_residuals"
     FULL = "full"
 
 

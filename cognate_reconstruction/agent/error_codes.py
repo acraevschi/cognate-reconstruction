@@ -171,6 +171,8 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         # Structurally impossible there, so retrying teaches nothing: nothing
         # lies outside the root to polarize a loss.
         "restoration-without-outgroup": ToolErrorCategory.PROTOCOL,
+        # Voluntary compact_context rejected by anti-thrash guard.
+        "compaction-anti-thrash": ToolErrorCategory.PROTOCOL,
         # The model called a tool that is not registered.
         "unknown-tool": ToolErrorCategory.PROTOCOL,
         # No structural code was attached; see UNCLASSIFIED_ERROR_CODE.

@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import (
     Field,
+    PrivateAttr,
     ValidationInfo,
     field_serializer,
     field_validator,
@@ -2245,7 +2246,10 @@ class TestProtoAssemblyArgs(WorkbenchModel):
     detail: AssemblyDetail = Field(
         default=AssemblyDetail.SUMMARY,
         description=(
-            'Summary reports forms, counts and bounded unmatched-column pointers; full adds exact per-column resolutions and provenance.'
+            'Summary reports forms, counts and bounded unmatched-column pointers; '
+            'delta_and_residuals (default when patching base_hypothesis_id) reports only changed '
+            'concepts, delta summary metrics, and active residuals; full adds exact per-column '
+            'resolutions and provenance.'
         ),
     )
     allow_high_drop_residue: bool = Field(
@@ -2826,6 +2830,131 @@ class TestProtoAssemblyPreview(TestProtoAssemblyResult):
             if not data.get("phoneme_class_warnings"):
                 data.pop("phoneme_class_warnings", None)
             return model_facing_assembly_summary(data)
+        return data
+
+
+def _concept_delta_signature(concept: Mapping[str, Any]) -> str:
+    """Stable signature capturing a concept's assembled forms and active residuals."""
+    key_payload = {
+        "candidates": concept.get("candidates") or (),
+        "proto_forms": concept.get("proto_forms") or (),
+        "unmatched_columns": concept.get("unmatched_columns") or (),
+        "single_witness_unmatched_columns": concept.get("single_witness_unmatched_columns") or (),
+        "single_witness_emitted_columns": concept.get("single_witness_emitted_columns") or (),
+        "unaccounted_column_count": concept.get("unaccounted_column_count"),
+        "ambiguous_column_count": concept.get("ambiguous_column_count"),
+    }
+    return json.dumps(key_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _concept_has_active_residual(concept: Mapping[str, Any]) -> bool:
+    if concept.get("unmatched_columns"):
+        return True
+    if concept.get("single_witness_unmatched_columns"):
+        return True
+    unaccounted = concept.get("unaccounted_column_count")
+    if isinstance(unaccounted, int) and unaccounted > 0:
+        return True
+    ambiguous = concept.get("ambiguous_column_count")
+    if isinstance(ambiguous, int) and ambiguous > 0:
+        return True
+    return False
+
+
+def model_facing_assembly_delta(
+    data: dict[str, Any],
+    *,
+    base_data: Mapping[str, Any] | None = None,
+    base_hypothesis_id: str | None = None,
+) -> dict[str, Any]:
+    """Slim a `detail='delta_and_residuals'` preview to changed concepts, delta metrics, and active residuals."""
+    out = model_facing_assembly_summary(data)
+    all_concepts = list(out.get("concepts") or ())
+
+    base_summary = (
+        model_facing_assembly_summary(dict(base_data))
+        if base_data is not None
+        else None
+    )
+    base_by_concept: dict[str, str] = {}
+    if base_summary is not None:
+        for base_concept in base_summary.get("concepts") or ():
+            if isinstance(base_concept, Mapping) and base_concept.get("concept_id"):
+                cid = str(base_concept["concept_id"])
+                base_by_concept[cid] = _concept_delta_signature(base_concept)
+
+    changed_concept_ids: list[str] = []
+    residual_concept_ids: list[str] = []
+    filtered_concepts: list[Any] = []
+
+    for concept in all_concepts:
+        if not isinstance(concept, Mapping):
+            filtered_concepts.append(concept)
+            continue
+        cid = str(concept.get("concept_id") or "")
+        sig = _concept_delta_signature(concept)
+        is_changed = base_summary is not None and base_by_concept.get(cid) != sig
+        is_residual = _concept_has_active_residual(concept)
+        if is_changed:
+            changed_concept_ids.append(cid)
+        if is_residual:
+            residual_concept_ids.append(cid)
+        if is_changed or is_residual:
+            filtered_concepts.append(concept)
+
+    out["concepts"] = filtered_concepts
+    delta_summary: dict[str, Any] = {
+        "detail_mode": AssemblyDetail.DELTA_AND_RESIDUALS.value,
+        "base_hypothesis_id": base_hypothesis_id,
+        "total_assembled_concepts": len(all_concepts),
+        "returned_concept_count": len(filtered_concepts),
+        "unchanged_passing_omitted_count": max(0, len(all_concepts) - len(filtered_concepts)),
+        "changed_concept_count": len(changed_concept_ids),
+        "changed_concept_ids": changed_concept_ids,
+        "residual_concept_count": len(residual_concept_ids),
+        "residual_concept_ids": residual_concept_ids,
+    }
+    if base_data is not None:
+        curr_rate = float(out.get("unaccounted_column_rate") or 0.0)
+        base_rate = float(base_data.get("unaccounted_column_rate") or 0.0)
+        curr_covered = len(out.get("covered_set_ids") or ())
+        base_covered = len(base_data.get("covered_set_ids") or ())
+        delta_summary["delta_unaccounted_column_rate"] = round(curr_rate - base_rate, 6)
+        delta_summary["delta_covered_set_count"] = curr_covered - base_covered
+        delta_summary["commit_ready_changed"] = bool(out.get("commit_ready")) != bool(
+            base_data.get("commit_ready")
+        )
+    out["delta_summary"] = delta_summary
+    return out
+
+
+class TestProtoAssemblyDeltaPreview(TestProtoAssemblyPreview):
+    """Model-facing `detail='delta_and_residuals'` preview view over a full `TestProtoAssemblyResult`."""
+
+    _delta_base_data: Mapping[str, Any] | None = PrivateAttr(default=None)
+    _delta_base_hypothesis_id: str | None = PrivateAttr(default=None)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_extensions(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            if data.get("assembly_provenance") is None:
+                data.pop("assembly_provenance", None)
+            if data.get("split_cognate_concepts") is None:
+                data.pop("split_cognate_concepts", None)
+            if data.get("split_cognate_concept_count") is None:
+                data.pop("split_cognate_concept_count", None)
+            if data.get("conditioned_claim_diagnostics") is None:
+                data.pop("conditioned_claim_diagnostics", None)
+            if not data.get("active_phoneme_classes"):
+                data.pop("active_phoneme_classes", None)
+            if not data.get("phoneme_class_warnings"):
+                data.pop("phoneme_class_warnings", None)
+            return model_facing_assembly_delta(
+                data,
+                base_data=self._delta_base_data,
+                base_hypothesis_id=self._delta_base_hypothesis_id,
+            )
         return data
 
 

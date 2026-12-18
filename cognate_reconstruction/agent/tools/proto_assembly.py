@@ -819,7 +819,7 @@ def assembly_result(
             split_cognate_concept_count = split_total
 
     reports = step.assembly_reports
-    if detail is AssemblyDetail.SUMMARY:
+    if detail in (AssemblyDetail.SUMMARY, AssemblyDetail.DELTA_AND_RESIDUALS):
         reports = tuple(
             report.model_copy(
                 update={
@@ -985,6 +985,18 @@ def test_proto_assembly(
             }
         )
     context.assembly_validations[call_id] = result
+    if arguments.detail is AssemblyDetail.DELTA_AND_RESIDUALS:
+        from cognate_reconstruction.agent.schemas import TestProtoAssemblyDeltaPreview
+
+        preview = TestProtoAssemblyDeltaPreview.model_construct(
+            **{
+                field_name: getattr(result, field_name)
+                for field_name in TestProtoAssemblyResult.model_fields
+            }
+        )
+        preview._delta_base_data = None
+        preview._delta_base_hypothesis_id = None
+        return preview
     return result
 
 

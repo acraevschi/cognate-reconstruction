@@ -11,16 +11,24 @@ from cognate_reconstruction.traversal.assembler import (
 )
 from cognate_reconstruction.traversal.reconstructor import RuleBasedReconstructor
 from cognate_reconstruction.traversal.checkpoint import (
+    CHECKPOINT_SCHEMA_VERSION,
+    CHECKPOINT_SCHEMA_VERSION_V3,
+    CHECKPOINT_SCHEMA_VERSION_V4,
     CheckpointStore,
     FamilyCheckpoint,
+    WorkspaceSessionCheckpoint,
 )
 from cognate_reconstruction.traversal.traverser import PlannedStop, TreeTraverser
 
 __all__ = [
+    "CHECKPOINT_SCHEMA_VERSION",
+    "CHECKPOINT_SCHEMA_VERSION_V3",
+    "CHECKPOINT_SCHEMA_VERSION_V4",
     "ProtoInventoryAssembler",
     "RuleBasedReconstructor",
     "CheckpointStore",
     "FamilyCheckpoint",
+    "WorkspaceSessionCheckpoint",
     "PlannedStop",
     "TreeTraverser",
     "beam_to_lexicon",

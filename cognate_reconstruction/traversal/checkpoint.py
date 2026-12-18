@@ -1,22 +1,71 @@
-"""Atomic family-run checkpoints at completed internal-node boundaries."""
+"""Atomic family-run checkpoints (v3.0 fixed-tree boundaries and v4.0 FamilyWorkspace sessions)."""
 
 from __future__ import annotations
 
 import os
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
+from cognate_reconstruction.agent.compaction import (
+    DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+    ActiveRuntimeHandles,
+    CompactionNotebook,
+    CompactionTelemetry,
+    ToolBptState,
+)
+from cognate_reconstruction.agent.schemas import LLMMessage
+from cognate_reconstruction.alignment.short_ids import WorkspaceIdCounters
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.traversal import ReconstructionStep
+from cognate_reconstruction.schemas.wordlist_input import WordlistInput
+from cognate_reconstruction.schemas.workspace import (
+    HumanInterventionMessage,
+    WorkspaceDeltaEntry,
+    WorkspaceSnapshot,
+)
 
-CHECKPOINT_SCHEMA_VERSION = "3.0"
+CHECKPOINT_SCHEMA_VERSION_V3 = "3.0"
+CHECKPOINT_SCHEMA_VERSION_V4 = "4.0"
+CHECKPOINT_SCHEMA_VERSION = CHECKPOINT_SCHEMA_VERSION_V4
+
+
+class WorkspaceSessionCheckpoint(WorkbenchModel):
+    """Full v4.0 continuous FamilyWorkspace session state for seamless resume & lazy Stage-2 drill-down."""
+
+    mode: Literal["blind-workspace"] = "blind-workspace"
+    dataset_id: NonEmptyStr
+    wordlist_input: WordlistInput
+    latest_snapshot: WorkspaceSnapshot
+    delta_journal: tuple[WorkspaceDeltaEntry, ...] = ()
+    id_counters: WorkspaceIdCounters = Field(default_factory=WorkspaceIdCounters)
+    active_focus_node_ids: tuple[NonEmptyStr, ...] = Field(
+        default=("Root",), min_length=1, max_length=4
+    )
+    prompt_messages: tuple[LLMMessage, ...] = ()
+    audit_messages: tuple[LLMMessage, ...] = ()
+    human_interventions_log: tuple[HumanInterventionMessage, ...] = ()
+    compaction_notebooks: tuple[CompactionNotebook, ...] = ()
+    tool_bpt_state: ToolBptState = Field(default_factory=ToolBptState)
+    compaction_telemetry: CompactionTelemetry = Field(
+        default_factory=CompactionTelemetry
+    )
+    active_runtime_handles: ActiveRuntimeHandles = Field(
+        default_factory=ActiveRuntimeHandles
+    )
+    turn_count: int = Field(default=0, ge=0)
+    tool_call_count: int = Field(default=0, ge=0)
+    compaction_watermark_tokens: int = Field(
+        default=DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS, ge=16_384
+    )
+    human_reply_shield_active: bool = False
+    finalized: bool = False
 
 
 class FamilyCheckpoint(WorkbenchModel):
-    schema_version: Literal["1.0", "2.0", "3.0"] = CHECKPOINT_SCHEMA_VERSION
+    schema_version: Literal["1.0", "2.0", "3.0", "4.0"] = CHECKPOINT_SCHEMA_VERSION
     compatibility_policy: Literal["strict-v1", "operational-retry-v1"] = "strict-v1"
     operational_settings: dict = Field(default_factory=dict)
     run_id: NonEmptyStr
@@ -37,6 +86,14 @@ class FamilyCheckpoint(WorkbenchModel):
         ),
     )
     completed_steps: tuple[ReconstructionStep, ...] = ()
+    workspace_session: WorkspaceSessionCheckpoint | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_workspace_session(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("workspace_session") is None:
+            data.pop("workspace_session", None)
+        return data
 
     @model_validator(mode="after")
     def validate_unique_nodes(self) -> FamilyCheckpoint:
@@ -54,6 +111,17 @@ class FamilyCheckpoint(WorkbenchModel):
             )
         return self.model_copy(
             update={"completed_steps": (*self.completed_steps, step)}
+        )
+
+    def with_workspace_session(
+        self,
+        workspace_session: WorkspaceSessionCheckpoint,
+    ) -> FamilyCheckpoint:
+        return self.model_copy(
+            update={
+                "schema_version": CHECKPOINT_SCHEMA_VERSION_V4,
+                "workspace_session": workspace_session,
+            }
         )
 
     @property
@@ -116,3 +184,13 @@ class CheckpointStore:
             temporary.unlink(missing_ok=True)
             raise
         _fsync_directory(self.path.parent)
+
+
+__all__ = [
+    "CHECKPOINT_SCHEMA_VERSION",
+    "CHECKPOINT_SCHEMA_VERSION_V3",
+    "CHECKPOINT_SCHEMA_VERSION_V4",
+    "CheckpointStore",
+    "FamilyCheckpoint",
+    "WorkspaceSessionCheckpoint",
+]

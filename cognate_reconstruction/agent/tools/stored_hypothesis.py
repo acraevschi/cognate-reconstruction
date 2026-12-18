@@ -10,6 +10,7 @@ from pydantic import ConfigDict, Field, ValidationError, ValidationInfo, field_v
 from cognate_reconstruction.agent.schemas import (
     CommitReconstructionArgs,
     TestProtoAssemblyArgs,
+    TestProtoAssemblyDeltaPreview,
     TestProtoAssemblyPreview,
     TestProtoAssemblyResult,
     ToolError,
@@ -672,6 +673,8 @@ def _finalize_stored_assembly_result(
     *,
     allow_high_drop_residue: bool,
     prior_witness: tuple[str, str | None] | None,
+    base_result: TestProtoAssemblyResult | None = None,
+    base_hypothesis_id: str | None = None,
 ):
     from cognate_reconstruction.agent.tools.proto_assembly import test_proto_assembly
 
@@ -680,7 +683,9 @@ def _finalize_stored_assembly_result(
         if full.allow_high_drop_residue == allow_high_drop_residue
         else full.model_copy(update={"allow_high_drop_residue": allow_high_drop_residue})
     )
-    result = test_proto_assembly(full_with_flag, context, call_id)
+    # Run test_proto_assembly to populate full validation state in context.assembly_validations[call_id]
+    _ = test_proto_assembly(full_with_flag, context, call_id)
+    result = context.assembly_validations[call_id]
     raw_spec = ProtoInventorySpec(
         child_node_ids=context.child_ids,
         **{
@@ -744,6 +749,18 @@ def _finalize_stored_assembly_result(
         context.inventory_hypotheses[handle] = snapshot
     result = result.model_copy(update={"hypothesis_id": handle})
     context.assembly_validations[call_id] = result
+    if full.detail is AssemblyDetail.DELTA_AND_RESIDUALS:
+        preview = TestProtoAssemblyDeltaPreview.model_construct(
+            **{
+                field_name: getattr(result, field_name)
+                for field_name in TestProtoAssemblyResult.model_fields
+            }
+        )
+        preview._delta_base_data = (
+            base_result.model_dump(mode="json") if base_result is not None else None
+        )
+        preview._delta_base_hypothesis_id = base_hypothesis_id
+        return preview
     if full.detail is AssemblyDetail.SUMMARY:
         return TestProtoAssemblyPreview.model_construct(
             **{
@@ -1565,6 +1582,12 @@ def test_stored_assembly(raw_arguments, context, call_id):
         if not replaced:
             patched_local.append(incoming_item)
 
+    effective_detail = (
+        args.detail
+        if "detail" in explicit
+        else AssemblyDetail.DELTA_AND_RESIDUALS
+    )
+    base_result = context.assembly_validations.get(base_snapshot.validation_call_id)
     full = TestProtoAssemblyArgs(
         unit_orders=unit_orders,
         shared_claims=tuple(patched_shared),
@@ -1578,7 +1601,7 @@ def test_stored_assembly(raw_arguments, context, call_id):
         concept_ids=args.concept_ids,
         segmentation_overlay_id=segmentation_overlay_id,
         alignment_overlay_id=alignment_overlay_id,
-        detail=args.detail,
+        detail=effective_detail,
         allow_high_drop_residue=allow_high_drop_residue,
     )
     return _finalize_stored_assembly_result(
@@ -1587,6 +1610,8 @@ def test_stored_assembly(raw_arguments, context, call_id):
         call_id,
         allow_high_drop_residue=allow_high_drop_residue,
         prior_witness=prior_witness,
+        base_result=base_result,
+        base_hypothesis_id=args.base_hypothesis_id,
     )
 
 

@@ -8,6 +8,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from cognate_reconstruction.agent.provider_config import (
+    HarnessProviderConfig,
+    extract_harness_config,
+)
 from cognate_reconstruction.agent.providers.errors import (
     ProviderTransientError, ProviderError, ProviderFailureMetadata, ProviderFailureKind, normalized_provider_error,
 )
@@ -261,7 +265,9 @@ class LiteLLMProvider:
         # An explicit operator price replaces LiteLLM's model-cost map for this
         # model; see `pricing`. The adapter's own figure is still recorded.
         self.price = price
-        self.completion_kwargs = dict(completion_kwargs or {})
+        stripped_kwargs, harness_config = extract_harness_config(completion_kwargs or {})
+        self.harness_config: HarnessProviderConfig | None = harness_config
+        self.completion_kwargs = stripped_kwargs
         reserved = {"model", "messages", "tools", "tool_choice"}
         if overlap := sorted(reserved & self.completion_kwargs.keys()):
             raise ValueError(f"completion_kwargs contains reserved keys: {overlap}")

@@ -1,0 +1,1416 @@
+"""Continuous family-wide session orchestrator over FamilyWorkspace with pre-spill structured compaction."""
+
+from __future__ import annotations
+
+import copy
+import json
+import time
+import uuid
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from pydantic import Field
+
+from cognate_reconstruction.agent.compaction import (
+    DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+    STAGED_PREVIEW_CLASS_C_TOOLS,
+    ActiveRuntimeHandles,
+    CompactionNotebook,
+    CompactionTelemetry,
+    CompactionThresholds,
+    DeferredToolOutcome,
+    InterruptibilityClass,
+    ToolBptState,
+    ToolBptTracker,
+    apply_deterministic_emergency_trim,
+    build_compaction_request_prompt,
+    build_deferred_tool_stub,
+    build_deterministic_fallback_notebook,
+    build_post_compaction_messages,
+    classify_tool_interruptibility,
+    compute_compaction_thresholds,
+    is_mutating_tool,
+    parse_compaction_notebook,
+)
+from cognate_reconstruction.agent.error_codes import (
+    ToolErrorCategory,
+    classify_tool_error_code,
+)
+from cognate_reconstruction.agent.orchestrator import (
+    AgentLoopLimitError,
+    AgentOrchestrator,
+    ProtocolStallError,
+    RunBudgetExceeded,
+    _MessageLog,
+    _estimate_prompt_tokens,
+    _message_utf8_bytes,
+)
+from cognate_reconstruction.agent.providers.protocol import LLMProvider
+from cognate_reconstruction.agent.providers.errors import ProviderError
+from cognate_reconstruction.agent.schemas import (
+    LLMMessage,
+    LLMToolCall,
+    LLMToolDefinition,
+    MessageRole,
+    ProviderResponse,
+    ToolExecutionResult,
+)
+from cognate_reconstruction.agent.tools.registry import ToolRegistry
+from cognate_reconstruction.agent.tools.workspace_tools import (
+    CompactContextArgs,
+    default_workspace_tool_registry,
+)
+from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
+from cognate_reconstruction.schemas.workspace import (
+    HumanInterventionMessage,
+    WorkingBoard,
+)
+from cognate_reconstruction.workspace.state import EventListener, FamilyWorkspace
+
+DEFAULT_FAMILY_MAX_TURNS = 120
+DEFAULT_FAMILY_MAX_TOOL_CALLS = 320
+DEFAULT_FAMILY_SYSTEM_INSTRUCTIONS = (
+    "You are a comparative historical linguist reconstructing a language family inside "
+    "a unified FamilyWorkspace session. Start from the flat root polytomy (rev=0) unless "
+    "explicit priors are supplied. Propose clades only for positive shared innovations, "
+    "order branch sound changes explicitly without estimating branch lengths, quarantine "
+    "borrowings incrementally, and justify every mutating tool call with a rationale first. "
+    "Use read_working_board, set_board_focus, query_workspace_ledger, and workspace tools "
+    "iteratively, and finish with finalize_reconstruction when ready."
+)
+
+HitlDrainFn = Callable[[], Sequence[HumanInterventionMessage]]
+
+
+def parse_optional_session_limit(
+    value: int | str | None,
+    *,
+    name: str,
+) -> int | None:
+    """Parse unified session limits accepting positive ints or ``0`` / ``'none'`` -> ``None``."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative integer or 'none'")
+    if isinstance(value, str):
+        stripped = value.strip().lower()
+        if stripped in {"none", "unlimited", "0"}:
+            return None
+        try:
+            parsed = int(stripped)
+        except ValueError as error:
+            raise ValueError(
+                f"{name} must be a non-negative integer or 'none', got {value!r}"
+            ) from error
+    else:
+        parsed = int(value)
+    if parsed < 0:
+        raise ValueError(f"{name} must be >= 0 (0 or 'none' removes the cap)")
+    return None if parsed == 0 else parsed
+
+
+def resolve_family_session_budgets(
+    *,
+    max_turns: int | str | None = None,
+    max_turns_explicit: bool = False,
+    max_tool_calls: int | str | None = None,
+    max_tool_calls_explicit: bool = False,
+    max_total_cost_usd: float | None = None,
+    max_run_seconds: float | None = None,
+) -> tuple[int | None, int | None]:
+    """Resolve unified family-session defaults (`max_turns=120`, `max_tool_calls=320`).
+
+    When ``max_total_cost_usd`` or ``max_run_seconds`` is supplied and ``max_turns`` was
+    not explicitly pinned by the operator, ``max_turns`` defaults to ``None`` so cost/wall
+    budgets govern long sessions without artificial turn cutoffs.
+    """
+    if max_turns_explicit:
+        resolved_turns = parse_optional_session_limit(max_turns, name="--max-turns")
+    elif max_total_cost_usd is not None or max_run_seconds is not None:
+        resolved_turns = None
+    elif max_turns is not None:
+        resolved_turns = parse_optional_session_limit(max_turns, name="--max-turns")
+    else:
+        resolved_turns = DEFAULT_FAMILY_MAX_TURNS
+
+    if max_tool_calls_explicit:
+        resolved_calls = parse_optional_session_limit(
+            max_tool_calls, name="--max-tool-calls"
+        )
+    elif max_tool_calls is not None:
+        resolved_calls = parse_optional_session_limit(
+            max_tool_calls, name="--max-tool-calls"
+        )
+    else:
+        resolved_calls = DEFAULT_FAMILY_MAX_TOOL_CALLS
+
+    return resolved_turns, resolved_calls
+
+
+def build_initial_family_user_message(workspace: FamilyWorkspace) -> str:
+    """Build immutable Msg 1 [USER] containing WordlistInput and optional [INITIAL_LINGUIST_PRIORS]."""
+    wl = workspace.wordlist_input
+    header = (
+        f"Reconstruct the language family `{wl.dataset_id}` from the WordlistInput below.\n"
+        f"Taxa ({len(wl.taxa)}): {', '.join(wl.taxon_ids)}\n"
+        f"Concepts ({len(wl.concept_ids)}): {wl.concept_ids[0]} .. {wl.concept_ids[-1]}\n"
+    )
+    sections = [header, wl.model_dump_json()]
+    if wl.prompt_priors is not None:
+        sections.append(
+            f"[INITIAL_LINGUIST_PRIORS source={wl.prompt_priors.source_label}]\n"
+            f"{wl.prompt_priors.free_text}\n"
+            "Translate explicit groupings or lexical notes into workspace tool calls "
+            "(tagging human-guided clades origin='human_steered') and test them against the data."
+        )
+    return "\n\n".join(sections)
+
+
+def format_human_intervention_message(
+    message: HumanInterventionMessage,
+    *,
+    rev: int,
+) -> str:
+    """Format a live steering message as verbatim ``[HUMAN_LINGUIST_INTERVENTION]`` text."""
+    return (
+        f"[HUMAN_LINGUIST_INTERVENTION id={message.intervention_id} rev={rev}]\n"
+        f"{message.text}\n"
+        "Respond by inspecting the evidence and acting via your normal workspace tools "
+        '(tagging resulting clade edits origin="human_steered", or explaining why the data disagrees).'
+    )
+
+
+class FamilySessionContext:
+    """Runtime execution context bound to one ``FamilySessionOrchestrator`` session."""
+
+    def __init__(
+        self,
+        workspace: FamilyWorkspace,
+        *,
+        thresholds: CompactionThresholds,
+        handles: ActiveRuntimeHandles | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.thresholds = thresholds
+        self.context_tokens_used: int = 0
+        self.compaction_count: int = 0
+        self.current_turn: int = 0
+        self.last_compaction_turn: int | None = None
+        self.pending_voluntary_compaction: CompactContextArgs | None = None
+        self.human_interventions_log: list[HumanInterventionMessage] = []
+        self.finalized: bool = False
+        self.finalize_payload: dict[str, Any] | None = None
+
+        initial_handles = handles or ActiveRuntimeHandles()
+        self._live_hypothesis_ids: list[str] = list(initial_handles.live_hypothesis_ids)
+        self._validation_call_ids: dict[str, str] = dict(
+            initial_handles.validation_call_ids
+        )
+        self._open_residual_concept_ids: list[str] = list(
+            initial_handles.open_residual_concept_ids
+        )
+        self._staged_preview_updates: list[dict[str, Any]] = []
+        self._in_staged_preview: bool = False
+
+    @property
+    def context_ceiling_tokens(self) -> int:
+        return self.thresholds.ceiling_tokens
+
+    @property
+    def soft_compaction_watermark_tokens(self) -> int:
+        return self.thresholds.opportunistic_soft_watermark
+
+    @property
+    def hard_reserve_watermark_tokens(self) -> int:
+        return self.thresholds.hard_reserve_watermark
+
+    @property
+    def min_compaction_floor(self) -> int:
+        return self.thresholds.min_compaction_floor
+
+    def request_voluntary_compaction(self, args: CompactContextArgs) -> None:
+        self.pending_voluntary_compaction = args
+
+    def begin_staged_preview(self) -> None:
+        self._in_staged_preview = True
+
+    def end_staged_preview(self) -> None:
+        self._in_staged_preview = False
+
+    def record_tool_handles(
+        self,
+        tool_name: str,
+        call_id: str,
+        result_payload: Mapping[str, Any],
+        *,
+        staged: bool = False,
+    ) -> None:
+        update = {
+            "tool_name": tool_name,
+            "call_id": call_id,
+            "hypothesis_id": result_payload.get("hypothesis_id"),
+            "validation_call_id": result_payload.get("validation_call_id"),
+            "open_residual_concept_ids": result_payload.get("open_residual_concept_ids"),
+        }
+        if staged or self._in_staged_preview:
+            self._staged_preview_updates.append(update)
+        else:
+            self._apply_handle_update(update)
+
+    def _apply_handle_update(self, update: Mapping[str, Any]) -> None:
+        hyp_id = update.get("hypothesis_id")
+        if isinstance(hyp_id, str) and hyp_id and hyp_id not in self._live_hypothesis_ids:
+            self._live_hypothesis_ids.append(hyp_id)
+        val_id = update.get("validation_call_id")
+        if isinstance(val_id, str) and val_id:
+            self._validation_call_ids[str(update["tool_name"])] = val_id
+        residuals = update.get("open_residual_concept_ids")
+        if isinstance(residuals, (list, tuple)):
+            self._open_residual_concept_ids = [
+                str(cid) for cid in residuals if isinstance(cid, str) and cid
+            ]
+
+    def commit_staged_previews(self) -> None:
+        for update in self._staged_preview_updates:
+            self._apply_handle_update(update)
+        self._staged_preview_updates.clear()
+
+    def discard_staged_previews(self) -> None:
+        self._staged_preview_updates.clear()
+
+    def active_runtime_handles(self) -> ActiveRuntimeHandles:
+        snap = self.workspace.current_snapshot
+        return ActiveRuntimeHandles(
+            live_hypothesis_ids=tuple(self._live_hypothesis_ids),
+            active_segmentation_overlay_id=snap.active_segmentation_overlay_id,
+            active_alignment_overlay_id=snap.active_alignment_overlay_id,
+            validation_call_ids=dict(self._validation_call_ids),
+            open_residual_concept_ids=tuple(self._open_residual_concept_ids),
+        )
+
+
+class FamilySessionResult(WorkbenchModel):
+    """Structured summary returned when a continuous family session finishes."""
+
+    run_id: NonEmptyStr
+    dataset_id: NonEmptyStr
+    final_rev: int = Field(ge=0)
+    turn_count: int = Field(ge=0)
+    tool_call_count: int = Field(ge=0)
+    finalized: bool = False
+    working_board: WorkingBoard
+    compaction_telemetry: CompactionTelemetry
+    tool_bpt_state: ToolBptState
+    compaction_notebooks: tuple[CompactionNotebook, ...] = ()
+    human_interventions_log: tuple[HumanInterventionMessage, ...] = ()
+    prompt_messages: tuple[LLMMessage, ...] = ()
+    audit_messages: tuple[LLMMessage, ...] = ()
+    total_cost_usd: float = Field(default=0.0, ge=0.0)
+    elapsed_seconds: float = Field(default=0.0, ge=0.0)
+
+
+class FamilySessionOrchestrator:
+    """One continuous LLM conversation bound to a mutable ``FamilyWorkspace``.
+
+    Implements:
+    - 4-Class ``InterruptibilityClass`` (``A1``, ``A2``, ``B``, ``C``) + Mixed-Batch
+      prefix-drain / whole-suffix deferral rule,
+    - Exact Shadow-Measure spill detection with online ``tool_bpt`` EMA (``[1.8, 2.8]``),
+    - Parameterized cutpoints (`120k` floor / `330k` Soft / `388k` Hard Reserve /
+      `390.5k` Emergency Stop / `394k` Deterministic Trim Guard at `C = 400k`),
+    - KV-cache-safe Phase A (`tools=definitions`, `tool_choice="none"`) & atomic
+      4-message Phase B reset (`SYSTEM -> USER -> ASSISTANT(Notebook) -> USER(Bundle)`),
+    - 1-turn Human-Reply Shield, verbatim ``HumanInterventionsLog``, and
+      Mid-Compaction HITL Race Guard,
+    - Zero turn-countdown or wrap-up pressure nudges.
+    """
+
+    def __init__(
+        self,
+        provider: LLMProvider,
+        workspace: FamilyWorkspace,
+        *,
+        registry: ToolRegistry | None = None,
+        instructions: str = DEFAULT_FAMILY_SYSTEM_INSTRUCTIONS,
+        compaction_watermark_tokens: int = DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+        max_turns: int | str | None = None,
+        max_turns_explicit: bool = False,
+        max_tool_calls: int | str | None = None,
+        max_tool_calls_explicit: bool = False,
+        max_total_cost_usd: float | None = None,
+        max_run_seconds: float | None = None,
+        max_repeated_tool_failures: int = 3,
+        stall_window_calls: int | None = None,
+        max_truncated_responses: int = 3,
+        hitl_drain_fn: HitlDrainFn | None = None,
+        event_listener: EventListener | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        self.provider = provider
+        self.workspace = workspace
+        self.registry = registry or default_workspace_tool_registry()
+        self.instructions = instructions
+        self.thresholds = compute_compaction_thresholds(compaction_watermark_tokens)
+        self.max_turns, self.max_tool_calls = resolve_family_session_budgets(
+            max_turns=max_turns,
+            max_turns_explicit=max_turns_explicit,
+            max_tool_calls=max_tool_calls,
+            max_tool_calls_explicit=max_tool_calls_explicit,
+            max_total_cost_usd=max_total_cost_usd,
+            max_run_seconds=max_run_seconds,
+        )
+        self.max_total_cost_usd = max_total_cost_usd
+        self.max_run_seconds = max_run_seconds
+        self.max_repeated_tool_failures = max_repeated_tool_failures
+        self.stall_window_calls = (
+            stall_window_calls
+            if stall_window_calls is not None
+            else 3 * max_repeated_tool_failures
+        )
+        self.max_window_protocol_failures = min(
+            2 * max_repeated_tool_failures, self.stall_window_calls
+        )
+        self.max_truncated_responses = max_truncated_responses
+        self.hitl_drain_fn = hitl_drain_fn
+        self.run_id = run_id or f"family-{uuid.uuid4()}"
+
+        if event_listener is not None:
+            self.workspace.add_event_listener(event_listener)
+
+        self.session_context = FamilySessionContext(
+            self.workspace, thresholds=self.thresholds
+        )
+        self.tool_bpt_tracker = ToolBptTracker()
+        self.telemetry = CompactionTelemetry()
+        self.compaction_notebooks: list[CompactionNotebook] = []
+
+        self._messages = _MessageLog()
+        self._system_message = LLMMessage(
+            role=MessageRole.SYSTEM, content=self.instructions
+        )
+        self._initial_user_message = LLMMessage(
+            role=MessageRole.USER,
+            content=build_initial_family_user_message(self.workspace),
+        )
+        self._messages.append(self._system_message)
+        self._messages.append(self._initial_user_message)
+
+        self._turn_count: int = 0
+        self._tool_call_count: int = 0
+        self._total_cost_usd: float = 0.0
+        self._started_monotonic: float = time.monotonic()
+        self._latest_prompt_tokens: int = _estimate_prompt_tokens(self._messages.prompt)
+        self._last_observed_input_tokens: int | None = None
+        self._pending_tool_bytes_since_last_request: int = 0
+        self._tool_call_args_by_id: dict[str, dict[str, Any]] = {}
+        self._human_reply_shield_active: bool = False
+        self._human_shield_min_clear_turn: int | None = None
+        self._truncated_count: int = 0
+        self._failure_window: deque[tuple[str, str] | None] = deque(
+            maxlen=self.stall_window_calls
+        )
+        self._corrected_signatures: set[tuple[str, str]] = set()
+        self._window_corrected: bool = False
+        self._tool_choice_none_refused: bool = False
+
+    @property
+    def messages(self) -> _MessageLog:
+        return self._messages
+
+    @property
+    def latest_prompt_tokens(self) -> int:
+        return self._latest_prompt_tokens
+
+    @property
+    def human_reply_shield_active(self) -> bool:
+        return self._human_reply_shield_active
+
+    def _sync_context_telemetry(self) -> None:
+        self.session_context.context_tokens_used = self._latest_prompt_tokens
+        self.session_context.compaction_count = self.telemetry.total_compactions
+        self.session_context.current_turn = self._turn_count
+        self.session_context.last_compaction_turn = self.telemetry.last_compaction_turn
+
+    def _check_run_budget(self) -> None:
+        if self.max_run_seconds is not None:
+            elapsed = time.monotonic() - self._started_monotonic
+            if elapsed >= self.max_run_seconds:
+                raise RunBudgetExceeded(
+                    f"Family session exceeded max_run_seconds ({elapsed:.1f}s >= {self.max_run_seconds}s)"
+                )
+        if self.max_total_cost_usd is not None and self._total_cost_usd >= self.max_total_cost_usd:
+            raise RunBudgetExceeded(
+                f"Family session exceeded max_total_cost_usd (${self._total_cost_usd:.4f} >= ${self.max_total_cost_usd:.4f})"
+            )
+
+    def _drain_human_interventions(
+        self,
+        *,
+        inject_into_prompt: bool,
+        require_next_turn: bool = False,
+    ) -> list[HumanInterventionMessage]:
+        if self.hitl_drain_fn is None:
+            return []
+        incoming = list(self.hitl_drain_fn() or ())
+        if not incoming:
+            return []
+        recorded: list[HumanInterventionMessage] = []
+        for raw_msg in incoming:
+            msg = (
+                raw_msg
+                if raw_msg.delivered_at_rev is not None
+                else raw_msg.model_copy(update={"delivered_at_rev": self.workspace.rev})
+            )
+            self.session_context.human_interventions_log.append(msg)
+            recorded.append(msg)
+            if inject_into_prompt:
+                formatted = format_human_intervention_message(msg, rev=self.workspace.rev)
+                self._messages.append(
+                    LLMMessage(role=MessageRole.USER, content=formatted)
+                )
+            self.workspace.emit_event(
+                "human_intervention_injected",
+                summary=f"Human intervention {msg.intervention_id} received at rev={self.workspace.rev}",
+                payload_excerpt={"intervention_id": msg.intervention_id, "source": msg.source},
+            )
+        self._human_reply_shield_active = True
+        min_turn = self._turn_count + (1 if require_next_turn else 0)
+        if self._human_shield_min_clear_turn is None or min_turn > self._human_shield_min_clear_turn:
+            self._human_shield_min_clear_turn = min_turn
+        return recorded
+
+    def _complete_provider_turn(
+        self,
+        definitions: tuple[LLMToolDefinition, ...],
+        *,
+        tool_choice: str = "auto",
+    ) -> ProviderResponse:
+        self._check_run_budget()
+        effective_choice = (
+            "auto"
+            if (tool_choice == "none" and self._tool_choice_none_refused)
+            else tool_choice
+        )
+        try:
+            response = self.provider.complete(
+                list(self._messages.prompt),
+                definitions,
+                tool_choice=effective_choice,
+            )
+        except Exception as error:
+            if (
+                effective_choice == "none"
+                and (
+                    (
+                        isinstance(error, ProviderError)
+                        and AgentOrchestrator._is_forced_tool_choice_rejection(error)
+                    )
+                    or not isinstance(error, (RunBudgetExceeded, ProviderError))
+                )
+            ):
+                self._tool_choice_none_refused = True
+                response = self.provider.complete(
+                    list(self._messages.prompt),
+                    definitions,
+                    tool_choice="auto",
+                )
+            else:
+                raise
+
+        usage = response.metadata.usage
+        if usage is not None:
+            if usage.cost_usd is not None:
+                self._total_cost_usd += float(usage.cost_usd)
+            if usage.input_tokens is not None:
+                observed_in = int(usage.input_tokens)
+                if (
+                    self._last_observed_input_tokens is not None
+                    and self._pending_tool_bytes_since_last_request > 0
+                ):
+                    delta_in = observed_in - self._last_observed_input_tokens
+                    if delta_in > 0:
+                        self.tool_bpt_tracker.update(
+                            self._pending_tool_bytes_since_last_request, delta_in
+                        )
+                self._last_observed_input_tokens = observed_in
+                self._latest_prompt_tokens = observed_in
+                self._pending_tool_bytes_since_last_request = 0
+            else:
+                self._latest_prompt_tokens = _estimate_prompt_tokens(self._messages.prompt)
+        else:
+            self._latest_prompt_tokens = _estimate_prompt_tokens(self._messages.prompt)
+        self._sync_context_telemetry()
+        return response
+
+    def _execute_single_tool(
+        self,
+        call: LLMToolCall,
+        *,
+        staged: bool = False,
+    ) -> tuple[ToolExecutionResult, str]:
+        self._tool_call_args_by_id[call.call_id] = dict(call.arguments)
+        if staged:
+            self.session_context.begin_staged_preview()
+        try:
+            outcome = self.registry.execute(call, self.session_context)  # type: ignore[arg-type]
+        finally:
+            if staged:
+                self.session_context.end_staged_preview()
+        if outcome.ok and isinstance(outcome.result, Mapping):
+            self.session_context.record_tool_handles(
+                call.name, call.call_id, outcome.result, staged=staged
+            )
+        result_json = outcome.model_dump_json()
+        return outcome, result_json
+
+    def _record_tool_outcome_for_stall(
+        self,
+        call: LLMToolCall,
+        outcome: ToolExecutionResult,
+    ) -> str | None:
+        if outcome.ok:
+            self._failure_window.append(None)
+            return None
+        code = outcome.error.code if outcome.error else "unclassified"
+        category = classify_tool_error_code(code)
+        if category is ToolErrorCategory.EXPLORATORY:
+            self._failure_window.append(None)
+            return None
+        sig = (call.name, code)
+        self._failure_window.append(sig)
+        same_count = sum(1 for item in self._failure_window if item == sig)
+        if same_count >= self.max_repeated_tool_failures:
+            if sig in self._corrected_signatures:
+                raise ProtocolStallError(
+                    f"Repeated tool failure stalled on {call.name} ({code})"
+                )
+            self._corrected_signatures.add(sig)
+            return (
+                f"PROTOCOL_CORRECTION: Repeated rejection on `{call.name}` ({code}). "
+                "Inspect the error message and adjust arguments before retrying."
+            )
+        proto_failures = sum(1 for item in self._failure_window if item is not None)
+        if proto_failures >= self.max_window_protocol_failures:
+            if self._window_corrected:
+                raise ProtocolStallError(
+                    f"Tool failure window saturated ({proto_failures}/{self.stall_window_calls})"
+                )
+            self._window_corrected = True
+            return (
+                "PROTOCOL_CORRECTION: Multiple consecutive protocol rejections detected. "
+                "Re-read tool schemas and verify valid workspace IDs before continuing."
+            )
+        return None
+
+    def _run_compaction(
+        self,
+        *,
+        reason: Literal["soft_milestone", "prespill", "emergency", "voluntary"],
+        definitions: tuple[LLMToolDefinition, ...],
+        deferred_calls: Sequence[LLMToolCall] = (),
+        precomputed_class_c: Mapping[str, tuple[ToolExecutionResult, str]] | None = None,
+    ) -> CompactionNotebook:
+        """Execute Phase A (KV-cache-safe tool_choice='none') and Phase B (atomic 4-message reset)."""
+        precomputed = precomputed_class_c or {}
+        tokens_before = self._latest_prompt_tokens
+        self.workspace.emit_event(
+            "compaction_prespill_paused" if reason == "prespill" else "compaction_triggered",
+            summary=f"Compaction started (reason={reason}, tokens={tokens_before}, deferred={len(deferred_calls)})",
+            payload_excerpt={
+                "reason": reason,
+                "tokens_before": tokens_before,
+                "deferred_call_ids": [c.call_id for c in deferred_calls],
+            },
+        )
+
+        # Deterministic emergency trim guard (>= 394k at C=400k) before Phase A call
+        if self._latest_prompt_tokens >= self.thresholds.deterministic_emergency_trim_guard:
+            stubbed, saved = apply_deterministic_emergency_trim(
+                self._messages.prompt,
+                current_tokens=self._latest_prompt_tokens,
+                thresholds=self.thresholds,
+                tool_bpt=self.tool_bpt_tracker.tool_bpt,
+                tool_call_args_by_id=self._tool_call_args_by_id,
+            )
+            if stubbed > 0:
+                self._latest_prompt_tokens = max(0, self._latest_prompt_tokens - saved)
+                self.telemetry = self.telemetry.model_copy(
+                    update={
+                        "deterministic_emergency_trim_count": (
+                            self.telemetry.deterministic_emergency_trim_count + stubbed
+                        )
+                    }
+                )
+                self._sync_context_telemetry()
+
+        # Phase A.1: Leave Msg 0..2k untouched; close deferred call_k..call_n with ~35-tok stubs
+        for call in deferred_calls:
+            stub_content = build_deferred_tool_stub(call)
+            self._messages.append(
+                LLMMessage(
+                    role=MessageRole.TOOL,
+                    content=stub_content,
+                    tool_call_id=call.call_id,
+                    name=call.name,
+                )
+            )
+
+        # Phase A.2: Append [COMPACTION_REQUEST] USER message
+        req_prompt = build_compaction_request_prompt(
+            self.workspace,
+            reason=reason,
+            deferred_calls=deferred_calls,
+            thresholds=self.thresholds,
+        )
+        self._messages.append(LLMMessage(role=MessageRole.USER, content=req_prompt))
+
+        # Phase A.3: Call LLM with IDENTICAL tools=definitions and tool_choice="none" (+1 retry + fallback)
+        notebook: CompactionNotebook | None = None
+        fallback_reason = "compaction_parse_failure"
+        for attempt in range(2):
+            try:
+                comp_resp = self._complete_provider_turn(
+                    definitions, tool_choice="none"
+                )
+                self._messages.append(comp_resp.message)
+                if comp_resp.message.tool_calls:
+                    fallback_reason = "stray_tool_call_during_compaction"
+                    # Close stray tool calls cleanly in audit before retry
+                    for stray in comp_resp.message.tool_calls:
+                        self._messages.append(
+                            LLMMessage(
+                                role=MessageRole.TOOL,
+                                content=json.dumps(
+                                    {
+                                        "ok": False,
+                                        "error": "Tool calls are forbidden during compaction; emit JSON CompactionNotebook only.",
+                                    }
+                                ),
+                                tool_call_id=stray.call_id,
+                                name=stray.name,
+                            )
+                        )
+                    if attempt == 0:
+                        self._messages.append(
+                            LLMMessage(
+                                role=MessageRole.USER,
+                                content=(
+                                    "Retry: do NOT emit tool calls. Return ONLY the valid JSON "
+                                    f"CompactionNotebook for rev={self.workspace.rev}."
+                                ),
+                            )
+                        )
+                    continue
+                if comp_resp.metadata.finish_reason == "length":
+                    fallback_reason = "compaction_truncated"
+                    if attempt == 0:
+                        self._messages.append(
+                            LLMMessage(
+                                role=MessageRole.USER,
+                                content=(
+                                    "Retry: your previous CompactionNotebook was truncated. "
+                                    f"Emit a concise valid JSON CompactionNotebook (<={3000} tokens) for rev={self.workspace.rev}."
+                                ),
+                            )
+                        )
+                    continue
+                notebook = parse_compaction_notebook(
+                    comp_resp.message.content, expected_rev=self.workspace.rev
+                )
+                break
+            except RunBudgetExceeded:
+                raise
+            except Exception as error:
+                fallback_reason = f"{type(error).__name__}: {error}"
+                if attempt == 0:
+                    self._messages.append(
+                        LLMMessage(
+                            role=MessageRole.USER,
+                            content=(
+                                f"Retry: invalid CompactionNotebook ({error}). "
+                                f"Return ONLY valid JSON with rev={self.workspace.rev}, "
+                                "non-empty immediate_next_steps, and no copied WorkingBoard tables."
+                            ),
+                        )
+                    )
+
+        if notebook is None:
+            recent_texts = [
+                m.content
+                for m in self._messages.audit[-12:]
+                if m.role is MessageRole.ASSISTANT and m.content
+            ]
+            notebook = build_deterministic_fallback_notebook(
+                self.workspace,
+                handles=self.session_context.active_runtime_handles(),
+                recent_assistant_texts=recent_texts,
+                reason=fallback_reason,
+            )
+
+        # Phase B.0: Mid-Compaction HITL Race Guard!
+        # Drain InterventionQueue AFTER Phase A returns and BEFORE executing deferred calls!
+        mid_compaction_hitl = self._drain_human_interventions(
+            inject_into_prompt=False,
+            require_next_turn=True,
+        )
+        human_intervened_mid_compaction = bool(mid_compaction_hitl)
+
+        # Phase B.1: Execute / deliver deferred calls in original order with both surgical guards
+        auto_delivered: list[DeferredToolOutcome] = []
+        for call in deferred_calls:
+            if call.name == "read_working_board":
+                # Guard 1: Deduplicate read_working_board against Section (1) WorkingBoard [rev=R]
+                auto_delivered.append(
+                    DeferredToolOutcome(
+                        call_id=call.call_id,
+                        tool_name=call.name,
+                        status="pointer_to_board",
+                        note=(
+                            f"Satisfied directly by Section (1) WorkingBoard [rev={self.workspace.rev}] "
+                            "above (deduplicated to avoid duplicating <=3.5k tokens)."
+                        ),
+                    )
+                )
+                continue
+
+            if human_intervened_mid_compaction and is_mutating_tool(call.name, call.arguments):
+                # Guard 2: Cancel deferred mutating calls when a human intervened during compaction
+                auto_delivered.append(
+                    DeferredToolOutcome(
+                        call_id=call.call_id,
+                        tool_name=call.name,
+                        status="cancelled_hitl",
+                        note=(
+                            f"Cancelled deferred mutating call `{call.name}` ({call.call_id}) "
+                            "because a human linguist intervened during compaction; inspect "
+                            "Section (3) Verbatim HumanInterventionsLog and re-decide."
+                        ),
+                    )
+                )
+                continue
+
+            if call.call_id in precomputed:
+                outcome, result_json = precomputed[call.call_id]
+                # Commit handles now that the deferred Class C call is being delivered!
+                if outcome.ok and isinstance(outcome.result, Mapping):
+                    self.session_context.record_tool_handles(
+                        call.name, call.call_id, outcome.result, staged=False
+                    )
+                self._messages.audit.append(
+                    LLMMessage(
+                        role=MessageRole.TOOL,
+                        content=result_json,
+                        tool_call_id=call.call_id,
+                        name=call.name,
+                    )
+                )
+            else:
+                self._tool_call_count += 1
+                outcome, result_json = self._execute_single_tool(call, staged=False)
+                # Also record raw tool execution into audit log for lossless persistence
+                self._messages.audit.append(
+                    LLMMessage(
+                        role=MessageRole.TOOL,
+                        content=result_json,
+                        tool_call_id=call.call_id,
+                        name=call.name,
+                    )
+                )
+
+            auto_delivered.append(
+                DeferredToolOutcome(
+                    call_id=call.call_id,
+                    tool_name=call.name,
+                    status="delivered" if outcome.ok else "error",
+                    payload=(
+                        outcome.result
+                        if outcome.ok
+                        else (outcome.error.model_dump(mode="json") if outcome.error else {})
+                    ),
+                )
+            )
+
+        # Update compaction counters BEFORE rendering WorkingBoard so compaction_count reflects this reset
+        counter_field = {
+            "soft_milestone": "soft_compaction_count",
+            "prespill": "prespill_compaction_count",
+            "emergency": "emergency_compaction_count",
+            "voluntary": "voluntary_compaction_count",
+        }[reason]
+        next_telemetry = self.telemetry.model_copy(
+            update={
+                counter_field: getattr(self.telemetry, counter_field) + 1,
+                "last_compaction_turn": max(1, self._turn_count),
+            }
+        )
+
+        # Phase B.2: Build fresh deterministic WorkingBoard + ActiveRuntimeHandles + 4-message reset
+        handles = self.session_context.active_runtime_handles()
+        fresh_board = self.workspace.render_working_board(
+            context_tokens_used=0,
+            context_ceiling_tokens=self.thresholds.ceiling_tokens,
+            soft_compaction_watermark_tokens=self.thresholds.opportunistic_soft_watermark,
+            hard_reserve_watermark_tokens=self.thresholds.hard_reserve_watermark,
+            compaction_count=next_telemetry.total_compactions,
+        )
+        new_prompt = build_post_compaction_messages(
+            system_message=self._system_message,
+            initial_user_message=self._initial_user_message,
+            notebook=notebook,
+            working_board=fresh_board,
+            handles=handles,
+            human_interventions_log=self.session_context.human_interventions_log,
+            auto_delivered_results=auto_delivered,
+        )
+
+        new_est_tokens = _estimate_prompt_tokens(new_prompt)
+        # Re-stamp WorkingBoard context_tokens_used with the compact post-reset estimate
+        fresh_board = fresh_board.model_copy(
+            update={"context_tokens_used": new_est_tokens}
+        )
+        new_prompt = build_post_compaction_messages(
+            system_message=self._system_message,
+            initial_user_message=self._initial_user_message,
+            notebook=notebook,
+            working_board=fresh_board,
+            handles=handles,
+            human_interventions_log=self.session_context.human_interventions_log,
+            auto_delivered_results=auto_delivered,
+        )
+
+        # Phase B.3: Atomically swap messages.prompt while keeping 100% raw history in messages.audit!
+        self._messages.prompt = new_prompt
+        self._messages.audit.append(new_prompt[3])
+
+        reclaimed = max(0, tokens_before - new_est_tokens)
+        self.telemetry = next_telemetry.model_copy(
+            update={
+                "tokens_reclaimed_total": next_telemetry.tokens_reclaimed_total + reclaimed,
+            }
+        )
+        self.compaction_notebooks.append(notebook)
+        self._latest_prompt_tokens = new_est_tokens
+        self._last_observed_input_tokens = None
+        self._pending_tool_bytes_since_last_request = 0
+        self._sync_context_telemetry()
+
+        self.workspace.emit_event(
+            "compaction_completed",
+            summary=(
+                f"Compaction complete ({reason}): {tokens_before} -> {new_est_tokens} tok "
+                f"(reclaimed {reclaimed} tok, rev={self.workspace.rev})"
+            ),
+            board=fresh_board,
+            payload_excerpt={
+                "reason": reason,
+                "tokens_before": tokens_before,
+                "tokens_after": new_est_tokens,
+                "reclaimed_tokens": reclaimed,
+                "auto_delivered_count": len(auto_delivered),
+            },
+        )
+        return notebook
+
+    def run(self) -> FamilySessionResult:
+        """Execute the continuous family-wide session until finalization or budget limit."""
+        definitions = self.registry.definitions()
+        self.workspace.emit_event(
+            "session_started",
+            summary=f"Started FamilySessionOrchestrator run {self.run_id} for {self.workspace.dataset_id}",
+            board=self.workspace.render_working_board(
+                context_tokens_used=self._latest_prompt_tokens,
+                context_ceiling_tokens=self.thresholds.ceiling_tokens,
+                soft_compaction_watermark_tokens=self.thresholds.opportunistic_soft_watermark,
+                hard_reserve_watermark_tokens=self.thresholds.hard_reserve_watermark,
+                compaction_count=self.telemetry.total_compactions,
+            ),
+        )
+
+        while True:
+            if self.max_turns is not None and self._turn_count >= self.max_turns:
+                raise AgentLoopLimitError(
+                    f"Family session reached max_turns={self.max_turns}"
+                )
+            self._check_run_budget()
+            self._turn_count += 1
+            self._sync_context_telemetry()
+
+            # Turn-boundary HITL drain (verbatim injection + 1-turn Human-Reply Shield)
+            self._drain_human_interventions(inject_into_prompt=True)
+
+            self.workspace.emit_event(
+                "turn_started",
+                summary=f"Turn {self._turn_count} started (rev={self.workspace.rev}, tokens={self._latest_prompt_tokens})",
+            )
+
+            response = self._complete_provider_turn(definitions, tool_choice="auto")
+            reply = response.message
+            self._messages.append(reply)
+
+            # Truncation recovery without any turn-countdown pressure prompt
+            if response.metadata.finish_reason == "length" and not reply.tool_calls:
+                self._truncated_count += 1
+                if self._truncated_count >= self.max_truncated_responses:
+                    raise ProtocolStallError(
+                        f"Exceeded max_truncated_responses={self.max_truncated_responses} without tool calls"
+                    )
+                self._messages.append(
+                    LLMMessage(
+                        role=MessageRole.USER,
+                        content=(
+                            "Your previous response was truncated before emitting a tool call. "
+                            "Emit a concise tool call directly."
+                        ),
+                    )
+                )
+                continue
+
+            if not reply.tool_calls:
+                # Model responded with plain text (no tool calls); wait/finish only if finalized
+                if self.session_context.finalized:
+                    break
+                # End cleanly if provider returned a stop message without requesting further tools
+                break
+
+            self._truncated_count = 0
+            turn_delta_tokens = self.tool_bpt_tracker.estimate_tokens(
+                _message_utf8_bytes(reply)
+            )
+            if (
+                response.metadata.usage is not None
+                and response.metadata.usage.output_tokens is not None
+            ):
+                turn_delta_tokens = max(
+                    turn_delta_tokens, int(response.metadata.usage.output_tokens)
+                )
+
+            batch = list(reply.tool_calls)
+            saw_a1_milestone = False
+            pending_correction: str | None = None
+            compacted_this_turn = False
+            turn_executed_any_tool = False
+            self.session_context.pending_voluntary_compaction = None
+
+            idx = 0
+            while idx < len(batch):
+                call = batch[idx]
+                if (
+                    self.max_tool_calls is not None
+                    and self._tool_call_count >= self.max_tool_calls
+                ):
+                    raise AgentLoopLimitError(
+                        f"Family session reached max_tool_calls={self.max_tool_calls}"
+                    )
+
+                cls = classify_tool_interruptibility(call.name, call.arguments)
+                projected_before = self._latest_prompt_tokens + turn_delta_tokens
+
+                # Cutpoint 3: Emergency Stop (>= 390,500 at C=400k) pre-empts any non-terminal call
+                if (
+                    cls is not InterruptibilityClass.B
+                    and self._latest_prompt_tokens >= self.thresholds.min_compaction_floor
+                    and projected_before >= self.thresholds.emergency_stop_watermark
+                ):
+                    self._run_compaction(
+                        reason="emergency",
+                        definitions=definitions,
+                        deferred_calls=batch[idx:],
+                    )
+                    compacted_this_turn = True
+                    break
+
+                # Class A1 / A2: Never pre-interrupt below 390.5k (includes [388k, 390.5k) grace band!)
+                if cls in (InterruptibilityClass.A1, InterruptibilityClass.A2):
+                    self._tool_call_count += 1
+                    turn_executed_any_tool = True
+                    outcome, result_json = self._execute_single_tool(call, staged=False)
+                    self._messages.append(
+                        LLMMessage(
+                            role=MessageRole.TOOL,
+                            content=result_json,
+                            tool_call_id=call.call_id,
+                            name=call.name,
+                        )
+                    )
+                    payload_bytes = len(result_json.encode("utf-8"))
+                    self._pending_tool_bytes_since_last_request += payload_bytes
+                    turn_delta_tokens += self.tool_bpt_tracker.estimate_tokens(payload_bytes)
+                    if cls is InterruptibilityClass.A1 and outcome.ok:
+                        saw_a1_milestone = True
+                    corr = self._record_tool_outcome_for_stall(call, outcome)
+                    if corr is not None:
+                        pending_correction = corr
+                    idx += 1
+                    continue
+
+                # Class B: Terminal (finalize_reconstruction) & HITL (ask_linguist)
+                if cls is InterruptibilityClass.B:
+                    self._tool_call_count += 1
+                    turn_executed_any_tool = True
+                    outcome, result_json = self._execute_single_tool(call, staged=False)
+                    payload_bytes = len(result_json.encode("utf-8"))
+                    est_result_tokens = self.tool_bpt_tracker.estimate_tokens(payload_bytes)
+
+                    if call.name == "finalize_reconstruction":
+                        accepted = bool(
+                            outcome.ok
+                            and isinstance(outcome.result, Mapping)
+                            and outcome.result.get("accepted", True)
+                        )
+                        if accepted:
+                            self.session_context.finalized = True
+                            self.session_context.finalize_payload = (
+                                dict(outcome.result) if isinstance(outcome.result, Mapping) else {}
+                            )
+                            self._messages.append(
+                                LLMMessage(
+                                    role=MessageRole.TOOL,
+                                    content=result_json,
+                                    tool_call_id=call.call_id,
+                                    name=call.name,
+                                )
+                            )
+                            self.workspace.emit_event(
+                                "session_finalized",
+                                tool_name=call.name,
+                                summary=f"Reconstruction finalized at rev={self.workspace.rev}",
+                                board=self.workspace.render_working_board(
+                                    context_tokens_used=self._latest_prompt_tokens,
+                                    context_ceiling_tokens=self.thresholds.ceiling_tokens,
+                                    soft_compaction_watermark_tokens=self.thresholds.opportunistic_soft_watermark,
+                                    hard_reserve_watermark_tokens=self.thresholds.hard_reserve_watermark,
+                                    compaction_count=self.telemetry.total_compactions,
+                                ),
+                            )
+                            break
+                        # Bulky R07 rejection that would spill breaches Cutpoint 2!
+                        if (
+                            self._latest_prompt_tokens >= self.thresholds.min_compaction_floor
+                            and projected_before + est_result_tokens
+                            > self.thresholds.hard_reserve_watermark
+                        ):
+                            self._run_compaction(
+                                reason="prespill",
+                                definitions=definitions,
+                                deferred_calls=batch[idx:],
+                                precomputed_class_c={call.call_id: (outcome, result_json)},
+                            )
+                            compacted_this_turn = True
+                            break
+
+                    self._messages.append(
+                        LLMMessage(
+                            role=MessageRole.TOOL,
+                            content=result_json,
+                            tool_call_id=call.call_id,
+                            name=call.name,
+                        )
+                    )
+                    self._pending_tool_bytes_since_last_request += payload_bytes
+                    turn_delta_tokens += est_result_tokens
+                    if call.name == "ask_linguist" and outcome.ok and isinstance(outcome.result, Mapping):
+                        reply_text = str(
+                            outcome.result.get("human_reply")
+                            or outcome.result.get("answer")
+                            or outcome.result.get("response")
+                            or ""
+                        ).strip()
+                        if reply_text:
+                            hitl_msg = HumanInterventionMessage(
+                                intervention_id=self.workspace.id_allocator.next_intervention_id(),
+                                timestamp_utc=str(
+                                    outcome.result.get("timestamp_utc") or "1970-01-01T00:00:00Z"
+                                ),
+                                source="ask_linguist",
+                                text=reply_text,
+                                delivered_at_rev=self.workspace.rev,
+                            )
+                            self.session_context.human_interventions_log.append(hitl_msg)
+                        self._human_reply_shield_active = True
+                        self._human_shield_min_clear_turn = self._turn_count + 1
+                    corr = self._record_tool_outcome_for_stall(call, outcome)
+                    if corr is not None:
+                        pending_correction = corr
+                    idx += 1
+                    continue
+
+                # Class C: Whole-Suffix Shadow-Measure Spill Check starting at first Class C call_k!
+                c_run_end = idx
+                while (
+                    c_run_end < len(batch)
+                    and classify_tool_interruptibility(
+                        batch[c_run_end].name, batch[c_run_end].arguments
+                    )
+                    is InterruptibilityClass.C
+                ):
+                    c_run_end += 1
+
+                shadow_results: dict[str, tuple[ToolExecutionResult, str]] = {}
+                cumulative_c_tokens = 0
+                spilled = False
+
+                for j in range(idx, c_run_end):
+                    c_call = batch[j]
+                    if (
+                        self.max_tool_calls is not None
+                        and self._tool_call_count >= self.max_tool_calls
+                    ):
+                        raise AgentLoopLimitError(
+                            f"Family session reached max_tool_calls={self.max_tool_calls}"
+                        )
+                    self._tool_call_count += 1
+                    is_staged = c_call.name in STAGED_PREVIEW_CLASS_C_TOOLS
+                    c_outcome, c_json = self._execute_single_tool(
+                        c_call, staged=is_staged
+                    )
+                    c_bytes = len(c_json.encode("utf-8"))
+                    c_est_tokens = self.tool_bpt_tracker.estimate_tokens(c_bytes)
+                    shadow_results[c_call.call_id] = (c_outcome, c_json)
+                    cumulative_c_tokens += c_est_tokens
+
+                    if (
+                        self._latest_prompt_tokens >= self.thresholds.min_compaction_floor
+                        and self._latest_prompt_tokens + turn_delta_tokens + cumulative_c_tokens
+                        > self.thresholds.hard_reserve_watermark
+                    ):
+                        # Cutpoint 2 Pre-Spill! Stop executing call_{j+1..n} pre-compaction
+                        # and defer the ENTIRE suffix batch[idx:] together in original order!
+                        self.session_context.discard_staged_previews()
+                        self._run_compaction(
+                            reason="prespill",
+                            definitions=definitions,
+                            deferred_calls=batch[idx:],
+                            precomputed_class_c=shadow_results,
+                        )
+                        spilled = True
+                        compacted_this_turn = True
+                        break
+
+                if spilled:
+                    break
+
+                # Whole Class C run fits cleanly <= hard_reserve_watermark: deliver immediately (zero wasted CPU!)
+                self.session_context.commit_staged_previews()
+                for j in range(idx, c_run_end):
+                    c_call = batch[j]
+                    c_outcome, c_json = shadow_results[c_call.call_id]
+                    turn_executed_any_tool = True
+                    self._messages.append(
+                        LLMMessage(
+                            role=MessageRole.TOOL,
+                            content=c_json,
+                            tool_call_id=c_call.call_id,
+                            name=c_call.name,
+                        )
+                    )
+                    c_bytes = len(c_json.encode("utf-8"))
+                    self._pending_tool_bytes_since_last_request += c_bytes
+                    turn_delta_tokens += self.tool_bpt_tracker.estimate_tokens(c_bytes)
+                    corr = self._record_tool_outcome_for_stall(c_call, c_outcome)
+                    if corr is not None:
+                        pending_correction = corr
+                idx = c_run_end
+
+            if self.session_context.finalized:
+                break
+
+            # Advance projected prompt tokens if we did not compact this turn
+            if not compacted_this_turn:
+                self._latest_prompt_tokens += turn_delta_tokens
+                self._sync_context_telemetry()
+
+                # Check post-tool HITL drain before Soft-Zone decision
+                self._drain_human_interventions(
+                    inject_into_prompt=True,
+                    require_next_turn=True,
+                )
+
+                # Voluntary compact_context (Class A1) takes priority if requested cleanly
+                if (
+                    self.session_context.pending_voluntary_compaction is not None
+                    and pending_correction is None
+                    and self.telemetry.last_compaction_turn != self._turn_count
+                ):
+                    self.session_context.pending_voluntary_compaction = None
+                    self._run_compaction(
+                        reason="voluntary",
+                        definitions=definitions,
+                    )
+                    compacted_this_turn = True
+                # Cutpoint 1: Post-A1 Soft-Zone opportunistic compaction ([330k-388k])
+                elif (
+                    saw_a1_milestone
+                    and self._latest_prompt_tokens
+                    >= self.thresholds.opportunistic_soft_watermark
+                    and pending_correction is None
+                    and not self._human_reply_shield_active
+                    and self.telemetry.last_compaction_turn != self._turn_count
+                ):
+                    self._run_compaction(
+                        reason="soft_milestone",
+                        definitions=definitions,
+                    )
+                    compacted_this_turn = True
+
+            if pending_correction is not None:
+                self._messages.append(
+                    LLMMessage(role=MessageRole.USER, content=pending_correction)
+                )
+
+            # Clear 1-turn Human-Reply Shield once the agent has completed a responsive tool turn
+            # at or after ``_human_shield_min_clear_turn``.
+            if (
+                self._human_reply_shield_active
+                and turn_executed_any_tool
+                and (
+                    self._human_shield_min_clear_turn is None
+                    or self._turn_count >= self._human_shield_min_clear_turn
+                )
+            ):
+                self._human_reply_shield_active = False
+                self._human_shield_min_clear_turn = None
+
+        final_board = self.workspace.render_working_board(
+            context_tokens_used=self._latest_prompt_tokens,
+            context_ceiling_tokens=self.thresholds.ceiling_tokens,
+            soft_compaction_watermark_tokens=self.thresholds.opportunistic_soft_watermark,
+            hard_reserve_watermark_tokens=self.thresholds.hard_reserve_watermark,
+            compaction_count=self.telemetry.total_compactions,
+        )
+        return FamilySessionResult(
+            run_id=self.run_id,
+            dataset_id=self.workspace.dataset_id,
+            final_rev=self.workspace.rev,
+            turn_count=self._turn_count,
+            tool_call_count=self._tool_call_count,
+            finalized=self.session_context.finalized,
+            working_board=final_board,
+            compaction_telemetry=self.telemetry,
+            tool_bpt_state=self.tool_bpt_tracker.state(),
+            compaction_notebooks=tuple(self.compaction_notebooks),
+            human_interventions_log=tuple(self.session_context.human_interventions_log),
+            prompt_messages=tuple(self._messages.prompt),
+            audit_messages=tuple(self._messages.audit),
+            total_cost_usd=round(self._total_cost_usd, 6),
+            elapsed_seconds=round(max(0.0, time.monotonic() - self._started_monotonic), 4),
+        )
+
+    def export_workspace_checkpoint_state(self) -> Any:
+        """Export full v4.0 ``WorkspaceSessionCheckpoint`` payload for atomic persistence."""
+        from cognate_reconstruction.traversal.checkpoint import WorkspaceSessionCheckpoint
+
+        latest_snap, delta_journal, id_counters = self.workspace.export_checkpoint_state()
+        return WorkspaceSessionCheckpoint(
+            dataset_id=self.workspace.dataset_id,
+            wordlist_input=self.workspace.wordlist_input,
+            latest_snapshot=latest_snap,
+            delta_journal=delta_journal,
+            id_counters=id_counters,
+            active_focus_node_ids=latest_snap.active_focus_node_ids,
+            prompt_messages=tuple(self._messages.prompt),
+            audit_messages=tuple(self._messages.audit),
+            human_interventions_log=tuple(self.session_context.human_interventions_log),
+            compaction_notebooks=tuple(self.compaction_notebooks),
+            tool_bpt_state=self.tool_bpt_tracker.state(),
+            compaction_telemetry=self.telemetry,
+            active_runtime_handles=self.session_context.active_runtime_handles(),
+            turn_count=self._turn_count,
+            tool_call_count=self._tool_call_count,
+            compaction_watermark_tokens=self.thresholds.ceiling_tokens,
+            human_reply_shield_active=self._human_reply_shield_active,
+            finalized=self.session_context.finalized,
+        )
+
+    @classmethod
+    def from_workspace_checkpoint_state(
+        cls,
+        provider: LLMProvider,
+        session_state: Any,
+        *,
+        registry: ToolRegistry | None = None,
+        instructions: str = DEFAULT_FAMILY_SYSTEM_INSTRUCTIONS,
+        compaction_watermark_tokens: int | None = None,
+        max_turns: int | str | None = None,
+        max_turns_explicit: bool = False,
+        max_tool_calls: int | str | None = None,
+        max_tool_calls_explicit: bool = False,
+        max_total_cost_usd: float | None = None,
+        max_run_seconds: float | None = None,
+        hitl_drain_fn: HitlDrainFn | None = None,
+        event_listener: EventListener | None = None,
+        run_id: str | None = None,
+    ) -> FamilySessionOrchestrator:
+        """Resume a continuous family session seamlessly from a v4.0 checkpoint."""
+        workspace = FamilyWorkspace.from_checkpoint_state(
+            session_state.wordlist_input,
+            latest_snapshot=session_state.latest_snapshot,
+            delta_journal=session_state.delta_journal,
+            id_counters=session_state.id_counters,
+        )
+        effective_wm = (
+            compaction_watermark_tokens
+            if compaction_watermark_tokens is not None
+            else session_state.compaction_watermark_tokens
+        )
+        orch = cls(
+            provider,
+            workspace,
+            registry=registry,
+            instructions=instructions,
+            compaction_watermark_tokens=effective_wm,
+            max_turns=max_turns,
+            max_turns_explicit=max_turns_explicit,
+            max_tool_calls=max_tool_calls,
+            max_tool_calls_explicit=max_tool_calls_explicit,
+            max_total_cost_usd=max_total_cost_usd,
+            max_run_seconds=max_run_seconds,
+            hitl_drain_fn=hitl_drain_fn,
+            event_listener=event_listener,
+            run_id=run_id,
+        )
+        orch.session_context = FamilySessionContext(
+            workspace,
+            thresholds=orch.thresholds,
+            handles=session_state.active_runtime_handles,
+        )
+        orch.session_context.human_interventions_log = list(
+            session_state.human_interventions_log
+        )
+        orch.session_context.finalized = bool(session_state.finalized)
+        orch.tool_bpt_tracker = ToolBptTracker(session_state.tool_bpt_state)
+        orch.telemetry = copy.deepcopy(session_state.compaction_telemetry)
+        orch.compaction_notebooks = list(session_state.compaction_notebooks)
+        orch._messages = _MessageLog(
+            audit=list(session_state.audit_messages),
+            prompt=list(session_state.prompt_messages),
+        )
+        if orch._messages.prompt:
+            orch._system_message = orch._messages.prompt[0]
+            if len(orch._messages.prompt) > 1:
+                orch._initial_user_message = orch._messages.prompt[1]
+        orch._turn_count = int(session_state.turn_count)
+        orch._tool_call_count = int(session_state.tool_call_count)
+        orch._human_reply_shield_active = bool(session_state.human_reply_shield_active)
+        orch._latest_prompt_tokens = _estimate_prompt_tokens(orch._messages.prompt)
+        orch._sync_context_telemetry()
+        orch.workspace.emit_event(
+            "session_resumed",
+            summary=f"Resumed family session {orch.run_id} at rev={workspace.rev}, turn={orch._turn_count}",
+        )
+        return orch
+
+
+__all__ = [
+    "DEFAULT_FAMILY_MAX_TOOL_CALLS",
+    "DEFAULT_FAMILY_MAX_TURNS",
+    "DEFAULT_FAMILY_SYSTEM_INSTRUCTIONS",
+    "FamilySessionContext",
+    "FamilySessionOrchestrator",
+    "FamilySessionResult",
+    "HitlDrainFn",
+    "build_initial_family_user_message",
+    "format_human_intervention_message",
+    "parse_optional_session_limit",
+    "resolve_family_session_budgets",
+]

@@ -8,6 +8,26 @@ from typing import Annotated, Any
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+def min_length_str(min_length: int) -> Any:
+    """Build a Pydantic v2 ``Annotated[str, StringConstraints(...)]`` enforcing ``min_length`` after stripping.
+
+    Unlike ``NonEmptyStr = Field(min_length=N)`` (where the outer ``Field`` metadata does
+    not override ``NonEmptyStr``'s inner ``StringConstraints(min_length=1)`` in Pydantic v2),
+    this helper guarantees both runtime validation and ``model_json_schema()['minLength'] == N``.
+    """
+    if isinstance(min_length, bool) or not isinstance(min_length, int) or min_length < 1:
+        raise ValueError(f"min_length must be a positive integer, got {min_length!r}")
+    return Annotated[str, StringConstraints(strip_whitespace=True, min_length=min_length)]
+
+
+MinLen8Str = min_length_str(8)
+MinLen10Str = min_length_str(10)
+MinLen12Str = min_length_str(12)
+MinLen16Str = min_length_str(16)
+MinLen20Str = min_length_str(20)
+MinLen24Str = min_length_str(24)
 MORPHOLOGICAL_BOUNDARY_TOKENS: frozenset[str] = frozenset({"+", "-"})
 
 
