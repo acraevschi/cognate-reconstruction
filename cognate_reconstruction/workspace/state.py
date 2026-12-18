@@ -449,11 +449,33 @@ class FamilyWorkspace:
     def snapshots(self) -> WorkspaceSnapshotStore:
         return self._snapshots
 
+    @property
+    def root_ambiguity_declared(self) -> bool:
+        return self.current_snapshot.root_ambiguity_declared
+
     def get_snapshot(self, rev: int) -> WorkspaceSnapshot:
         return self._snapshots.get(rev)
 
     def id_counters(self) -> WorkspaceIdCounters:
         return self.id_allocator.snapshot()
+
+    def descendant_leaves(self, node_id: str) -> frozenset[str]:
+        """Return the set of leaf taxon IDs descending from ``node_id`` in the current snapshot."""
+        nodes = self.current_snapshot.nodes
+        if node_id not in nodes:
+            return frozenset()
+        leaves: set[str] = set()
+        stack = [node_id]
+        while stack:
+            current = stack.pop()
+            node = nodes.get(current)
+            if node is None:
+                continue
+            if node.is_leaf:
+                leaves.add(current)
+            else:
+                stack.extend(node.children)
+        return frozenset(leaves)
 
     def check_archived_clade_duplicate(
         self,
@@ -461,18 +483,48 @@ class FamilyWorkspace:
         *,
         reopen_archived_id: str | None = None,
     ) -> ArchivedCladeRecord | None:
-        """Zero-token Python duplicate guard checking ``frozenset(children)`` against all archived clades.
+        """Zero-token Python duplicate guard checking children & descendant leaf sets against all archived clades.
 
-        Returns the blocking ``ArchivedCladeRecord`` if ``frozenset(children)`` matches a
-        previously dissolved clade and ``reopen_archived_id`` does not explicitly match it.
+        Checks 100% of ``FamilyWorkspace.archived_clades`` (even entries scrolled off
+        Tier B's 10-tombstone cap or outside ``active_focus_node_ids``). Returns the
+        most recent blocking ``ArchivedCladeRecord`` if ``frozenset(children)`` or the
+        resolved descendant leaf set matches a previously dissolved clade and
+        ``reopen_archived_id`` does not explicitly match that archive ID.
         """
-        target = frozenset(children)
+        nodes = self.current_snapshot.nodes
+        target_children = frozenset(children)
+        target_leaves_set: set[str] = set()
+        for child_id in children:
+            if child_id in nodes:
+                target_leaves_set.update(self.descendant_leaves(child_id))
+            else:
+                target_leaves_set.add(child_id)
+        target_leaves = frozenset(target_leaves_set)
+
+        matches: list[ArchivedCladeRecord] = []
         for rec in self.current_snapshot.archived_clades:
-            if frozenset(rec.member_children) == target:
-                if reopen_archived_id == rec.archive_id:
-                    return None
-                return rec
-        return None
+            rec_children = frozenset(rec.member_children)
+            if rec.member_leaf_ids:
+                rec_leaves = frozenset(rec.member_leaf_ids)
+            else:
+                resolved: set[str] = set()
+                for member in rec.member_children:
+                    if member in nodes:
+                        resolved.update(self.descendant_leaves(member))
+                    else:
+                        resolved.add(member)
+                rec_leaves = frozenset(resolved)
+            if rec_children == target_children or (
+                len(target_leaves) >= 2 and rec_leaves == target_leaves
+            ):
+                matches.append(rec)
+
+        if not matches:
+            return None
+        latest_match = matches[-1]
+        if reopen_archived_id == latest_match.archive_id:
+            return None
+        return latest_match
 
     def commit_mutation(
         self,
@@ -722,7 +774,11 @@ class FamilyWorkspace:
                 items.append(pr.model_dump(mode="json"))
         elif kind == "archived_clades":
             for rec in snap.archived_clades:
-                if scope and scope not in (rec.dissolved_node_id, *rec.member_children):
+                if scope and scope not in (
+                    rec.dissolved_node_id,
+                    *rec.member_children,
+                    *rec.member_leaf_ids,
+                ):
                     continue
                 items.append(rec.model_dump(mode="json"))
         elif kind == "cognate_clusters":

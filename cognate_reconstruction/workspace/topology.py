@@ -1,0 +1,3102 @@
+"""Deterministic polytomy topology, clade-consistency, merger-asymmetry rooting & revert engine.
+
+Operates atomically on ``FamilyWorkspace`` with ZERO numeric branch lengths:
+- ``propose_clade``: groups 2..k-1 direct children with 0-token Python duplicate guard
+  over 100% of ``archived_clades`` (preserving polytomies on remaining siblings).
+- ``test_clade_consistency``: read-only projection of overlay-applied non-borrowed
+  correspondence patterns onto the topology (synapomorphies, 4-gamete conflicts,
+  relative-chronology prefix violations, alternative bipartitions).
+- ``dissolve_clade``: surgical undo archiving full rejection rationale while strictly
+  preserving borrowings, semantic shifts, morpheme patterns, emendations, promoted
+  revisions, and cognate clusters.
+- ``move_subclade``: acyclic reparenting with optional unary old-parent collapse.
+- ``diagnose_root_asymmetries``: pure comparative rooting diagnostics (irreversible
+  2-to-1 mergers, lost-trigger/counterbleeding asymmetry, directional phonetic
+  naturalness, optional paradigm IR — ZERO branch-length heuristics).
+- ``reroot_tree``: ``split_edge`` or ``promote_node_to_root`` with reversed-edge
+  ``needs_reorientation`` diagnostics and ``root_ambiguity_declared`` persistence.
+- ``revert_workspace``: monotonic snapshot rollback preserving ``archived_clades``,
+  optional lexical annotations, and ``reverted_history_notes`` breadcrumbs.
+"""
+
+from __future__ import annotations
+
+import math
+import unicodedata
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from cognate_reconstruction.agent.error_codes import ToolInputError
+from cognate_reconstruction.alignment.lingpy_adapter import LingPyAligner
+from cognate_reconstruction.alignment.protocol import AlignmentFailure
+from cognate_reconstruction.alignment.short_ids import (
+    WorkspaceIdAllocator,
+    format_pattern_id,
+    validate_branch_rule_id,
+)
+from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
+from cognate_reconstruction.schemas.wordlist_input import InputForm
+from cognate_reconstruction.schemas.workspace import (
+    ArchivedCladeRecord,
+    MutationCommitResult,
+    OrderedSoundRule,
+    TreeNodeState,
+    WorkspaceSnapshot,
+)
+from cognate_reconstruction.workspace.board import render_topology_ascii
+from cognate_reconstruction.workspace.state import FamilyWorkspace
+
+# =============================================================================
+# Phonological Classes & Directional Naturalness Tables (Zero Branch Lengths)
+# =============================================================================
+
+_VOWELS: frozenset[str] = frozenset(
+    {
+        "a", "e", "i", "o", "u", "y", "ə", "ɛ", "ɔ", "ɪ", "ʊ", "æ", "ø", "œ",
+        "ɨ", "ʉ", "ɯ", "ɤ", "ʌ", "ɑ", "ɒ", "ɐ", "ɶ",
+        "aː", "eː", "iː", "oː", "uː", "yː", "ɛː", "ɔː", "əː", "ɑː",
+    }
+)
+_FRONT_VOWELS: frozenset[str] = frozenset(
+    {"i", "e", "y", "ɪ", "ɛ", "æ", "ø", "œ", "iː", "eː", "yː", "ɛː", "j"}
+)
+_VOICELESS_STOPS: frozenset[str] = frozenset({"p", "t", "ʈ", "c", "k", "q", "ʔ"})
+_VOICED_STOPS: frozenset[str] = frozenset({"b", "d", "ɖ", "ɟ", "g", "ɡ", "ɢ"})
+_STOPS: frozenset[str] = _VOICELESS_STOPS | _VOICED_STOPS
+_FRICATIVES: frozenset[str] = frozenset(
+    {"ɸ", "β", "f", "v", "θ", "ð", "s", "z", "ʃ", "ʒ", "ʂ", "ʐ", "ɕ", "ʑ", "ç", "ʝ", "x", "ɣ", "χ", "ʁ", "ħ", "ʕ", "h", "ɦ"}
+)
+_AFFRICATES: frozenset[str] = frozenset({"pf", "ts", "dz", "tʃ", "dʒ", "tɕ", "dʑ", "tʂ", "dʐ"})
+_PALATALS: frozenset[str] = frozenset({"ʃ", "ʒ", "tʃ", "dʒ", "ɕ", "ʑ", "tɕ", "dʑ", "c", "ɟ", "ç", "ʝ", "ɲ", "ʎ"})
+_VELARS_UVULARS: frozenset[str] = frozenset({"k", "g", "ɡ", "x", "ɣ", "q", "ɢ", "χ", "ʁ"})
+_VOICELESS_OBSTRUENTS: frozenset[str] = frozenset(
+    {"p", "t", "ʈ", "c", "k", "q", "f", "ɸ", "θ", "s", "ʃ", "ɕ", "ç", "x", "χ", "ts", "tʃ", "tɕ"}
+)
+_VOICED_OBSTRUENTS: frozenset[str] = frozenset(
+    {"b", "d", "ɖ", "ɟ", "g", "ɡ", "ɢ", "v", "β", "ð", "z", "ʒ", "ʑ", "ʝ", "ɣ", "ʁ", "dz", "dʒ", "dʑ"}
+)
+
+# Directional naturalness pairs: (src, dst) -> (cost, label).
+# Lower cost = diachronically natural downward change; reverse is penalized as fortition/backing.
+_NATURAL_DIRECTED_CHANGES: dict[tuple[str, str], tuple[float, str]] = {
+    # Spirantization / lenition
+    ("p", "f"): (1.0, "lenition_spirantization"),
+    ("p", "ɸ"): (1.0, "lenition_spirantization"),
+    ("p", "v"): (1.2, "lenition_spirantization"),
+    ("p", "β"): (1.2, "lenition_spirantization"),
+    ("b", "β"): (1.0, "lenition_spirantization"),
+    ("b", "v"): (1.0, "lenition_spirantization"),
+    ("b", "w"): (1.2, "lenition_gliding"),
+    ("t", "θ"): (1.0, "lenition_spirantization"),
+    ("t", "s"): (1.0, "lenition_assibilation"),
+    ("t", "ð"): (1.2, "lenition_spirantization"),
+    ("t", "ts"): (1.1, "affrication"),
+    ("d", "ð"): (1.0, "lenition_spirantization"),
+    ("d", "z"): (1.1, "lenition_assibilation"),
+    ("k", "x"): (1.0, "lenition_spirantization"),
+    ("k", "χ"): (1.1, "lenition_spirantization"),
+    ("g", "ɣ"): (1.0, "lenition_spirantization"),
+    ("ɡ", "ɣ"): (1.0, "lenition_spirantization"),
+    ("q", "χ"): (1.0, "lenition_spirantization"),
+    ("q", "x"): (1.1, "lenition_spirantization"),
+    ("q", "ʁ"): (1.2, "lenition_spirantization"),
+    ("q", "k"): (1.1, "uvular_fronting_merger"),
+    ("ɢ", "ʁ"): (1.0, "lenition_spirantization"),
+    ("ɢ", "g"): (1.1, "uvular_fronting_merger"),
+    # Debuccalization
+    ("s", "h"): (1.1, "debuccalization"),
+    ("f", "h"): (1.1, "debuccalization"),
+    ("ɸ", "h"): (1.1, "debuccalization"),
+    ("x", "h"): (1.0, "debuccalization"),
+    ("χ", "h"): (1.0, "debuccalization"),
+    ("θ", "h"): (1.2, "debuccalization"),
+    ("p", "h"): (1.2, "debuccalization"),
+    ("t", "ʔ"): (1.1, "debuccalization"),
+    ("k", "ʔ"): (1.1, "debuccalization"),
+    ("q", "ʔ"): (1.0, "debuccalization"),
+    ("p", "ʔ"): (1.2, "debuccalization"),
+    # Palatalization
+    ("k", "ʃ"): (1.1, "palatalization"),
+    ("k", "tʃ"): (1.0, "palatalization"),
+    ("k", "tɕ"): (1.0, "palatalization"),
+    ("k", "c"): (1.0, "palatalization"),
+    ("k", "ɕ"): (1.1, "palatalization"),
+    ("g", "ʒ"): (1.1, "palatalization"),
+    ("g", "dʒ"): (1.0, "palatalization"),
+    ("ɡ", "dʒ"): (1.0, "palatalization"),
+    ("t", "tʃ"): (1.0, "palatalization"),
+    ("t", "ʃ"): (1.1, "palatalization"),
+    ("d", "dʒ"): (1.0, "palatalization"),
+    ("s", "ʃ"): (1.0, "palatalization"),
+    ("s", "ɕ"): (1.0, "palatalization"),
+    ("z", "ʒ"): (1.0, "palatalization"),
+    # Voicing lenition
+    ("p", "b"): (1.2, "voicing"),
+    ("t", "d"): (1.2, "voicing"),
+    ("k", "g"): (1.2, "voicing"),
+    ("k", "ɡ"): (1.2, "voicing"),
+    ("f", "v"): (1.2, "voicing"),
+    ("θ", "ð"): (1.1, "voicing"),
+    ("s", "z"): (1.2, "voicing"),
+    ("ʃ", "ʒ"): (1.2, "voicing"),
+    ("x", "ɣ"): (1.2, "voicing"),
+    ("χ", "ʁ"): (1.2, "voicing"),
+    # Rhotacism
+    ("z", "r"): (1.2, "rhotacism"),
+    ("s", "r"): (1.4, "rhotacism"),
+}
+
+_UNNATURAL_REVERSE_CHANGES: dict[tuple[str, str], tuple[float, str]] = {
+    ("f", "p"): (3.8, "unnatural_fortition"),
+    ("ɸ", "p"): (3.8, "unnatural_fortition"),
+    ("v", "p"): (4.0, "unnatural_fortition"),
+    ("β", "p"): (4.0, "unnatural_fortition"),
+    ("θ", "t"): (3.6, "unnatural_fortition"),
+    ("s", "t"): (3.8, "unnatural_fortition"),
+    ("ð", "t"): (3.8, "unnatural_fortition"),
+    ("x", "k"): (3.8, "unnatural_fortition"),
+    ("χ", "k"): (3.8, "unnatural_fortition"),
+    ("χ", "q"): (3.8, "unnatural_fortition"),
+    ("x", "q"): (3.8, "unnatural_fortition"),
+    ("ʁ", "q"): (3.8, "unnatural_fortition"),
+    ("k", "q"): (3.5, "unnatural_uvular_backing"),
+    ("g", "ɢ"): (3.5, "unnatural_uvular_backing"),
+    ("h", "s"): (4.0, "unnatural_buccalization"),
+    ("h", "f"): (4.0, "unnatural_buccalization"),
+    ("h", "x"): (3.8, "unnatural_buccalization"),
+    ("h", "χ"): (4.0, "unnatural_buccalization"),
+    ("h", "p"): (4.2, "unnatural_buccalization"),
+    ("h", "t"): (4.2, "unnatural_buccalization"),
+    ("h", "k"): (4.2, "unnatural_buccalization"),
+    ("ʔ", "p"): (4.0, "unnatural_buccalization"),
+    ("ʔ", "t"): (4.0, "unnatural_buccalization"),
+    ("ʔ", "k"): (4.0, "unnatural_buccalization"),
+    ("ʔ", "q"): (4.0, "unnatural_buccalization"),
+    ("ʃ", "k"): (3.8, "unnatural_depalatalization"),
+    ("tʃ", "k"): (3.8, "unnatural_depalatalization"),
+    ("ɕ", "k"): (3.8, "unnatural_depalatalization"),
+    ("tɕ", "k"): (3.8, "unnatural_depalatalization"),
+    ("ʒ", "g"): (3.8, "unnatural_depalatalization"),
+    ("dʒ", "g"): (3.8, "unnatural_depalatalization"),
+}
+
+# Pairs of closely related allophones/reflexes that can co-occur inside one clade
+# (e.g. daughter-private voicing θ > ð) while remaining disjoint from outgroup reflexes.
+_CLOSE_ALLOPHONE_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"θ", "ð"}),
+    frozenset({"f", "v", "ɸ", "β"}),
+    frozenset({"s", "z"}),
+    frozenset({"ʃ", "ʒ", "tʃ", "dʒ"}),
+    frozenset({"p", "b"}),
+    frozenset({"t", "d"}),
+    frozenset({"k", "g", "ɡ"}),
+    frozenset({"x", "ɣ", "χ", "ʁ"}),
+    frozenset({"u", "o"}),
+    frozenset({"i", "e"}),
+)
+
+# Common plausible stop ancestor hints for pairs of derived fricatives/dorsals
+_COMMON_ANCESTOR_HINTS: tuple[tuple[frozenset[str], str], ...] = (
+    (frozenset({"θ", "s"}), "t"),
+    (frozenset({"ð", "s"}), "t"),
+    (frozenset({"θ", "z"}), "t"),
+    (frozenset({"f", "h"}), "p"),
+    (frozenset({"ɸ", "h"}), "p"),
+    (frozenset({"k", "χ"}), "q"),
+    (frozenset({"k", "x"}), "q"),
+    (frozenset({"χ", "h"}), "q"),
+    (frozenset({"s", "h"}), "s"),
+)
+
+_VOICED_TO_VOICELESS: dict[str, str] = {
+    "b": "p", "d": "t", "g": "k", "ɡ": "k", "v": "f", "ð": "θ", "z": "s", "ʒ": "ʃ", "ɣ": "x", "ʁ": "χ",
+}
+
+
+def _norm_tok(token: str) -> str:
+    return unicodedata.normalize("NFC", token.strip())
+
+
+def _is_vowel(token: str | None) -> bool:
+    if not token:
+        return False
+    base = _norm_tok(token)
+    if base in _VOWELS:
+        return True
+    return base[0] in _VOWELS
+
+
+def _is_front_vowel(token: str | None) -> bool:
+    if not token:
+        return False
+    base = _norm_tok(token)
+    return base in _FRONT_VOWELS or base[0] in {"i", "e", "y", "ɪ", "ɛ", "æ"}
+
+
+def _are_close_allophones(reflexes: set[str]) -> bool:
+    if len(reflexes) <= 1:
+        return True
+    return any(reflexes <= grp for grp in _CLOSE_ALLOPHONE_GROUPS)
+
+
+def _directional_change_cost(
+    src: str | None,
+    dst: str | None,
+    *,
+    right_front_ratio: float = 0.0,
+    word_final_ratio: float = 0.0,
+    intervocalic_ratio: float = 0.0,
+) -> tuple[float, str]:
+    """Return ``(cost, mechanism_label)`` for diachronic change ``src -> dst`` (no branch lengths)."""
+    if src == dst:
+        return (0.0, "retention")
+    if src is None:
+        return (4.5, "unnatural_epenthesis")
+    if dst is None:
+        if word_final_ratio >= 0.55 and _is_vowel(src):
+            return (1.1, "final_apocope")
+        if word_final_ratio >= 0.55:
+            return (1.4, "final_loss")
+        return (1.8, "segment_loss")
+
+    s = _norm_tok(src)
+    d = _norm_tok(dst)
+    if s == d:
+        return (0.0, "retention")
+
+    # Context-conditioned asymmetries
+    if right_front_ratio >= 0.60:
+        if s in {"k", "g", "ɡ", "t", "d", "s", "z"} and d in _PALATALS:
+            return (0.95, "conditioned_palatalization")
+        if s in _PALATALS and d in {"k", "g", "ɡ"}:
+            return (3.9, "unnatural_depalatalization_before_front")
+
+    if intervocalic_ratio >= 0.55:
+        if s in _VOICELESS_OBSTRUENTS and _VOICED_TO_VOICELESS.get(d) == s:
+            return (0.95, "intervocalic_voicing")
+        if d in _VOICELESS_OBSTRUENTS and _VOICED_TO_VOICELESS.get(s) == d:
+            return (3.2, "unnatural_intervocalic_devoicing")
+
+    if word_final_ratio >= 0.55:
+        if s in _VOICED_OBSTRUENTS and _VOICED_TO_VOICELESS.get(s) == d:
+            return (1.0, "final_devoicing")
+        if d in _VOICED_OBSTRUENTS and _VOICED_TO_VOICELESS.get(d) == s:
+            return (3.4, "unnatural_final_voicing")
+
+    if (s, d) in _NATURAL_DIRECTED_CHANGES:
+        return _NATURAL_DIRECTED_CHANGES[(s, d)]
+    if (s, d) in _UNNATURAL_REVERSE_CHANGES:
+        return _UNNATURAL_REVERSE_CHANGES[(s, d)]
+
+    # Neutral / symmetric sound change (vowels, liquids, nasals, same-manner lateral shifts)
+    return (2.0, "neutral_change")
+
+
+def _candidate_ancestral_states(observed: set[str | None]) -> list[str | None]:
+    states: list[str | None] = sorted(
+        (s for s in observed if s is not None),
+        key=lambda x: x,
+    )
+    non_null = {s for s in observed if s is not None}
+    for pair, ancestor in _COMMON_ANCESTOR_HINTS:
+        if pair <= non_null and ancestor not in non_null:
+            states.append(ancestor)
+            non_null.add(ancestor)
+    if None in observed:
+        states.append(None)
+    return states
+
+
+# =============================================================================
+# Overlay-Applied Workspace Correspondence Extraction
+# =============================================================================
+
+@dataclass(frozen=True)
+class _ActiveForm:
+    form_id: str
+    taxon_id: str
+    concept_id: str
+    segments: tuple[str, ...]
+    candidate_rank: int | None
+    witness_role: str | None
+
+
+@dataclass(frozen=True)
+class _ColumnWitness:
+    group_id: str
+    concept_id: str
+    column_index: int
+    reflexes: dict[str, str | None]
+    left_context: dict[str, str]
+    right_context: dict[str, str]
+
+
+@dataclass
+class _CorrespondencePattern:
+    pattern_id: str
+    reflexes: dict[str, str | None]
+    support: int
+    example_concepts: tuple[str, ...]
+    witnesses: tuple[_ColumnWitness, ...]
+    right_front_ratio: float
+    word_final_ratio: float
+    intervocalic_ratio: float
+    dominant_context: str
+    is_conditioned_homoplasy_prone: bool
+    homoplasy_reason: str | None
+    specificity_bits: float
+    is_merger_participant: bool = False
+
+
+@dataclass(frozen=True)
+class _MergerPair:
+    pattern_a_id: str
+    pattern_b_id: str
+    merged_taxa: frozenset[str]
+    distinguishing_taxa: frozenset[str]
+    merged_reflex: str
+    distinguished_reflexes: tuple[str, str]
+    support_a: int
+    support_b: int
+    shared_contexts: tuple[str, ...]
+
+
+def _apply_morpheme_patterns(
+    form: InputForm,
+    segments: tuple[str, ...],
+    snapshot: WorkspaceSnapshot,
+) -> tuple[str, ...]:
+    """Strip recurring affixes registered in active MorphemePatternRules for alignment."""
+    current = list(segments)
+    for mp in snapshot.morpheme_patterns:
+        if mp.language_id != form.taxon_id:
+            continue
+        if form.form_id in mp.exclude_form_ids:
+            continue
+        if mp.affected_form_ids and form.form_id not in mp.affected_form_ids:
+            continue
+        affix = list(mp.affix_segments)
+        n_aff = len(affix)
+        if n_aff == 0 or len(current) - n_aff < mp.min_stem_length:
+            continue
+        if mp.pattern_kind == "suffix" and current[-n_aff:] == affix:
+            current = current[:-n_aff]
+        elif mp.pattern_kind == "prefix" and current[:n_aff] == affix:
+            current = current[n_aff:]
+    return tuple(current)
+
+
+def _resolve_active_forms(workspace: FamilyWorkspace) -> list[_ActiveForm]:
+    """Resolve non-borrowed, overlay-applied active forms from FamilyWorkspace."""
+    snap = workspace.current_snapshot
+    active: list[_ActiveForm] = []
+    for form in workspace.wordlist_input.forms:
+        borrowing = snap.borrowings.get(form.form_id)
+        if borrowing is not None and borrowing.status == "borrowed":
+            continue
+
+        segs = form.segments
+        rev_key = f"{form.taxon_id}:{form.concept_id}"
+        if rev_key in snap.promoted_proto_revisions and form.witness_role != "relic_archaism":
+            segs = snap.promoted_proto_revisions[rev_key].revised_segments
+        if form.form_id in snap.orthography_emendations:
+            segs = snap.orthography_emendations[form.form_id].emended_segments
+
+        # Strip boundary tokens and active morpheme pattern affixes for phonological columns
+        phonetic = tuple(
+            _norm_tok(s) for s in segs if s not in form.morphological_boundary_tokens
+        )
+        phonetic = _apply_morpheme_patterns(form, phonetic, snap)
+        if not phonetic:
+            phonetic = tuple(
+                _norm_tok(s) for s in segs if s not in form.morphological_boundary_tokens
+            )
+        if not phonetic:
+            continue
+
+        active.append(
+            _ActiveForm(
+                form_id=form.form_id,
+                taxon_id=form.taxon_id,
+                concept_id=form.concept_id,
+                segments=phonetic,
+                candidate_rank=form.candidate_rank,
+                witness_role=form.witness_role,
+            )
+        )
+    return active
+
+
+def _pick_representative_form(
+    candidates: Sequence[_ActiveForm],
+    other_forms: Sequence[_ActiveForm],
+) -> _ActiveForm:
+    if len(candidates) == 1:
+        return candidates[0]
+    other_tokens = [set(f.segments) for f in other_forms]
+
+    def _score(cand: _ActiveForm) -> tuple[int, float, str]:
+        rank_bonus = 1 if cand.candidate_rank == 1 else 0
+        cand_set = set(cand.segments)
+        overlap = (
+            sum(len(cand_set & ot) / max(1, len(cand_set | ot)) for ot in other_tokens)
+            / max(1, len(other_tokens))
+            if other_tokens
+            else 0.0
+        )
+        return (rank_bonus, overlap, cand.form_id)
+
+    return max(candidates, key=_score)
+
+
+def _align_group_rows(
+    group_forms: Sequence[_ActiveForm],
+    aligner: LingPyAligner,
+) -> dict[str, tuple[str | None, ...]]:
+    """Align a homologous set of one-per-taxon active forms deterministically."""
+    if len(group_forms) < 2:
+        return {}
+    lexicons = [
+        LanguageLexicon(
+            variety_id=f.taxon_id,
+            name=f.taxon_id,
+            forms=(
+                LexicalForm(
+                    form_id=f.form_id,
+                    variety_id=f.taxon_id,
+                    concept_id="__grp__",
+                    segments=f.segments,
+                ),
+            ),
+        )
+        for f in sorted(group_forms, key=lambda x: x.taxon_id)
+    ]
+    try:
+        amap = aligner.align_multiple(
+            lexicons,
+            respect_cognate_sets=False,
+            include_boundaries=False,
+        )
+        if amap.alignments:
+            return {
+                member.variety_id: member.aligned_segments
+                for member in amap.alignments[0].members
+            }
+    except (AlignmentFailure, RuntimeError, ValueError):
+        pass
+
+    # Deterministic fallback: left-pad/right-pad to max length
+    max_len = max(len(f.segments) for f in group_forms)
+    return {
+        f.taxon_id: tuple(f.segments) + (None,) * (max_len - len(f.segments))
+        for f in group_forms
+    }
+
+
+def _extract_correspondence_patterns(
+    workspace: FamilyWorkspace,
+) -> tuple[list[_CorrespondencePattern], list[_MergerPair]]:
+    """Project active non-borrowed overlay-applied forms into P1..Pn patterns & 2-to-1 mergers."""
+    snap = workspace.current_snapshot
+    active_forms = _resolve_active_forms(workspace)
+    forms_by_id = {f.form_id: f for f in active_forms}
+    all_taxa = tuple(sorted(workspace.taxa_by_id.keys()))
+
+    # Build comparison groups: explicit cognate_clusters first, then per-concept groups
+    groups: list[tuple[str, str, list[_ActiveForm]]] = []
+    assigned_form_ids: set[str] = set()
+
+    for cg_id, cluster in sorted(snap.cognate_clusters.items()):
+        by_taxon: dict[str, list[_ActiveForm]] = defaultdict(list)
+        for fid in cluster.form_ids:
+            af = forms_by_id.get(fid)
+            if af is not None:
+                by_taxon[af.taxon_id].append(af)
+                assigned_form_ids.add(fid)
+        if len(by_taxon) < 2:
+            continue
+        all_group_candidates = [f for flist in by_taxon.values() for f in flist]
+        picked = [
+            _pick_representative_form(
+                flist, [o for o in all_group_candidates if o.taxon_id != tid]
+            )
+            for tid, flist in sorted(by_taxon.items())
+        ]
+        groups.append((cg_id, cluster.concept_id, picked))
+
+    remaining_by_concept: dict[str, dict[str, list[_ActiveForm]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for af in active_forms:
+        if af.form_id in assigned_form_ids:
+            continue
+        remaining_by_concept[af.concept_id][af.taxon_id].append(af)
+
+    for concept_id, by_taxon in sorted(remaining_by_concept.items()):
+        if len(by_taxon) < 2:
+            continue
+        all_concept_candidates = [f for flist in by_taxon.values() for f in flist]
+        picked = [
+            _pick_representative_form(
+                flist, [o for o in all_concept_candidates if o.taxon_id != tid]
+            )
+            for tid, flist in sorted(by_taxon.items())
+        ]
+        groups.append((f"concept:{concept_id}", concept_id, picked))
+
+    aligner = LingPyAligner()
+    columns_by_key: dict[tuple[tuple[str, str | None], ...], list[_ColumnWitness]] = defaultdict(list)
+
+    for group_id, concept_id, group_forms in groups:
+        aligned = _align_group_rows(group_forms, aligner)
+        if len(aligned) < 2:
+            continue
+        width = len(next(iter(aligned.values())))
+        for col_idx in range(width):
+            reflexes: dict[str, str | None] = {}
+            left_ctx: dict[str, str] = {}
+            right_ctx: dict[str, str] = {}
+            for tid in sorted(aligned.keys()):
+                row = aligned[tid]
+                tok = row[col_idx]
+                reflexes[tid] = tok
+                # Find nearest non-gap left and right neighbor for context analysis
+                left_tok = "#"
+                for j in range(col_idx - 1, -1, -1):
+                    if row[j] is not None:
+                        left_tok = row[j] or "#"
+                        break
+                right_tok = "#"
+                for j in range(col_idx + 1, width):
+                    if row[j] is not None:
+                        right_tok = row[j] or "#"
+                        break
+                left_ctx[tid] = left_tok
+                right_ctx[tid] = right_tok
+            # Skip all-gap columns
+            if all(v is None for v in reflexes.values()):
+                continue
+            key = tuple((tid, reflexes.get(tid)) for tid in all_taxa if tid in reflexes)
+            columns_by_key[key].append(
+                _ColumnWitness(
+                    group_id=group_id,
+                    concept_id=concept_id,
+                    column_index=col_idx,
+                    reflexes=reflexes,
+                    left_context=left_ctx,
+                    right_context=right_ctx,
+                )
+            )
+
+    # Sort deterministically by (-independent_etyma_support, key) and assign compact P1..Pn IDs
+    raw_items: list[tuple[int, tuple[tuple[str, str | None], ...], list[_ColumnWitness]]] = []
+    for key, witnesses in columns_by_key.items():
+        support = len({w.group_id for w in witnesses})
+        raw_items.append((support, key, witnesses))
+    raw_items.sort(
+        key=lambda item: (
+            -item[0],
+            tuple((tid, "" if tok is None else tok) for tid, tok in item[1]),
+        )
+    )
+
+    patterns: list[_CorrespondencePattern] = []
+    for idx, (support, key, witnesses) in enumerate(raw_items, start=1):
+        reflexes = dict(key)
+        n_w = max(1, len(witnesses))
+        front_hits = 0
+        final_hits = 0
+        intervoc_hits = 0
+        right_counts: Counter[str] = Counter()
+        left_counts: Counter[str] = Counter()
+        for w in witnesses:
+            # Evaluate context across attested taxa in this witness
+            r_vals = [v for v in w.right_context.values() if v]
+            l_vals = [v for v in w.left_context.values() if v]
+            if r_vals and (sum(1 for v in r_vals if _is_front_vowel(v)) / len(r_vals)) >= 0.5:
+                front_hits += 1
+            if r_vals and (sum(1 for v in r_vals if v == "#") / len(r_vals)) >= 0.5:
+                final_hits += 1
+            if (
+                r_vals
+                and l_vals
+                and (sum(1 for v in l_vals if _is_vowel(v)) / len(l_vals)) >= 0.5
+                and (sum(1 for v in r_vals if _is_vowel(v)) / len(r_vals)) >= 0.5
+            ):
+                intervoc_hits += 1
+            for v in set(r_vals):
+                right_counts[v] += 1
+            for v in set(l_vals):
+                left_counts[v] += 1
+
+        right_front_ratio = front_hits / n_w
+        word_final_ratio = final_hits / n_w
+        intervocalic_ratio = intervoc_hits / n_w
+
+        # Determine dominant environment label & homoplasy-prone specificity weight
+        distinct_non_null = {v for v in reflexes.values() if v is not None}
+        has_gap = any(v is None for v in reflexes.values())
+        dominant_context = "unconditioned"
+        is_homoplasy_prone = False
+        homoplasy_reason: str | None = None
+        specificity = 6.0
+
+        if len(distinct_non_null) <= 1 and not has_gap:
+            specificity = 0.0  # invariant retention
+        elif right_front_ratio >= 0.70 and (distinct_non_null & _PALATALS) and (
+            distinct_non_null & (_VELARS_UVULARS | {"t", "d", "s", "z"})
+        ):
+            dominant_context = "_ {i, e} (front vowel)"
+            is_homoplasy_prone = True
+            homoplasy_reason = "Common conditioned palatalization before front vowel (high parallel-drift risk)."
+            specificity = 2.4
+        elif intervocalic_ratio >= 0.70 and (distinct_non_null & _VOICELESS_OBSTRUENTS) and (
+            distinct_non_null & _VOICED_OBSTRUENTS
+        ):
+            dominant_context = "V _ V (intervocalic)"
+            is_homoplasy_prone = True
+            homoplasy_reason = "Common intervocalic voicing/lenition (moderate parallel-drift risk)."
+            specificity = 3.0
+        elif word_final_ratio >= 0.70 and has_gap and all(_is_vowel(v) for v in distinct_non_null):
+            dominant_context = "_ # (word-final)"
+            is_homoplasy_prone = True
+            homoplasy_reason = "Common word-final vowel apocope (prone to independent drift)."
+            specificity = 2.5
+        elif word_final_ratio >= 0.70 and (distinct_non_null & _VOICELESS_OBSTRUENTS) and (
+            distinct_non_null & _VOICED_OBSTRUENTS
+        ):
+            dominant_context = "_ # (word-final)"
+            is_homoplasy_prone = True
+            homoplasy_reason = "Common word-final obstruent devoicing (prone to independent drift)."
+            specificity = 2.6
+        else:
+            # Check context diversity: truly unconditioned shifts appear across multiple right/left tokens
+            if len(right_counts) >= 2 or len(left_counts) >= 2:
+                dominant_context = "unconditioned (multi-context)"
+                specificity = 6.2
+            else:
+                top_r = right_counts.most_common(1)[0][0] if right_counts else "_"
+                dominant_context = f"_ {top_r}"
+                specificity = 5.0
+
+        example_concepts = tuple(dict.fromkeys(w.concept_id for w in witnesses))[:5]
+        patterns.append(
+            _CorrespondencePattern(
+                pattern_id=format_pattern_id(idx),
+                reflexes=reflexes,
+                support=support,
+                example_concepts=example_concepts,
+                witnesses=tuple(witnesses),
+                right_front_ratio=round(right_front_ratio, 3),
+                word_final_ratio=round(word_final_ratio, 3),
+                intervocalic_ratio=round(intervocalic_ratio, 3),
+                dominant_context=dominant_context,
+                is_conditioned_homoplasy_prone=is_homoplasy_prone,
+                homoplasy_reason=homoplasy_reason,
+                specificity_bits=specificity,
+            )
+        )
+
+    # Detect irreversible 2-to-1 merger pairs across non-complementary patterns
+    mergers = _detect_merger_pairs(patterns)
+    merger_pids = {m.pattern_a_id for m in mergers} | {m.pattern_b_id for m in mergers}
+    for pat in patterns:
+        if pat.pattern_id in merger_pids and len({v for v in pat.reflexes.values() if v is not None}) >= 2:
+            pat.is_merger_participant = True
+            pat.specificity_bits = max(pat.specificity_bits, 8.2)
+
+    return patterns, mergers
+
+
+def _pattern_context_signature(pat: _CorrespondencePattern) -> set[tuple[str, str]]:
+    """Coarse phonological environment signature (left_class, right_class) for non-complementarity checks."""
+    sig: set[tuple[str, str]] = set()
+    for w in pat.witnesses:
+        for tid, rtok in w.right_context.items():
+            ltok = w.left_context.get(tid, "#")
+            l_cls = "#" if ltok == "#" else ("V" if _is_vowel(ltok) else "C")
+            r_cls = "#" if rtok == "#" else ("V_front" if _is_front_vowel(rtok) else ("V_other" if _is_vowel(rtok) else "C"))
+            sig.add((l_cls, r_cls))
+    return sig
+
+
+def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_MergerPair]:
+    """Identify non-complementary 2-to-1 merger pairs (merged on M, distinct on D)."""
+    mergers: list[_MergerPair] = []
+    seen_keys: set[tuple[frozenset[str], frozenset[str], str, frozenset[str]]] = set()
+
+    eligible = [
+        p
+        for p in patterns
+        if p.support >= 2
+        and not p.is_conditioned_homoplasy_prone
+        and all(v is not None for v in p.reflexes.values())
+    ]
+    ctx_sigs = {p.pattern_id: _pattern_context_signature(p) for p in eligible}
+
+    for i, pa in enumerate(eligible):
+        for pb in eligible[i + 1 :]:
+            common_taxa = set(pa.reflexes.keys()) & set(pb.reflexes.keys())
+            if len(common_taxa) < 2:
+                continue
+            # Non-complementarity check: environments must overlap (not conditioned allophones!)
+            shared_ctx = ctx_sigs[pa.pattern_id] & ctx_sigs[pb.pattern_id]
+            if not shared_ctx:
+                continue
+
+            # Partition common_taxa into taxa where pa == pb (merged) vs pa != pb (distinguished)
+            merged_by_val: dict[str, set[str]] = defaultdict(set)
+            distinguished_taxa: set[str] = set()
+            distinguished_pairs: Counter[tuple[str, str]] = Counter()
+            for tid in common_taxa:
+                ra = pa.reflexes[tid]
+                rb = pb.reflexes[tid]
+                if ra is None or rb is None:
+                    continue
+                if ra == rb:
+                    merged_by_val[ra].add(tid)
+                else:
+                    distinguished_taxa.add(tid)
+                    distinguished_pairs[(ra, rb)] += 1
+
+            if not merged_by_val or not distinguished_taxa:
+                continue
+
+            # Pick dominant merged reflex value
+            merged_reflex, merged_taxa = max(
+                merged_by_val.items(), key=lambda kv: (len(kv[1]), kv[0])
+            )
+            if not merged_taxa or not distinguished_taxa:
+                continue
+
+            # Ensure all merged_taxa truly have merged_reflex and distinguished_taxa keep a consistent contrast
+            (d_ra, d_rb), _ = distinguished_pairs.most_common(1)[0]
+            # Confirm it is a true 2-to-1 merger (at least one of d_ra, d_rb or both map onto merged_reflex)
+            dedup_key = (
+                frozenset(merged_taxa),
+                frozenset(distinguished_taxa),
+                merged_reflex,
+                frozenset({d_ra, d_rb}),
+            )
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            mergers.append(
+                _MergerPair(
+                    pattern_a_id=pa.pattern_id,
+                    pattern_b_id=pb.pattern_id,
+                    merged_taxa=frozenset(merged_taxa),
+                    distinguishing_taxa=frozenset(distinguished_taxa),
+                    merged_reflex=merged_reflex,
+                    distinguished_reflexes=(d_ra, d_rb),
+                    support_a=pa.support,
+                    support_b=pb.support,
+                    shared_contexts=tuple(sorted(f"{l}_{r}" for l, r in shared_ctx))[:4],
+                )
+            )
+
+    mergers.sort(
+        key=lambda m: (-(m.support_a + m.support_b), sorted(m.merged_taxa), m.merged_reflex)
+    )
+    return mergers
+
+
+# =============================================================================
+# Simple Forward Rule DSL Analyzer for Relative-Chronology Prefix Checks
+# =============================================================================
+
+@dataclass(frozen=True)
+class _ParsedSimpleRule:
+    rule_id: str
+    dsl: str
+    target_tokens: frozenset[str]
+    replacement_tokens: frozenset[str]  # empty set means deletion
+    is_deletion: bool
+    left_tokens: frozenset[str]
+    right_tokens: frozenset[str]
+    is_unconditional: bool
+    requires_word_final: bool
+
+
+def _expand_rule_class(token: str) -> set[str]:
+    t = _norm_tok(token)
+    if t in {"V", "$V", "$VOWEL", "$VOWELS"}:
+        return set(_VOWELS)
+    if t in {"C", "$C", "$CONSONANT", "$CONSONANTS"}:
+        return set(_STOPS | _FRICATIVES | _AFFRICATES | {"m", "n", "ŋ", "ɲ", "l", "r", "w", "j"})
+    if t in {"$STOP", "$STOPS"}:
+        return set(_STOPS)
+    if t in {"$FRONT_VOWEL", "$FRONT"}:
+        return set(_FRONT_VOWELS)
+    if t.startswith("{") and t.endswith("}"):
+        return {_norm_tok(item) for item in t[1:-1].split(",") if item.strip()}
+    return {t}
+
+
+def _parse_simple_dsl(rule: OrderedSoundRule) -> _ParsedSimpleRule | None:
+    """Lightweight deterministic parser for standard sound-rule DSL (supports M3 & M4 rules)."""
+    raw = rule.dsl.strip()
+    if ">" not in raw:
+        return None
+    lhs_part, rest = raw.split(">", 1)
+    # Strip optional '& TONE:=...' / '[tier=...]' suffixes safely
+    rest_clean = rest.split("&", 1)[0].split("[", 1)[0].strip()
+    if "/" in rest_clean:
+        rhs_part, env_part = rest_clean.split("/", 1)
+    else:
+        rhs_part, env_part = rest_clean, ""
+    lhs_toks = [t for t in lhs_part.strip().split() if t]
+    rhs_toks = [t for t in rhs_part.strip().split() if t]
+    if not lhs_toks:
+        return None
+
+    target_set: set[str] = set()
+    for tok in lhs_toks:
+        target_set.update(_expand_rule_class(tok))
+
+    is_deletion = (not rhs_toks) or rhs_toks == ["Ø"] or rhs_toks == ["∅"]
+    rep_set: set[str] = set()
+    if not is_deletion:
+        for tok in rhs_toks:
+            if tok not in {"Ø", "∅"} and not tok.startswith("\\"):
+                rep_set.update(_expand_rule_class(tok))
+
+    left_set: set[str] = set()
+    right_set: set[str] = set()
+    requires_word_final = False
+    env_clean = env_part.strip()
+    if env_clean and "_" in env_clean:
+        l_env, r_env = env_clean.split("_", 1)
+        for tok in l_env.strip().split():
+            if tok and tok != "#":
+                left_set.update(_expand_rule_class(tok))
+        for tok in r_env.strip().split():
+            if tok == "#":
+                requires_word_final = True
+            elif tok:
+                right_set.update(_expand_rule_class(tok))
+
+    is_unconditional = (not left_set) and (not right_set) and (not requires_word_final)
+    return _ParsedSimpleRule(
+        rule_id=rule.rule_id,
+        dsl=rule.dsl,
+        target_tokens=frozenset(target_set),
+        replacement_tokens=frozenset(rep_set),
+        is_deletion=is_deletion,
+        left_tokens=frozenset(left_set),
+        right_tokens=frozenset(right_set),
+        is_unconditional=is_unconditional,
+        requires_word_final=requires_word_final,
+    )
+
+
+def _detect_chronology_prefix_violations(
+    workspace: FamilyWorkspace,
+    node_id: str,
+    patterns: Sequence[_CorrespondencePattern],
+) -> list[dict[str, Any]]:
+    """Detect clade rules on (parent -> node_id) causally bled or preceded by daughter rules."""
+    snap = workspace.current_snapshot
+    node = snap.nodes[node_id]
+    if node.parent_id is None:
+        return []
+
+    clade_edge = f"{node.parent_id}->{node_id}"
+    clade_rules = snap.branch_rules.get(clade_edge, ())
+    if not clade_rules:
+        return []
+
+    violations: list[dict[str, Any]] = []
+    clade_leaves = workspace.descendant_leaves(node_id)
+
+    for clade_rule in clade_rules:
+        pr = _parse_simple_dsl(clade_rule)
+        if pr is None:
+            continue
+
+        for child_id in node.children:
+            daughter_edge = f"{node_id}->{child_id}"
+            daughter_rules = snap.branch_rules.get(daughter_edge, ())
+            child_leaves = workspace.descendant_leaves(child_id)
+            sister_leaves = clade_leaves - child_leaves
+
+            for daughter_rule in daughter_rules:
+                pq = _parse_simple_dsl(daughter_rule)
+                if pq is None:
+                    continue
+
+                # Case 1: Unconditional clade rule eliminates target that daughter rule still targets
+                if (
+                    pr.is_unconditional
+                    and pr.target_tokens
+                    and not (pr.target_tokens & pr.replacement_tokens)
+                    and (pq.target_tokens & pr.target_tokens)
+                ):
+                    violations.append(
+                        {
+                            "clade_edge": clade_edge,
+                            "clade_rule_id": pr.rule_id,
+                            "clade_rule_dsl": pr.dsl,
+                            "daughter_edge": daughter_edge,
+                            "daughter_rule_id": pq.rule_id,
+                            "daughter_rule_dsl": pq.dsl,
+                            "violation_kind": "daughter_target_bled_by_clade_rule",
+                            "witness_count": 0,
+                            "explanation": (
+                                f"Unconditional clade rule {pr.rule_id} ({pr.dsl}) on {clade_edge} "
+                                f"eliminates target {sorted(pr.target_tokens & pq.target_tokens)}, "
+                                f"making daughter rule {pq.rule_id} ({pq.dsl}) on {daughter_edge} "
+                                f"inapplicable unless {pq.rule_id} preceded {pr.rule_id}."
+                            ),
+                        }
+                    )
+                    continue
+
+                # Case 2: Daughter rule destroys clade rule's conditioning environment or target,
+                # and child's surface forms show unshifted clade target where sisters shifted -> q bled r!
+                destroys_env = bool(
+                    (pq.target_tokens & (pr.left_tokens | pr.right_tokens))
+                    and (
+                        pq.is_deletion
+                        or not (pq.replacement_tokens <= (pr.left_tokens | pr.right_tokens))
+                    )
+                )
+                if destroys_env and pr.target_tokens and pr.replacement_tokens:
+                    bled_concepts: list[str] = []
+                    for pat in patterns:
+                        for w in pat.witnesses:
+                            child_unshifted = any(
+                                w.reflexes.get(cl) in pr.target_tokens for cl in child_leaves
+                            )
+                            sister_shifted = any(
+                                w.reflexes.get(sl) in pr.replacement_tokens for sl in sister_leaves
+                            )
+                            if not (child_unshifted and sister_shifted):
+                                continue
+                            # Check whether child lost/mutated the triggering neighbor preserved in sister
+                            sister_has_trigger = any(
+                                (w.right_context.get(sl) in pr.right_tokens)
+                                or (w.left_context.get(sl) in pr.left_tokens)
+                                for sl in sister_leaves
+                            )
+                            child_lost_trigger = any(
+                                (pr.right_tokens and w.right_context.get(cl) not in pr.right_tokens)
+                                or (pr.left_tokens and w.left_context.get(cl) not in pr.left_tokens)
+                                for cl in child_leaves
+                            )
+                            if sister_has_trigger and child_lost_trigger:
+                                bled_concepts.append(w.concept_id)
+                    unique_bled = tuple(dict.fromkeys(bled_concepts))
+                    if unique_bled:
+                        violations.append(
+                            {
+                                "clade_edge": clade_edge,
+                                "clade_rule_id": pr.rule_id,
+                                "clade_rule_dsl": pr.dsl,
+                                "daughter_edge": daughter_edge,
+                                "daughter_rule_id": pq.rule_id,
+                                "daughter_rule_dsl": pq.dsl,
+                                "violation_kind": "daughter_bled_clade_rule",
+                                "witness_count": len(unique_bled),
+                                "example_concepts": list(unique_bled[:5]),
+                                "explanation": (
+                                    f"Daughter rule {pq.rule_id} ({pq.dsl}) on {daughter_edge} "
+                                    f"bled clade rule {pr.rule_id} ({pr.dsl}) on {len(unique_bled)} "
+                                    f"concepts ({', '.join(unique_bled[:3])}): child retains unshifted "
+                                    f"reflex after losing trigger, proving {pq.rule_id} preceded {pr.rule_id}."
+                                ),
+                            }
+                        )
+
+                # Case 3: Daughter rule feeds clade rule (creates clade rule's target or trigger)
+                # and child shows shifted clade output on forms where sister retains q's input!
+                feeds_clade = bool(
+                    (pq.replacement_tokens & pr.target_tokens)
+                    or (pq.replacement_tokens & (pr.left_tokens | pr.right_tokens))
+                )
+                if feeds_clade and pr.replacement_tokens and pq.target_tokens:
+                    fed_concepts: list[str] = []
+                    for pat in patterns:
+                        for w in pat.witnesses:
+                            child_shifted = any(
+                                w.reflexes.get(cl) in pr.replacement_tokens for cl in child_leaves
+                            )
+                            sister_has_q_input = any(
+                                (w.reflexes.get(sl) in pq.target_tokens)
+                                or (w.right_context.get(sl) in pq.target_tokens)
+                                or (w.left_context.get(sl) in pq.target_tokens)
+                                for sl in sister_leaves
+                            )
+                            child_has_q_output = any(
+                                (w.right_context.get(cl) in pq.replacement_tokens)
+                                or (w.left_context.get(cl) in pq.replacement_tokens)
+                                or (pq.replacement_tokens & pr.target_tokens)
+                                for cl in child_leaves
+                            )
+                            if child_shifted and sister_has_q_input and child_has_q_output:
+                                fed_concepts.append(w.concept_id)
+                    unique_fed = tuple(dict.fromkeys(fed_concepts))
+                    if unique_fed:
+                        violations.append(
+                            {
+                                "clade_edge": clade_edge,
+                                "clade_rule_id": pr.rule_id,
+                                "clade_rule_dsl": pr.dsl,
+                                "daughter_edge": daughter_edge,
+                                "daughter_rule_id": pq.rule_id,
+                                "daughter_rule_dsl": pq.dsl,
+                                "violation_kind": "daughter_fed_clade_rule",
+                                "witness_count": len(unique_fed),
+                                "example_concepts": list(unique_fed[:5]),
+                                "explanation": (
+                                    f"Daughter rule {pq.rule_id} ({pq.dsl}) on {daughter_edge} "
+                                    f"fed clade rule {pr.rule_id} ({pr.dsl}) on {len(unique_fed)} "
+                                    f"concepts ({', '.join(unique_fed[:3])}), proving {pq.rule_id} "
+                                    f"applied before {pr.rule_id} (wave/drift rather than shared clade prefix)."
+                                ),
+                            }
+                        )
+
+    return violations
+
+
+# =============================================================================
+# Helper Utilities for Tree Graph Operations
+# =============================================================================
+
+def _descendant_leaves(nodes: Mapping[str, TreeNodeState], node_id: str) -> frozenset[str]:
+    leaves: set[str] = set()
+    stack = [node_id]
+    while stack:
+        curr = stack.pop()
+        node = nodes.get(curr)
+        if node is None:
+            continue
+        if node.is_leaf:
+            leaves.add(curr)
+        else:
+            stack.extend(node.children)
+    return frozenset(leaves)
+
+
+def _is_descendant(
+    nodes: Mapping[str, TreeNodeState],
+    ancestor_id: str,
+    candidate_id: str,
+) -> bool:
+    if ancestor_id == candidate_id:
+        return True
+    stack = list(nodes[ancestor_id].children)
+    while stack:
+        curr = stack.pop()
+        if curr == candidate_id:
+            return True
+        node = nodes.get(curr)
+        if node is not None and not node.is_leaf:
+            stack.extend(node.children)
+    return False
+
+
+def _merge_rule_tuples_dedup_ids(
+    prefix_rules: tuple[OrderedSoundRule, ...],
+    suffix_rules: tuple[OrderedSoundRule, ...],
+    allocator: WorkspaceIdAllocator,
+) -> tuple[OrderedSoundRule, ...]:
+    """Concatenate ``prefix_rules + suffix_rules``, reminting any colliding rule_id cleanly."""
+    seen: set[str] = set()
+    merged: list[OrderedSoundRule] = []
+    for rule in (*prefix_rules, *suffix_rules):
+        if rule.rule_id in seen:
+            new_id = allocator.next_branch_rule_id()
+            merged.append(rule.model_copy(update={"rule_id": new_id}))
+            seen.add(new_id)
+        else:
+            merged.append(rule)
+            seen.add(rule.rule_id)
+    return tuple(merged)
+
+
+def _mint_unique_internal_id(existing_ids: set[str], base: str = "Former_Root") -> str:
+    if base not in existing_ids:
+        return base
+    idx = 2
+    while f"{base}_{idx}" in existing_ids:
+        idx += 1
+    return f"{base}_{idx}"
+
+
+def _clean_focus_after_node_removal(
+    current_focus: tuple[str, ...],
+    removed_node_id: str,
+    fallback_node_id: str,
+    valid_nodes: Mapping[str, TreeNodeState],
+) -> tuple[str, ...]:
+    updated: list[str] = []
+    for nid in current_focus:
+        replacement = fallback_node_id if nid == removed_node_id else nid
+        if replacement in valid_nodes and replacement not in updated:
+            updated.append(replacement)
+    if not updated:
+        updated = [fallback_node_id if fallback_node_id in valid_nodes else "Root"]
+    return tuple(updated[:4])
+
+
+# =============================================================================
+# 1. propose_clade
+# =============================================================================
+
+def propose_clade(
+    workspace: FamilyWorkspace,
+    *,
+    rationale: str,
+    parent_id: str,
+    children: Sequence[str],
+    proposed_node_id: str,
+    defining_rules: Sequence[Mapping[str, Any] | Any] = (),
+    supporting_pattern_ids: Sequence[str] = (),
+    origin: Literal["agent_proposed", "human_steered"] = "agent_proposed",
+    reopen_archived_id: str | None = None,
+) -> dict[str, Any]:
+    """Group 2..(len(parent.children)-1) sibling children under a new internal clade."""
+    snap = workspace.current_snapshot
+    nodes = snap.nodes
+
+    if parent_id not in nodes:
+        raise ToolInputError(
+            f"Unknown parent_id {parent_id!r}. Valid internal nodes: "
+            f"{sorted(nid for nid, n in nodes.items() if not n.is_leaf)}",
+            code="unknown-node",
+            remediation="Specify an existing internal node ID (e.g. 'Root') as parent_id.",
+        )
+    parent = nodes[parent_id]
+    if parent.is_leaf:
+        raise ToolInputError(
+            f"parent_id {parent_id!r} is a leaf taxon and cannot have children.",
+            code="invalid-topology-operation",
+            remediation="Choose an internal node (such as 'Root' or an existing clade) as parent_id.",
+        )
+
+    clean_node_id = proposed_node_id.strip()
+    if not clean_node_id or clean_node_id == "Root" or "->" in clean_node_id:
+        raise ToolInputError(
+            f"Invalid proposed_node_id {proposed_node_id!r} (must be non-empty, != 'Root', and contain no '->').",
+            code="invalid-topology-operation",
+            remediation="Choose a descriptive unused clade name such as 'Proto_West'.",
+        )
+    if clean_node_id in nodes:
+        raise ToolInputError(
+            f"Node ID {clean_node_id!r} already exists in the workspace.",
+            code="node-already-exists",
+            remediation="Choose an unused proposed_node_id.",
+        )
+
+    child_tuple = tuple(children)
+    if len(set(child_tuple)) != len(child_tuple):
+        raise ToolInputError(
+            f"Duplicate entries in children: {child_tuple}",
+            code="invalid-topology-operation",
+            remediation="Pass each child node ID at most once.",
+        )
+    if len(child_tuple) < 2:
+        raise ToolInputError(
+            f"propose_clade requires at least 2 children, got {len(child_tuple)}.",
+            code="invalid-topology-operation",
+            remediation="Select at least 2 sibling children of parent_id.",
+        )
+
+    unknown_children = [c for c in child_tuple if c not in nodes]
+    if unknown_children:
+        raise ToolInputError(
+            f"Unknown child node IDs: {unknown_children}.",
+            code="unknown-node",
+            remediation=f"Choose direct children of {parent_id!r}: {list(parent.children)}.",
+        )
+    non_direct = [c for c in child_tuple if c not in parent.children]
+    if non_direct:
+        raise ToolInputError(
+            f"Nodes {non_direct} are not direct children of {parent_id!r} (direct children: {list(parent.children)}).",
+            code="invalid-topology-operation",
+            remediation="Use direct children of parent_id, or relocate via move_subclade first.",
+        )
+    if len(child_tuple) >= len(parent.children):
+        raise ToolInputError(
+            f"Cannot group all {len(parent.children)} children of {parent_id!r} into {clean_node_id!r}; "
+            f"that would create a redundant unary wrapper under {parent_id!r}.",
+            code="invalid-topology-operation",
+            remediation=f"Select a proper subset of 2..{len(parent.children) - 1} direct children of {parent_id!r}.",
+        )
+
+    # Zero-token Python duplicate guard across 100% of archived_clades (even off-screen!)
+    blocking = workspace.check_archived_clade_duplicate(
+        child_tuple, reopen_archived_id=reopen_archived_id
+    )
+    if blocking is not None:
+        raise ToolInputError(
+            f"Blocked duplicate of previously dissolved clade {blocking.archive_id} "
+            f"({blocking.dissolved_node_id} with children {list(blocking.member_children)}): "
+            f"prior conflict = {blocking.conflict_evidence_summary!r}; "
+            f"prior dissolution rationale = {blocking.dissolution_rationale!r}.",
+            code="duplicate-archived-clade",
+            remediation=(
+                f"Propose a different clade grouping, OR explicitly re-invoke propose_clade "
+                f"with reopen_archived_id={blocking.archive_id!r} and a rationale explaining "
+                f"what new evidence overturned the prior conflict."
+            ),
+            subject=blocking.archive_id,
+        )
+
+    reopened_record: ArchivedCladeRecord | None = None
+    if reopen_archived_id is not None:
+        # Confirm reopen_archived_id actually matches an archived clade for these children
+        unfiltered_match = workspace.check_archived_clade_duplicate(
+            child_tuple, reopen_archived_id=None
+        )
+        if unfiltered_match is None or unfiltered_match.archive_id != reopen_archived_id:
+            raise ToolInputError(
+                f"reopen_archived_id={reopen_archived_id!r} does not match any archived clade for children {list(child_tuple)}.",
+                code="invalid-topology-operation",
+                remediation="Omit reopen_archived_id for novel clades, or pass the matching arch* ID.",
+            )
+        reopened_record = unfiltered_match
+
+    # Validate defining_rules specifications before staging commit
+    normalized_rule_specs: list[dict[str, Any]] = []
+    seen_explicit_ids: set[str] = set()
+    for spec in defining_rules:
+        if hasattr(spec, "model_dump"):
+            spec_dict = spec.model_dump()
+        elif isinstance(spec, Mapping):
+            spec_dict = dict(spec)
+        else:
+            raise ToolInputError(
+                f"Invalid defining_rule entry: {spec!r}",
+                code="invalid-topology-operation",
+            )
+        explicit_id = spec_dict.get("rule_id")
+        if explicit_id is not None:
+            try:
+                explicit_id = validate_branch_rule_id(str(explicit_id).strip())
+            except ValueError as err:
+                raise ToolInputError(
+                    str(err),
+                    code="invalid-branch-rule-id",
+                    remediation="Use an ID matching ^[A-Za-z][A-Za-z0-9_]{0,11}$ (e.g. 'W1', 'E1', 'r1') or omit rule_id to auto-mint.",
+                ) from err
+            if explicit_id in seen_explicit_ids:
+                raise ToolInputError(
+                    f"Duplicate rule_id {explicit_id!r} in defining_rules.",
+                    code="invalid-branch-rule-id",
+                    remediation="Assign distinct rule_ids within defining_rules.",
+                )
+            seen_explicit_ids.add(explicit_id)
+
+        dsl_text = str(spec_dict.get("dsl", "")).strip()
+        if ">" not in dsl_text:
+            raise ToolInputError(
+                f"Invalid rule DSL {dsl_text!r}; expected 'target > replacement [/ environment]'.",
+                code="dsl-parse-error",
+                remediation="Provide a valid sound-change rule containing '>' (e.g. 'p > f / _').",
+            )
+        normalized_rule_specs.append(
+            {
+                "rule_id": explicit_id,
+                "operation": spec_dict.get("operation", "substitute"),
+                "dsl": dsl_text,
+                "tier": spec_dict.get("tier", "segmental"),
+                "rationale": str(spec_dict.get("rationale", "")).strip(),
+                "notes": str(spec_dict.get("notes", "")),
+            }
+        )
+
+    seeded_rule_ids_holder: list[str] = []
+    reopen_audit_note: str | None = None
+    next_rev = snap.rev + 1
+    if reopened_record is not None:
+        reopen_audit_note = (
+            f"Reopened archived clade {reopened_record.archive_id} "
+            f"({reopened_record.dissolved_node_id}) as {clean_node_id} at rev={next_rev}: {rationale}"
+        )
+
+    def _apply(prev: WorkspaceSnapshot, alloc: WorkspaceIdAllocator) -> dict[str, Any]:
+        new_nodes = dict(prev.nodes)
+        new_branch_rules = dict(prev.branch_rules)
+
+        # Preserve remaining siblings in parent's polytomy, inserting new clade at first grouped slot
+        child_set = set(child_tuple)
+        updated_parent_children: list[str] = []
+        inserted = False
+        for existing_child in prev.nodes[parent_id].children:
+            if existing_child in child_set:
+                if not inserted:
+                    updated_parent_children.append(clean_node_id)
+                    inserted = True
+            else:
+                updated_parent_children.append(existing_child)
+
+        new_nodes[parent_id] = prev.nodes[parent_id].model_copy(
+            update={"children": tuple(updated_parent_children)}
+        )
+
+        # Mint/validate defining rules for (parent_id -> proposed_node_id)
+        # Pre-observe all explicit rule_ids in the batch before auto-minting None entries
+        for spec in normalized_rule_specs:
+            if spec["rule_id"] is not None:
+                alloc.observe("branch_rule", spec["rule_id"])
+        seeded_rules: list[OrderedSoundRule] = []
+        seeded_ids: list[str] = []
+        for spec in normalized_rule_specs:
+            rid = spec["rule_id"]
+            if rid is None:
+                rid = alloc.next_branch_rule_id()
+            seeded_ids.append(rid)
+            seeded_rules.append(
+                OrderedSoundRule(
+                    rule_id=rid,
+                    operation=spec["operation"],
+                    dsl=spec["dsl"],
+                    tier=spec["tier"],
+                    rationale=spec["rationale"],
+                    notes=spec["notes"],
+                    status="active",
+                    created_at_rev=prev.rev + 1,
+                )
+            )
+        seeded_rule_ids_holder.clear()
+        seeded_rule_ids_holder.extend(seeded_ids)
+
+        node_rationale = (
+            f"[reopened {reopened_record.archive_id}] {rationale}"
+            if reopened_record is not None
+            else rationale
+        )
+        new_nodes[clean_node_id] = TreeNodeState(
+            node_id=clean_node_id,
+            rationale=node_rationale,
+            parent_id=parent_id,
+            children=child_tuple,
+            is_leaf=False,
+            defining_rule_ids=tuple(seeded_ids),
+            created_at_rev=prev.rev + 1,
+            origin=origin,
+        )
+
+        new_branch_rules[f"{parent_id}->{clean_node_id}"] = tuple(seeded_rules)
+        for c in child_tuple:
+            new_nodes[c] = prev.nodes[c].model_copy(update={"parent_id": clean_node_id})
+            old_edge = f"{parent_id}->{c}"
+            carried_rules = new_branch_rules.pop(old_edge, ())
+            new_branch_rules[f"{clean_node_id}->{c}"] = carried_rules
+
+        updates: dict[str, Any] = {
+            "nodes": new_nodes,
+            "branch_rules": new_branch_rules,
+        }
+        if reopen_audit_note is not None:
+            updates["open_diagnostics"] = (reopen_audit_note, *prev.open_diagnostics)
+        return updates
+
+    rule_summary_suffix = (
+        f" with {len(normalized_rule_specs)} defining rule(s)"
+        if normalized_rule_specs
+        else ""
+    )
+    summary = (
+        f"Proposed clade {clean_node_id}({', '.join(child_tuple)}) under {parent_id}"
+        + (f" [reopened {reopened_record.archive_id}]" if reopened_record else "")
+        + rule_summary_suffix
+    )
+    commit: MutationCommitResult = workspace.commit_mutation(
+        "propose_clade",
+        rationale,
+        _apply,
+        auto_focus_node_ids=(clean_node_id,),
+        summary=summary,
+        diagnostics=(reopen_audit_note,) if reopen_audit_note else (),
+    )
+
+    # Compact read-only quick consistency preview for immediate feedback
+    consistency = test_clade_consistency(
+        workspace,
+        node_id=clean_node_id,
+        include_member_examples=False,
+        max_conflicts=3,
+    )
+    top_alt = (
+        consistency["alternative_clade_suggestions"][0]["summary"]
+        if consistency["alternative_clade_suggestions"]
+        else None
+    )
+    quick_preview = {
+        "consistent_synapomorphy_count": len(consistency["consistent_synapomorphies"]),
+        "consistent_witness_count": consistency["consistent_witness_total"],
+        "cross_branch_conflict_count": len(consistency["cross_branch_conflicts"]),
+        "conflicting_witness_count": consistency["conflicting_witness_total"],
+        "chronology_violation_count": len(consistency["chronology_prefix_violations"]),
+        "top_suggested_partition": top_alt,
+    }
+    return {
+        "rev": commit.rev,
+        "status": commit.status,
+        "summary": commit.summary,
+        "topology_ascii": render_topology_ascii(
+            workspace.current_snapshot.nodes, workspace.taxa_by_id
+        ),
+        "new_branch_id": f"{parent_id}->{clean_node_id}",
+        "proposed_node_id": clean_node_id,
+        "seeded_rule_ids": tuple(seeded_rule_ids_holder),
+        "supporting_pattern_ids": tuple(supporting_pattern_ids),
+        "reopen_audit_note": reopen_audit_note,
+        "board_delta": commit.board_delta,
+        "quick_consistency_preview": quick_preview,
+    }
+
+
+# =============================================================================
+# 2. test_clade_consistency (Read-Only)
+# =============================================================================
+
+def _audit_single_clade(
+    workspace: FamilyWorkspace,
+    node_id: str,
+    patterns: Sequence[_CorrespondencePattern],
+    *,
+    include_member_examples: bool,
+    max_conflicts: int,
+) -> dict[str, Any]:
+    snap = workspace.current_snapshot
+    all_leaves = frozenset(workspace.taxa_by_id.keys())
+    ingroup = workspace.descendant_leaves(node_id)
+    outgroup = all_leaves - ingroup
+
+    consistent: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    alt_partition_witnesses: dict[tuple[tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
+
+    for pat in patterns:
+        attested_taxa = set(pat.reflexes.keys())
+        in_att = ingroup & attested_taxa
+        out_att = outgroup & attested_taxa
+        if len(in_att) < 2 or len(out_att) < 1:
+            continue
+
+        # Ignore invariant retentions
+        all_vals = {pat.reflexes[t] for t in (in_att | out_att)}
+        if len(all_vals) <= 1:
+            continue
+
+        in_non_null = {pat.reflexes[t] for t in in_att if pat.reflexes[t] is not None}
+        out_non_null = {pat.reflexes[t] for t in out_att if pat.reflexes[t] is not None}
+
+        # Check 4-gamete / Buneman incompatibility across the (ingroup, outgroup) split
+        crossing_state: str | None = None
+        crossing_taxa: frozenset[str] = frozenset()
+        by_state: dict[str, set[str]] = defaultdict(set)
+        for tid in (in_att | out_att):
+            val = pat.reflexes[tid]
+            if val is not None:
+                by_state[val].add(tid)
+
+        for state_val, state_taxa in sorted(
+            by_state.items(), key=lambda kv: (-len(kv[1]), kv[0])
+        ):
+            in_with = state_taxa & in_att
+            in_without = in_att - state_taxa
+            out_with = state_taxa & out_att
+            out_without = out_att - state_taxa
+            if in_with and in_without and out_with and out_without:
+                crossing_state = state_val
+                crossing_taxa = frozenset(state_taxa)
+                break
+
+        if crossing_state is not None:
+            comp_taxa = frozenset((in_att | out_att) - crossing_taxa)
+            side_a = tuple(sorted(crossing_taxa))
+            side_b = tuple(sorted(comp_taxa))
+            canon_pair = (side_a, side_b) if side_a < side_b else (side_b, side_a)
+
+            entry = alt_partition_witnesses.setdefault(
+                canon_pair,
+                {
+                    "side_a": canon_pair[0],
+                    "side_b": canon_pair[1],
+                    "witness_count": 0,
+                    "weighted_specificity": 0.0,
+                    "pattern_ids": [],
+                },
+            )
+            entry["witness_count"] += pat.support
+            entry["weighted_specificity"] += pat.specificity_bits * pat.support
+            entry["pattern_ids"].append(pat.pattern_id)
+
+            conflict_item: dict[str, Any] = {
+                "pattern_id": pat.pattern_id,
+                "support": pat.support,
+                "reflexes": {t: pat.reflexes[t] for t in sorted(pat.reflexes)},
+                "crossing_state": crossing_state,
+                "crossing_taxa": list(sorted(crossing_taxa)),
+                "weighted_specificity": round(pat.specificity_bits, 2),
+                "is_merger_participant": pat.is_merger_participant,
+                "is_conditioned_homoplasy_prone": pat.is_conditioned_homoplasy_prone,
+                "dominant_context": pat.dominant_context,
+            }
+            if include_member_examples:
+                conflict_item["example_concepts"] = list(pat.example_concepts)
+            conflicts.append(conflict_item)
+            continue
+
+        # Check consistent clade synapomorphy: ingroup shares a reflex (or close allophone class)
+        # strictly disjoint from outgroup reflexes (and not a gap-only pattern)
+        if (
+            in_non_null
+            and out_non_null
+            and not (in_non_null & out_non_null)
+            and (len(in_non_null) == 1 or _are_close_allophones(in_non_null))
+        ):
+            syn_item: dict[str, Any] = {
+                "pattern_id": pat.pattern_id,
+                "support": pat.support,
+                "reflexes": {t: pat.reflexes[t] for t in sorted(pat.reflexes)},
+                "ingroup_reflexes": sorted(in_non_null),
+                "outgroup_reflexes": sorted(out_non_null),
+                "weighted_specificity": round(pat.specificity_bits, 2),
+                "is_merger_participant": pat.is_merger_participant,
+                "is_conditioned_homoplasy_prone": pat.is_conditioned_homoplasy_prone,
+                "dominant_context": pat.dominant_context,
+            }
+            if pat.homoplasy_reason:
+                syn_item["homoplasy_note"] = pat.homoplasy_reason
+            if include_member_examples:
+                syn_item["example_concepts"] = list(pat.example_concepts)
+            consistent.append(syn_item)
+
+    consistent.sort(
+        key=lambda x: (-x["weighted_specificity"] * x["support"], -x["support"], x["pattern_id"])
+    )
+    conflicts.sort(
+        key=lambda x: (-x["weighted_specificity"] * x["support"], -x["support"], x["pattern_id"])
+    )
+
+    chronology_violations = _detect_chronology_prefix_violations(
+        workspace, node_id, patterns
+    )
+
+    alternatives: list[dict[str, Any]] = []
+    for part in sorted(
+        alt_partition_witnesses.values(),
+        key=lambda x: (-x["weighted_specificity"], -x["witness_count"], x["side_a"]),
+    )[:5]:
+        sa = ", ".join(part["side_a"])
+        sb = ", ".join(part["side_b"])
+        pids = ", ".join(part["pattern_ids"][:6])
+        alternatives.append(
+            {
+                "partition": [list(part["side_a"]), list(part["side_b"])],
+                "resolves_conflicting_witnesses": part["witness_count"],
+                "weighted_specificity_score": round(part["weighted_specificity"], 2),
+                "supporting_pattern_ids": part["pattern_ids"],
+                "summary": (
+                    f"({sa}) vs. ({sb}) resolves {part['witness_count']} conflicting "
+                    f"witnesses across {pids}."
+                ),
+            }
+        )
+
+    consistent_witness_total = sum(x["support"] for x in consistent)
+    consistent_weighted_total = round(
+        sum(x["weighted_specificity"] * x["support"] for x in consistent), 2
+    )
+    conflicting_witness_total = sum(x["support"] for x in conflicts)
+    conflicting_weighted_total = round(
+        sum(x["weighted_specificity"] * x["support"] for x in conflicts), 2
+    )
+
+    return {
+        "rev": snap.rev,
+        "node_id": node_id,
+        "member_leaves": sorted(ingroup),
+        "outgroup_leaves": sorted(outgroup),
+        "consistent_synapomorphies": consistent,
+        "consistent_witness_total": consistent_witness_total,
+        "consistent_weighted_score": consistent_weighted_total,
+        "cross_branch_conflicts": conflicts[:max_conflicts],
+        "total_cross_branch_conflict_patterns": len(conflicts),
+        "conflicts_truncated": len(conflicts) > max_conflicts,
+        "conflicting_witness_total": conflicting_witness_total,
+        "conflicting_weighted_score": conflicting_weighted_total,
+        "chronology_prefix_violations": chronology_violations,
+        "alternative_clade_suggestions": alternatives,
+    }
+
+
+def test_clade_consistency(
+    workspace: FamilyWorkspace,
+    *,
+    node_id: str,
+    include_member_examples: bool = True,
+    max_conflicts: int = 15,
+) -> dict[str, Any]:
+    """Read-only diagnostic projecting active correspondence patterns onto the current topology."""
+    snap = workspace.current_snapshot
+    if node_id not in snap.nodes:
+        raise ToolInputError(
+            f"Unknown node_id {node_id!r}. Valid internal nodes: "
+            f"{sorted(nid for nid, n in snap.nodes.items() if not n.is_leaf)}",
+            code="unknown-node",
+            remediation="Pass 'Root' or an existing internal clade node_id.",
+        )
+    if snap.nodes[node_id].is_leaf:
+        raise ToolInputError(
+            f"test_clade_consistency requires an internal clade or 'Root', got leaf taxon {node_id!r}.",
+            code="invalid-topology-operation",
+            remediation="Pass an internal clade ID or 'Root' for a whole-tree audit.",
+        )
+
+    patterns, _mergers = _extract_correspondence_patterns(workspace)
+
+    if node_id != "Root":
+        return _audit_single_clade(
+            workspace,
+            node_id,
+            patterns,
+            include_member_examples=include_member_examples,
+            max_conflicts=max_conflicts,
+        )
+
+    # Whole-tree audit when node_id == "Root"
+    internal_clades = sorted(
+        nid for nid, n in snap.nodes.items() if not n.is_leaf and nid != "Root"
+    )
+    if internal_clades:
+        per_clade = {
+            cid: _audit_single_clade(
+                workspace,
+                cid,
+                patterns,
+                include_member_examples=include_member_examples,
+                max_conflicts=max_conflicts,
+            )
+            for cid in internal_clades
+        }
+        all_syn: list[dict[str, Any]] = []
+        all_conf: list[dict[str, Any]] = []
+        all_chron: list[dict[str, Any]] = []
+        all_alts: list[dict[str, Any]] = []
+        for cid, report in per_clade.items():
+            for item in report["consistent_synapomorphies"]:
+                all_syn.append({"clade_id": cid, **item})
+            for item in report["cross_branch_conflicts"]:
+                all_conf.append({"clade_id": cid, **item})
+            all_chron.extend(report["chronology_prefix_violations"])
+            for alt in report["alternative_clade_suggestions"]:
+                all_alts.append({"for_clade_id": cid, **alt})
+        all_conf.sort(
+            key=lambda x: (-x["weighted_specificity"] * x["support"], -x["support"], x["pattern_id"])
+        )
+        total_conflict_patterns = sum(
+            r["total_cross_branch_conflict_patterns"] for r in per_clade.values()
+        )
+        returned_conf = all_conf[:max_conflicts]
+        return {
+            "rev": snap.rev,
+            "node_id": "Root",
+            "member_leaves": sorted(workspace.taxa_by_id.keys()),
+            "outgroup_leaves": [],
+            "audited_clade_ids": internal_clades,
+            "consistent_synapomorphies": all_syn,
+            "consistent_witness_total": sum(r["consistent_witness_total"] for r in per_clade.values()),
+            "consistent_weighted_score": round(
+                sum(r["consistent_weighted_score"] for r in per_clade.values()), 2
+            ),
+            "cross_branch_conflicts": returned_conf,
+            "total_cross_branch_conflict_patterns": total_conflict_patterns,
+            "conflicts_truncated": total_conflict_patterns > len(returned_conf),
+            "conflicting_witness_total": sum(r["conflicting_witness_total"] for r in per_clade.values()),
+            "conflicting_weighted_score": round(
+                sum(r["conflicting_weighted_score"] for r in per_clade.values()), 2
+            ),
+            "chronology_prefix_violations": all_chron,
+            "alternative_clade_suggestions": all_alts[:5],
+        }
+
+    # Flat root polytomy (rev=0, no clades yet): surface strongest ungrouped bipartite splits
+    split_tally: dict[tuple[tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
+    for pat in patterns:
+        by_state: dict[str, set[str]] = defaultdict(set)
+        for tid, val in pat.reflexes.items():
+            if val is not None:
+                by_state[val].add(tid)
+        if len(by_state) < 2:
+            continue
+        attested = set(pat.reflexes.keys())
+        for state_val, state_taxa in by_state.items():
+            comp = attested - state_taxa
+            if len(state_taxa) >= 2 and len(comp) >= 2:
+                sa = tuple(sorted(state_taxa))
+                sb = tuple(sorted(comp))
+                canon = (sa, sb) if sa < sb else (sb, sa)
+                entry = split_tally.setdefault(
+                    canon,
+                    {
+                        "side_a": canon[0],
+                        "side_b": canon[1],
+                        "witness_count": 0,
+                        "weighted_specificity": 0.0,
+                        "pattern_ids": [],
+                    },
+                )
+                if pat.pattern_id not in entry["pattern_ids"]:
+                    entry["witness_count"] += pat.support
+                    entry["weighted_specificity"] += pat.specificity_bits * pat.support
+                    entry["pattern_ids"].append(pat.pattern_id)
+                break
+
+    suggestions: list[dict[str, Any]] = []
+    for part in sorted(
+        split_tally.values(),
+        key=lambda x: (-x["weighted_specificity"], -x["witness_count"], x["side_a"]),
+    )[:5]:
+        sa = ", ".join(part["side_a"])
+        sb = ", ".join(part["side_b"])
+        pids = ", ".join(part["pattern_ids"][:6])
+        suggestions.append(
+            {
+                "partition": [list(part["side_a"]), list(part["side_b"])],
+                "resolves_conflicting_witnesses": part["witness_count"],
+                "weighted_specificity_score": round(part["weighted_specificity"], 2),
+                "supporting_pattern_ids": part["pattern_ids"],
+                "summary": (
+                    f"Ungrouped flat-polytomy split ({sa}) vs. ({sb}) supported by "
+                    f"{part['witness_count']} witnesses ({pids})."
+                ),
+            }
+        )
+
+    return {
+        "rev": snap.rev,
+        "node_id": "Root",
+        "member_leaves": sorted(workspace.taxa_by_id.keys()),
+        "outgroup_leaves": [],
+        "audited_clade_ids": [],
+        "consistent_synapomorphies": [],
+        "consistent_witness_total": 0,
+        "consistent_weighted_score": 0.0,
+        "cross_branch_conflicts": [],
+        "total_cross_branch_conflict_patterns": 0,
+        "conflicts_truncated": False,
+        "conflicting_witness_total": 0,
+        "conflicting_weighted_score": 0.0,
+        "chronology_prefix_violations": [],
+        "alternative_clade_suggestions": suggestions,
+    }
+
+
+# =============================================================================
+# 3. dissolve_clade
+# =============================================================================
+
+def dissolve_clade(
+    workspace: FamilyWorkspace,
+    *,
+    rationale: str,
+    node_id: str,
+    conflict_evidence_summary: str,
+    keep_daughter_rules: bool = False,
+) -> dict[str, Any]:
+    """Surgically dissolve an internal clade, archiving its failure record and preserving lexical edits."""
+    snap = workspace.current_snapshot
+    nodes = snap.nodes
+
+    if node_id not in nodes:
+        raise ToolInputError(
+            f"Unknown node_id {node_id!r}.",
+            code="unknown-node",
+            remediation=f"Choose a dissolvable internal clade from {sorted(nid for nid, n in nodes.items() if not n.is_leaf and nid != 'Root')}.",
+        )
+    if node_id == "Root":
+        raise ToolInputError(
+            "Cannot dissolve 'Root'; only non-Root internal clades can be dissolved.",
+            code="invalid-topology-operation",
+            remediation="Specify a non-Root internal clade ID, or use revert_workspace.",
+        )
+    target = nodes[node_id]
+    if target.is_leaf:
+        raise ToolInputError(
+            f"Cannot dissolve leaf taxon {node_id!r}.",
+            code="invalid-topology-operation",
+            remediation="Specify an internal clade node ID.",
+        )
+    assert target.parent_id is not None
+    parent_id = target.parent_id
+    returned_children = target.children
+    member_leaves = tuple(sorted(_descendant_leaves(nodes, node_id)))
+    archive_id_holder: list[str] = []
+
+    def _apply(prev: WorkspaceSnapshot, alloc: WorkspaceIdAllocator) -> dict[str, Any]:
+        new_nodes = dict(prev.nodes)
+        new_branch_rules = dict(prev.branch_rules)
+        new_proto_lexicons = dict(prev.node_proto_lexicons)
+
+        parent = prev.nodes[parent_id]
+        spliced_children: list[str] = []
+        for c in parent.children:
+            if c == node_id:
+                spliced_children.extend(returned_children)
+            else:
+                spliced_children.append(c)
+
+        new_nodes[parent_id] = parent.model_copy(update={"children": tuple(spliced_children)})
+        del new_nodes[node_id]
+        new_proto_lexicons.pop(node_id, None)
+
+        clade_edge = f"{parent_id}->{node_id}"
+        clade_rules = new_branch_rules.pop(clade_edge, ())
+
+        for c in returned_children:
+            new_nodes[c] = prev.nodes[c].model_copy(update={"parent_id": parent_id})
+            daughter_rules = new_branch_rules.pop(f"{node_id}->{c}", ())
+            if keep_daughter_rules and clade_rules:
+                combined = _merge_rule_tuples_dedup_ids(clade_rules, daughter_rules, alloc)
+            else:
+                combined = daughter_rules
+            new_branch_rules[f"{parent_id}->{c}"] = combined
+
+        arch_id = alloc.next_archived_clade_id()
+        archive_id_holder.clear()
+        archive_id_holder.append(arch_id)
+
+        orig_rat = target.rationale.strip() or f"Clade {node_id} proposed at rev={target.created_at_rev}."
+        arch_record = ArchivedCladeRecord(
+            archive_id=arch_id,
+            dissolved_node_id=node_id,
+            member_children=returned_children,
+            member_leaf_ids=member_leaves,
+            proposed_at_rev=target.created_at_rev,
+            dissolved_at_rev=prev.rev + 1,
+            original_rationale=orig_rat,
+            defining_rules_attempted=tuple(f"{r.rule_id}: {r.dsl}" for r in clade_rules),
+            conflict_evidence_summary=conflict_evidence_summary,
+            dissolution_rationale=rationale,
+        )
+
+        new_focus = _clean_focus_after_node_removal(
+            prev.active_focus_node_ids, node_id, parent_id, new_nodes
+        )
+
+        # Strictly leave borrowings, semantic_shifts, morpheme_patterns,
+        # orthography_emendations, promoted_proto_revisions, and cognate_clusters untouched!
+        return {
+            "nodes": new_nodes,
+            "branch_rules": new_branch_rules,
+            "node_proto_lexicons": new_proto_lexicons,
+            "archived_clades": (*prev.archived_clades, arch_record),
+            "active_focus_node_ids": new_focus,
+        }
+
+    commit = workspace.commit_mutation(
+        "dissolve_clade",
+        rationale,
+        _apply,
+        summary=(
+            f"Dissolved clade {node_id}({', '.join(returned_children)}) back into {parent_id}; "
+            f"archived rejection rationale."
+        ),
+    )
+    arch_id = archive_id_holder[0]
+    return {
+        "rev": commit.rev,
+        "status": commit.status,
+        "dissolved_node_id": node_id,
+        "archive_id": arch_id,
+        "parent_id": parent_id,
+        "returned_children": returned_children,
+        "keep_daughter_rules": keep_daughter_rules,
+        "topology_ascii": render_topology_ascii(
+            workspace.current_snapshot.nodes, workspace.taxa_by_id
+        ),
+        "summary": f"Dissolved {node_id} -> {arch_id}; returned {list(returned_children)} to {parent_id}.",
+        "board_delta": commit.board_delta,
+    }
+
+
+# =============================================================================
+# 4. move_subclade
+# =============================================================================
+
+def move_subclade(
+    workspace: FamilyWorkspace,
+    *,
+    rationale: str,
+    node_id: str,
+    new_parent_id: str,
+    dissolve_unary_old_parent: bool = True,
+) -> dict[str, Any]:
+    """Relocate a taxon or subclade under ``new_parent_id`` with acyclicity & unary collapse checks."""
+    snap = workspace.current_snapshot
+    nodes = snap.nodes
+
+    if node_id not in nodes:
+        raise ToolInputError(
+            f"Unknown node_id {node_id!r}.",
+            code="unknown-node",
+            remediation=f"Choose an existing non-Root node ID from {sorted(k for k in nodes if k != 'Root')}.",
+        )
+    if new_parent_id not in nodes:
+        raise ToolInputError(
+            f"Unknown new_parent_id {new_parent_id!r}.",
+            code="unknown-node",
+            remediation=f"Choose an existing internal node from {sorted(k for k, n in nodes.items() if not n.is_leaf)}.",
+        )
+    if node_id == "Root":
+        raise ToolInputError(
+            "Cannot move 'Root'. Use reroot_tree to change root placement.",
+            code="invalid-topology-operation",
+            remediation="Use reroot_tree to change the root.",
+        )
+    if nodes[new_parent_id].is_leaf:
+        raise ToolInputError(
+            f"new_parent_id {new_parent_id!r} is a leaf taxon and cannot accept children.",
+            code="invalid-topology-operation",
+            remediation="Choose an internal node as new_parent_id, or use propose_clade to create a new clade.",
+        )
+
+    target = nodes[node_id]
+    assert target.parent_id is not None
+    old_parent_id = target.parent_id
+    if new_parent_id == old_parent_id:
+        raise ToolInputError(
+            f"{node_id!r} is already a direct child of {new_parent_id!r}.",
+            code="invalid-topology-operation",
+            remediation="Specify a different internal node as new_parent_id.",
+        )
+    if _is_descendant(nodes, node_id, new_parent_id):
+        raise ToolInputError(
+            f"Moving {node_id!r} under {new_parent_id!r} would create a topology cycle "
+            f"({new_parent_id!r} is {node_id!r} or a descendant of {node_id!r}).",
+            code="topology-cycle",
+            remediation="Choose a new_parent_id outside the subtree rooted at node_id.",
+        )
+
+    old_parent = nodes[old_parent_id]
+    remaining_old_children = tuple(c for c in old_parent.children if c != node_id)
+    if old_parent_id == "Root" and len(remaining_old_children) < 2:
+        raise ToolInputError(
+            f"Moving {node_id!r} out of 'Root' would leave 'Root' with only {len(remaining_old_children)} child "
+            f"({remaining_old_children}); 'Root' must retain >= 2 children.",
+            code="invalid-topology-operation",
+            remediation="Dissolve the remaining sibling clade or reroot the tree before relocating.",
+        )
+    if old_parent_id != "Root" and len(remaining_old_children) < 2 and not dissolve_unary_old_parent:
+        raise ToolInputError(
+            f"Moving {node_id!r} out of {old_parent_id!r} would leave {old_parent_id!r} with only 1 child "
+            f"({remaining_old_children[0]!r}); unary internal nodes are forbidden.",
+            code="invalid-topology-operation",
+            remediation="Set dissolve_unary_old_parent=True to auto-collapse the unary old parent cleanly.",
+        )
+
+    collapsed_holder: dict[str, str | None] = {"parent_id": None, "archive_id": None}
+
+    def _apply(prev: WorkspaceSnapshot, alloc: WorkspaceIdAllocator) -> dict[str, Any]:
+        new_nodes = dict(prev.nodes)
+        new_branch_rules = dict(prev.branch_rules)
+        new_proto_lexicons = dict(prev.node_proto_lexicons)
+        new_archived = list(prev.archived_clades)
+
+        # Step 1: Detach node_id from old_parent_id and attach under new_parent_id
+        moved_rules = new_branch_rules.pop(f"{old_parent_id}->{node_id}", ())
+        new_nodes[node_id] = prev.nodes[node_id].model_copy(update={"parent_id": new_parent_id})
+        new_nodes[new_parent_id] = prev.nodes[new_parent_id].model_copy(
+            update={"children": (*prev.nodes[new_parent_id].children, node_id)}
+        )
+        new_branch_rules[f"{new_parent_id}->{node_id}"] = moved_rules
+
+        # Step 2: Update or collapse old_parent_id
+        if len(remaining_old_children) >= 2:
+            new_nodes[old_parent_id] = prev.nodes[old_parent_id].model_copy(
+                update={"children": remaining_old_children}
+            )
+            collapsed_holder["parent_id"] = None
+            collapsed_holder["archive_id"] = None
+            new_focus = (new_parent_id,)
+        else:
+            # Collapse unary old_parent_id into its parent (grandparent_id)
+            survivor_id = remaining_old_children[0]
+            old_p = prev.nodes[old_parent_id]
+            assert old_p.parent_id is not None
+            grandparent_id = old_p.parent_id
+            old_p_leaves = tuple(sorted(_descendant_leaves(prev.nodes, old_parent_id)))
+
+            gp = new_nodes[grandparent_id]
+            new_gp_children = tuple(
+                survivor_id if c == old_parent_id else c for c in gp.children
+            )
+            new_nodes[grandparent_id] = gp.model_copy(update={"children": new_gp_children})
+            new_nodes[survivor_id] = new_nodes[survivor_id].model_copy(
+                update={"parent_id": grandparent_id}
+            )
+            del new_nodes[old_parent_id]
+            new_proto_lexicons.pop(old_parent_id, None)
+
+            gp_to_old = new_branch_rules.pop(f"{grandparent_id}->{old_parent_id}", ())
+            old_to_surv = new_branch_rules.pop(f"{old_parent_id}->{survivor_id}", ())
+            new_branch_rules[f"{grandparent_id}->{survivor_id}"] = _merge_rule_tuples_dedup_ids(
+                gp_to_old, old_to_surv, alloc
+            )
+
+            arch_id = alloc.next_archived_clade_id()
+            collapsed_holder["parent_id"] = old_parent_id
+            collapsed_holder["archive_id"] = arch_id
+            new_archived.append(
+                ArchivedCladeRecord(
+                    archive_id=arch_id,
+                    dissolved_node_id=old_parent_id,
+                    member_children=old_p.children,
+                    member_leaf_ids=old_p_leaves,
+                    proposed_at_rev=old_p.created_at_rev,
+                    dissolved_at_rev=prev.rev + 1,
+                    original_rationale=(
+                        old_p.rationale.strip()
+                        or f"Clade {old_parent_id} proposed at rev={old_p.created_at_rev}."
+                    ),
+                    defining_rules_attempted=tuple(f"{r.rule_id}: {r.dsl}" for r in gp_to_old),
+                    conflict_evidence_summary=(
+                        f"Auto-collapsed unary parent {old_parent_id} after moving {node_id} -> {new_parent_id}."
+                    ),
+                    dissolution_rationale=rationale,
+                )
+            )
+            new_focus = _clean_focus_after_node_removal(
+                (new_parent_id,), old_parent_id, grandparent_id, new_nodes
+            )
+
+        return {
+            "nodes": new_nodes,
+            "branch_rules": new_branch_rules,
+            "node_proto_lexicons": new_proto_lexicons,
+            "archived_clades": tuple(new_archived),
+            "active_focus_node_ids": new_focus,
+        }
+
+    commit = workspace.commit_mutation(
+        "move_subclade",
+        rationale,
+        _apply,
+        summary=f"Moved {node_id} from {old_parent_id} to {new_parent_id}",
+    )
+    return {
+        "rev": commit.rev,
+        "status": commit.status,
+        "node_id": node_id,
+        "old_parent_id": old_parent_id,
+        "new_parent_id": new_parent_id,
+        "collapsed_unary_parent_id": collapsed_holder["parent_id"],
+        "collapsed_archive_id": collapsed_holder["archive_id"],
+        "topology_ascii": render_topology_ascii(
+            workspace.current_snapshot.nodes, workspace.taxa_by_id
+        ),
+        "summary": commit.summary,
+        "board_delta": commit.board_delta,
+    }
+
+
+# =============================================================================
+# 5. diagnose_root_asymmetries (Read-Only, ZERO Branch Lengths)
+# =============================================================================
+
+@dataclass(frozen=True)
+class _RootCandidateSpec:
+    candidate_id: str
+    target_mode: Literal["split_edge", "promote_node_to_root"]
+    edge_parent_id: str | None
+    edge_child_id: str | None
+    promote_node_id: str | None
+    is_current_root: bool
+    primary_subtrees: tuple[frozenset[str], ...]
+    oriented_children: dict[str, tuple[str, ...]]
+    root_key: str
+
+
+def _build_undirected_tree(
+    nodes: Mapping[str, TreeNodeState],
+) -> tuple[dict[str, list[str]], dict[tuple[str, str], tuple[str, str]]]:
+    """Build unrooted tree adjacency (collapsing binary Root into a direct edge between its 2 children)."""
+    adj: dict[str, list[str]] = defaultdict(list)
+    edge_origin: dict[tuple[str, str], tuple[str, str]] = {}
+
+    root = nodes["Root"]
+    collapse_binary_root = len(root.children) == 2
+
+    for nid, node in nodes.items():
+        if node.is_leaf:
+            continue
+        if nid == "Root" and collapse_binary_root:
+            c1, c2 = node.children
+            adj[c1].append(c2)
+            adj[c2].append(c1)
+            edge_origin[(c1, c2)] = ("Root", c2)
+            edge_origin[(c2, c1)] = ("Root", c1)
+            continue
+        for c in node.children:
+            adj[nid].append(c)
+            adj[c].append(nid)
+            edge_origin[(nid, c)] = (nid, c)
+            edge_origin[(c, nid)] = (nid, c)
+
+    return dict(adj), edge_origin
+
+
+def _orient_from_split_edge(
+    adj: Mapping[str, Sequence[str]],
+    nodes: Mapping[str, TreeNodeState],
+    u: str,
+    v: str,
+) -> tuple[dict[str, tuple[str, ...]], tuple[frozenset[str], frozenset[str]]]:
+    """Orient unrooted tree from synthetic root '__R__' inserted between u and v."""
+    children: dict[str, tuple[str, ...]] = {"__R__": (u, v)}
+    visited = {"__R__", u, v}
+
+    def _dfs(curr: str) -> frozenset[str]:
+        kids = [nb for nb in adj[curr] if nb not in visited]
+        for k in kids:
+            visited.add(k)
+        children[curr] = tuple(kids)
+        if not kids:
+            return frozenset({curr}) if nodes[curr].is_leaf else frozenset()
+        leaves: set[str] = set()
+        for k in kids:
+            leaves.update(_dfs(k))
+        return frozenset(leaves)
+
+    leaves_u = _dfs(u)
+    leaves_v = _dfs(v)
+    return children, (leaves_u, leaves_v)
+
+
+def _orient_from_promoted_node(
+    adj: Mapping[str, Sequence[str]],
+    nodes: Mapping[str, TreeNodeState],
+    root_node: str,
+) -> tuple[dict[str, tuple[str, ...]], tuple[frozenset[str], ...]]:
+    """Orient unrooted tree directly from internal node ``root_node`` (root polytomy)."""
+    children: dict[str, tuple[str, ...]] = {}
+    visited = {root_node}
+
+    def _dfs(curr: str) -> frozenset[str]:
+        kids = [nb for nb in adj[curr] if nb not in visited]
+        for k in kids:
+            visited.add(k)
+        children[curr] = tuple(kids)
+        if not kids:
+            return frozenset({curr}) if nodes[curr].is_leaf else frozenset()
+        leaves: set[str] = set()
+        for k in kids:
+            leaves.update(_dfs(k))
+        return frozenset(leaves)
+
+    subtrees: list[frozenset[str]] = []
+    root_kids = list(adj[root_node])
+    children[root_node] = tuple(root_kids)
+    for k in root_kids:
+        visited.add(k)
+    for k in root_kids:
+        subtrees.append(_dfs(k))
+    return children, tuple(subtrees)
+
+
+def _enumerate_root_candidates(
+    nodes: Mapping[str, TreeNodeState],
+) -> list[_RootCandidateSpec]:
+    """Enumerate deduplicated unrooted-edge (split_edge) and internal-node (promote) root candidates."""
+    adj, _ = _build_undirected_tree(nodes)
+    root = nodes["Root"]
+    binary_root = len(root.children) == 2
+    candidates: list[_RootCandidateSpec] = []
+    seen_bipartitions: set[frozenset[frozenset[str]]] = set()
+
+    # 1. Candidate unrooted edges (split_edge)
+    for nid, node in sorted(nodes.items()):
+        if node.is_leaf:
+            continue
+        for child_id in node.children:
+            if nid == "Root" and binary_root:
+                # Both (Root, c1) and (Root, c2) represent the same unrooted root edge
+                u, v = root.children
+                oriented, (lu, lv) = _orient_from_split_edge(adj, nodes, u, v)
+                bipart = frozenset({lu, lv})
+                if bipart in seen_bipartitions:
+                    continue
+                seen_bipartitions.add(bipart)
+                candidates.append(
+                    _RootCandidateSpec(
+                        candidate_id=f"split_edge:{u}<->{v}",
+                        target_mode="split_edge",
+                        edge_parent_id="Root",
+                        edge_child_id=u,
+                        promote_node_id=None,
+                        is_current_root=True,
+                        primary_subtrees=(lu, lv),
+                        oriented_children=oriented,
+                        root_key="__R__",
+                    )
+                )
+            else:
+                oriented, (lu, lv) = _orient_from_split_edge(adj, nodes, nid, child_id)
+                bipart = frozenset({lu, lv})
+                if bipart in seen_bipartitions:
+                    continue
+                seen_bipartitions.add(bipart)
+                candidates.append(
+                    _RootCandidateSpec(
+                        candidate_id=f"split_edge:{nid}->{child_id}",
+                        target_mode="split_edge",
+                        edge_parent_id=nid,
+                        edge_child_id=child_id,
+                        promote_node_id=None,
+                        is_current_root=False,
+                        primary_subtrees=(lu, lv),
+                        oriented_children=oriented,
+                        root_key="__R__",
+                    )
+                )
+
+    # 2. Candidate internal nodes (promote_node_to_root, unrooted degree >= 3)
+    for nid, node in sorted(nodes.items()):
+        if node.is_leaf:
+            continue
+        if nid == "Root" and binary_root:
+            continue  # binary Root is already represented by its unrooted split_edge
+        if len(adj.get(nid, ())) < 3:
+            continue
+        oriented, subtrees = _orient_from_promoted_node(adj, nodes, nid)
+        candidates.append(
+            _RootCandidateSpec(
+                candidate_id=f"promote_node:{nid}",
+                target_mode="promote_node_to_root",
+                edge_parent_id=None,
+                edge_child_id=None,
+                promote_node_id=nid,
+                is_current_root=(nid == "Root"),
+                primary_subtrees=subtrees,
+                oriented_children=oriented,
+                root_key=nid,
+            )
+        )
+
+    return candidates
+
+
+def _sankoff_directional_cost(
+    oriented_children: Mapping[str, tuple[str, ...]],
+    root_key: str,
+    pat: _CorrespondencePattern,
+) -> float:
+    """Compute exact minimum directional Sankoff parsimony cost for one pattern on one rooted tree."""
+    observed = set(pat.reflexes.values())
+    states = _candidate_ancestral_states(observed)
+    inf = 1e9
+
+    def _dp(u: str) -> dict[str | None, float]:
+        kids = oriented_children.get(u, ())
+        if not kids:
+            # Leaf taxon
+            if u not in pat.reflexes:
+                return {s: 0.0 for s in states}
+            leaf_val = pat.reflexes[u]
+            return {s: (0.0 if s == leaf_val else inf) for s in states}
+
+        child_dps = [_dp(k) for k in kids]
+        result: dict[str | None, float] = {}
+        for s in states:
+            total = 0.0
+            for cdp in child_dps:
+                best_child = inf
+                for s_child, c_cost in cdp.items():
+                    if c_cost >= inf:
+                        continue
+                    step_cost, _ = _directional_change_cost(
+                        s,
+                        s_child,
+                        right_front_ratio=pat.right_front_ratio,
+                        word_final_ratio=pat.word_final_ratio,
+                        intervocalic_ratio=pat.intervocalic_ratio,
+                    )
+                    cand_total = c_cost + step_cost
+                    if cand_total < best_child:
+                        best_child = cand_total
+                total += best_child
+            result[s] = total
+        return result
+
+    root_dp = _dp(root_key)
+    return min(root_dp.values()) if root_dp else 0.0
+
+
+def _detect_lost_trigger_witnesses(
+    patterns: Sequence[_CorrespondencePattern],
+) -> list[dict[str, Any]]:
+    """Detect columns where a conditioning trigger (e.g. final vowel) is deleted in one subset but preserved elsewhere."""
+    lost_triggers: list[dict[str, Any]] = []
+    for pat in patterns:
+        null_taxa = frozenset(t for t, v in pat.reflexes.items() if v is None)
+        non_null_taxa = frozenset(t for t, v in pat.reflexes.items() if v is not None)
+        if not null_taxa or not non_null_taxa:
+            continue
+        non_null_vals = {pat.reflexes[t] for t in non_null_taxa if pat.reflexes[t] is not None}
+        if pat.word_final_ratio >= 0.55 and all(_is_vowel(v) for v in non_null_vals):
+            lost_triggers.append(
+                {
+                    "pattern_id": pat.pattern_id,
+                    "support": pat.support,
+                    "deleted_taxa": null_taxa,
+                    "preserved_taxa": non_null_taxa,
+                    "deleted_segments": sorted(non_null_vals),
+                    "description": (
+                        f"{pat.pattern_id} (support={pat.support}): final vowel(s) "
+                        f"{sorted(non_null_vals)} deleted in {sorted(null_taxa)} "
+                        f"but preserved in {sorted(non_null_taxa)}."
+                    ),
+                }
+            )
+    return lost_triggers
+
+
+def _extract_paradigm_ir_signals(
+    workspace: FamilyWorkspace,
+) -> list[dict[str, Any]]:
+    """Optional Sturtevant paradigm internal-reconstruction signal extractor (when include_paradigms=True)."""
+    wl = workspace.wordlist_input
+    if not wl.include_paradigms or not wl.paradigms:
+        return []
+
+    signals: list[dict[str, Any]] = []
+    for paradigm in wl.paradigms:
+        if len(paradigm.cells) < 2:
+            continue
+        citation = next((c for c in paradigm.cells if c.is_citation), paradigm.cells[0])
+        cit_segs = tuple(
+            _norm_tok(s) for s in citation.segments if s not in citation.morphological_boundary_tokens
+        )
+        if not cit_segs:
+            continue
+        cit_final = cit_segs[-1]
+        for cell in paradigm.cells:
+            if cell.cell_form_id == citation.cell_form_id:
+                continue
+            cell_segs = tuple(
+                _norm_tok(s) for s in cell.segments if s not in cell.morphological_boundary_tokens
+            )
+            # Detect stem-final devoicing / loss recovered before a suffix:
+            # e.g. citation ends in 't' while suffixed cell has 'd' at len(cit_segs)-1 followed by vowel suffix
+            if len(cell_segs) > len(cit_segs) and cell_segs[: len(cit_segs) - 1] == cit_segs[:-1]:
+                stem_final = cell_segs[len(cit_segs) - 1]
+                if stem_final != cit_final and _VOICED_TO_VOICELESS.get(stem_final) == cit_final:
+                    signals.append(
+                        {
+                            "variety_id": paradigm.variety_id,
+                            "concept_id": paradigm.concept_id,
+                            "citation_final": cit_final,
+                            "inflected_stem_final": stem_final,
+                            "inferred_direction": f"*{stem_final} > {cit_final} / _ # (final devoicing neutralized in citation)",
+                        }
+                    )
+                    break
+    return signals
+
+
+def diagnose_root_asymmetries(
+    workspace: FamilyWorkspace,
+    *,
+    include_paradigms: bool = False,
+    max_candidates: int = 10,
+) -> dict[str, Any]:
+    """Score every unrooted edge and internal node purely by comparative asymmetry (ZERO branch lengths)."""
+    snap = workspace.current_snapshot
+    patterns, mergers = _extract_correspondence_patterns(workspace)
+    lost_triggers = _detect_lost_trigger_witnesses(patterns)
+    paradigm_signals = (
+        _extract_paradigm_ir_signals(workspace) if include_paradigms else []
+    )
+    candidates = _enumerate_root_candidates(snap.nodes)
+
+    # Variable patterns for directional Sankoff parsimony
+    variable_patterns = [
+        p for p in patterns if len(set(p.reflexes.values())) >= 2
+    ]
+
+    # Collect explicit branch-rule merger hints if already authored on branches
+    branch_merger_notes: list[str] = []
+    for edge_key, rules in sorted(snap.branch_rules.items()):
+        for r in rules:
+            pr = _parse_simple_dsl(r)
+            if pr and pr.is_unconditional and not pr.is_deletion and pr.target_tokens != pr.replacement_tokens:
+                branch_merger_notes.append(f"{edge_key} {r.rule_id}: {r.dsl}")
+
+    scored_candidates: list[dict[str, Any]] = []
+    for cand in candidates:
+        # 1. Irreversible 2-to-1 Merger Asymmetry
+        impossible_splits: list[str] = []
+        polarized_mergers: list[str] = []
+        merger_score = 0.0
+
+        for m in mergers:
+            subtrees_with_merged = [
+                idx for idx, st in enumerate(cand.primary_subtrees) if st & m.merged_taxa
+            ]
+            subtrees_with_dist = [
+                idx for idx, st in enumerate(cand.primary_subtrees) if st & m.distinguishing_taxa
+            ]
+            weight = math.log2(1.0 + min(m.support_a, m.support_b))
+
+            if len(subtrees_with_merged) >= 2 and len(subtrees_with_dist) == 1:
+                # Merged taxa span >= 2 primary root branches while distinguishing taxa sit inside ONE branch ->
+                # Root reconstructs the merged phoneme, forcing an IMPOSSIBLE unconditioned 1-to-2 split!
+                merger_score -= 12.0 * weight
+                impossible_splits.append(
+                    f"Splits merged taxa {sorted(m.merged_taxa)} ({m.merged_reflex}) across root while "
+                    f"confining distinguishing taxa {sorted(m.distinguishing_taxa)} "
+                    f"({m.distinguished_reflexes[0]}/{m.distinguished_reflexes[1]}) to one subtree, "
+                    f"forcing impossible unconditioned split {m.merged_reflex} -> "
+                    f"{{{m.distinguished_reflexes[0]}, {m.distinguished_reflexes[1]}}} "
+                    f"({m.pattern_a_id}[{m.support_a}] + {m.pattern_b_id}[{m.support_b}])."
+                )
+            elif len(subtrees_with_merged) == 1 and (
+                set(subtrees_with_dist) - set(subtrees_with_merged)
+            ):
+                # Merged clade cleanly confined to one primary root branch; contrast preserved across root!
+                merger_score += 4.0 * weight
+                polarized_mergers.append(
+                    f"Cleanly polarizes irreversible merger {{{m.distinguished_reflexes[0]}, "
+                    f"{m.distinguished_reflexes[1]}}} -> {m.merged_reflex} inside "
+                    f"{sorted(m.merged_taxa)} ({m.pattern_a_id}[{m.support_a}] + {m.pattern_b_id}[{m.support_b}])."
+                )
+
+        # 2. Lost-Trigger / Counterbleeding Asymmetry
+        lost_trigger_violations: list[str] = []
+        lost_trigger_score = 0.0
+        for lt in lost_triggers:
+            del_subtrees = [
+                idx for idx, st in enumerate(cand.primary_subtrees) if st & lt["deleted_taxa"]
+            ]
+            pres_subtrees = [
+                idx for idx, st in enumerate(cand.primary_subtrees) if st & lt["preserved_taxa"]
+            ]
+            lt_w = math.log2(1.0 + lt["support"])
+            if len(del_subtrees) >= 2 and len(pres_subtrees) == 1:
+                lost_trigger_score -= 8.0 * lt_w
+                lost_trigger_violations.append(
+                    f"Rooting splits trigger-deleted taxa {sorted(lt['deleted_taxa'])} across root, "
+                    f"forcing unconditioned epenthesis of {lt['deleted_segments']} in {sorted(lt['preserved_taxa'])} "
+                    f"({lt['pattern_id']})."
+                )
+            elif len(del_subtrees) == 1 and (set(pres_subtrees) - set(del_subtrees)):
+                lost_trigger_score += 1.5 * lt_w
+
+        # 3. Directional Phonetic Naturalness (exact Sankoff directional parsimony; ZERO branch lengths)
+        directional_cost_total = 0.0
+        for pat in variable_patterns:
+            p_cost = _sankoff_directional_cost(cand.oriented_children, cand.root_key, pat)
+            directional_cost_total += p_cost * math.log2(1.0 + pat.support)
+
+        # Higher naturalness_score = better (lower directional cost)
+        naturalness_score = -directional_cost_total
+
+        # 4. Optional Paradigm IR adjustment (when include_paradigms=True)
+        paradigm_score = 0.0
+        if paradigm_signals:
+            innovative_taxa = {s["variety_id"] for s in paradigm_signals}
+            inno_subtrees = [
+                idx for idx, st in enumerate(cand.primary_subtrees) if st & innovative_taxa
+            ]
+            if len(inno_subtrees) == 1 and len(cand.primary_subtrees) >= 2:
+                paradigm_score += 1.5 * len(paradigm_signals)
+
+        total_score = round(merger_score + lost_trigger_score + naturalness_score + paradigm_score, 4)
+
+        scored_candidates.append(
+            {
+                "candidate_id": cand.candidate_id,
+                "target_mode": cand.target_mode,
+                "edge_parent_id": cand.edge_parent_id,
+                "edge_child_id": cand.edge_child_id,
+                "promote_node_id": cand.promote_node_id,
+                "is_current_root": cand.is_current_root,
+                "primary_subtrees": [sorted(st) for st in cand.primary_subtrees],
+                "total_asymmetry_score": total_score,
+                "merger_asymmetry_score": round(merger_score, 3),
+                "lost_trigger_score": round(lost_trigger_score, 3),
+                "directional_naturalness_score": round(naturalness_score, 3),
+                "directional_parsimony_cost": round(directional_cost_total, 3),
+                "paradigm_ir_score": round(paradigm_score, 3),
+                "impossible_unconditioned_split_count": len(impossible_splits),
+                "impossible_split_witnesses": impossible_splits,
+                "polarized_merger_witnesses": polarized_mergers,
+                "lost_trigger_violations": lost_trigger_violations,
+            }
+        )
+
+    scored_candidates.sort(
+        key=lambda item: (
+            item["impossible_unconditioned_split_count"],
+            -item["total_asymmetry_score"],
+            0 if item["target_mode"] == "split_edge" else 1,
+            item["candidate_id"],
+        )
+    )
+
+    # Determine honest root ambiguity: top two candidates have 0 impossible splits AND tie closely
+    is_root_ambiguous = False
+    ambiguity_reason: str | None = None
+    if len(scored_candidates) >= 2:
+        top1, top2 = scored_candidates[0], scored_candidates[1]
+        score_gap = abs(top1["total_asymmetry_score"] - top2["total_asymmetry_score"])
+        if (
+            top1["impossible_unconditioned_split_count"]
+            == top2["impossible_unconditioned_split_count"]
+            and score_gap < 0.75
+        ):
+            is_root_ambiguous = True
+            ambiguity_reason = (
+                f"Top root candidates {top1['candidate_id']} ({top1['total_asymmetry_score']}) "
+                f"and {top2['candidate_id']} ({top2['total_asymmetry_score']}) tie within margin "
+                f"(gap={score_gap:.3f} < 0.75); consider declare_root_ambiguous=True or an honest root polytomy."
+            )
+    elif len(scored_candidates) == 1:
+        is_root_ambiguous = len(mergers) == 0 and len(lost_triggers) == 0
+
+    return {
+        "rev": snap.rev,
+        "uses_branch_lengths": False,
+        "detected_merger_pairs": [
+            {
+                "pattern_a_id": m.pattern_a_id,
+                "pattern_b_id": m.pattern_b_id,
+                "merged_taxa": sorted(m.merged_taxa),
+                "distinguishing_taxa": sorted(m.distinguishing_taxa),
+                "merged_reflex": m.merged_reflex,
+                "distinguished_reflexes": list(m.distinguished_reflexes),
+                "support_a": m.support_a,
+                "support_b": m.support_b,
+                "shared_contexts": list(m.shared_contexts),
+            }
+            for m in mergers
+        ],
+        "lost_trigger_witnesses": [
+            {
+                "pattern_id": lt["pattern_id"],
+                "support": lt["support"],
+                "deleted_taxa": sorted(lt["deleted_taxa"]),
+                "preserved_taxa": sorted(lt["preserved_taxa"]),
+                "description": lt["description"],
+            }
+            for lt in lost_triggers
+        ],
+        "paradigm_ir_signals": paradigm_signals,
+        "branch_rule_merger_hints": branch_merger_notes,
+        "is_root_ambiguous": is_root_ambiguous,
+        "ambiguity_reason": ambiguity_reason,
+        "ranked_candidates": scored_candidates[:max_candidates],
+        "total_candidates_evaluated": len(scored_candidates),
+    }
+
+
+# =============================================================================
+# 6. reroot_tree
+# =============================================================================
+
+def reroot_tree(
+    workspace: FamilyWorkspace,
+    *,
+    rationale: str,
+    asymmetry_evidence_summary: str,
+    target_mode: Literal["split_edge", "promote_node_to_root"] = "split_edge",
+    edge_parent_id: str | None = None,
+    edge_child_id: str | None = None,
+    promote_node_id: str | None = None,
+    declare_root_ambiguous: bool = False,
+) -> dict[str, Any]:
+    """Re-orient topology around a split edge or promoted root node (NO branch lengths)."""
+    snap = workspace.current_snapshot
+    nodes = snap.nodes
+
+    if target_mode == "split_edge":
+        if not edge_parent_id or not edge_child_id:
+            raise ToolInputError(
+                "target_mode='split_edge' requires both edge_parent_id and edge_child_id.",
+                code="invalid-topology-operation",
+                remediation="Supply an existing directed edge (edge_parent_id, edge_child_id).",
+            )
+        if edge_parent_id not in nodes:
+            raise ToolInputError(
+                f"Unknown edge_parent_id {edge_parent_id!r}.",
+                code="unknown-node",
+                remediation=f"Choose an existing internal node from {sorted(k for k, n in nodes.items() if not n.is_leaf)}.",
+            )
+        if edge_child_id not in nodes:
+            raise ToolInputError(
+                f"Unknown edge_child_id {edge_child_id!r}.",
+                code="unknown-node",
+                remediation=f"Choose a direct child of {edge_parent_id!r}: {list(nodes[edge_parent_id].children)}.",
+            )
+        if edge_child_id not in nodes[edge_parent_id].children:
+            raise ToolInputError(
+                f"Edge {edge_parent_id}->{edge_child_id} does not exist in current topology.",
+                code="invalid-topology-operation",
+                remediation=f"Direct children of {edge_parent_id!r} are {list(nodes[edge_parent_id].children)}.",
+            )
+    elif target_mode == "promote_node_to_root":
+        if not promote_node_id:
+            raise ToolInputError(
+                "target_mode='promote_node_to_root' requires promote_node_id.",
+                code="invalid-topology-operation",
+                remediation="Supply an existing internal node ID as promote_node_id.",
+            )
+        if promote_node_id not in nodes:
+            raise ToolInputError(
+                f"Unknown promote_node_id {promote_node_id!r}.",
+                code="unknown-node",
+                remediation=f"Choose an existing internal node from {sorted(k for k, n in nodes.items() if not n.is_leaf)}.",
+            )
+        if nodes[promote_node_id].is_leaf:
+            raise ToolInputError(
+                f"Cannot promote leaf taxon {promote_node_id!r} to Root; use split_edge on its incoming edge instead.",
+                code="invalid-topology-operation",
+                remediation=f"Use target_mode='split_edge' with edge_parent_id={nodes[promote_node_id].parent_id!r}, edge_child_id={promote_node_id!r}.",
+            )
+    else:
+        raise ToolInputError(
+            f"Unsupported target_mode {target_mode!r}.",
+            code="invalid-topology-operation",
+        )
+
+    reversed_edges_holder: list[str] = []
+    reorientation_diags_holder: list[str] = []
+    preserved_old_root_holder: list[str | None] = [None]
+
+    def _apply(prev: WorkspaceSnapshot, alloc: WorkspaceIdAllocator) -> dict[str, Any]:
+        old_nodes = prev.nodes
+        old_root = old_nodes["Root"]
+        old_root_binary = len(old_root.children) == 2
+
+        # No-op topology confirmation cases (binary root split_edge on Root->child, or promote_node_to_root('Root'))
+        if (
+            target_mode == "split_edge"
+            and edge_parent_id == "Root"
+            and old_root_binary
+        ) or (
+            target_mode == "promote_node_to_root" and promote_node_id == "Root"
+        ):
+            new_nodes = dict(old_nodes)
+            new_nodes["Root"] = old_root.model_copy(
+                update={"rationale": f"{rationale} [{asymmetry_evidence_summary}]"}
+            )
+            new_diags = list(prev.open_diagnostics)
+            if declare_root_ambiguous:
+                note = f"Root ambiguity declared at rev={prev.rev + 1}: {asymmetry_evidence_summary}"
+                new_diags.insert(0, note)
+            reversed_edges_holder.clear()
+            reorientation_diags_holder.clear()
+            preserved_old_root_holder[0] = None
+            return {
+                "nodes": new_nodes,
+                "root_ambiguity_declared": declare_root_ambiguous,
+                "open_diagnostics": tuple(new_diags),
+                "active_focus_node_ids": ("Root",),
+            }
+
+        # Build undirected graph over preserved vertices, collapsing old binary Root when needed
+        # Each undirected edge {a, b} carries metadata: (orig_parent, orig_child, rules, merged_collapsed_rules)
+        # We track directed edge payloads for both orientations (a -> b) and (b -> a).
+        adj: dict[str, list[str]] = defaultdict(list)
+        # For any directed edge (u -> v) in the undirected graph:
+        # (rules_tuple, was_reversed: bool)
+        edge_info: dict[tuple[str, str], tuple[tuple[OrderedSoundRule, ...], bool]] = {}
+
+        old_root_renamed: str | None = None
+        if not old_root_binary:
+            # Degree >= 3 old Root survives as a clade when Root moves elsewhere!
+            old_root_renamed = _mint_unique_internal_id(set(old_nodes.keys()), "Former_Root")
+        preserved_old_root_holder[0] = old_root_renamed
+
+        def _map_id(nid: str) -> str:
+            if nid == "Root" and old_root_renamed is not None:
+                return old_root_renamed
+            return nid
+
+        def _add_undirected(
+            a: str,
+            b: str,
+            forward_rules: tuple[OrderedSoundRule, ...],
+            reverse_rules: tuple[OrderedSoundRule, ...],
+            *,
+            reverse_is_reversed: bool = True,
+            forward_is_reversed: bool = False,
+        ) -> None:
+            adj[a].append(b)
+            adj[b].append(a)
+            edge_info[(a, b)] = (forward_rules, forward_is_reversed)
+            edge_info[(b, a)] = (reverse_rules, reverse_is_reversed)
+
+        for nid, node in old_nodes.items():
+            if node.is_leaf:
+                continue
+            if nid == "Root" and old_root_binary:
+                c1, c2 = node.children
+                r1 = prev.branch_rules.get(f"Root->{c1}", ())
+                r2 = prev.branch_rules.get(f"Root->{c2}", ())
+                # Traversing c1 -> c2 reverses Root->c1 and keeps Root->c2 forward
+                c1_to_c2 = _merge_rule_tuples_dedup_ids(
+                    tuple(r.model_copy(update={"status": "needs_reorientation"}) for r in r1),
+                    r2,
+                    alloc,
+                )
+                # Traversing c2 -> c1 reverses Root->c2 and keeps Root->c1 forward
+                c2_to_c1 = _merge_rule_tuples_dedup_ids(
+                    tuple(r.model_copy(update={"status": "needs_reorientation"}) for r in r2),
+                    r1,
+                    alloc,
+                )
+                _add_undirected(
+                    c1,
+                    c2,
+                    c1_to_c2,
+                    c2_to_c1,
+                    forward_is_reversed=bool(r1),
+                    reverse_is_reversed=bool(r2),
+                )
+                continue
+
+            u_mapped = _map_id(nid)
+            for c in node.children:
+                v_mapped = _map_id(c)
+                rules_uv = prev.branch_rules.get(f"{nid}->{c}", ())
+                rev_rules = tuple(
+                    r.model_copy(update={"status": "needs_reorientation"}) for r in rules_uv
+                )
+                _add_undirected(
+                    u_mapped,
+                    v_mapped,
+                    rules_uv,
+                    rev_rules,
+                    forward_is_reversed=False,
+                    reverse_is_reversed=True,
+                )
+
+        # Now root the undirected graph according to target_mode
+        new_nodes: dict[str, TreeNodeState] = {}
+        new_branch_rules: dict[str, tuple[OrderedSoundRule, ...]] = {}
+        new_proto_lexicons = dict(prev.node_proto_lexicons)
+        reversed_edges: list[str] = []
+        reorientation_diags: list[str] = []
+
+        if old_root_renamed is not None and "Root" in new_proto_lexicons:
+            moved_lex = new_proto_lexicons.pop("Root")
+            new_proto_lexicons[old_root_renamed] = moved_lex.model_copy(
+                update={"node_id": old_root_renamed, "status": "needs_revision"}
+            )
+        else:
+            new_proto_lexicons.pop("Root", None)
+
+        def _orig_node_meta(mapped_id: str) -> TreeNodeState:
+            if old_root_renamed is not None and mapped_id == old_root_renamed:
+                return old_root
+            return old_nodes[mapped_id]
+
+        def _build_subtree(curr: str, parent: str) -> None:
+            kids = tuple(nb for nb in adj[curr] if nb != parent)
+            orig = _orig_node_meta(curr)
+            if not kids:
+                new_nodes[curr] = orig.model_copy(
+                    update={"node_id": curr, "parent_id": parent, "children": (), "is_leaf": True}
+                )
+                return
+            new_nodes[curr] = orig.model_copy(
+                update={
+                    "node_id": curr,
+                    "parent_id": parent,
+                    "children": kids,
+                    "is_leaf": False,
+                }
+            )
+            for k in kids:
+                rules_ck, was_rev = edge_info[(curr, k)]
+                edge_key = f"{curr}->{k}"
+                new_branch_rules[edge_key] = rules_ck
+                if was_rev and rules_ck:
+                    reversed_edges.append(edge_key)
+                    reorientation_diags.append(
+                        f"Branch {edge_key} reversed during reroot_tree; "
+                        f"{len(rules_ck)} rule(s) marked needs_reorientation."
+                    )
+                elif was_rev:
+                    reversed_edges.append(edge_key)
+                _build_subtree(k, curr)
+
+        if target_mode == "split_edge":
+            assert edge_parent_id is not None and edge_child_id is not None
+            u = _map_id(edge_parent_id)
+            v = _map_id(edge_child_id)
+            # Remove undirected edge {u, v} and insert new "Root" between u and v
+            adj[u] = [nb for nb in adj[u] if nb != v]
+            adj[v] = [nb for nb in adj[v] if nb != u]
+            rules_uv, _ = edge_info[(u, v)]
+
+            # Place v and u as Root's two direct children (deterministic order)
+            new_nodes["Root"] = TreeNodeState(
+                node_id="Root",
+                rationale=f"Rerooted via split_edge({edge_parent_id}->{edge_child_id}): {rationale}",
+                parent_id=None,
+                children=(v, u),
+                is_leaf=False,
+                created_at_rev=prev.rev + 1,
+                origin="agent_proposed",
+            )
+            # Root -> v preserves original u -> v rules in the forward direction!
+            new_branch_rules[f"Root->{v}"] = rules_uv
+            new_branch_rules[f"Root->{u}"] = ()
+            _build_subtree(v, "Root")
+            _build_subtree(u, "Root")
+        else:
+            assert promote_node_id is not None
+            promoted = _map_id(promote_node_id)
+            if promote_node_id in new_proto_lexicons:
+                prom_lex = new_proto_lexicons.pop(promote_node_id)
+                new_proto_lexicons["Root"] = prom_lex.model_copy(
+                    update={"node_id": "Root", "status": "needs_revision"}
+                )
+            root_kids = tuple(adj[promoted])
+            new_nodes["Root"] = TreeNodeState(
+                node_id="Root",
+                rationale=f"Promoted {promote_node_id} to Root polytomy: {rationale}",
+                parent_id=None,
+                children=root_kids,
+                is_leaf=False,
+                created_at_rev=prev.rev + 1,
+                origin=old_nodes[promote_node_id].origin,
+            )
+            for k in root_kids:
+                rules_pk, was_rev = edge_info[(promoted, k)]
+                edge_key = f"Root->{k}"
+                new_branch_rules[edge_key] = rules_pk
+                if was_rev and rules_pk:
+                    reversed_edges.append(edge_key)
+                    reorientation_diags.append(
+                        f"Branch {edge_key} reversed during reroot_tree; "
+                        f"{len(rules_pk)} rule(s) marked needs_reorientation."
+                    )
+                elif was_rev:
+                    reversed_edges.append(edge_key)
+                _build_subtree(k, promoted)
+                # Fix parent_id on direct child k from `promoted` -> `"Root"`
+                new_nodes[k] = new_nodes[k].model_copy(update={"parent_id": "Root"})
+
+        # Sync defining_rule_ids on every internal node to match its new incoming branch_rules,
+        # and mark any reversed-path internal clade whose descendant leaf set changed as needs_revision.
+        for nid, node in list(new_nodes.items()):
+            if node.is_leaf or nid == "Root":
+                continue
+            assert node.parent_id is not None
+            incoming_ids = tuple(
+                r.rule_id for r in new_branch_rules.get(f"{node.parent_id}->{nid}", ())
+            )
+            if node.defining_rule_ids != incoming_ids:
+                new_nodes[nid] = node.model_copy(update={"defining_rule_ids": incoming_ids})
+            orig_id = "Root" if (old_root_renamed is not None and nid == old_root_renamed) else nid
+            if (
+                nid in new_proto_lexicons
+                and orig_id in old_nodes
+                and _descendant_leaves(new_nodes, nid) != _descendant_leaves(old_nodes, orig_id)
+            ):
+                new_proto_lexicons[nid] = new_proto_lexicons[nid].model_copy(
+                    update={"status": "needs_revision"}
+                )
+
+        new_diags = list(reorientation_diags)
+        if declare_root_ambiguous:
+            new_diags.insert(
+                0,
+                f"Root ambiguity declared at rev={prev.rev + 1}: {asymmetry_evidence_summary}",
+            )
+        new_diags.extend(prev.open_diagnostics)
+
+        reversed_edges_holder.clear()
+        reversed_edges_holder.extend(reversed_edges)
+        reorientation_diags_holder.clear()
+        reorientation_diags_holder.extend(reorientation_diags)
+
+        return {
+            "nodes": new_nodes,
+            "branch_rules": new_branch_rules,
+            "node_proto_lexicons": new_proto_lexicons,
+            "root_ambiguity_declared": declare_root_ambiguous,
+            "open_diagnostics": tuple(new_diags),
+            "active_focus_node_ids": ("Root",),
+        }
+
+    target_desc = (
+        f"split_edge({edge_parent_id}->{edge_child_id})"
+        if target_mode == "split_edge"
+        else f"promote_node_to_root({promote_node_id})"
+    )
+    commit = workspace.commit_mutation(
+        "reroot_tree",
+        rationale,
+        _apply,
+        summary=(
+            f"Rerooted tree via {target_desc}"
+            + (" [root_ambiguity_declared=True]" if declare_root_ambiguous else "")
+        ),
+        diagnostics=reorientation_diags_holder,
+    )
+    return {
+        "rev": commit.rev,
+        "status": commit.status,
+        "target_mode": target_mode,
+        "declare_root_ambiguous": declare_root_ambiguous,
+        "preserved_former_root_id": preserved_old_root_holder[0],
+        "reversed_edges": tuple(reversed_edges_holder),
+        "reorientation_diagnostics": tuple(reorientation_diags_holder),
+        "topology_ascii": render_topology_ascii(
+            workspace.current_snapshot.nodes, workspace.taxa_by_id
+        ),
+        "summary": commit.summary,
+        "board_delta": commit.board_delta,
+    }
+
+
+# =============================================================================
+# 7. revert_workspace
+# =============================================================================
+
+def revert_workspace(
+    workspace: FamilyWorkspace,
+    *,
+    rationale: str,
+    to_rev: int,
+    preserve_lexical_annotations: bool = True,
+) -> dict[str, Any]:
+    """Atomically roll back to snapshot ``to_rev`` into monotonic ``rev + 1`` preserving audit history."""
+    current = workspace.current_snapshot
+    if to_rev < 0 or to_rev >= current.rev:
+        raise ToolInputError(
+            f"Invalid revert target to_rev={to_rev}; must satisfy 0 <= to_rev < current rev ({current.rev}).",
+            code="invalid-revert-target",
+            remediation=(
+                f"Choose an earlier revision in 0..{current.rev - 1}."
+                if current.rev > 0
+                else "Workspace is already at rev=0; nothing to revert."
+            ),
+        )
+
+    target_snap = workspace.get_snapshot(to_rev)
+    old_rev = current.rev
+    breadcrumb = f"Reverted rev {old_rev} -> rev {to_rev}: {rationale}"
+
+    def _apply(prev: WorkspaceSnapshot, _alloc: WorkspaceIdAllocator) -> dict[str, Any]:
+        # Always preserve ALL archived_clades accumulated up to old_rev (duplicate guard survives rollback!)
+        archived_by_id: dict[str, ArchivedCladeRecord] = {}
+        ordered_archived: list[ArchivedCladeRecord] = []
+        for rec in (*target_snap.archived_clades, *prev.archived_clades):
+            if rec.archive_id not in archived_by_id:
+                archived_by_id[rec.archive_id] = rec
+                ordered_archived.append(rec)
+
+        # Preserve prior revert breadcrumbs and append new breadcrumb
+        reverted_notes = (*prev.reverted_history_notes, breadcrumb)
+
+        if preserve_lexical_annotations:
+            merged_borrowings = dict(target_snap.borrowings)
+            for fid, b in prev.borrowings.items():
+                if fid in workspace.forms_by_id:
+                    merged_borrowings[fid] = b
+
+            seen_shifts: set[str] = set()
+            merged_shifts = []
+            valid_cg_ids = set(target_snap.cognate_clusters.keys())
+            for shift in (*target_snap.semantic_shifts, *prev.semantic_shifts):
+                if shift.shift_id in seen_shifts:
+                    continue
+                seen_shifts.add(shift.shift_id)
+                if (
+                    shift.target_cognate_cluster_id is not None
+                    and shift.target_cognate_cluster_id not in valid_cg_ids
+                ):
+                    shift = shift.model_copy(update={"target_cognate_cluster_id": None})
+                merged_shifts.append(shift)
+
+            seen_mps: set[str] = set()
+            merged_mps = []
+            for mp in (*target_snap.morpheme_patterns, *prev.morpheme_patterns):
+                if mp.pattern_id in seen_mps:
+                    continue
+                seen_mps.add(mp.pattern_id)
+                merged_mps.append(mp)
+
+            merged_emendations = dict(target_snap.orthography_emendations)
+            for fid, em in prev.orthography_emendations.items():
+                form = workspace.forms_by_id.get(fid)
+                if form is not None and form.origin == "attested":
+                    merged_emendations[fid] = em
+
+            merged_promoted = dict(target_snap.promoted_proto_revisions)
+            for key, pr in prev.promoted_proto_revisions.items():
+                taxon = workspace.taxa_by_id.get(pr.taxon_id)
+                if taxon is not None and taxon.origin == "llm_reconstructed":
+                    merged_promoted[key] = pr
+        else:
+            merged_borrowings = dict(target_snap.borrowings)
+            merged_shifts = list(target_snap.semantic_shifts)
+            merged_mps = list(target_snap.morpheme_patterns)
+            merged_emendations = dict(target_snap.orthography_emendations)
+            merged_promoted = dict(target_snap.promoted_proto_revisions)
+
+        return {
+            "nodes": dict(target_snap.nodes),
+            "active_focus_node_ids": target_snap.active_focus_node_ids,
+            "branch_rules": dict(target_snap.branch_rules),
+            "cognate_clusters": dict(target_snap.cognate_clusters),
+            "borrowings": merged_borrowings,
+            "semantic_shifts": tuple(merged_shifts),
+            "morpheme_patterns": tuple(merged_mps),
+            "orthography_emendations": merged_emendations,
+            "promoted_proto_revisions": merged_promoted,
+            "node_proto_lexicons": dict(target_snap.node_proto_lexicons),
+            "archived_clades": tuple(ordered_archived),
+            "reverted_history_notes": reverted_notes,
+            "open_diagnostics": target_snap.open_diagnostics,
+            "root_ambiguity_declared": target_snap.root_ambiguity_declared,
+            "active_alignment_overlay_id": target_snap.active_alignment_overlay_id,
+            "active_segmentation_overlay_id": target_snap.active_segmentation_overlay_id,
+        }
+
+    commit = workspace.commit_mutation(
+        "revert_workspace",
+        rationale,
+        _apply,
+        summary=breadcrumb,
+    )
+    return {
+        "rev": commit.rev,
+        "status": commit.status,
+        "reverted_from_rev": old_rev,
+        "reverted_to_rev": to_rev,
+        "preserve_lexical_annotations": preserve_lexical_annotations,
+        "preserved_archived_clade_count": len(workspace.current_snapshot.archived_clades),
+        "breadcrumb": breadcrumb,
+        "topology_ascii": render_topology_ascii(
+            workspace.current_snapshot.nodes, workspace.taxa_by_id
+        ),
+        "summary": commit.summary,
+        "board_delta": commit.board_delta,
+    }
+
+
+__all__ = [
+    "diagnose_root_asymmetries",
+    "dissolve_clade",
+    "move_subclade",
+    "propose_clade",
+    "reroot_tree",
+    "revert_workspace",
+    "test_clade_consistency",
+]

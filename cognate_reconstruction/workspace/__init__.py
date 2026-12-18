@@ -18,6 +18,15 @@ from cognate_reconstruction.workspace.state import (
     EventListener,
     FamilyWorkspace,
 )
+from cognate_reconstruction.workspace.topology import (
+    diagnose_root_asymmetries,
+    dissolve_clade,
+    move_subclade,
+    propose_clade,
+    reroot_tree,
+    revert_workspace,
+    test_clade_consistency,
+)
 
 __all__ = [
     "DeltaFn",
@@ -29,7 +38,14 @@ __all__ = [
     "WorkingBoardRenderer",
     "WorkspaceSnapshotStore",
     "compute_snapshot_delta",
+    "diagnose_root_asymmetries",
+    "dissolve_clade",
     "estimate_board_tokens",
+    "move_subclade",
+    "propose_clade",
     "reconstruct_snapshots_from_journal",
     "render_topology_ascii",
+    "reroot_tree",
+    "revert_workspace",
+    "test_clade_consistency",
 ]

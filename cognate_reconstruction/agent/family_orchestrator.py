@@ -37,6 +37,9 @@ from cognate_reconstruction.agent.error_codes import (
     ToolErrorCategory,
     classify_tool_error_code,
 )
+from cognate_reconstruction.agent.instructions import (
+    load_family_workspace_instructions,
+)
 from cognate_reconstruction.agent.orchestrator import (
     AgentLoopLimitError,
     AgentOrchestrator,
@@ -70,15 +73,7 @@ from cognate_reconstruction.workspace.state import EventListener, FamilyWorkspac
 
 DEFAULT_FAMILY_MAX_TURNS = 120
 DEFAULT_FAMILY_MAX_TOOL_CALLS = 320
-DEFAULT_FAMILY_SYSTEM_INSTRUCTIONS = (
-    "You are a comparative historical linguist reconstructing a language family inside "
-    "a unified FamilyWorkspace session. Start from the flat root polytomy (rev=0) unless "
-    "explicit priors are supplied. Propose clades only for positive shared innovations, "
-    "order branch sound changes explicitly without estimating branch lengths, quarantine "
-    "borrowings incrementally, and justify every mutating tool call with a rationale first. "
-    "Use read_working_board, set_board_focus, query_workspace_ledger, and workspace tools "
-    "iteratively, and finish with finalize_reconstruction when ready."
-)
+DEFAULT_FAMILY_SYSTEM_INSTRUCTIONS: str = load_family_workspace_instructions()
 
 HitlDrainFn = Callable[[], Sequence[HumanInterventionMessage]]
 

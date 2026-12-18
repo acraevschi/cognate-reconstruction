@@ -34,3 +34,11 @@ def load_agent_instructions(*, inventory_protocol: str = "stored-hypothesis") ->
         )
         return base.rstrip("\n") + "\n\n" + addendum.lstrip("\n")
     return base
+
+
+def load_family_workspace_instructions() -> str:
+    """Load the unified FamilyWorkspace comparative-linguist system prompt."""
+    prompts_dir = files("cognate_reconstruction.agent").joinpath("prompts")
+    return prompts_dir.joinpath("family_workspace_prompt.md").read_text(
+        encoding="utf-8"
+    )

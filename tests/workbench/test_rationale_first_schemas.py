@@ -18,9 +18,28 @@ from cognate_reconstruction.agent.schemas import (
     RealignArgs,
     SegmentMorphemesArgs,
 )
-from cognate_reconstruction.agent.tools import default_tool_registry
+from cognate_reconstruction.agent.tools import (
+    default_tool_registry,
+    default_workspace_tool_registry,
+)
 from cognate_reconstruction.agent.tools.stored_hypothesis import (
     LocalCorrespondenceChoice,
+)
+from cognate_reconstruction.agent.tools.topology_tools import (
+    DiagnoseRootAsymmetriesArgs,
+    DissolveCladeArgs,
+    MoveSubcladeArgs,
+    OrderedSoundRuleSpec,
+    ProposeCladeArgs,
+    RerootTreeArgs,
+    RevertWorkspaceArgs,
+    TestCladeConsistencyArgs,
+)
+from cognate_reconstruction.agent.tools.workspace_tools import (
+    CompactContextArgs,
+    QueryWorkspaceLedgerArgs,
+    ReadWorkingBoardArgs,
+    SetBoardFocusArgs,
 )
 from cognate_reconstruction.evaluation.critic import (
     CriticAssessment,
@@ -583,3 +602,166 @@ def test_prompt_json_examples_follow_rationale_first_order() -> None:
     ).read_text(encoding="utf-8")
     assert 'SpanDisposition(concept_id,\nperipheral_span_id, rationale=..., action="retain"|"drop")' in system_md
     assert "Anomalies use form_id or concept_id, explanation, and anomaly_type." in system_md
+
+
+def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_order() -> None:
+    """Every workspace & topology tool enforces rationale-first key #1 on mutating calls and omits it on read-only calls."""
+    from pydantic import ValidationError
+
+    ws_registry = default_workspace_tool_registry()
+    defs_by_name = {d.name: d.parameters for d in ws_registry.definitions()}
+
+    expected_mutating: dict[str, tuple[type[Any], int, tuple[str, ...]]] = {
+        "set_board_focus": (SetBoardFocusArgs, 10, ("rationale", "node_ids")),
+        "compact_context": (
+            CompactContextArgs,
+            12,
+            ("rationale", "phase_completed", "next_phase_focus"),
+        ),
+        "propose_clade": (
+            ProposeCladeArgs,
+            12,
+            (
+                "rationale",
+                "parent_id",
+                "children",
+                "proposed_node_id",
+                "defining_rules",
+                "supporting_pattern_ids",
+                "origin",
+                "reopen_archived_id",
+            ),
+        ),
+        "dissolve_clade": (
+            DissolveCladeArgs,
+            12,
+            ("rationale", "node_id", "conflict_evidence_summary", "keep_daughter_rules"),
+        ),
+        "move_subclade": (
+            MoveSubcladeArgs,
+            12,
+            ("rationale", "node_id", "new_parent_id", "dissolve_unary_old_parent"),
+        ),
+        "reroot_tree": (
+            RerootTreeArgs,
+            16,
+            (
+                "rationale",
+                "asymmetry_evidence_summary",
+                "target_mode",
+                "edge_parent_id",
+                "edge_child_id",
+                "promote_node_id",
+                "declare_root_ambiguous",
+            ),
+        ),
+        "revert_workspace": (
+            RevertWorkspaceArgs,
+            12,
+            ("rationale", "to_rev", "preserve_lexical_annotations"),
+        ),
+    }
+    expected_read_only: dict[str, type[Any]] = {
+        "read_working_board": ReadWorkingBoardArgs,
+        "query_workspace_ledger": QueryWorkspaceLedgerArgs,
+        "test_clade_consistency": TestCladeConsistencyArgs,
+        "diagnose_root_asymmetries": DiagnoseRootAsymmetriesArgs,
+    }
+
+    # Verify complete coverage of EVERY tool registered in default_workspace_tool_registry()
+    assert set(defs_by_name) == set(expected_mutating) | set(expected_read_only)
+
+    # Fixed-tree default_tool_registry() remains completely separate (schema hash guard!)
+    fixed_tree_names = {d.name for d in default_tool_registry().definitions()}
+    assert fixed_tree_names.isdisjoint(set(defs_by_name))
+
+    # Mutating / milestone tools: rationale strictly key #1, required[0], exact minLength
+    for tool_name, (cls, min_len, expected_order) in expected_mutating.items():
+        raw_schema = cls.model_json_schema()
+        reg_schema = defs_by_name[tool_name]
+        gem_schema = _prepare_gemini_tool_parameters(reg_schema)
+        for schema in (raw_schema, reg_schema, gem_schema):
+            props = list(schema["properties"].keys())
+            assert props == list(expected_order), f"{tool_name} property order mismatch: {props}"
+            assert props[0] == "rationale"
+            assert schema["required"][0] == "rationale"
+            assert schema["properties"]["rationale"]["minLength"] == min_len
+
+    # Nested OrderedSoundRuleSpec inside propose_clade.defining_rules[]
+    rule_expected = ["rationale", "rule_id", "operation", "dsl", "tier", "notes"]
+    assert list(OrderedSoundRuleSpec.model_json_schema()["properties"].keys()) == rule_expected
+    assert OrderedSoundRuleSpec.model_json_schema()["required"][0] == "rationale"
+    assert OrderedSoundRuleSpec.model_json_schema()["properties"]["rationale"]["minLength"] == 10
+
+    propose_defs = defs_by_name["propose_clade"]["$defs"]
+    assert list(propose_defs["OrderedSoundRuleSpec"]["properties"].keys()) == rule_expected
+    assert propose_defs["OrderedSoundRuleSpec"]["required"][0] == "rationale"
+    assert propose_defs["OrderedSoundRuleSpec"]["properties"]["rationale"]["minLength"] == 10
+
+    gem_propose = _prepare_gemini_tool_parameters(defs_by_name["propose_clade"])
+    assert _gemini_object_properties(gem_propose, ("defining_rules", "[]")) == rule_expected
+
+    # Read-only tools: strictly omit rationale across all 3 schema views
+    for tool_name, cls in expected_read_only.items():
+        for schema in (
+            cls.model_json_schema(),
+            defs_by_name[tool_name],
+            _prepare_gemini_tool_parameters(defs_by_name[tool_name]),
+        ):
+            assert "rationale" not in schema["properties"], f"{tool_name} must not have rationale"
+
+    # Runtime min_length enforcement on all new topology schemas
+    with pytest.raises(ValidationError):
+        OrderedSoundRuleSpec(rationale="short", dsl="p > f / _")
+    with pytest.raises(ValidationError):
+        ProposeCladeArgs(
+            rationale="too short",
+            parent_id="Root",
+            children=("A", "B"),
+            proposed_node_id="Proto_AB",
+        )
+    with pytest.raises(ValidationError):
+        DissolveCladeArgs(
+            rationale="too short",
+            node_id="Proto_AB",
+            conflict_evidence_summary="45 conflicts",
+        )
+    with pytest.raises(ValidationError):
+        DissolveCladeArgs(
+            rationale="Sufficiently long rationale here.",
+            node_id="Proto_AB",
+            conflict_evidence_summary="short",
+        )
+    with pytest.raises(ValidationError):
+        MoveSubcladeArgs(rationale="too short", node_id="A", new_parent_id="Proto_West")
+    with pytest.raises(ValidationError):
+        RerootTreeArgs(
+            rationale="only fifteen ch",
+            asymmetry_evidence_summary="Irreversible merger k/q.",
+            target_mode="split_edge",
+            edge_parent_id="Root",
+            edge_child_id="Proto_West",
+        )
+    with pytest.raises(ValidationError):
+        RevertWorkspaceArgs(rationale="too short", to_rev=0)
+
+    # Out-of-order JSON remains parseable by key name
+    parsed_propose = ProposeCladeArgs.model_validate_json(
+        json.dumps(
+            {
+                "proposed_node_id": "Proto_West",
+                "children": ["A", "B"],
+                "parent_id": "Root",
+                "defining_rules": [
+                    {
+                        "dsl": "p > f / _",
+                        "rule_id": "W1",
+                        "rationale": "Shared labial spirantization across A and B.",
+                    }
+                ],
+                "rationale": "Shared innovations P1 (*p>f) and P2 (*t>θ) unite A and B.",
+            }
+        )
+    )
+    assert parsed_propose.proposed_node_id == "Proto_West"
+    assert parsed_propose.defining_rules[0].rule_id == "W1"

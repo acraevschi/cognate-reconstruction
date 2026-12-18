@@ -410,7 +410,7 @@ class WorkingBoardRenderer:
         # 5. Focused archived clade tombstones (<= 10 ~15-tok 1-liners overlapping focus_scope)
         overlapping_archived: list[ArchivedCladeRecord] = []
         for rec in reversed(snapshot.archived_clades):
-            members = set(rec.member_children)
+            members = set(rec.member_children) | set(rec.member_leaf_ids)
             if (members & focus_taxa) or (rec.dissolved_node_id in focus_scope):
                 overlapping_archived.append(rec)
         focused_tombstones = [

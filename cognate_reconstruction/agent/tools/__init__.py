@@ -42,6 +42,15 @@ from cognate_reconstruction.agent.tools.registry import ToolRegistry, ToolSpec
 from cognate_reconstruction.agent.tools.segment_morphemes import segment_morphemes
 from cognate_reconstruction.agent.tools.test_sound_law import test_sound_law
 from cognate_reconstruction.agent.tools.test_rule_cascade import test_rule_cascade
+from cognate_reconstruction.agent.tools.topology_tools import (
+    register_topology_tools,
+    topology_tool_specs,
+)
+from cognate_reconstruction.agent.tools.workspace_tools import (
+    default_workspace_tool_registry,
+    register_workspace_tools,
+    workspace_tool_specs,
+)
 
 
 def default_tool_registry(*, inventory_protocol: str = "stored-hypothesis") -> ToolRegistry:
@@ -214,11 +223,16 @@ __all__ = [
     "ToolRegistry",
     "ToolSpec",
     "default_tool_registry",
+    "default_workspace_tool_registry",
     "describe_session_validations",
     "polarize",
     "realign",
+    "register_topology_tools",
+    "register_workspace_tools",
     "summarize_commit",
     "summarize_inventory",
     "summarize_correspondences",
     "test_proto_assembly",
+    "topology_tool_specs",
+    "workspace_tool_specs",
 ]

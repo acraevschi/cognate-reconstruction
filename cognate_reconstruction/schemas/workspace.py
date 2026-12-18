@@ -253,6 +253,7 @@ class ArchivedCladeRecord(WorkbenchModel):
     archive_id: NonEmptyStr
     dissolved_node_id: NonEmptyStr
     member_children: tuple[NonEmptyStr, ...] = Field(min_length=2)
+    member_leaf_ids: tuple[NonEmptyStr, ...] = ()
     proposed_at_rev: int = Field(ge=0)
     dissolved_at_rev: int = Field(ge=0)
     original_rationale: NonEmptyStr
@@ -334,6 +335,7 @@ class WorkspaceSnapshot(WorkbenchModel):
     archived_clades: tuple[ArchivedCladeRecord, ...] = ()
     reverted_history_notes: tuple[str, ...] = ()
     open_diagnostics: tuple[str, ...] = ()
+    root_ambiguity_declared: bool = False
     active_alignment_overlay_id: NonEmptyStr | None = None
     active_segmentation_overlay_id: NonEmptyStr | None = None
 

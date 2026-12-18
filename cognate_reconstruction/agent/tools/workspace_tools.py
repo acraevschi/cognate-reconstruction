@@ -378,8 +378,13 @@ def register_workspace_tools(registry: ToolRegistry) -> ToolRegistry:
 
 
 def default_workspace_tool_registry() -> ToolRegistry:
-    """Create a fresh ``ToolRegistry`` pre-populated with the M2 workspace tools."""
-    return register_workspace_tools(ToolRegistry())
+    """Create a fresh ``ToolRegistry`` pre-populated with workspace board, ledger, compaction & topology tools."""
+    from cognate_reconstruction.agent.tools.topology_tools import register_topology_tools
+
+    registry = ToolRegistry()
+    register_workspace_tools(registry)
+    register_topology_tools(registry)
+    return registry
 
 
 __all__ = [

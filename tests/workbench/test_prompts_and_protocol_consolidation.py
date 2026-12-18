@@ -101,6 +101,7 @@ def test_pyproject_packages_py_typed_and_all_prompt_markdown_files() -> None:
     }
     assert packaged_files == {
         "py.typed",
+        "agent/prompts/family_workspace_prompt.md",
         "agent/prompts/system_prompt.md",
         "agent/prompts/stored_hypothesis.md",
         "evaluation/prompts/critic_system.md",

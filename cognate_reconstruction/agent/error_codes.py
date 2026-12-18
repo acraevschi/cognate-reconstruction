@@ -173,6 +173,13 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "restoration-without-outgroup": ToolErrorCategory.PROTOCOL,
         # Voluntary compact_context rejected by anti-thrash guard.
         "compaction-anti-thrash": ToolErrorCategory.PROTOCOL,
+        # Real-time polytomy topology, rooting, duplicate-clade guard & revert codes.
+        "duplicate-archived-clade": ToolErrorCategory.PROTOCOL,
+        "invalid-topology-operation": ToolErrorCategory.PROTOCOL,
+        "topology-cycle": ToolErrorCategory.PROTOCOL,
+        "node-already-exists": ToolErrorCategory.PROTOCOL,
+        "invalid-branch-rule-id": ToolErrorCategory.PROTOCOL,
+        "invalid-revert-target": ToolErrorCategory.PROTOCOL,
         # The model called a tool that is not registered.
         "unknown-tool": ToolErrorCategory.PROTOCOL,
         # No structural code was attached; see UNCLASSIFIED_ERROR_CODE.
