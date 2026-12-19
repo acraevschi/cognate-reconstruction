@@ -1,0 +1,27 @@
+{
+  "price_table_version": "price-table-v1",
+  "prices": [
+    {
+      "model": "gemini/gemini-4-helium",
+      "input_usd_per_million": 1.50,
+      "output_usd_per_million": 7.50,
+      "cached_input_usd_per_million": 0.075,
+      "valid_from": null,
+      "valid_through": "2027-12-31",
+      "tier": "Gemini API paid standard tier; output price includes thinking tokens; no long-context threshold listed",
+      "source_url": "https://ai.google.dev/gemini-api/docs/pricing#gemini-helium",
+      "read_on": "2026-12-19"
+    },
+    {
+      "model": "gemini/gemini-helium",
+      "input_usd_per_million": 1.50,
+      "output_usd_per_million": 7.50,
+      "cached_input_usd_per_million": 0.075,
+      "valid_from": null,
+      "valid_through": "2027-12-31",
+      "tier": "Gemini API paid standard tier; output price includes thinking tokens; no long-context threshold listed",
+      "source_url": "https://ai.google.dev/gemini-api/docs/pricing#gemini-helium",
+      "read_on": "2026-12-19"
+    }
+  ]
+}

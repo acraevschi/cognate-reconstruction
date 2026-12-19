@@ -25,6 +25,7 @@ from tests.workbench.test_resume_integrity import _prepare
 
 REPO = Path(__file__).resolve().parents[2]
 GEMINI_TABLE = REPO / "examples/pricing/gemini-3.8-flash.price-table.json"
+GEMINI_HELIUM_TABLE = REPO / "examples/pricing/gemini-helium.price-table.json"
 _DEFAULT_CACHED = object()
 
 
@@ -96,6 +97,21 @@ def test_committed_gemini_table_matches_the_official_page_read_for_r02():
         price_for(table, "gemini/gemini-3.8-flash", date(2027, 1, 1))
     with pytest.raises(ValueError, match="no entry"):
         price_for(table, "gemini/gemini-3.7-flash", date(2026, 10, 25))
+    assert len(sha) == 64
+
+
+def test_committed_gemini_helium_table_covers_both_aliases():
+    table, sha = load_price_table(GEMINI_HELIUM_TABLE)
+    for model in ("gemini/gemini-4-helium", "gemini/gemini-helium"):
+        price = price_for(table, model, date(2026, 12, 19))
+        assert (
+            price.input_usd_per_million,
+            price.output_usd_per_million,
+            price.cached_input_usd_per_million,
+        ) == (1.50, 7.50, 0.075)
+        assert priced_cost(price, 1_000_000, 100_000, 800_000) == pytest.approx(
+            0.20 * 1.50 + 0.80 * 0.075 + 0.10 * 7.50
+        )
     assert len(sha) == 64
 
 

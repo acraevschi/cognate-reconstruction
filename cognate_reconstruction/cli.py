@@ -1116,11 +1116,20 @@ GEMINI_DEFAULT_TEMPERATURE = 1.0
 GEMINI_THINKING_TRANSPORT = "gemini-thinking-level-v1"
 
 
+_GEMINI_4_UNNUMBERED_ALIAS_RE = re.compile(
+    r"^gemini-(?:helium|neon|hydrogen|carbon|argon)(?:$|-)"
+)
+
+
 def _gemini_thinking_level_model(model: str) -> bool:
     """Is this a Gemini 3+ model routed through LiteLLM's Gemini adapters?"""
     route, _, raw = model.partition("/")
+    if f"{route}/" not in _EXPLICIT_GEMINI_PREFIXES:
+        return False
+    if _GEMINI_4_UNNUMBERED_ALIAS_RE.match(raw):
+        return True
     match = re.match(r"gemini-(\d+)", raw)
-    return f"{route}/" in _EXPLICIT_GEMINI_PREFIXES and match is not None and int(match.group(1)) >= 3
+    return match is not None and int(match.group(1)) >= 3
 
 
 def _resolved_temperature(requested: float | None, preset: str | None) -> float:

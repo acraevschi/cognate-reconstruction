@@ -679,8 +679,16 @@ def test_the_reasoning_budget_reaches_the_provider_and_the_digest(
     assert digest != other
 
 
-@pytest.mark.parametrize("model,level", [("gemini-3.8-flash", "medium"), ("gemini-3.7-flash", "medium"),
-                                         ("gemini-3.8-flash", "low")])
+@pytest.mark.parametrize(
+    "model,level",
+    [
+        ("gemini-3.8-flash", "medium"),
+        ("gemini-3.7-flash", "medium"),
+        ("gemini-3.8-flash", "low"),
+        ("gemini-4-helium", "medium"),
+        ("gemini-helium", "medium"),
+    ],
+)
 def test_gemini_3_thinking_level_reaches_the_request_as_selected(monkeypatch, model, level) -> None:
     """LiteLLM maps `medium` to thinkingLevel "high" for names it does not
     special-case and refuses `reasoning_effort` for models missing from its
