@@ -58,11 +58,15 @@ Check availability before live use; never pick an ID from memory:
 ```sh
 python3 skills/run-cognate-reconstruction/driver.py preflight --no-autostart
 conda run -n llm_reconstruction python -m cognate_reconstruction.cli lm-studio-models
+conda run -n llm_reconstruction python -m cognate_reconstruction.cli unsloth-studio-models --loaded-only
 curl -s --max-time 8 http://127.0.0.1:1234/v1/models
 ~/.lmstudio/bin/lms ps --json
 ```
 
-Confirm loaded status, quantization, context, and idle state with `lms ps`; a
+Confirm loaded status, quantization, context, and idle state with `lms ps` (or
+`unsloth-studio-models --verbose` / `--preset unsloth-studio`, which defaults to
+`http://127.0.0.1:8888/v1`, reads `UNSLOTH_STUDIO_API_KEY` or
+`UNSLOTH_STUDIO_AUTH_TOKEN` when present, and refuses unloaded models); a
 reachable endpoint with zero loaded models cannot run a smoke. If unavailable,
 continue offline work and report the missing prerequisite. Never load, download,
 or displace a user's model, or silently fall back to a paid API.
@@ -118,9 +122,11 @@ Use `python -m cognate_reconstruction.cli infer` directly when you need
   `--phoneme-class-mode {off,model,file}`, `--report-extension`
 
 See `examples/sampling/README.md` for model-specific sampler provenance
-(`gemma-4-26b-a4b.json`, `qwen3.6-35b-a3b.json`); omit temperature in JSON files
-and pass `--temperature` explicitly (unset defaults to `1.0` for Gemini, `0.1`
-for local; Qwen thinking runs use `0.6`). LM Studio panel defaults fill omitted
+(`gemma-4-26b-a4b.json`, `qwen3.6-35b-a3b.json`, `inkling-2-mini.json`); omit
+temperature in JSON files and pass `--temperature` explicitly (unset defaults to
+`1.0` for Gemini, `0.1` for local; Qwen thinking runs use `0.6`, Inkling 2 Mini
+under `--preset unsloth-studio` uses `1.0` with `extra_body.enable_tools=false`).
+LM Studio panel defaults fill omitted
 parameters invisibly, so pass explicit `--provider-config`. `max_tokens` must fit
 reasoning plus tool payloads (`32,768` for dense 27B thinking, `49,152` for heavy
 Gemini real-family nodes).

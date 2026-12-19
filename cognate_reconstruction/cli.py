@@ -13,7 +13,7 @@ import subprocess
 import sys
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -53,7 +53,10 @@ from cognate_reconstruction.agent.hierarchical_orchestrator import (
     _save_workspace_v4_checkpoint,
 )
 from cognate_reconstruction.agent.providers.chat_template import (
-    analyze_template, locate_lm_studio_template, probe_reasoning_consumption,
+    analyze_template,
+    locate_lm_studio_template,
+    locate_unsloth_studio_template,
+    probe_reasoning_consumption,
 )
 from cognate_reconstruction.agent.providers.litellm_provider import ReasoningHistory
 from cognate_reconstruction.agent.instructions import (
@@ -163,8 +166,22 @@ from cognate_reconstruction.traversal.checkpoint import CHECKPOINT_SCHEMA_VERSIO
 from cognate_reconstruction.workspace import FamilyWorkspace
 
 DEFAULT_LM_STUDIO_BASE = "http://localhost:1234/v1"
+DEFAULT_UNSLOTH_STUDIO_BASE = "http://127.0.0.1:8888/v1"
+UNSLOTH_STUDIO_KEY_ENV_CANDIDATES = (
+    "UNSLOTH_STUDIO_API_KEY",
+    "UNSLOTH_STUDIO_AUTH_TOKEN",
+)
 DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_KEY_ENV = "GEMINI_API_KEY"
+REASONING_EFFORT_CHOICES = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
 # LiteLLM routes the Google AI Studio Gemini API under this prefix. Vertex AI is
 # a different backend with its own credentials, so a model already named for one
 # of them is left exactly as the user wrote it.
@@ -209,6 +226,9 @@ def _auto_reasoning_history(args, preset, model, api_base, api_key, *, strict: b
         elif preset == "lm-studio" and (strict or not getattr(args, "no_preflight", False)):
             located = locate_lm_studio_template(raw_model)
             text, source, variables = located.text, f"lm-studio:{located.source}", located.variables
+        elif preset == "unsloth-studio" and (strict or not getattr(args, "no_preflight", False)):
+            located = locate_unsloth_studio_template(raw_model)
+            text, source, variables = located.text, f"unsloth-studio:{located.source}", located.variables
         else:
             return fallback("no chat template to read (pass --chat-template)")
         analysis = analyze_template(text, variables)
@@ -221,7 +241,15 @@ def _auto_reasoning_history(args, preset, model, api_base, api_key, *, strict: b
     }
     if not getattr(args, "no_preflight", False) and api_base:
         try:
-            probe = probe_reasoning_consumption(_api_base(api_base), api_key, raw_model)
+            if preset == "unsloth-studio":
+                probe = probe_reasoning_consumption(
+                    _api_base(api_base),
+                    api_key,
+                    raw_model,
+                    extra_body={"enable_tools": False},
+                )
+            else:
+                probe = probe_reasoning_consumption(_api_base(api_base), api_key, raw_model)
         except (OSError, KeyError, ValueError) as error:
             return fallback(f"the server probe failed: {error}")
         record["probe"] = probe
@@ -313,6 +341,72 @@ def _write_json(path: str | Path, content: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _resolve_unsloth_studio_api_key(api_key_env: str | None) -> str | None:
+    if api_key_env is not None:
+        return api_key_from_environment(api_key_env)
+    for candidate in UNSLOTH_STUDIO_KEY_ENV_CANDIDATES:
+        value = os.environ.get(candidate)
+        if value is not None and value.strip():
+            return value.strip()
+    return None
+
+
+def _unsloth_studio_models_payload(
+    api_base: str,
+    api_key: str | None,
+) -> tuple[dict[str, Any], ...]:
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = Request(f"{_api_base(api_base)}/models", headers=headers)
+    try:
+        with urlopen(request, timeout=10) as response:  # noqa: S310
+            payload = json.load(response)
+    except (OSError, URLError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"could not query Unsloth Studio at {_api_base(api_base)!r}: {error}"
+        ) from error
+    models = payload.get("data", []) if isinstance(payload, dict) else []
+    return tuple(
+        model
+        for model in models
+        if isinstance(model, dict) and model.get("id")
+    )
+
+
+def _unsloth_studio_models(
+    api_base: str,
+    api_key: str | None,
+    *,
+    loaded_only: bool = False,
+) -> tuple[str, ...]:
+    entries = _unsloth_studio_models_payload(api_base, api_key)
+    return tuple(
+        str(model["id"])
+        for model in entries
+        if not loaded_only or model.get("loaded") is True
+    )
+
+
+def _command_unsloth_studio_models(args: argparse.Namespace) -> None:
+    api_key = _resolve_unsloth_studio_api_key(args.api_key_env)
+    entries = _unsloth_studio_models_payload(args.api_base, api_key)
+    for entry in entries:
+        if getattr(args, "loaded_only", False) and entry.get("loaded") is not True:
+            continue
+        model_id = str(entry["id"])
+        if getattr(args, "verbose", False):
+            loaded = entry.get("loaded")
+            status = (
+                "loaded"
+                if loaded is True
+                else ("unloaded" if loaded is False else "unknown")
+            )
+            print(f"{model_id}\t{status}")
+        else:
+            print(model_id)
 
 
 def _command_models(args: argparse.Namespace) -> None:
@@ -1127,11 +1221,23 @@ def _provider_and_configuration(
             effective_compaction_watermark_tokens,
             max_tokens=max_tok,
         )
-    preset = "lm-studio" if args.lm_studio else args.preset
+    lm_studio_flag = bool(getattr(args, "lm_studio", False))
+    unsloth_studio_flag = bool(getattr(args, "unsloth_studio", False))
+    if lm_studio_flag and unsloth_studio_flag:
+        raise ValueError("--lm-studio and --unsloth-studio are mutually exclusive")
+    if lm_studio_flag:
+        preset = "lm-studio"
+    elif unsloth_studio_flag:
+        preset = "unsloth-studio"
+    else:
+        preset = args.preset
     api_key_env = args.api_key_env
     if preset == "gemini" and api_key_env is None:
         api_key_env = DEFAULT_GEMINI_KEY_ENV
-    api_key = api_key_from_environment(api_key_env)
+    if preset == "unsloth-studio":
+        api_key = _resolve_unsloth_studio_api_key(api_key_env)
+    else:
+        api_key = api_key_from_environment(api_key_env)
     model = args.model
     api_base = _api_base(args.api_base) if args.api_base else None
     reasoning_transport = None
@@ -1192,6 +1298,55 @@ def _provider_and_configuration(
                 "api_key": api_key or "lm-studio",
             }
         )
+    elif preset == "unsloth-studio":
+        api_base = api_base or DEFAULT_UNSLOTH_STUDIO_BASE
+        raw_model = model.removeprefix("openai/")
+        if not args.no_preflight:
+            entries = _unsloth_studio_models_payload(api_base, api_key)
+            by_id = {str(entry["id"]): entry for entry in entries}
+            if raw_model not in by_id:
+                rendered = ", ".join(by_id) if by_id else "no models reported"
+                raise ValueError(
+                    f"model {raw_model!r} is not reported by Unsloth Studio; "
+                    f"available: {rendered}"
+                )
+            if by_id[raw_model].get("loaded") is False:
+                loaded_models = [
+                    str(entry["id"])
+                    for entry in entries
+                    if entry.get("loaded") is True
+                ]
+                loaded_rendered = ", ".join(loaded_models) if loaded_models else "none"
+                raise ValueError(
+                    f"model {raw_model!r} is not loaded in Unsloth Studio; "
+                    f"loaded: {loaded_rendered}"
+                )
+        model = f"openai/{raw_model}"
+        existing_extra_body = options.get("extra_body")
+        if existing_extra_body is None:
+            merged_extra_body: dict[str, Any] = {}
+        elif isinstance(existing_extra_body, Mapping):
+            merged_extra_body = dict(existing_extra_body)
+        else:
+            raise ValueError("provider config 'extra_body' must be a JSON object")
+        if (
+            "enable_tools" in merged_extra_body
+            and merged_extra_body["enable_tools"] is not False
+        ):
+            raise ValueError(
+                "provider config must not enable Unsloth Studio built-in tools "
+                "(extra_body.enable_tools must be false)"
+            )
+        merged_extra_body["enable_tools"] = False
+        options.update(
+            {
+                "api_base": api_base,
+                # OpenAI-compatible clients require a value even when local
+                # authentication is disabled. This literal is not a secret.
+                "api_key": api_key or "unsloth-studio",
+                "extra_body": merged_extra_body,
+            }
+        )
     else:
         if api_base:
             options["api_base"] = api_base
@@ -1206,6 +1361,21 @@ def _provider_and_configuration(
         del options["reasoning_effort"]
         options["thinkingConfig"] = {"thinkingLevel": args.reasoning_effort, "includeThoughts": True}
         reasoning_transport = GEMINI_THINKING_TRANSPORT
+    if options.get("reasoning_effort") is not None and model.startswith("openai/"):
+        # LiteLLM rejects `reasoning_effort` for unknown `openai/<local-model>`
+        # names unless explicitly listed in `allowed_openai_params`.
+        existing_allowed = options.get("allowed_openai_params")
+        if existing_allowed is None:
+            allowed_params: list[str] = []
+        elif isinstance(existing_allowed, (list, tuple)):
+            allowed_params = list(existing_allowed)
+        else:
+            raise ValueError(
+                "provider config 'allowed_openai_params' must be a list of parameter names"
+            )
+        if "reasoning_effort" not in allowed_params:
+            allowed_params.append("reasoning_effort")
+        options["allowed_openai_params"] = allowed_params
     temperature = _resolved_temperature(args.temperature, preset)
     options["temperature"] = temperature
     options["timeout"] = args.timeout
@@ -3332,6 +3502,30 @@ def _parser() -> argparse.ArgumentParser:
     )
     models.set_defaults(handler=_command_models)
 
+    unsloth_models = subparsers.add_parser(
+        "unsloth-studio-models",
+        help="List model IDs exposed by an Unsloth Studio local server.",
+    )
+    unsloth_models.add_argument("--api-base", default=DEFAULT_UNSLOTH_STUDIO_BASE)
+    unsloth_models.add_argument(
+        "--api-key-env",
+        help=(
+            "Read an optional API key from this environment variable "
+            "(defaults to UNSLOTH_STUDIO_API_KEY / UNSLOTH_STUDIO_AUTH_TOKEN when set)."
+        ),
+    )
+    unsloth_models.add_argument(
+        "--loaded-only",
+        action="store_true",
+        help="List only models currently marked loaded by Unsloth Studio.",
+    )
+    unsloth_models.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Include loaded/unloaded status beside each model ID.",
+    )
+    unsloth_models.set_defaults(handler=_command_unsloth_studio_models)
+
     gemini_models = subparsers.add_parser(
         "gemini-models",
         help="List Gemini model IDs this API key may call with generateContent.",
@@ -3500,11 +3694,16 @@ def _parser() -> argparse.ArgumentParser:
     infer.add_argument("--anchors", help="Strict versioned anchor JSON file.")
     infer.add_argument(
         "--preset",
-        choices=["lm-studio", "gemini"],
+        choices=["lm-studio", "unsloth-studio", "gemini"],
         help="Optional provider preset; generic LiteLLM identifiers need none.",
     )
     infer.add_argument(
         "--lm-studio",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    infer.add_argument(
+        "--unsloth-studio",
         action="store_true",
         help=argparse.SUPPRESS,
     )
@@ -3526,7 +3725,7 @@ def _parser() -> argparse.ArgumentParser:
     infer.add_argument("--no-preflight", action="store_true")
     infer.add_argument(
         "--reasoning-effort",
-        choices=["minimal", "low", "medium", "high"],
+        choices=list(REASONING_EFFORT_CHOICES),
         help=(
             "Reasoning budget for backends that expose one; recorded in the "
             "configuration digest. Gemini 3 thinks at 'low' when this is unset."
@@ -4004,10 +4203,10 @@ def _parser() -> argparse.ArgumentParser:
     sweep.add_argument("--seeds", type=int, default=3)
     sweep.add_argument("--out-dir", required=True)
     sweep.add_argument("--run-id-prefix", default="sweep")
-    sweep.add_argument("--preset", choices=("lm-studio", "gemini"))
+    sweep.add_argument("--preset", choices=("lm-studio", "unsloth-studio", "gemini"))
     sweep.add_argument(
         "--reasoning-effort",
-        choices=("minimal", "low", "medium", "high"),
+        choices=REASONING_EFFORT_CHOICES,
         help="Passed to every repetition; see 'infer --reasoning-effort'.",
     )
     sweep.add_argument("--api-base")

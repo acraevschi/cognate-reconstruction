@@ -71,7 +71,15 @@ def _find_grounding_keys(value: object, path: str = "") -> list[str]:
         for key, item in value.items():
             key_text = str(key)
             location = f"{path}.{key_text}" if path else key_text
-            if key_text.lower().replace("-", "_") in _GROUNDING_OPTIONS:
+            normalized = key_text.lower().replace("-", "_")
+            if normalized in _GROUNDING_OPTIONS:
+                found.append(location)
+            elif normalized == "enable_tools" and item is not False:
+                # Local servers such as Unsloth Studio expose built-in side-channel
+                # tools (`web_search`, `python`, `terminal`) behind `enable_tools`.
+                # Only an explicit boolean `false` is permitted.
+                found.append(location)
+            elif normalized == "enabled_tools" and bool(item):
                 found.append(location)
             found.extend(_find_grounding_keys(item, location))
     elif isinstance(value, list):

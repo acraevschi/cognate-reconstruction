@@ -1,6 +1,6 @@
 # Sampling configurations for `--provider-config`
 
-These are the local LM Studio sampling configurations used in recorded sweeps
+These are the local LM Studio and Unsloth Studio sampling configurations used in recorded sweeps
 and diagnostics in `docs/`. They are tracked
 because a figure whose sampling is not stated cannot be compared, and until
 2026-08-31 they lived only in the gitignored `runs/` tree — so the numbers were
@@ -24,6 +24,7 @@ one model's file onto another model is a silent change of sampler.
 | --- | --- |
 | `gemma-4-26b-a4b.json` | Gemma's published `generation_config` — `top_k 64`, `top_p 0.95`, no repetition penalty (1.0 disables LM Studio's 1.1 default) |
 | `qwen3.6-35b-a3b.json` | The Qwen family's published sampling. This MLX conversion ships no `generation_config.json`, so the values come from the family's model cards: `top_k 20`, `top_p 0.95`, `min_p 0`, `repeat_penalty 1.0` |
+| `inkling-2-mini.json` | Thinking Machines Lab / Unsloth Studio published defaults for Inkling 2 Mini (`--preset unsloth-studio`, `--temperature 1.0`) — `max_tokens 16384`, `top_p 1.0`, `extra_body`: `top_k 0`, `min_p 0.0`, `repetition_penalty 1.0`, `enable_thinking true`, `enable_tools false` (disables Unsloth Studio's built-in side-channel tools), `permission_mode "off"` |
 
 **Temperature is not in these files, deliberately.** Pass it as `--temperature`:
 `_provider_and_configuration` sets `options["temperature"]` *after* loading the
@@ -32,7 +33,9 @@ When `--temperature` is omitted, `cli.py` defaults to `1.0` under
 `--preset gemini` and `0.1` for local servers.
 
 Recent Qwen thinking runs (`R03c` and `R04`) pass Qwen's published thinking
-temperature (`--temperature 0.6`). By contrast, the historical August 2026
+temperature (`--temperature 0.6`), and Inkling 2 Mini runs under
+`--preset unsloth-studio` pass its published `--temperature 1.0` alongside
+`examples/sampling/inkling-2-mini.json`. By contrast, the historical August 2026
 sweeps (such as §7.24 of `docs/proto_inventory_design.md`) pinned
 `--temperature 1.0` across models—Gemma's published temperature—so
 `--provider-seed-base` produced independent draws under one shared sampler, and

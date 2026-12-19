@@ -58,6 +58,11 @@ def find_repo() -> Path:
 
 REPO = find_repo()
 DEFAULT_API_BASE = "http://localhost:1234/v1"
+DEFAULT_UNSLOTH_STUDIO_API_BASE = "http://127.0.0.1:8888/v1"
+UNSLOTH_STUDIO_KEY_ENV_CANDIDATES = (
+    "UNSLOTH_STUDIO_API_KEY",
+    "UNSLOTH_STUDIO_AUTH_TOKEN",
+)
 LMS_BIN = Path.home() / ".lmstudio" / "bin" / "lms"
 
 # Tools that only read evidence. Used to judge whether a session actually
@@ -123,14 +128,49 @@ def cli(python: str, *args: str) -> list[str]:
     return [python, "-m", "cognate_reconstruction.cli", *args]
 
 
-def http_json(url: str, timeout: float = 8.0):
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+def http_json(
+    url: str,
+    timeout: float = 8.0,
+    headers: dict[str, str] | None = None,
+):
+    request = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode())
 
 
 def lm_studio_models(api_base: str) -> list[str]:
     payload = http_json(api_base.rstrip("/") + "/models")
     return [item["id"] for item in payload.get("data", [])]
+
+
+def resolve_unsloth_studio_api_key(api_key_env: str | None = None) -> str | None:
+    if api_key_env:
+        value = os.environ.get(api_key_env)
+        if value is None or not value.strip():
+            raise SystemExit(
+                f"API-key environment variable {api_key_env!r} is unset or empty"
+            )
+        return value.strip()
+    for candidate in UNSLOTH_STUDIO_KEY_ENV_CANDIDATES:
+        value = os.environ.get(candidate)
+        if value is not None and value.strip():
+            return value.strip()
+    return None
+
+
+def unsloth_studio_models(
+    api_base: str,
+    api_key: str | None = None,
+) -> list[dict]:
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    payload = http_json(api_base.rstrip("/") + "/models", headers=headers)
+    return [
+        item
+        for item in payload.get("data", [])
+        if isinstance(item, dict) and item.get("id")
+    ]
 
 
 def ensure_lm_studio(api_base: str, *, autostart: bool = True) -> list[str]:
@@ -216,18 +256,40 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         print("litellm         MISSING -- live inference will fail; run: make install")
         ok = False
 
-    try:
-        models = ensure_lm_studio(args.api_base, autostart=not args.no_autostart)
-        print(f"model catalogue {args.api_base} ({len(models)} entries)")
-        for model in models:
-            print(f"  - {model}")
-        loaded = loaded_lm_studio_models()
-        print(f"loaded local    {len(loaded)} LLM instance(s)")
-        for model in loaded:
-            print(f"  - {model['identifier']} status={model.get('status')} context={model.get('contextLength')} quantization={model.get('quantization')}")
-    except SystemExit as error:
-        print(f"lm studio       {error}")
-        ok = False
+    preset = getattr(args, "preset", "lm-studio") or "lm-studio"
+    if preset == "unsloth-studio":
+        api_base = args.api_base or DEFAULT_UNSLOTH_STUDIO_API_BASE
+        try:
+            api_key = resolve_unsloth_studio_api_key(getattr(args, "api_key_env", None))
+            entries = unsloth_studio_models(api_base, api_key)
+            print(f"model catalogue {api_base} ({len(entries)} entries)")
+            for entry in entries:
+                loaded_flag = entry.get("loaded")
+                suffix = (
+                    " [loaded]"
+                    if loaded_flag is True
+                    else (" [unloaded]" if loaded_flag is False else "")
+                )
+                print(f"  - {entry['id']}{suffix}")
+            loaded = [entry for entry in entries if entry.get("loaded") is True]
+            print(f"loaded local    {len(loaded)} Unsloth Studio model(s)")
+        except (SystemExit, urllib.error.URLError, OSError, TimeoutError, ValueError) as error:
+            print(f"unsloth studio  {error}")
+            ok = False
+    else:
+        api_base = args.api_base or DEFAULT_API_BASE
+        try:
+            models = ensure_lm_studio(api_base, autostart=not args.no_autostart)
+            print(f"model catalogue {api_base} ({len(models)} entries)")
+            for model in models:
+                print(f"  - {model}")
+            loaded = loaded_lm_studio_models()
+            print(f"loaded local    {len(loaded)} LLM instance(s)")
+            for model in loaded:
+                print(f"  - {model['identifier']} status={model.get('status')} context={model.get('contextLength')} quantization={model.get('quantization')}")
+        except SystemExit as error:
+            print(f"lm studio       {error}")
+            ok = False
 
     print("\nOK" if ok else "\nPREFLIGHT FAILED")
     return 0 if ok else 1
@@ -299,6 +361,31 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 1
         if loaded[bare].get("status") != "idle" or loaded[bare].get("queued", 0):
             print(f"model {bare!r} is busy; keep local inference serial", file=sys.stderr)
+            return 1
+    elif args.preset == "unsloth-studio":
+        api_base = args.api_base or DEFAULT_UNSLOTH_STUDIO_API_BASE
+        api_key = resolve_unsloth_studio_api_key(args.api_key_env)
+        try:
+            entries = unsloth_studio_models(api_base, api_key)
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as error:
+            print(f"Unsloth Studio is not serving {api_base}: {error}", file=sys.stderr)
+            return 1
+        bare = args.model.removeprefix("openai/")
+        by_id = {str(entry["id"]): entry for entry in entries}
+        loaded_ids = [str(entry["id"]) for entry in entries if entry.get("loaded") is True]
+        if bare not in by_id:
+            print(
+                f"model {bare!r} is not reported by Unsloth Studio at {api_base}.\n"
+                f"Available: {', '.join(by_id) if by_id else 'none'}",
+                file=sys.stderr,
+            )
+            return 1
+        if by_id[bare].get("loaded") is False:
+            print(
+                f"model {bare!r} is not loaded in Unsloth Studio.\n"
+                f"Loaded: {', '.join(loaded_ids) if loaded_ids else 'none'}",
+                file=sys.stderr,
+            )
             return 1
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -559,7 +646,13 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     pre = sub.add_parser("preflight", help="Check interpreter, deps, and provider.")
-    pre.add_argument("--api-base", default=DEFAULT_API_BASE)
+    pre.add_argument(
+        "--preset",
+        default="lm-studio",
+        choices=["lm-studio", "unsloth-studio"],
+    )
+    pre.add_argument("--api-base")
+    pre.add_argument("--api-key-env")
     pre.add_argument("--no-autostart", action="store_true")
     pre.set_defaults(func=cmd_preflight)
 
@@ -572,7 +665,9 @@ def main() -> int:
     run.add_argument("--input", default="examples/reconstruction_input.json")
     run.add_argument("--run-dir")
     run.add_argument(
-        "--preset", default="lm-studio", choices=["lm-studio", "gemini", ""]
+        "--preset",
+        default="lm-studio",
+        choices=["lm-studio", "unsloth-studio", "gemini", ""],
     )
     # No default: DEFAULT_API_BASE is LM Studio's localhost, and passing it to a
     # hosted provider would point the run at a server that is not there. The
@@ -580,7 +675,8 @@ def main() -> int:
     run.add_argument("--api-base")
     run.add_argument("--api-key-env")
     run.add_argument(
-        "--reasoning-effort", choices=["minimal", "low", "medium", "high"]
+        "--reasoning-effort",
+        choices=["none", "minimal", "low", "medium", "high", "xhigh", "max"],
     )
     # No default: sending 0.0 unconditionally would override the preset's own
     # choice, and Gemini 3 is documented to loop and reason worse below 1.0.

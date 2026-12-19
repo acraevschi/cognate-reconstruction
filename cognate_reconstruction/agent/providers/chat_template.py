@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -65,6 +66,15 @@ def _environment():
     import jinja2.ext
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+    class _GenerationExtension(jinja2.ext.Extension):
+        """Support Hugging Face's `{% generation %}...{% endgeneration %}` mask tag."""
+
+        tags = {"generation"}
+
+        def parse(self, parser):
+            next(parser.stream)
+            return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
     def raise_exception(message):
         raise jinja2.exceptions.TemplateError(message)
 
@@ -72,7 +82,7 @@ def _environment():
         return json.dumps(value, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                        extensions=[jinja2.ext.loopcontrols])
+                                        extensions=[jinja2.ext.loopcontrols, _GenerationExtension])
     env.filters["tojson"] = tojson
     env.globals["raise_exception"] = raise_exception
     env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
@@ -184,8 +194,167 @@ def locate_lm_studio_template(model_id: str, *, home: Path | None = None,
     return LocatedTemplate(text=text, source=f"{relative}/{name}", variables=variables)
 
 
-def probe_reasoning_consumption(api_base: str, api_key: str | None, model: str, *, timeout: float = 120,
-                                post: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, Any]:
+def _unsloth_studio_scan_folders(home: Path) -> list[Path]:
+    """Read configured model scan folders from Unsloth Studio's SQLite DB (read-only)."""
+    db_path = home / ".unsloth" / "studio" / "studio.db"
+    if not db_path.is_file():
+        return []
+    connection = None
+    try:
+        connection = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        rows = connection.execute("SELECT path FROM scan_folders ORDER BY id").fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+    folders: list[Path] = []
+    for (raw_path,) in rows:
+        if isinstance(raw_path, str) and raw_path.strip():
+            folders.append(Path(raw_path).expanduser())
+    return folders
+
+
+def _hf_snapshot_dirs(repo_cache_dir: Path) -> list[Path]:
+    """Resolve snapshot directories inside a Hugging Face hub `models--<owner>--<repo>` folder."""
+    snapshots_dir = repo_cache_dir / "snapshots"
+    if not snapshots_dir.is_dir():
+        return []
+    ref_main = repo_cache_dir / "refs" / "main"
+    if ref_main.is_file():
+        try:
+            rev = ref_main.read_text(encoding="utf-8").strip()
+        except OSError:
+            rev = ""
+        if rev:
+            preferred = snapshots_dir / rev
+            if preferred.is_dir():
+                return [preferred]
+    try:
+        return [entry for entry in sorted(snapshots_dir.iterdir()) if entry.is_dir()]
+    except OSError:
+        return []
+
+
+def _unsloth_candidate_dirs(root: Path, target: str) -> list[Path]:
+    """Candidate model directories under `root` matching `owner/repo` or bare `repo`."""
+    candidates: list[Path] = []
+    if "/" in target:
+        direct = root / target
+        if direct.is_dir():
+            candidates.append(direct)
+        owner, repo = target.split("/", 1)
+        if "/" not in repo:
+            hf_dir = root / f"models--{owner}--{repo}"
+            if hf_dir.is_dir():
+                candidates.extend(_hf_snapshot_dirs(hf_dir))
+        return candidates
+
+    direct = root / target
+    if direct.is_dir():
+        candidates.append(direct)
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        return candidates
+    for child in children:
+        if not child.is_dir():
+            continue
+        nested = child / target
+        if nested.is_dir():
+            candidates.append(nested)
+        if child.name.startswith("models--"):
+            parts = child.name.split("--", 2)
+            if len(parts) == 3 and parts[2] == target:
+                candidates.extend(_hf_snapshot_dirs(child))
+    return candidates
+
+
+def locate_unsloth_studio_template(
+    model_id: str,
+    *,
+    home: Path | None = None,
+    search_roots: Sequence[Path] | None = None,
+) -> LocatedTemplate:
+    """Locate the local chat template for a model served by Unsloth Studio.
+
+    Searches configured scan folders, Unsloth's model directories, Hugging Face's
+    hub cache (`models--<owner>--<repo>/snapshots/<rev>`), and LM Studio's models
+    folder in deterministic order. `source` is kept relative to the matched root
+    so no machine-specific `$HOME` path enters the configuration digest.
+    """
+    target = model_id.strip().strip("/")
+    if not target:
+        raise TemplateAnalysisError("model_id must not be empty")
+    resolved_home = home or Path.home()
+    if search_roots is None:
+        raw_roots: list[Path] = [
+            *_unsloth_studio_scan_folders(resolved_home),
+            resolved_home / ".unsloth" / "models",
+            resolved_home / ".unsloth" / "studio" / "models",
+            resolved_home / ".cache" / "huggingface" / "hub",
+            resolved_home / ".lmstudio" / "models",
+        ]
+    else:
+        raw_roots = [Path(root).expanduser() for root in search_roots]
+
+    roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for root in raw_roots:
+        if not root.is_dir():
+            continue
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved in seen_roots:
+            continue
+        seen_roots.add(resolved)
+        roots.append(root)
+
+    matches: list[LocatedTemplate] = []
+    seen_dirs: set[Path] = set()
+    for root in roots:
+        for candidate in _unsloth_candidate_dirs(root, target):
+            try:
+                resolved_dir = candidate.resolve()
+            except OSError:
+                continue
+            if resolved_dir in seen_dirs:
+                continue
+            try:
+                text, filename = template_from_directory(candidate)
+            except (TemplateAnalysisError, OSError, json.JSONDecodeError):
+                continue
+            seen_dirs.add(resolved_dir)
+            relative_dir = candidate.relative_to(root).as_posix()
+            source = f"{relative_dir}/{filename}" if relative_dir and relative_dir != "." else filename
+            matches.append(LocatedTemplate(text=text, source=source, variables={}))
+
+    if not matches:
+        raise TemplateAnalysisError(
+            f"no chat template found for Unsloth Studio model {model_id!r} (pass --chat-template)"
+        )
+    if len({match.text for match in matches}) > 1:
+        sources = ", ".join(match.source for match in matches)
+        raise TemplateAnalysisError(
+            f"Unsloth Studio model {model_id!r} matches multiple distinct chat templates: {sources}"
+        )
+    return matches[0]
+
+
+def probe_reasoning_consumption(
+    api_base: str,
+    api_key: str | None,
+    model: str,
+    *,
+    timeout: float = 120,
+    extra_body: Mapping[str, Any] | None = None,
+    post: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Does the server render a resent `reasoning_content`? Two one-token requests."""
     if post is None:
         def post(body):
@@ -197,8 +366,17 @@ def probe_reasoning_consumption(api_base: str, api_key: str | None, model: str, 
                 return json.load(response)
     counts = []
     for reasoning in (None, f"{MARKER} " * 40):
-        body = {"model": model, "messages": _conversation(reasoning), "tools": [_TOOL],
-                "max_tokens": 1, "temperature": 0}
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": _conversation(reasoning),
+            "tools": [_TOOL],
+            "max_tokens": 1,
+            "temperature": 0,
+        }
+        if extra_body:
+            for key, value in extra_body.items():
+                if key not in body:
+                    body[key] = value
         for message in body["messages"]:  # the wire form carries arguments as a JSON string
             for call in message.get("tool_calls", ()):
                 call["function"]["arguments"] = json.dumps(call["function"]["arguments"])
