@@ -662,16 +662,68 @@ def finalize_reconstruction(
     report = evaluate_real_run_substance_v2(workspace)
     prior_rejections = int(getattr(context, "finalize_rejection_count", 0) or 0)
 
+    current_blocking_rates: dict[str, float] = {}
+    current_blocking_residuals: dict[str, int] = {}
+    for f in report.findings:
+        if _is_empirical_branch_residual_shortfall(f) and f.edge_key is not None:
+            raw_rate = f.evidence.get("exact_match_rate")
+            if isinstance(raw_rate, (int, float)):
+                current_blocking_rates[f.edge_key] = float(raw_rate)
+            raw_res = f.evidence.get("residual_count")
+            if isinstance(raw_res, int):
+                current_blocking_residuals[f.edge_key] = raw_res
+
+    prev_rates_raw = getattr(context, "last_finalize_branch_exact_rates", None)
+    prev_residuals_raw = getattr(context, "last_finalize_branch_residual_counts", None)
+    prev_rates: Mapping[str, float] | None = (
+        prev_rates_raw if isinstance(prev_rates_raw, Mapping) and prev_rates_raw else None
+    )
+    prev_residuals: Mapping[str, int] = (
+        prev_residuals_raw if isinstance(prev_residuals_raw, Mapping) else {}
+    )
+
+    any_failing_branch_improved_residuals = False
+    if prev_rates is not None:
+        for prev_ek in prev_rates:
+            if prev_ek not in current_blocking_rates:
+                any_failing_branch_improved_residuals = True
+                break
+            prev_res_cnt = prev_residuals.get(prev_ek)
+            cur_res_cnt = current_blocking_residuals.get(prev_ek)
+            if (
+                prev_res_cnt is not None
+                and cur_res_cnt is not None
+                and cur_res_cnt < prev_res_cnt
+            ):
+                any_failing_branch_improved_residuals = True
+                break
+
     effective_findings: list[SubstanceV2Finding] = []
     downgraded_count = 0
+    unimproved_attempt2_edges: list[str] = []
     for f in report.findings:
-        if (
-            prior_rejections >= 1
-            and not missing_nodes
-            and _is_empirical_branch_residual_shortfall(f)
-        ):
-            effective_findings.append(f.model_copy(update={"severity": "advisory"}))
-            downgraded_count += 1
+        if not missing_nodes and _is_empirical_branch_residual_shortfall(f):
+            if prior_rejections >= 2:
+                allow_downgrade = True
+            elif prior_rejections == 1:
+                if prev_rates is None or f.edge_key is None:
+                    allow_downgrade = True
+                else:
+                    cur_rate = current_blocking_rates.get(f.edge_key, 0.0)
+                    prev_rate = float(prev_rates.get(f.edge_key, 0.50))
+                    branch_rate_improved = cur_rate > prev_rate + 1e-6
+                    allow_downgrade = (
+                        branch_rate_improved or any_failing_branch_improved_residuals
+                    )
+                    if not allow_downgrade:
+                        unimproved_attempt2_edges.append(f.edge_key)
+            else:
+                allow_downgrade = False
+            if allow_downgrade:
+                effective_findings.append(f.model_copy(update={"severity": "advisory"}))
+                downgraded_count += 1
+            else:
+                effective_findings.append(f)
         else:
             effective_findings.append(f)
 
@@ -698,6 +750,19 @@ def finalize_reconstruction(
     if missing_nodes or blocking:
         if not missing_nodes and hasattr(context, "finalize_rejection_count"):
             context.finalize_rejection_count = prior_rejections + 1
+            try:
+                setattr(
+                    context,
+                    "last_finalize_branch_exact_rates",
+                    dict(current_blocking_rates),
+                )
+                setattr(
+                    context,
+                    "last_finalize_branch_residual_counts",
+                    dict(current_blocking_residuals),
+                )
+            except AttributeError:
+                pass
         parts: list[str] = []
         if missing_nodes:
             parts.append(
@@ -722,7 +787,15 @@ def finalize_reconstruction(
                 "semantic shifts, or needs_revision ancestor nodes), then call "
                 "finalize_reconstruction again — on your post-repair finalization call, "
                 "remaining empirical branch exact_match_rate < 0.50 shortfalls are "
-                "downgraded to non-blocking advisories."
+                "downgraded to non-blocking advisories once measurable branch improvement "
+                "is achieved (or on a subsequent finalization call)."
+            )
+        elif unimproved_attempt2_edges:
+            summary_text += (
+                f". Attempt #2 kept {unimproved_attempt2_edges} blocking because no failing "
+                "branch improved its exact_match_rate or residual_count since Attempt #1; "
+                "perform a genuine rule/lexicon repair pass (or call finalize_reconstruction "
+                "a 3rd time to finalize with advisories if residuals are irreducible)."
             )
         return FinalizeReconstructionResult(
             rev=workspace.rev,
@@ -736,10 +809,17 @@ def finalize_reconstruction(
             summary=summary_text,
         )
 
+    from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        backfill_ancestor_descendant_proto_gaps,
+    )
+
     def _mark_finalized(cur_snap: Any, _alloc: Any) -> dict[str, Any]:
+        backfilled_lex, _filled = backfill_ancestor_descendant_proto_gaps(
+            workspace, cur_snap.node_proto_lexicons
+        )
         updated_lex = {
             nid: lex.model_copy(update={"status": "finalized"})
-            for nid, lex in cur_snap.node_proto_lexicons.items()
+            for nid, lex in backfilled_lex.items()
         }
         return {"node_proto_lexicons": updated_lex}
 

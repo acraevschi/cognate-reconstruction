@@ -905,6 +905,160 @@ def evaluate_real_run_substance_v2(
                 )
             )
 
+    # Check 5d: Zero-innovation / single-rule agent-proposed internal subclade audit
+    def _non_vacuous_rule_count(ek: str) -> int:
+        raw = snap.branch_rules.get(ek, ())
+        if not raw:
+            return 0
+        br = branch_results.get(ek)
+        if br is not None:
+            return sum(1 for st in br.rule_stats if st.application_count > 0)
+        p_id = ek.split("->", 1)[0]
+        p_lex = snap.node_proto_lexicons.get(p_id)
+        if p_lex is None or not p_lex.proto_forms_by_concept:
+            return len(raw)
+        non_vac = 0
+        for r in raw:
+            try:
+                parsed = engine.parse(
+                    r.dsl,
+                    operation=r.operation,
+                    rule_id=r.rule_id,
+                    tier=r.tier,
+                    notes=r.notes,
+                )
+            except ValueError:
+                continue
+            if any(
+                engine.apply_rule(parsed, segs, form_id=f"{p_id}:{cid}").applied
+                for cid, segs in p_lex.proto_forms_by_concept.items()
+            ):
+                non_vac += 1
+        return non_vac
+
+    root_children = snap.nodes["Root"].children
+    for nid in internal_node_ids:
+        if nid == "Root":
+            continue
+        node = snap.nodes[nid]
+        if node.origin != "agent_proposed" or node.parent_id is None:
+            continue
+        parent_id = node.parent_id
+        edge_key = f"{parent_id}->{nid}"
+        raw_rule_count = len(snap.branch_rules.get(edge_key, ()))
+        non_vac_count = _non_vacuous_rule_count(edge_key)
+
+        if parent_id != "Root":
+            if non_vac_count == 0:
+                findings.append(
+                    SubstanceV2Finding(
+                        check_kind="chronology_ordering_inconsistency",
+                        severity="blocking",
+                        node_id=nid,
+                        edge_key=edge_key,
+                        subject_id=f"zero_innovation_subclade:{nid}",
+                        summary=(
+                            f"Zero-innovation agent-proposed nested subclade {nid!r} under {parent_id!r}: "
+                            f"incoming edge {edge_key} has 0 non-vacuous branch rules "
+                            f"(raw_rules={raw_rule_count})."
+                        ),
+                        evidence={
+                            "check_subkind": "zero_innovation_subclade",
+                            "node_id": nid,
+                            "parent_id": parent_id,
+                            "edge_key": edge_key,
+                            "origin": node.origin,
+                            "raw_rule_count": raw_rule_count,
+                            "non_vacuous_rule_count": 0,
+                            "children": list(node.children),
+                        },
+                        remediation=(
+                            f"Call dissolve_clade(node_id={nid!r}, ...) to restore the polytomy under "
+                            f"{parent_id!r}, or establish non-vacuous shared phonological innovations "
+                            f"on {edge_key} via edit_branch_rules."
+                        ),
+                    )
+                )
+            elif (
+                non_vac_count == 1
+                and len(node.children) == 2
+                and all(snap.nodes[ch].is_leaf for ch in node.children)
+            ):
+                findings.append(
+                    SubstanceV2Finding(
+                        check_kind="chronology_ordering_inconsistency",
+                        severity="advisory",
+                        node_id=nid,
+                        edge_key=edge_key,
+                        subject_id=f"single_rule_nested_subclade:{nid}",
+                        summary=(
+                            f"Nested 2-leaf subclade {nid!r} under {parent_id!r} rests on only 1 "
+                            f"non-vacuous branch rule on {edge_key}; verify via test_clade_consistency "
+                            "that it reflects > 0 consistent synapomorphies rather than parallel 1-rule drift."
+                        ),
+                        evidence={
+                            "check_subkind": "single_rule_nested_subclade",
+                            "node_id": nid,
+                            "parent_id": parent_id,
+                            "edge_key": edge_key,
+                            "origin": node.origin,
+                            "raw_rule_count": raw_rule_count,
+                            "non_vacuous_rule_count": 1,
+                            "children": list(node.children),
+                        },
+                        remediation=(
+                            f"Run test_clade_consistency(node_id={nid!r}) to verify consistent shared "
+                            f"innovations; if unsupported or parallel drift, call dissolve_clade(node_id={nid!r}, ...)."
+                        ),
+                    )
+                )
+        elif non_vac_count == 0:
+            # Direct child of Root with 0 non-vacuous rules: emit at most advisory (NEVER blocking)
+            # so conservative basal complements in binary root splits are never falsely blocked.
+            is_binary_root = len(root_children) == 2
+            other_basal_rules = 0
+            other_child: str | None = None
+            if is_binary_root:
+                other_child = next(c for c in root_children if c != nid)
+                other_basal_rules = _non_vacuous_rule_count(f"Root->{other_child}")
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="chronology_ordering_inconsistency",
+                    severity="advisory",
+                    node_id=nid,
+                    edge_key=edge_key,
+                    subject_id=f"zero_innovation_basal_clade:{nid}",
+                    summary=(
+                        f"Agent-proposed basal clade {nid!r} under Root has 0 non-vacuous branch rules "
+                        f"on {edge_key}"
+                        + (
+                            f" (opposite basal branch Root->{other_child} has {other_basal_rules} "
+                            "non-vacuous rule(s)); verify whether shared trunk innovations were missed "
+                            "or whether this clade is a conservative basal complement."
+                            if is_binary_root
+                            else "; verify shared phonological innovations or restore the root polytomy."
+                        )
+                    ),
+                    evidence={
+                        "check_subkind": "zero_innovation_basal_clade",
+                        "node_id": nid,
+                        "parent_id": "Root",
+                        "edge_key": edge_key,
+                        "origin": node.origin,
+                        "raw_rule_count": raw_rule_count,
+                        "non_vacuous_rule_count": 0,
+                        "is_binary_root_split": is_binary_root,
+                        "opposite_basal_non_vacuous_rule_count": other_basal_rules,
+                        "children": list(node.children),
+                    },
+                    remediation=(
+                        f"Verify whether {edge_key} missed shared phonological innovations via "
+                        f"survey_node_dossier(node_id='Root') / edit_branch_rules, or call "
+                        f"dissolve_clade(node_id={nid!r}, ...) if unsupported."
+                    ),
+                )
+            )
+
     # -----------------------------------------------------------------------
     # Check 6: unsupported_or_ignored_loan_quarantine
     # -----------------------------------------------------------------------

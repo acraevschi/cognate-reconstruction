@@ -30,6 +30,7 @@ from cognate_reconstruction.phonology.conservatism import (
     compute_child_conservatism_reports,
     compute_marginal_segment_profiles,
 )
+from cognate_reconstruction.evaluation.metrics import normalized_edit_distance
 from cognate_reconstruction.phonology.features import sequence_feature_ned
 from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
@@ -925,7 +926,9 @@ def link_semantic_shift(
 
         existing_dest = next_clusters.get(dest_cg_id)
         linked_set = set(ordered_fids)
-        linked_taxa_map = {workspace.forms_by_id[fid].taxon_id: fid for fid in ordered_fids}
+        linked_fids_by_taxon: dict[str, list[str]] = {}
+        for fid in ordered_fids:
+            linked_fids_by_taxon.setdefault(workspace.forms_by_id[fid].taxon_id, []).append(fid)
 
         # Pull linked forms out of ALL other clusters (leaving unshifted lexical replacements separate!)
         for cg_k in list(next_clusters.keys()):
@@ -942,9 +945,11 @@ def link_semantic_shift(
                     update={"form_ids": rem, "updated_at_rev": next_rev}
                 )
 
-        # Merge linked_form_ids with any compatible non-overlapping existing members of dest_cg_id
-        # (if dest_cg_id previously contained an unshifted replacement for a taxon that is now
-        # linked from the other concept, split that replaced form out into its own cluster!).
+        # Merge linked_form_ids with any compatible non-overlapping existing members of dest_cg_id.
+        # If dest_cg_id previously contained another form for a taxon already present in linked_form_ids:
+        # - Keep it inside dest_cg_id when it is a colexification of the same etymon in the other concept
+        #   (BIPA feature NED <= 0.25);
+        # - Otherwise split out the unshifted lexical replacement into its own separate cluster.
         merged_fids: list[str] = list(ordered_fids)
         if existing_dest is not None:
             for old_fid in existing_dest.form_ids:
@@ -953,7 +958,26 @@ def link_semantic_shift(
                 old_form = workspace.forms_by_id.get(old_fid)
                 if old_form is None:
                     continue
-                if old_form.taxon_id in linked_taxa_map:
+                taxon_linked_fids = linked_fids_by_taxon.get(old_form.taxon_id)
+                if taxon_linked_fids:
+                    old_phon = _phonetic(old_form.segments)
+                    is_colexified = any(
+                        workspace.forms_by_id[lfid].concept_id != old_form.concept_id
+                        and sequence_feature_ned(
+                            old_phon,
+                            _phonetic(workspace.forms_by_id[lfid].segments),
+                        )
+                        <= 0.12
+                        and normalized_edit_distance(
+                            old_phon,
+                            _phonetic(workspace.forms_by_id[lfid].segments),
+                        )
+                        <= 0.50
+                        for lfid in taxon_linked_fids
+                    )
+                    if is_colexified:
+                        merged_fids.append(old_fid)
+                        continue
                     # Keep unshifted lexical replacement in its own separate cluster!
                     sep_cg_id = alloc.next_cognate_cluster_id()
                     next_clusters[sep_cg_id] = CognateClusterState(

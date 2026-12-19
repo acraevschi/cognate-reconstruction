@@ -17,8 +17,9 @@ Implements §5.3–5.4 and §8.5 workspace tools (keeping legacy fixed-tree
 from __future__ import annotations
 
 import math
+import statistics
 import unicodedata
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -48,11 +49,14 @@ from cognate_reconstruction.alignment.short_ids import (
     format_pattern_id,
 )
 from cognate_reconstruction.alignment.units import evidence_map
+from cognate_reconstruction.evaluation.metrics import normalized_edit_distance
 from cognate_reconstruction.forward.synthesizer import (
     ResolvedNodeForm,
     format_taxon_badge,
     render_form_with_ambiguous_slots,
+    resolve_leaf_active_forms,
     resolve_node_forms,
+    segments_match_target,
 )
 from cognate_reconstruction.morphology.internal_reconstruction import (
     InternalReconstructionSignal,
@@ -65,7 +69,11 @@ from cognate_reconstruction.phonology.conservatism import (
     compute_child_conservatism_reports,
     compute_marginal_segment_profiles,
 )
-from cognate_reconstruction.phonology.features import feature_distance
+from cognate_reconstruction.phonology.features import (
+    feature_distance,
+    sequence_feature_ned,
+)
+from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
 from cognate_reconstruction.phonology.naturalness import (
     candidate_naturalness_score,
     log_naturalness_prior,
@@ -138,33 +146,101 @@ def _require_internal_node(workspace: FamilyWorkspace, node_id: str) -> tuple[st
     return node.children
 
 
+def _phonetic_tokens(segments: Sequence[str]) -> tuple[str, ...]:
+    """Return NFC-normalized non-boundary phonetic tokens."""
+    return tuple(
+        unicodedata.normalize("NFC", t)
+        for t in segments
+        if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+    )
+
+
+def _is_close_phonetic_cognate(a: Sequence[str], b: Sequence[str]) -> bool:
+    """Return True when two forms are unmistakably close cognates in 28-feature BIPA space.
+
+    Guards against false matches between unrelated CVCV words whose continuous feature NED
+    can fall around 0.15-0.25 due to shared C/V skeleton features while token NED >= 0.75.
+    """
+    pa = _phonetic_tokens(a)
+    pb = _phonetic_tokens(b)
+    if not pa or not pb:
+        return False
+    if pa == pb:
+        return True
+    return sequence_feature_ned(pa, pb) <= 0.12 and normalized_edit_distance(pa, pb) <= 0.50
+
+
 def _dominant_cluster_for_internal_child(
     workspace: FamilyWorkspace,
     child_node_id: str,
     concept_id: str,
 ) -> str | None:
-    """Resolve the dominant descendant ``cg*`` cluster ID for a committed internal-node proto-form."""
+    """Resolve the dominant descendant ``cg*`` cluster ID for a committed internal-node proto-form.
+
+    Preserves native-concept cognate cluster membership even when forms participate in a
+    cross-concept ``semantic_shift`` cluster anchored on another concept (``cg.concept_id != concept_id``),
+    while also supporting shifted forms under ``cg.concept_id == concept_id``.
+    """
     snap = workspace.current_snapshot
     if not snap.cognate_clusters:
         return None
     desc_leaves = workspace.descendant_leaves(child_node_id)
-    best: tuple[int, int, str] | None = None
+    proto_state = snap.node_proto_lexicons.get(child_node_id)
+    proto_phon: tuple[str, ...] | None = (
+        _phonetic_tokens(proto_state.proto_forms_by_concept[concept_id])
+        if (proto_state is not None and concept_id in proto_state.proto_forms_by_concept)
+        else None
+    )
+
+    best_key: tuple[int, int, int, int, float] | None = None
+    best_id: str | None = None
     for cg_id, cg in sorted(snap.cognate_clusters.items()):
-        if cg.concept_id != concept_id:
+        native_fids: list[str] = []
+        shifted_anchor_fids: list[str] = []
+        for fid in cg.form_ids:
+            form = workspace.forms_by_id.get(fid)
+            if form is None or form.taxon_id not in desc_leaves:
+                continue
+            if form.concept_id == concept_id:
+                native_fids.append(fid)
+            elif cg.origin == "semantic_shift" and cg.concept_id == concept_id:
+                shifted_anchor_fids.append(fid)
+        matching_fids = native_fids + shifted_anchor_fids
+        if not matching_fids:
             continue
-        desc_overlap = sum(
-            1
-            for fid in cg.form_ids
-            if fid in workspace.forms_by_id and workspace.forms_by_id[fid].taxon_id in desc_leaves
+        non_borrowed_fids = [
+            fid
+            for fid in matching_fids
+            if not (
+                fid in snap.borrowings and snap.borrowings[fid].status == "borrowed"
+            )
+        ]
+        active_fids = non_borrowed_fids or matching_fids
+        min_ned = 0.0
+        if proto_phon:
+            neds: list[float] = []
+            for fid in active_fids:
+                em = snap.orthography_emendations.get(fid)
+                raw_segs = (
+                    em.emended_segments
+                    if em is not None
+                    else workspace.forms_by_id[fid].segments
+                )
+                neds.append(sequence_feature_ned(proto_phon, _phonetic_tokens(raw_segs)))
+            min_ned = min(neds) if neds else 1.0
+        phonetic_compat = 1 if (not proto_phon or min_ned <= 0.45) else 0
+        has_native = 1 if native_fids else 0
+        key = (
+            phonetic_compat,
+            len(active_fids),
+            has_native,
+            len(cg.form_ids),
+            -round(min_ned, 6),
         )
-        if desc_overlap == 0:
-            continue
-        key = (desc_overlap, len(cg.form_ids), cg_id)
-        if best is None or (key[0], key[1]) > (best[0], best[1]) or (
-            (key[0], key[1]) == (best[0], best[1]) and key[2] < best[2]
-        ):
-            best = key
-    return best[2] if best is not None else None
+        if best_key is None or key > best_key or (key == best_key and (best_id is None or cg_id < best_id)):
+            best_key = key
+            best_id = cg_id
+    return best_id
 
 
 def _resolve_child_lexicons_for_node(
@@ -176,8 +252,19 @@ def _resolve_child_lexicons_for_node(
     """Build deterministic ``LanguageLexicon``s for every direct child of ``node_id``.
 
     Respects active ``cognate_clusters`` (``cg*``) and cross-concept ``semantic_shift``
-    alignment units so shifted cognates reinforce ``P*``/``U*`` correspondences while
-    non-cognate lexical replacements remain cleanly partitioned.
+    alignment units with dual fidelity:
+    1. Every child preserves its forms under their **native** ``concept_id`` (keeping
+       ``cognate_set_id = cg.cluster_id`` even when ``cg.origin == 'semantic_shift'``
+       is anchored on another concept), so target-concept proto-forms remain
+       reconstructible at any clade where ``>= 2`` daughters attest the shifted etymon
+       inside that target concept — while deeper ancestors where only 1 child clade
+       shifted into the target concept are NOT polluted.
+    2. For each ``semantic_shift`` cluster anchored on ``C_anchor``, whenever at least
+       one direct child of ``node_id`` attests ``cg`` natively in ``C_anchor``, any
+       sibling child lacking a native ``cg`` witness in ``C_anchor`` projects its
+       ``cg`` witness from ``C_other != C_anchor`` into ``C_anchor`` so ancestral
+       ``C_anchor`` forms remain recoverable across both leaf-level and clade-level
+       total replacement shifts.
 
     If a direct child is an internal clade that has NOT yet had a proto-lexicon
     committed, gracefully falls back to its descendant leaf witnesses so early
@@ -201,15 +288,17 @@ def _resolve_child_lexicons_for_node(
                         fetch_concepts.add(f_obj.concept_id)
     fetch_tuple = tuple(sorted(fetch_concepts)) if concept_filter else ()
 
-    lexicons: list[LanguageLexicon] = []
-    resolved_by_child: dict[str, dict[str, list[ResolvedNodeForm]]] = {}
-
+    # Pass 1: Collect native forms per direct child keyed by native concept_id.
+    # Each entry is (ResolvedNodeForm, cognate_set_id, is_proto_concept).
+    native_entries: dict[str, dict[str, list[tuple[ResolvedNodeForm, str, bool]]]] = {
+        cid: defaultdict(list) for cid in child_ids
+    }
     for cid in child_ids:
         is_leaf_child = snap.nodes[cid].is_leaf
         forms_map, _ = resolve_node_forms(
             workspace,
             cid,
-            concept_ids=fetch_tuple if is_leaf_child else concept_ids,
+            concept_ids=fetch_tuple,
             exclude_borrowed=True,
             apply_morpheme_patterns=True,
         )
@@ -217,8 +306,7 @@ def _resolve_child_lexicons_for_node(
         if not is_leaf_child:
             # Meillet per-missing-concept fallback: committed proto-forms always take precedence,
             # while any concept absent from proto_concepts falls back to cid's best descendant
-            # leaf witness so parent nodes (e.g. Root) retain visibility into outgroup +
-            # single-daughter cognates.
+            # leaf witness keyed by its native concept_id.
             desc_leaves = sorted(workspace.descendant_leaves(cid))
             merged_desc: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
             for lid in desc_leaves:
@@ -231,17 +319,13 @@ def _resolve_child_lexicons_for_node(
                 )
                 for _c_orig, flist in l_map.items():
                     for rf in flist:
+                        native_c = rf.concept_id
+                        if native_c in proto_concepts:
+                            continue
+                        if fetch_concepts and native_c not in fetch_concepts:
+                            continue
                         cg = form_to_cluster.get(rf.form_id)
-                        eff_c = (
-                            cg.concept_id
-                            if (cg is not None and cg.origin == "semantic_shift")
-                            else rf.concept_id
-                        )
-                        if eff_c in proto_concepts:
-                            continue
-                        if concept_filter and eff_c not in concept_filter:
-                            continue
-                        cur_list = merged_desc[eff_c]
+                        cur_list = merged_desc[native_c]
                         if not cur_list:
                             cur_list.append(rf)
                         else:
@@ -254,31 +338,131 @@ def _resolve_child_lexicons_for_node(
             if merged_desc:
                 forms_map = {**merged_desc, **forms_map}
 
-        indexed_resolved: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
-        lex_forms: list[LexicalForm] = []
         for concept, flist in sorted(forms_map.items()):
             is_proto_concept = concept in proto_concepts
             for f in flist:
                 if is_proto_concept:
-                    lex_concept = concept
+                    native_c = concept
                     dom_cg = _dominant_cluster_for_internal_child(workspace, cid, concept)
                     lex_cog_id = dom_cg if dom_cg is not None else concept
                 else:
+                    native_c = f.concept_id
                     cg = form_to_cluster.get(f.form_id)
-                    lex_concept = (
-                        cg.concept_id
-                        if (cg is not None and cg.origin == "semantic_shift")
-                        else f.concept_id
-                    )
-                    if concept_filter and lex_concept not in concept_filter:
-                        continue
-                    lex_cog_id = cg.cluster_id if cg is not None else lex_concept
-                indexed_resolved[lex_concept].append(f)
+                    lex_cog_id = cg.cluster_id if cg is not None else native_c
+                native_entries[cid][native_c].append((f, lex_cog_id, is_proto_concept))
+
+    # Pass 2: Cross-concept semantic-shift projection onto anchor concept C_anchor.
+    # Only project when >= 1 direct child of node_id attests cg natively in C_anchor
+    # (confirming the shift occurred BELOW node_id rather than above node_id).
+    # LanguageLexicon requires unique form_id per child across all concepts:
+    # - When < 2 children attest cg natively in other_c (e.g. a single shifted child),
+    #   keep the canonical form_id on the projected C_anchor LexicalForm and omit the
+    #   unalignable singleton native LexicalForm (while preserving indexed_resolved[other_c]).
+    # - When >= 2 children attest cg natively in other_c, emit BOTH using the canonical
+    #   form_id on native other_c and a disambiguated '@shift:<anchor>' ID on C_anchor.
+    projected_entries: dict[str, dict[str, list[tuple[ResolvedNodeForm, str, bool, str]]]] = {
+        cid: defaultdict(list) for cid in child_ids
+    }
+    suppressed_native_lex_fids: dict[str, set[tuple[str, str]]] = {
+        cid: set() for cid in child_ids
+    }
+    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+        if cg.origin != "semantic_shift":
+            continue
+        anchor_c = cg.concept_id
+        if concept_filter and anchor_c not in concept_filter:
+            continue
+        native_anchor_children = {
+            cid
+            for cid in child_ids
+            if any(
+                cog_id == cg.cluster_id
+                for _rf, cog_id, _is_proto in native_entries[cid].get(anchor_c, ())
+            )
+        }
+        if not native_anchor_children:
+            continue
+        for cid in child_ids:
+            if cid in native_anchor_children:
+                continue
+            # Prefer committed proto-form over descendant leaf fallback when selecting C_other witness.
+            candidate_groups: list[tuple[int, str, list[tuple[ResolvedNodeForm, str, bool]]]] = []
+            for other_c, entries in sorted(native_entries[cid].items()):
+                if other_c == anchor_c:
+                    continue
+                matched = [e for e in entries if e[1] == cg.cluster_id]
+                if matched:
+                    has_proto = 0 if any(e[2] for e in matched) else 1
+                    candidate_groups.append((has_proto, other_c, matched))
+            if not candidate_groups:
+                continue
+            candidate_groups.sort(key=lambda item: (item[0], item[1]))
+            chosen_other_c = candidate_groups[0][1]
+            other_c_child_support = sum(
+                1
+                for ch_id in child_ids
+                if any(
+                    cog_id == cg.cluster_id
+                    for _rf, cog_id, _ip in native_entries[ch_id].get(chosen_other_c, ())
+                )
+            )
+            seen_proj_fids = {
+                rf.form_id for rf, _cg, _ip, _lfid in projected_entries[cid][anchor_c]
+            }
+            for rf, cog_id, is_proto in candidate_groups[0][2]:
+                if rf.form_id in seen_proj_fids:
+                    continue
+                if other_c_child_support >= 2:
+                    proj_lex_fid = f"{rf.form_id}@shift:{anchor_c}"
+                else:
+                    proj_lex_fid = rf.form_id
+                    suppressed_native_lex_fids[cid].add((chosen_other_c, rf.form_id))
+                projected_entries[cid][anchor_c].append((rf, cog_id, is_proto, proj_lex_fid))
+                seen_proj_fids.add(rf.form_id)
+
+    # Pass 3: Build final LanguageLexicon & resolved_by_child maps.
+    lexicons: list[LanguageLexicon] = []
+    resolved_by_child: dict[str, dict[str, list[ResolvedNodeForm]]] = {}
+    for cid in child_ids:
+        indexed_resolved: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
+        lex_forms: list[LexicalForm] = []
+        used_lex_fids: set[str] = set()
+        all_concepts = sorted(
+            set(native_entries[cid].keys()) | set(projected_entries[cid].keys())
+        )
+        for concept in all_concepts:
+            if concept_filter and concept not in concept_filter:
+                continue
+            seen_fids: set[str] = set()
+            combined: list[tuple[ResolvedNodeForm, str, bool, str, bool]] = [
+                (rf, cog_id, is_proto, lex_fid, False)
+                for rf, cog_id, is_proto, lex_fid in projected_entries[cid].get(concept, ())
+            ] + [
+                (
+                    rf,
+                    cog_id,
+                    is_proto,
+                    rf.form_id,
+                    (concept, rf.form_id) in suppressed_native_lex_fids[cid],
+                )
+                for rf, cog_id, is_proto in native_entries[cid].get(concept, ())
+            ]
+            for f, lex_cog_id, _is_proto, raw_lex_fid, skip_lex_emit in combined:
+                if f.form_id in seen_fids:
+                    continue
+                seen_fids.add(f.form_id)
+                indexed_resolved[concept].append(f)
+                if skip_lex_emit:
+                    continue
+                lex_fid = raw_lex_fid
+                if lex_fid in used_lex_fids:
+                    lex_fid = f"{raw_lex_fid}@{concept}"
+                used_lex_fids.add(lex_fid)
                 lex_forms.append(
                     LexicalForm(
-                        form_id=f.form_id,
+                        form_id=lex_fid,
                         variety_id=cid,
-                        concept_id=lex_concept,
+                        concept_id=concept,
                         segments=f.segments,
                         cognate_set_id=lex_cog_id,
                         provenance=FormProvenance(
@@ -894,6 +1078,23 @@ def survey_node_dossier(
         ]
         if reorient:
             alerts.append(f"rules_need_reorientation:{edge_key} rules={reorient}")
+
+    if args.node_id != "Root":
+        aligned_cids = {aln.concept_id for aln in aln_map.alignments}
+        og_corrob = _collect_outgroup_corroborated_single_child_concepts(
+            workspace,
+            args.node_id,
+            child_ids,
+            resolved_by_child,
+            already_present_concepts=aligned_cids,
+        )
+        if og_corrob:
+            sample_og = sorted(og_corrob)[:6]
+            alerts.append(
+                f"outgroup_corroborated_single_child:{len(og_corrob)} concept(s) "
+                f"{sample_og} attested in 1 child of {args.node_id} + external outgroup/ancestor "
+                "(automatically retained during test_proto_assembly)."
+            )
 
     return SurveyNodeDossierResult(
         rev=workspace.rev,
@@ -1660,6 +1861,679 @@ class WorkspaceTestProtoAssemblyResult(WorkbenchModel):
     advisories: tuple[str, ...] = ()
 
 
+HIGH_UNACCOUNTED_COLUMN_RATE_ADVISORY_THRESHOLD = 0.22
+
+
+def _compile_workspace_forward_engine(
+    workspace: FamilyWorkspace,
+    extra_lexicons: Mapping[str, NodeProtoLexiconState] | None = None,
+) -> tuple[ForwardRuleEngine, dict[str, tuple[Any, ...]]]:
+    """Build a ``ForwardRuleEngine`` and compiled edge-rule map for ``workspace``."""
+    snap = workspace.current_snapshot
+    lex_source = extra_lexicons if extra_lexicons is not None else snap.node_proto_lexicons
+    all_tokens = sorted(
+        {unicodedata.normalize("NFC", tok) for f in workspace.wordlist_input.forms for tok in f.segments}
+        | {
+            unicodedata.normalize("NFC", tok)
+            for lp in lex_source.values()
+            for segs in lp.proto_forms_by_concept.values()
+            for tok in segs
+        }
+    )
+    phoneme_classes = (
+        {
+            cls_spec.class_id: cls_spec.members
+            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
+        }
+        if workspace.wordlist_input.leaf_phoneme_classes is not None
+        else None
+    )
+    engine = ForwardRuleEngine(
+        phoneme_classes=phoneme_classes,
+        candidate_inventory=all_tokens,
+    )
+    compiled_by_edge: dict[str, tuple[Any, ...]] = {}
+    for edge_key, raw_rules in snap.branch_rules.items():
+        parsed_list: list[Any] = []
+        for r in raw_rules:
+            try:
+                parsed_list.append(
+                    engine.parse(
+                        r.dsl,
+                        operation=r.operation,
+                        rule_id=r.rule_id,
+                        tier=r.tier,
+                        notes=r.notes,
+                    )
+                )
+            except ValueError:
+                continue
+        compiled_by_edge[edge_key] = tuple(parsed_list)
+    return engine, compiled_by_edge
+
+
+def _cascade_edge_path(
+    engine: ForwardRuleEngine,
+    compiled_by_edge: Mapping[str, tuple[Any, ...]],
+    edge_keys: Sequence[str],
+    segments: Sequence[str],
+    *,
+    concept_id: str,
+) -> tuple[str, ...]:
+    """Cascade ``segments`` forward through every directed edge in ``edge_keys``."""
+    cur = tuple(unicodedata.normalize("NFC", t) for t in segments)
+    for ek in edge_keys:
+        rules = compiled_by_edge.get(ek, ())
+        if rules and cur:
+            cur = engine.apply_cascade(rules, cur, concept_id=concept_id).predicted_segments
+    return cur
+
+
+def _edge_path_between(
+    snap: Any,
+    ancestor_id: str,
+    descendant_id: str,
+) -> tuple[str, ...] | None:
+    """Return directed edge keys ``('A->X', ..., 'Y->D')`` if ``ancestor_id`` is an ancestor of ``descendant_id``."""
+    if ancestor_id == descendant_id:
+        return ()
+    edges_rev: list[str] = []
+    cur: str | None = descendant_id
+    seen: set[str] = set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        node = snap.nodes.get(cur)
+        if node is None or node.parent_id is None:
+            return None
+        parent = node.parent_id
+        edges_rev.append(f"{parent}->{cur}")
+        if parent == ancestor_id:
+            edges_rev.reverse()
+            return tuple(edges_rev)
+        cur = parent
+    return None
+
+
+def _collect_outgroup_corroborated_single_child_concepts(
+    workspace: FamilyWorkspace,
+    node_id: str,
+    child_ids: tuple[str, ...],
+    resolved_by_child: Mapping[str, Mapping[str, Sequence[ResolvedNodeForm]]],
+    *,
+    already_present_concepts: set[str],
+    residue_witness_child_id: str | None = None,
+) -> dict[str, tuple[tuple[str, ...], list[tuple[tuple[str, ...], float]], str]]:
+    """Recover Dollo-corroborated 1-child inherited concepts at non-Root internal node ``node_id``.
+
+    Under Meillet + Dollo inheritance, an etymon attested in 1 direct child of ``node_id``
+    within concept ``C`` is corroborated across ``>= 2`` independent lineages whenever at least
+    1 non-borrowed witness outside ``node_id``'s subtree (an outgroup taxon, committed sister
+    clade, or already-committed ancestor) shares the same cognate cluster in ``C`` or lies
+    within BIPA feature NED ``<= 0.30`` in ``C`` (excluding explicitly ejected singletons and
+    cross-concept shifted projections).
+    """
+    if node_id == "Root":
+        return {}
+    snap = workspace.current_snapshot
+    desc_leaves = workspace.descendant_leaves(node_id)
+    outside_leaves = sorted(tid for tid in workspace.taxa_by_id if tid not in desc_leaves)
+
+    # Walk ancestors of node_id from immediate parent up to Root.
+    ancestors: list[tuple[str, tuple[str, ...]]] = []
+    cur = snap.nodes[node_id].parent_id
+    seen_anc: set[str] = set()
+    while cur is not None and cur not in seen_anc:
+        seen_anc.add(cur)
+        epath = _edge_path_between(snap, cur, node_id)
+        if epath is not None:
+            ancestors.append((cur, epath))
+        cur = snap.nodes[cur].parent_id
+
+    if not outside_leaves and not ancestors:
+        return {}
+
+    cand_concepts: set[str] = set()
+    for ch in child_ids:
+        for cid, flist in resolved_by_child.get(ch, {}).items():
+            if cid not in already_present_concepts and any(rf.concept_id == cid for rf in flist):
+                cand_concepts.add(cid)
+    if not cand_concepts:
+        return {}
+
+    form_to_cluster: dict[str, Any] = {}
+    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+        for fid in cg.form_ids:
+            form_to_cluster[fid] = cg
+
+    cand_tuple = tuple(sorted(cand_concepts))
+    ext_clusters_by_c: dict[str, set[str]] = defaultdict(set)
+    ext_segs_by_c: dict[str, list[tuple[str, ...]]] = defaultdict(list)
+    ext_cluster_lineages_by_c: Counter[tuple[str, str]] = Counter()
+
+    # 1. Non-borrowed external leaf witnesses strictly in native concept C.
+    for tid in outside_leaves:
+        lf_map, _ = resolve_leaf_active_forms(
+            workspace,
+            tid,
+            concept_ids=cand_tuple,
+            exclude_borrowed=True,
+            apply_morpheme_patterns=True,
+            apply_semantic_shifts=False,
+        )
+        for cid, flist in lf_map.items():
+            seen_cgs: set[str] = set()
+            for rf in flist:
+                if rf.concept_id != cid:
+                    continue
+                phon = rf.phonetic_segments
+                if phon:
+                    ext_segs_by_c[cid].append(phon)
+                cg = form_to_cluster.get(rf.form_id)
+                if cg is not None:
+                    ext_clusters_by_c[cid].add(cg.cluster_id)
+                    seen_cgs.add(cg.cluster_id)
+            for cg_id in seen_cgs:
+                ext_cluster_lineages_by_c[(cid, cg_id)] += 1
+
+    # 2. Committed ancestors and non-overlapping committed sister internal nodes in concept C.
+    has_committed_ancestor_match = False
+    for anc_id, _epath in ancestors:
+        anc_lex = snap.node_proto_lexicons.get(anc_id)
+        if anc_lex is None:
+            continue
+        for cid in cand_tuple:
+            if cid in anc_lex.proto_forms_by_concept:
+                has_committed_ancestor_match = True
+                a_phon = _phonetic_tokens(anc_lex.proto_forms_by_concept[cid])
+                if a_phon:
+                    ext_segs_by_c[cid].append(a_phon)
+                a_cg = _dominant_cluster_for_internal_child(workspace, anc_id, cid)
+                if a_cg is not None:
+                    ext_clusters_by_c[cid].add(a_cg)
+
+    for nid, n_state in sorted(snap.nodes.items()):
+        if n_state.is_leaf or nid in ("Root", node_id):
+            continue
+        if nid not in snap.node_proto_lexicons:
+            continue
+        if workspace.descendant_leaves(nid) & desc_leaves:
+            continue
+        sis_lex = snap.node_proto_lexicons[nid]
+        for cid in cand_tuple:
+            if cid in sis_lex.proto_forms_by_concept:
+                s_phon = _phonetic_tokens(sis_lex.proto_forms_by_concept[cid])
+                if s_phon:
+                    ext_segs_by_c[cid].append(s_phon)
+                s_cg = _dominant_cluster_for_internal_child(workspace, nid, cid)
+                if s_cg is not None:
+                    ext_clusters_by_c[cid].add(s_cg)
+
+    engine: ForwardRuleEngine | None = None
+    compiled_by_edge: dict[str, tuple[Any, ...]] = {}
+    if has_committed_ancestor_match:
+        engine, compiled_by_edge = _compile_workspace_forward_engine(workspace)
+
+    recovered: dict[str, tuple[tuple[str, ...], list[tuple[tuple[str, ...], float]], str]] = {}
+    for cid in cand_tuple:
+        ext_cgs = ext_clusters_by_c.get(cid, set())
+        ext_list = ext_segs_by_c.get(cid, ())
+        if not ext_cgs and not ext_list:
+            continue
+
+        scored: list[tuple[tuple[Any, ...], tuple[str, ...], list[tuple[tuple[str, ...], float]], str]] = []
+        for ch_idx, ch in enumerate(child_ids):
+            for rf in resolved_by_child.get(ch, {}).get(cid, ()):
+                if rf.concept_id != cid:
+                    continue
+                ch_phon = rf.phonetic_segments
+                if not ch_phon:
+                    continue
+                if rf.is_node_proto:
+                    ch_cg_id = _dominant_cluster_for_internal_child(workspace, ch, cid)
+                    ch_cg = snap.cognate_clusters.get(ch_cg_id) if ch_cg_id is not None else None
+                else:
+                    ch_cg = form_to_cluster.get(rf.form_id)
+                    ch_cg_id = ch_cg.cluster_id if ch_cg is not None else None
+
+                cluster_match = bool(ch_cg_id is not None and ch_cg_id in ext_cgs)
+                min_ext_ned = min(
+                    (sequence_feature_ned(ch_phon, es) for es in ext_list),
+                    default=1.0,
+                )
+                is_ejected_singleton = bool(
+                    ch_cg is not None
+                    and ch_cg.origin == "agent_edited"
+                    and len(ch_cg.form_ids) == 1
+                )
+                ned_match = (not is_ejected_singleton) and any(
+                    _is_close_phonetic_cognate(ch_phon, es) for es in ext_list
+                )
+                if not (cluster_match or ned_match):
+                    continue
+
+                anc_corroborated = False
+                best_proto = ch_phon
+                runner_ups: list[tuple[str, ...]] = []
+                if engine is not None:
+                    for anc_id, path_anc_to_node in ancestors:
+                        anc_lex = snap.node_proto_lexicons.get(anc_id)
+                        if anc_lex is None or cid not in anc_lex.proto_forms_by_concept:
+                            continue
+                        anc_segs = _phonetic_tokens(anc_lex.proto_forms_by_concept[cid])
+                        if not anc_segs:
+                            continue
+                        pred_node = _phonetic_tokens(
+                            _cascade_edge_path(
+                                engine, compiled_by_edge, path_anc_to_node, anc_segs, concept_id=cid
+                            )
+                        )
+                        pred_child = _phonetic_tokens(
+                            _cascade_edge_path(
+                                engine,
+                                compiled_by_edge,
+                                (f"{node_id}->{ch}",),
+                                pred_node,
+                                concept_id=cid,
+                            )
+                        )
+                        exact_child, _ = segments_match_target(pred_child, ch_phon)
+                        child_ned = 0.0 if exact_child else sequence_feature_ned(pred_child, ch_phon)
+                        if exact_child and pred_node:
+                            anc_corroborated = True
+                            best_proto = pred_node
+                            if ch_phon != best_proto:
+                                runner_ups.append(ch_phon)
+                        elif child_ned <= 0.30 or cluster_match:
+                            anc_corroborated = True
+                            if pred_node and pred_node != best_proto:
+                                runner_ups.append(pred_node)
+                        break
+
+                if ext_list:
+                    closest_ext = min(
+                        ext_list,
+                        key=lambda es: (sequence_feature_ned(best_proto, es), es),
+                    )
+                    if closest_ext != best_proto and closest_ext not in runner_ups:
+                        runner_ups.append(closest_ext)
+
+                beam: list[tuple[tuple[str, ...], float]] = [
+                    (best_proto, 0.90 if runner_ups else 1.0)
+                ]
+                if runner_ups:
+                    rem_share = round(0.10 / float(len(runner_ups[:2])), 6)
+                    for ru in runner_ups[:2]:
+                        beam.append((ru, rem_share))
+
+                lineage_support = (
+                    ext_cluster_lineages_by_c.get((cid, ch_cg_id), 0)
+                    if ch_cg_id is not None
+                    else 0
+                )
+                cg_size = len(ch_cg.form_ids) if ch_cg is not None else 0
+                rank_key = (
+                    0 if anc_corroborated else 1,
+                    0 if cluster_match else 1,
+                    -lineage_support,
+                    -cg_size,
+                    round(min_ext_ned, 6),
+                    0 if ch == residue_witness_child_id else 1,
+                    ch_idx,
+                )
+                scored.append((rank_key, best_proto, beam, ch))
+
+        if scored:
+            scored.sort(key=lambda item: item[0])
+            _, chosen_proto, chosen_beam, chosen_ch = scored[0]
+            recovered[cid] = (chosen_proto, chosen_beam, chosen_ch)
+
+    return recovered
+
+
+def backfill_ancestor_descendant_proto_gaps(
+    workspace: FamilyWorkspace,
+    node_proto_lexicons: Mapping[str, NodeProtoLexiconState],
+) -> tuple[dict[str, NodeProtoLexiconState], tuple[tuple[str, str, tuple[str, ...]], ...]]:
+    """Deterministically pass through ``proto(A, C)`` down ``branch_rules(A => X)`` for intermediate gaps.
+
+    For every non-Root internal node ``X`` that already has a committed ``NodeProtoLexiconState``
+    but lacks a proto-form for concept ``C``: if both an ancestor ``A`` of ``X`` (e.g. ``Root``)
+    has a committed ``proto(A, C)`` AND at least one descendant ``D`` of ``X`` (an internal node
+    or non-borrowed leaf) attests a cognate/consistent form for ``C`` in native concept ``C``,
+    propagates ``apply_forward_rules(proto(A, C), branch_rules(A => X))`` into ``X``'s proto-lexicon.
+    """
+    snap = workspace.current_snapshot
+    updated: dict[str, NodeProtoLexiconState] = dict(node_proto_lexicons)
+    if "Root" not in snap.nodes or len(updated) < 2:
+        return updated, ()
+
+    # Top-down BFS over internal non-Root nodes that already have a committed lexicon.
+    bfs_internals: list[str] = []
+    q: deque[str] = deque(["Root"])
+    while q:
+        cur = q.popleft()
+        for ch in snap.nodes[cur].children:
+            if not snap.nodes[ch].is_leaf:
+                if ch in updated:
+                    bfs_internals.append(ch)
+                q.append(ch)
+    if not bfs_internals:
+        return updated, ()
+
+    form_to_cluster: dict[str, Any] = {}
+    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+        for fid in cg.form_ids:
+            form_to_cluster[fid] = cg
+
+    engine: ForwardRuleEngine | None = None
+    compiled_by_edge: dict[str, tuple[Any, ...]] = {}
+    leaf_forms_cache: dict[str, dict[str, list[ResolvedNodeForm]]] = {}
+
+    def _get_leaf_forms(lid: str) -> dict[str, list[ResolvedNodeForm]]:
+        if lid not in leaf_forms_cache:
+            lf_map, _ = resolve_leaf_active_forms(
+                workspace,
+                lid,
+                exclude_borrowed=True,
+                apply_morpheme_patterns=True,
+                apply_semantic_shifts=False,
+            )
+            leaf_forms_cache[lid] = lf_map
+        return leaf_forms_cache[lid]
+
+    filled: list[tuple[str, str, tuple[str, ...]]] = []
+
+    for node_id in bfs_internals:
+        cur_lex = updated[node_id]
+        # Gather committed ancestors from nearest parent up to Root.
+        ancestors: list[tuple[str, tuple[str, ...]]] = []
+        anc = snap.nodes[node_id].parent_id
+        seen_anc: set[str] = set()
+        while anc is not None and anc not in seen_anc:
+            seen_anc.add(anc)
+            if anc in updated:
+                epath = _edge_path_between(snap, anc, node_id)
+                if epath is not None:
+                    ancestors.append((anc, epath))
+            anc = snap.nodes[anc].parent_id
+        if not ancestors:
+            continue
+
+        missing_cids = sorted(
+            {
+                cid
+                for anc_id, _ in ancestors
+                for cid in updated[anc_id].proto_forms_by_concept
+            }
+            - set(cur_lex.proto_forms_by_concept)
+        )
+        if not missing_cids:
+            continue
+
+        if engine is None:
+            engine, compiled_by_edge = _compile_workspace_forward_engine(
+                workspace, extra_lexicons=updated
+            )
+
+        desc_leaves = workspace.descendant_leaves(node_id)
+        # Collect committed internal descendants of node_id (BFS).
+        desc_internals: list[tuple[str, tuple[str, ...]]] = []
+        dq: deque[str] = deque([node_id])
+        while dq:
+            cur_d = dq.popleft()
+            for ch in snap.nodes[cur_d].children:
+                if not snap.nodes[ch].is_leaf:
+                    if ch in updated:
+                        dpath = _edge_path_between(snap, node_id, ch)
+                        if dpath is not None:
+                            desc_internals.append((ch, dpath))
+                    dq.append(ch)
+
+        new_forms = dict(cur_lex.proto_forms_by_concept)
+        new_beams = dict(cur_lex.beam_candidates_by_concept)
+
+        for cid in missing_cids:
+            # Find nearest ancestor carrying cid.
+            nearest_anc: tuple[str, tuple[str, ...]] | None = None
+            for anc_id, epath in ancestors:
+                if cid in updated[anc_id].proto_forms_by_concept:
+                    nearest_anc = (anc_id, epath)
+                    break
+            if nearest_anc is None:
+                continue
+            anc_id, path_anc_to_node = nearest_anc
+            anc_segs = _phonetic_tokens(updated[anc_id].proto_forms_by_concept[cid])
+            if not anc_segs:
+                continue
+            pred_node = _phonetic_tokens(
+                _cascade_edge_path(
+                    engine, compiled_by_edge, path_anc_to_node, anc_segs, concept_id=cid
+                )
+            )
+            if not pred_node:
+                continue
+
+            # Cognate clusters attested in cid among non-node_id descendants of anc_id.
+            anc_other_leaves = workspace.descendant_leaves(anc_id) - desc_leaves
+            anc_ext_cgs: set[str] = set()
+            for o_lid in sorted(anc_other_leaves):
+                for o_rf in _get_leaf_forms(o_lid).get(cid, ()):
+                    if o_rf.concept_id != cid:
+                        continue
+                    o_cg = form_to_cluster.get(o_rf.form_id)
+                    if o_cg is not None:
+                        anc_ext_cgs.add(o_cg.cluster_id)
+
+            has_consistent_descendant = False
+            # Check committed internal descendants first (e.g. Proto_13).
+            for d_nid, path_node_to_d in desc_internals:
+                if cid not in updated[d_nid].proto_forms_by_concept:
+                    continue
+                d_segs = _phonetic_tokens(updated[d_nid].proto_forms_by_concept[cid])
+                if not d_segs:
+                    continue
+                pred_d = _phonetic_tokens(
+                    _cascade_edge_path(
+                        engine, compiled_by_edge, path_node_to_d, pred_node, concept_id=cid
+                    )
+                )
+                exact_d, _ = segments_match_target(pred_d, d_segs)
+                d_cg = _dominant_cluster_for_internal_child(workspace, d_nid, cid)
+                if (
+                    exact_d
+                    or (d_cg is not None and d_cg in anc_ext_cgs)
+                    or _is_close_phonetic_cognate(pred_d, d_segs)
+                ):
+                    has_consistent_descendant = True
+                    break
+
+            # Also check non-borrowed native descendant leaves under node_id.
+            if not has_consistent_descendant:
+                for lid in sorted(desc_leaves):
+                    l_forms = _get_leaf_forms(lid).get(cid, ())
+                    if not l_forms:
+                        continue
+                    path_node_to_lid = _edge_path_between(snap, node_id, lid)
+                    if path_node_to_lid is None:
+                        continue
+                    pred_lid = _phonetic_tokens(
+                        _cascade_edge_path(
+                            engine, compiled_by_edge, path_node_to_lid, pred_node, concept_id=cid
+                        )
+                    )
+                    for rf in l_forms:
+                        if rf.concept_id != cid:
+                            continue
+                        d_segs = rf.phonetic_segments
+                        if not d_segs:
+                            continue
+                        d_cg_obj = form_to_cluster.get(rf.form_id)
+                        d_cg = d_cg_obj.cluster_id if d_cg_obj is not None else None
+                        is_ejected = bool(
+                            d_cg_obj is not None
+                            and d_cg_obj.origin == "agent_edited"
+                            and len(d_cg_obj.form_ids) == 1
+                        )
+                        exact_d, _ = segments_match_target(pred_lid, d_segs)
+                        if (
+                            exact_d
+                            or (d_cg is not None and d_cg in anc_ext_cgs)
+                            or (not is_ejected and _is_close_phonetic_cognate(pred_lid, d_segs))
+                        ):
+                            has_consistent_descendant = True
+                            break
+                    if has_consistent_descendant:
+                        break
+
+            if has_consistent_descendant:
+                new_forms[cid] = pred_node
+                new_beams[cid] = ((pred_node, 1.0),)
+                filled.append((node_id, cid, pred_node))
+
+        if len(new_forms) > len(cur_lex.proto_forms_by_concept):
+            updated[node_id] = cur_lex.model_copy(
+                update={
+                    "proto_forms_by_concept": new_forms,
+                    "beam_candidates_by_concept": new_beams,
+                    "reconstructed_concept_count": len(new_forms),
+                }
+            )
+
+    return updated, tuple(filled)
+
+
+def _assemble_aligned_rows(
+    ordered_children: tuple[str, ...],
+    present_children: tuple[str, ...],
+    by_v: Mapping[str, tuple[str | None, ...]],
+    claim_by_reflexes: Mapping[tuple[str | None, ...], WorkspaceSharedClaimSpec],
+    *,
+    residue_policy: Literal["retain_from_witness", "drop"],
+    witness_idx: int,
+    tie_break_policy: str,
+    adaptive_policy: AdaptiveBeamRetentionPolicy,
+) -> tuple[tuple[str, ...], list[tuple[tuple[str, ...], float]], int, int]:
+    """Assemble top-1 proto-form, adaptive beam, unaccounted count, and width for aligned rows."""
+    width = len(by_v[ordered_children[0]]) if ordered_children else 0
+    present_indices = [ordered_children.index(ch) for ch in present_children]
+    daughter_forms = [
+        tuple(t for t in by_v[ch] if t is not None) for ch in present_children
+    ]
+
+    # Pick an effective residue witness index guaranteed to be present in this cognate component.
+    eff_witness_idx = witness_idx
+    if ordered_children[witness_idx] not in present_children and present_indices:
+        eff_witness_idx = present_indices[0]
+
+    col_options: list[list[tuple[str | None, float]]] = []
+    concept_unacc = 0
+
+    for col_idx in range(width):
+        reflexes = tuple(by_v[ch][col_idx] for ch in ordered_children)
+        present_reflexes = tuple(reflexes[i] for i in present_indices)
+        non_null = [s for s in present_reflexes if s is not None]
+        if not non_null:
+            col_options.append([(None, 0.0)])
+            continue
+
+        claim = claim_by_reflexes.get(reflexes)
+        if claim is not None:
+            opts: list[tuple[str | None, float]] = [
+                (claim.proto_segment, math.log(max(1e-6, claim.confidence)))
+            ]
+            if claim.confidence < 0.99:
+                rem = max(1e-6, 1.0 - claim.confidence)
+                alt_segs = [s for s in dict.fromkeys(non_null) if s != claim.proto_segment]
+                if alt_segs:
+                    share = rem / float(len(alt_segs))
+                    for alt in alt_segs[:2]:
+                        opts.append((alt, math.log(share)))
+            col_options.append(opts)
+            continue
+
+        # Unanimous non-null column across ALL attesting witnesses resolves as identity!
+        if len(set(non_null)) == 1 and all(s is not None for s in present_reflexes):
+            col_options.append([(non_null[0], 0.0)])
+            continue
+
+        # Unaccounted / residue column.
+        concept_unacc += 1
+        if residue_policy == "drop":
+            col_options.append([(None, math.log(0.25))])
+        else:
+            w_seg = reflexes[eff_witness_idx]
+            ranked_segs = list(dict.fromkeys([w_seg, *present_reflexes]))
+            opts = []
+            for r_i, seg in enumerate(ranked_segs[:3]):
+                penalty = 0.0 if r_i == 0 else -0.45 * r_i
+                opts.append((seg, math.log(0.25) + penalty))
+            col_options.append(opts)
+
+    paths: list[tuple[tuple[str, ...], float]] = [((), 0.0)]
+    for opts in col_options:
+        next_paths: dict[tuple[str, ...], float] = {}
+        for prefix, sc in paths:
+            for seg, log_m in opts:
+                nxt = prefix if seg is None else (*prefix, seg)
+                cand_sc = sc + log_m
+                prev_sc = next_paths.get(nxt)
+                if prev_sc is None:
+                    next_paths[nxt] = cand_sc
+                else:
+                    hi = max(prev_sc, cand_sc)
+                    next_paths[nxt] = hi + math.log(math.exp(prev_sc - hi) + math.exp(cand_sc - hi))
+        paths = sorted(next_paths.items(), key=lambda kv: (-kv[1], kv[0]))[:32]
+
+    non_empty = [(segs, sc) for segs, sc in paths if segs]
+    if not non_empty:
+        fallback = tuple(t for t in by_v[ordered_children[eff_witness_idx]] if t is not None)
+        if not fallback:
+            fallback = next((df for df in daughter_forms if df), ())
+        non_empty = [(fallback, -2.0)]
+
+    if tie_break_policy == FEATURE_NATURALNESS_TIE_BREAK_POLICY:
+        non_empty.sort(
+            key=lambda item: (
+                -round(item[1], 8),
+                -round(candidate_naturalness_score(item[0], daughter_forms), 8),
+                item[0],
+            )
+        )
+    else:
+        non_empty.sort(key=lambda item: (-round(item[1], 8), item[0]))
+
+    bucketed = [((segs, ""), sc) for segs, sc in non_empty]
+    retained = adaptive_policy.select(bucketed)
+    max_sc = max(sc for _, sc in retained)
+    lse = max_sc + math.log(sum(math.exp(sc - max_sc) for _, sc in retained))
+    normalized = [
+        (key[0], round(math.exp(min(0.0, sc - lse)), 6))
+        for key, sc in retained
+    ]
+    return normalized[0][0], normalized, concept_unacc, width
+
+
+def _project_claims_to_subset(
+    child_ids: tuple[str, ...],
+    sub_children: tuple[str, ...],
+    claim_by_reflexes: Mapping[tuple[str | None, ...], WorkspaceSharedClaimSpec],
+) -> dict[tuple[str | None, ...], WorkspaceSharedClaimSpec]:
+    """Project full-node claims onto ``sub_children`` when every matching claim agrees."""
+    sub_indices = tuple(child_ids.index(ch) for ch in sub_children)
+    grouped: dict[tuple[str | None, ...], list[WorkspaceSharedClaimSpec]] = defaultdict(list)
+    for full_ref, spec in claim_by_reflexes.items():
+        if len(full_ref) != len(child_ids):
+            continue
+        proj = tuple(full_ref[idx] for idx in sub_indices)
+        grouped[proj].append(spec)
+    projected: dict[tuple[str | None, ...], WorkspaceSharedClaimSpec] = {}
+    for proj_ref, specs in grouped.items():
+        proto_vals = {s.proto_segment for s in specs}
+        if len(proto_vals) == 1:
+            projected[proj_ref] = max(specs, key=lambda s: s.confidence)
+    return projected
+
+
 def _assemble_node_proto_candidates(
     workspace: FamilyWorkspace,
     node_id: str,
@@ -1672,13 +2546,16 @@ def _assemble_node_proto_candidates(
     residue_witness_child_id: str | None,
     tie_break_policy: str,
     adaptive_policy: AdaptiveBeamRetentionPolicy,
+    resolved_by_child: Mapping[str, Mapping[str, Sequence[ResolvedNodeForm]]] | None = None,
+    aligner_kind: Literal["feature_msa", "syllable_tier"] = "feature_msa",
 ) -> tuple[
     dict[str, tuple[str, ...]],
     dict[str, list[tuple[tuple[str, ...], float]]],
     dict[str, int],
     float,
+    list[str],
 ]:
-    """Deterministically assemble proto-forms and adaptive top-K beam per concept."""
+    """Deterministically assemble proto-forms, adaptive top-K beam, and assembly advisories."""
     inv = build_correspondence_sets(aln_map, node_ids=child_ids)
     pat_sets = inv.recurrence_patterns if inv.recurrence_patterns else inv.sets
     claim_by_reflexes: dict[tuple[str | None, ...], WorkspaceSharedClaimSpec] = {}
@@ -1695,120 +2572,223 @@ def _assemble_node_proto_candidates(
     proto_by_concept: dict[str, tuple[str, ...]] = {}
     beam_by_concept: dict[str, list[tuple[tuple[str, ...], float]]] = {}
     unaccounted_by_concept: dict[str, int] = {}
-    total_cols = 0
-    total_unaccounted = 0
+    support_by_concept: dict[str, tuple[int, int]] = {}
+    cols_by_concept: dict[str, tuple[int, int]] = {}
+    median_len_by_concept: dict[str, float] = {}
+    assembly_advisories: list[str] = []
 
     for aln in aln_map.alignments:
         cid = aln.concept_id
-        by_v = {m.variety_id: m.aligned_segments for m in aln.members if not m.is_anchor}
+        members_by_v = {m.variety_id: m for m in aln.members if not m.is_anchor}
+        by_v = {v: m.aligned_segments for v, m in members_by_v.items()}
         if not all(ch in by_v for ch in child_ids):
             continue
-        daughter_forms = [
-            tuple(t for t in by_v[ch] if t is not None) for ch in child_ids
-        ]
+
+        present_children = tuple(
+            ch
+            for ch in child_ids
+            if not members_by_v[ch].form_id.startswith("missing:")
+            and any(t is not None for t in by_v[ch])
+        )
+        if not present_children:
+            continue
 
         if cid in concept_overrides:
             override_segs = tuple(unicodedata.normalize("NFC", t) for t in concept_overrides[cid])
             proto_by_concept[cid] = override_segs
             beam_by_concept[cid] = [(override_segs, 1.0)]
             unaccounted_by_concept[cid] = 0
+            cols_by_concept[cid] = (0, 0)
+            support_by_concept[cid] = (len(present_children), 0)
             continue
 
-        width = len(by_v[child_ids[0]])
-        # Build column options: list of (segment_or_None, log_mass) per column.
-        col_options: list[list[tuple[str | None, float]]] = []
-        concept_unacc = 0
+        top1, normalized, concept_unacc, width = _assemble_aligned_rows(
+            child_ids,
+            present_children,
+            by_v,
+            claim_by_reflexes,
+            residue_policy=residue_policy,
+            witness_idx=witness_idx,
+            tie_break_policy=tie_break_policy,
+            adaptive_policy=adaptive_policy,
+        )
 
-        for col_idx in range(width):
-            total_cols += 1
-            reflexes = tuple(by_v[ch][col_idx] for ch in child_ids)
-            non_null = [s for s in reflexes if s is not None]
-            if not non_null:
-                col_options.append([(None, 0.0)])
-                continue
-
-            claim = claim_by_reflexes.get(reflexes)
-            if claim is not None:
-                opts: list[tuple[str | None, float]] = [
-                    (claim.proto_segment, math.log(max(1e-6, claim.confidence)))
-                ]
-                if claim.confidence < 0.99:
-                    rem = max(1e-6, 1.0 - claim.confidence)
-                    alt_segs = [s for s in dict.fromkeys(non_null) if s != claim.proto_segment]
-                    if alt_segs:
-                        share = rem / float(len(alt_segs))
-                        for alt in alt_segs[:2]:
-                            opts.append((alt, math.log(share)))
-                col_options.append(opts)
-                continue
-
-            # Unanimous non-null column automatically resolves as identity.
-            if len(set(non_null)) == 1 and all(s is not None for s in reflexes):
-                col_options.append([(non_null[0], 0.0)])
-                continue
-
-            # Unaccounted / residue column.
-            total_unaccounted += 1
-            concept_unacc += 1
-            if residue_policy == "drop":
-                col_options.append([(None, math.log(0.25))])
-            else:
-                # Retain from witness, keeping distinct sister reflexes as runner-up beam options!
-                w_seg = reflexes[witness_idx]
-                ranked_segs = list(dict.fromkeys([w_seg, *reflexes]))
-                opts = []
-                for r_i, seg in enumerate(ranked_segs[:3]):
-                    penalty = 0.0 if r_i == 0 else -0.45 * r_i
-                    opts.append((seg, math.log(0.25) + penalty))
-                col_options.append(opts)
-
-        # Expand top candidate beam paths (bounded beam product).
-        paths: list[tuple[tuple[str, ...], float]] = [((), 0.0)]
-        for opts in col_options:
-            next_paths: dict[tuple[str, ...], float] = {}
-            for prefix, sc in paths:
-                for seg, log_m in opts:
-                    nxt = prefix if seg is None else (*prefix, seg)
-                    cand_sc = sc + log_m
-                    prev_sc = next_paths.get(nxt)
-                    if prev_sc is None:
-                        next_paths[nxt] = cand_sc
-                    else:
-                        hi = max(prev_sc, cand_sc)
-                        next_paths[nxt] = hi + math.log(math.exp(prev_sc - hi) + math.exp(cand_sc - hi))
-            # Prune intermediate prefix beam cleanly.
-            paths = sorted(next_paths.items(), key=lambda kv: (-kv[1], kv[0]))[:32]
-
-        # Drop empty reconstructions if non-empty exist.
-        non_empty = [(segs, sc) for segs, sc in paths if segs]
-        if not non_empty:
-            fallback = tuple(t for t in by_v[child_ids[witness_idx]] if t is not None)
-            non_empty = [(fallback, -2.0)]
-
-        # Tie-break equal-score candidates using requested policy.
-        if tie_break_policy == FEATURE_NATURALNESS_TIE_BREAK_POLICY:
-            non_empty.sort(
-                key=lambda item: (
-                    -round(item[1], 8),
-                    -round(candidate_naturalness_score(item[0], daughter_forms), 8),
-                    item[0],
-                )
+        # Outlier truncation guard: if >= 3 witnesses collapse to a severe stub (or hit >= 65%
+        # unaccounted-column chaos from a non-cognate singleton — including empty-beam fallback
+        # onto the outlier witness!), test dropping a single divergent outlier leaving >= 2
+        # coherent witnesses (mean pairwise NED <= 0.35) whose re-assembled proto-form restores
+        # normal word length (>= 0.75 * coherent median).
+        phon_by_ch = {
+            ch: _phonetic_tokens(tuple(t for t in by_v[ch] if t is not None))
+            for ch in present_children
+        }
+        witness_lengths = [len(phon_by_ch[ch]) for ch in present_children if phon_by_ch[ch]]
+        median_len = float(statistics.median(witness_lengths)) if witness_lengths else 0.0
+        top1_phon_len = len(_phonetic_tokens(top1))
+        severely_truncated = (
+            len(present_children) >= 3
+            and median_len >= 2.0
+            and (
+                (top1_phon_len <= 1 and median_len >= 3.0)
+                or (top1_phon_len < 0.5 * median_len and concept_unacc >= 3)
             )
-        else:
-            non_empty.sort(key=lambda item: (-round(item[1], 8), item[0]))
+        )
+        high_unacc_outlier_chaos = (
+            len(present_children) >= 3
+            and median_len >= 2.0
+            and width > 0
+            and concept_unacc >= 3
+            and (concept_unacc / float(width)) >= 0.65
+        )
+        effective_median_len = median_len
+        if severely_truncated or high_unacc_outlier_chaos:
+            best_sub: tuple[
+                tuple[float, int, int, str],
+                str,
+                float,
+                tuple[str, ...],
+                list[tuple[tuple[str, ...], float]],
+                int,
+                int,
+                float,
+            ] | None = None
+            for drop_ch in present_children:
+                sub_children = tuple(ch for ch in present_children if ch != drop_ch)
+                if len(sub_children) < 2:
+                    continue
+                pair_neds = [
+                    sequence_feature_ned(phon_by_ch[a], phon_by_ch[b])
+                    for i, a in enumerate(sub_children)
+                    for b in sub_children[i + 1 :]
+                ]
+                mean_sub_ned = sum(pair_neds) / float(len(pair_neds))
+                if mean_sub_ned > 0.35:
+                    continue
+                drop_neds = [
+                    sequence_feature_ned(phon_by_ch[drop_ch], phon_by_ch[ch])
+                    for ch in sub_children
+                ]
+                mean_drop_ned = sum(drop_neds) / float(len(drop_neds))
+                if mean_drop_ned <= mean_sub_ned + 0.15:
+                    continue
+                if not severely_truncated and mean_drop_ned < 0.35:
+                    continue
 
-        # Apply AdaptiveBeamRetentionPolicy (0.98 mass in [3, 12] + reserved simplex-stem slot!).
-        bucketed = [((segs, ""), sc) for segs, sc in non_empty]
-        retained = adaptive_policy.select(bucketed)
-        max_sc = max(sc for _, sc in retained)
-        lse = max_sc + math.log(sum(math.exp(sc - max_sc) for _, sc in retained))
-        normalized = [
-            (key[0], round(math.exp(min(0.0, sc - lse)), 6))
-            for key, sc in retained
-        ]
-        proto_by_concept[cid] = normalized[0][0]
+                sub_seqs = [
+                    tuple(t for t in by_v[ch] if t is not None) for ch in sub_children
+                ]
+                if aligner_kind == "syllable_tier":
+                    sub_aligned_rows, _roles, _sc = align_sequences_syllable_tier(sub_seqs)
+                else:
+                    sub_aligned_rows, _sc = align_sequences_feature_msa(sub_seqs)
+                sub_by_v = {
+                    ch: tuple(row)
+                    for ch, row in zip(sub_children, sub_aligned_rows, strict=True)
+                }
+                sub_claims = _project_claims_to_subset(
+                    child_ids, sub_children, claim_by_reflexes
+                )
+                sub_witness_idx = (
+                    sub_children.index(residue_witness_child_id)
+                    if residue_witness_child_id in sub_children
+                    else 0
+                )
+                sub_top1, sub_beam, sub_unacc, sub_width = _assemble_aligned_rows(
+                    sub_children,
+                    sub_children,
+                    sub_by_v,
+                    sub_claims,
+                    residue_policy=residue_policy,
+                    witness_idx=sub_witness_idx,
+                    tie_break_policy=tie_break_policy,
+                    adaptive_policy=adaptive_policy,
+                )
+                sub_lengths = [len(phon_by_ch[ch]) for ch in sub_children if phon_by_ch[ch]]
+                sub_median_len = float(statistics.median(sub_lengths)) if sub_lengths else 0.0
+                sub_top1_len = len(_phonetic_tokens(sub_top1))
+                # If caller used residue_policy='drop' and unmodeled regular shifts among the
+                # coherent majority still trimmed below 0.75 * median, fall back to retaining
+                # from the coherent witness so the stub is rescued while keeping sub_unacc honest.
+                if (
+                    residue_policy == "drop"
+                    and sub_top1_len < 0.75 * sub_median_len
+                ):
+                    sub_top1, sub_beam, sub_unacc, sub_width = _assemble_aligned_rows(
+                        sub_children,
+                        sub_children,
+                        sub_by_v,
+                        sub_claims,
+                        residue_policy="retain_from_witness",
+                        witness_idx=sub_witness_idx,
+                        tie_break_policy=tie_break_policy,
+                        adaptive_policy=adaptive_policy,
+                    )
+                    sub_top1_len = len(_phonetic_tokens(sub_top1))
+
+                if sub_top1_len < 0.75 * sub_median_len:
+                    continue
+                if severely_truncated and sub_top1_len <= top1_phon_len:
+                    continue
+                if not severely_truncated and sub_unacc > concept_unacc - 2:
+                    continue
+                cand_key = (round(mean_sub_ned, 6), sub_unacc, -sub_top1_len, drop_ch)
+                if best_sub is None or cand_key < best_sub[0]:
+                    best_sub = (
+                        cand_key,
+                        drop_ch,
+                        mean_drop_ned,
+                        sub_top1,
+                        sub_beam,
+                        sub_unacc,
+                        sub_width,
+                        sub_median_len,
+                    )
+
+            if best_sub is not None:
+                _, drop_ch, mean_drop_ned, sub_top1, sub_beam, sub_unacc, sub_width, sub_median_len = best_sub
+                orig_top1_txt = "".join(top1)
+                top1 = sub_top1
+                normalized = sub_beam
+                concept_unacc = sub_unacc
+                width = sub_width
+                effective_median_len = sub_median_len
+                assembly_advisories.append(
+                    f"outlier_truncation_guard ({cid}): excluded divergent witness {drop_ch!r} "
+                    f"('{''.join(phon_by_ch[drop_ch])}', mean_NED={mean_drop_ned:.2f}) to prevent "
+                    f"stub truncation ({orig_top1_txt!r} -> {''.join(sub_top1)!r}); consider "
+                    f"edit_cognate_clusters(concept_id={cid!r}, action='eject_false_cognate', ...) "
+                    "if this form is permanently non-cognate."
+                )
+
+        # If multiple cognate components exist for the same concept_id, prefer higher child support.
+        cand_support = (len(present_children), -concept_unacc)
+        if cid in support_by_concept and cand_support <= support_by_concept[cid]:
+            continue
+        proto_by_concept[cid] = top1
         beam_by_concept[cid] = normalized
         unaccounted_by_concept[cid] = concept_unacc
+        cols_by_concept[cid] = (width, concept_unacc)
+        support_by_concept[cid] = cand_support
+        median_len_by_concept[cid] = effective_median_len
+
+    # Dollo / outgroup-corroborated single-child recovery for non-Root clades (Fix B1).
+    if node_id != "Root":
+        eff_resolved = resolved_by_child
+        if eff_resolved is None:
+            _, _, eff_resolved = _resolve_child_lexicons_for_node(workspace, node_id)
+        already = set(proto_by_concept.keys()) | set(concept_overrides.keys())
+        og_recovered = _collect_outgroup_corroborated_single_child_concepts(
+            workspace,
+            node_id,
+            child_ids,
+            eff_resolved,
+            already_present_concepts=already,
+            residue_witness_child_id=residue_witness_child_id,
+        )
+        for cid, (rec_proto, rec_beam, _chosen_ch) in sorted(og_recovered.items()):
+            proto_by_concept[cid] = rec_proto
+            beam_by_concept[cid] = rec_beam
+            unaccounted_by_concept[cid] = 0
 
     # Honor explicit concept_overrides even for concepts without a multi-witness alignment at node_id.
     for cid, raw_override in sorted(concept_overrides.items()):
@@ -1819,8 +2799,34 @@ def _assemble_node_proto_candidates(
         beam_by_concept[cid] = [(override_segs, 1.0)]
         unaccounted_by_concept[cid] = 0
 
+    total_cols = sum(w for w, _u in cols_by_concept.values())
+    total_unaccounted = sum(u for _w, u in cols_by_concept.values())
     unacc_rate = round(total_unaccounted / float(max(1, total_cols)), 6)
-    return proto_by_concept, beam_by_concept, unaccounted_by_concept, unacc_rate
+
+    # Emit actionable advisories for high unaccounted rate or any remaining <= 1-segment stub!
+    if unacc_rate > HIGH_UNACCOUNTED_COLUMN_RATE_ADVISORY_THRESHOLD:
+        assembly_advisories.append(
+            f"high_unaccounted_column_rate ({node_id}): unaccounted_column_rate={unacc_rate:.1%} "
+            f"(> {HIGH_UNACCOUNTED_COLUMN_RATE_ADVISORY_THRESHOLD:.0%}) — check survey_node_dossier "
+            "for unmodeled vowel/segment correspondences or [segment, None] deletion patterns to "
+            "commit in shared_claims, or verify residue_witness_child_id / non-cognate outliers."
+        )
+    remaining_stubs = sorted(
+        cid
+        for cid, segs in proto_by_concept.items()
+        if cid not in concept_overrides
+        and median_len_by_concept.get(cid, 0.0) >= 3.0
+        and len(_phonetic_tokens(segs)) <= 1
+    )
+    if remaining_stubs:
+        assembly_advisories.append(
+            f"stub_truncation_warning ({node_id}): {len(remaining_stubs)} concept(s) "
+            f"{remaining_stubs[:8]} collapsed to <= 1 segment against >= 3-segment witnesses — "
+            "inspect alignments via get_alignments, check residue_policy / "
+            "residue_witness_child_id / [segment, None] claims, or eject non-cognate outliers."
+        )
+
+    return proto_by_concept, beam_by_concept, unaccounted_by_concept, unacc_rate, assembly_advisories
 
 
 def _coerce_claim_spec(
@@ -1910,7 +2916,11 @@ def _rebind_stored_hypotheses_for_node(
             res_witness = hyp.get("residue_witness_child_id")
             if res_witness not in child_ids:
                 res_witness = child_ids[0]
-            proto_by_c, beam_by_c, _, unacc_rate = _assemble_node_proto_candidates(
+            hyp_aligner_kind: Literal["feature_msa", "syllable_tier"] = (
+                "syllable_tier" if hyp.get("aligner_kind") == "syllable_tier" else "feature_msa"
+            )
+            _, _, rebind_resolved = _resolve_child_lexicons_for_node(workspace, node_id)
+            proto_by_c, beam_by_c, _, unacc_rate, _ = _assemble_node_proto_candidates(
                 workspace,
                 node_id,
                 child_ids,
@@ -1923,6 +2933,8 @@ def _rebind_stored_hypotheses_for_node(
                     "tie_break_policy", FEATURE_NATURALNESS_TIE_BREAK_POLICY
                 ),
                 adaptive_policy=adaptive_policy,
+                resolved_by_child=rebind_resolved,
+                aligner_kind=hyp_aligner_kind,
             )
             hyp["proto_forms_by_concept"] = dict(proto_by_c)
             hyp["beam_by_concept"] = dict(beam_by_c)
@@ -2078,7 +3090,7 @@ def workspace_test_proto_assembly(
         max_candidates=12,
         reserve_simplex_stem_slot=True,
     )
-    proto_by_concept, beam_by_concept, unacc_by_concept, unacc_rate = (
+    proto_by_concept, beam_by_concept, unacc_by_concept, unacc_rate, assembly_advisories = (
         _assemble_node_proto_candidates(
             workspace,
             args.node_id,
@@ -2090,6 +3102,8 @@ def workspace_test_proto_assembly(
             residue_witness_child_id=res_witness,
             tie_break_policy=args.tie_break_policy,
             adaptive_policy=adaptive_policy,
+            resolved_by_child=resolved_by_child,
+            aligner_kind=args.aligner_kind,
         )
     )
 
@@ -2127,6 +3141,7 @@ def workspace_test_proto_assembly(
             f"Pruned unmatched pattern_id(s) {pruned_pattern_ids} not present at "
             f"current evidence_revision={aln_map.evidence_revision}."
         )
+    advisories.extend(assembly_advisories)
     advisories.extend(
         evaluate_node_substance_v2_advisories(
             workspace,
@@ -2318,6 +3333,8 @@ def commit_node_proto_lexicon(
     unacc_rate: float = float(hyp["unaccounted_column_rate"])
     total_targets = len(workspace.wordlist_input.concept_ids)
 
+    backfilled_gaps_holder: list[tuple[str, str, tuple[str, ...]]] = []
+
     def _delta(cur_snap: Any, alloc: Any) -> dict[str, Any]:
         nonlocal parent_marked
         alloc.observe("hypothesis", args.hypothesis_id)
@@ -2348,6 +3365,14 @@ def commit_node_proto_lexicon(
             new_lexicons[parent_id] = new_lexicons[parent_id].model_copy(
                 update={"status": "needs_revision"}
             )
+        # Top-down ancestor-descendant pass-through backfill (Dollo inheritance):
+        # if an intermediate node X has None for concept C while both an ancestor A and a
+        # descendant D have consistent non-borrowed cognates, propagate apply_forward_rules(A => X).
+        new_lexicons, filled_gaps = backfill_ancestor_descendant_proto_gaps(
+            workspace, new_lexicons
+        )
+        backfilled_gaps_holder.clear()
+        backfilled_gaps_holder.extend(filled_gaps)
         return {"node_proto_lexicons": new_lexicons}
 
     summary = (
@@ -2361,6 +3386,9 @@ def commit_node_proto_lexicon(
         auto_focus_node_ids=(args.node_id,),
         summary=summary,
     )
+    final_committed_count = workspace.current_snapshot.node_proto_lexicons[
+        args.node_id
+    ].reconstructed_concept_count
 
     # Re-bind parent's cached units-v3 alignment map(s) & stored parent hypotheses in-place
     # (preserving surviving P*/U* IDs without swaps while leaving old parent h* stale for direct commit).
@@ -2380,13 +3408,29 @@ def commit_node_proto_lexicon(
                     base_rebind_summary=p_rebind_summary,
                 )
 
+    # Refresh cached alignment maps for parents of any intermediate clades updated via top-down backfill.
+    if backfilled_gaps_holder:
+        cur_snap = workspace.current_snapshot
+        bf_parents = {
+            cur_snap.nodes[bf_nid].parent_id
+            for bf_nid, _c, _segs in backfilled_gaps_holder
+            if bf_nid != args.node_id and bf_nid in cur_snap.nodes
+        }
+        for bf_parent in sorted(p for p in bf_parents if p is not None and p != parent_id):
+            for ak in ("feature_msa", "syllable_tier"):
+                ck = f"{bf_parent}:{ak}"
+                if ck in workspace._node_alignment_maps:
+                    _build_node_units_v3_map(
+                        workspace, bf_parent, aligner_kind=ak, use_rebind_cache=True
+                    )
+
     return CommitNodeProtoLexiconResult(
         rev=commit.rev,
         node_id=args.node_id,
         hypothesis_id=args.hypothesis_id,
         previous_hypothesis_id=prev_hyp_id,
         is_in_place_revision=is_revision,
-        reconstructed_concept_count=len(proto_forms),
+        reconstructed_concept_count=final_committed_count,
         unaccounted_column_rate=unacc_rate,
         parent_marked_needs_revision=parent_marked,
         summary=summary,
@@ -2806,6 +3850,7 @@ __all__ = [
     "CommitNodeProtoLexiconArgs",
     "CommitNodeProtoLexiconResult",
     "DossierPatternEntry",
+    "HIGH_UNACCOUNTED_COLUMN_RATE_ADVISORY_THRESHOLD",
     "PolarizeCandidateScore",
     "SurveyNodeDossierArgs",
     "SurveyNodeDossierResult",
@@ -2829,6 +3874,7 @@ __all__ = [
     "WorkspaceTestProtoAssemblyResult",
     "WorkspaceUnalignedChildForm",
     "WorkspaceUnalignedConcept",
+    "backfill_ancestor_descendant_proto_gaps",
     "commit_node_proto_lexicon",
     "node_assembly_tool_specs",
     "register_node_assembly_tools",
