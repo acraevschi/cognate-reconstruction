@@ -239,6 +239,8 @@ class ProtoReconstructionEvaluation(WorkbenchModel):
     """Axis 5: Oracle-stratified proto-form reconstruction across Root & matched internals."""
 
     overall: ProtoSliceMetrics
+    full_tree_overall: ProtoSliceMetrics | None = Field(default=None)
+    full_tree_validated_target: ProtoSliceMetrics | None = Field(default=None)
     root_only: ProtoSliceMetrics | None = None
     by_node: dict[NonEmptyStr, ProtoSliceMetrics] = Field(default_factory=dict)
     by_target_validity: dict[NonEmptyStr, ProtoSliceMetrics] = Field(default_factory=dict)
@@ -1554,6 +1556,10 @@ def _evaluate_proto_reconstruction_axis(
     oracle = truth.oracle_summary
 
     all_items: list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]] = []
+    full_tree_all_items: list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]] = []
+    full_tree_validated_items: list[
+        tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]
+    ] = []
     by_node_items: dict[str, list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]]] = defaultdict(list)
     by_validity_items: dict[str, list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]]] = defaultdict(list)
     by_l0_items: dict[str, list[tuple[str, tuple[str, ...] | None, tuple[tuple[str, ...], ...]]]] = defaultdict(list)
@@ -1569,15 +1575,22 @@ def _evaluate_proto_reconstruction_axis(
     ctmc_exact_deltas: list[float] = []
 
     for pf in truth.proto_lexicons.proto_forms:
-        if pf.node_id not in matched_true_nodes:
-            continue
         item_key = f"{pf.node_id}:{pf.concept_id}"
+        validity, gold_alts = _select_proto_alternatives(pf, regime, view)
+        if pf.node_id not in matched_true_nodes:
+            missed_entry = (item_key, None, gold_alts)
+            full_tree_all_items.append(missed_entry)
+            if validity is TargetValidity.VALIDATED:
+                full_tree_validated_items.append(missed_entry)
+            continue
         pred_map = true_to_inf_forms.get(pf.node_id, {})
         pred_toks = pred_map.get(pf.concept_id)
-        validity, gold_alts = _select_proto_alternatives(pf, regime, view)
         entry = (item_key, pred_toks, gold_alts)
 
         all_items.append(entry)
+        full_tree_all_items.append(entry)
+        if validity is TargetValidity.VALIDATED:
+            full_tree_validated_items.append(entry)
         by_node_items[pf.node_id].append(entry)
         by_validity_items[validity.value].append(entry)
 
@@ -1658,6 +1671,8 @@ def _evaluate_proto_reconstruction_axis(
 
     return ProtoReconstructionEvaluation(
         overall=overall,
+        full_tree_overall=_aggregate_proto_slice(full_tree_all_items),
+        full_tree_validated_target=_aggregate_proto_slice(full_tree_validated_items),
         root_only=root_only,
         by_node={nid: _aggregate_proto_slice(its) for nid, its in sorted(by_node_items.items())},
         by_target_validity={

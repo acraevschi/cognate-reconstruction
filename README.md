@@ -47,6 +47,30 @@ supplementary evidence with a declared policy. A supplied classification is
 recommended; lexical tree induction is exploratory. A failed node may receive an
 explicit identity fallback, which must be distinguished from a model commitment.
 
+## Highlight evaluation metric (blind joint reconstruction)
+
+For blind joint phylogeny + comparative reconstruction runs (scored by
+`synthphylo-eval-v2`), we report one primary headline metric paired with one
+phonetic-distance diagnostic:
+
+- **Primary highlight metric — `Full-Tree Validated-Target Exact Proto Accuracy`**
+  (`proto_reconstruction.full_tree_validated_target.raw_exact_rate`): exact
+  proto-form match rate across all comparative-method-recoverable
+  (`validated_target`) `(node_id, concept_id)` slots on **every** ground-truth
+  internal node (`Root` and all true subclades `N01..N_k`), where any
+  unrecovered ground-truth subclade (`node_id not in matched_true_nodes`) scores
+  `Exact = 0.0` on all of its `validated_target` slots. Filtering to
+  `validated_target` avoids penalizing honest abstention on 1-witness
+  unrecoverable losses, while keeping all true clades in the denominator
+  prevents a wrong tree from hiding behind an easy matched subclade or invariant
+  stem padding.
+- **Companion diagnostic metric — `Full-Tree Validated-Target Feature NED`**
+  (`proto_reconstruction.full_tree_validated_target.raw_mean_feature_ned`): mean
+  28-feature BIPA normalized edit distance across the exact same full-tree
+  `validated_target` denominator (with `Feature NED = 1.0` on unrecovered clades
+  or omitted predictions), separating 1-feature phonetic near-misses (e.g.
+  `*top` vs `*tɒp`) from structural/tree failures.
+
 ## Documentation map
 
 | Document | Purpose |

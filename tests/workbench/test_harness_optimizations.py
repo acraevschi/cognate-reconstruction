@@ -2107,3 +2107,163 @@ def test_require_explicit_finalize_and_resume_trailing_assistant_sanitization() 
     assert first_prompt[-1].role is MessageRole.USER
     assert "Session resumed before finalization" in (first_prompt[-1].content or "")
     assert "finalize_reconstruction" in (first_prompt[-1].content or "")
+
+
+# ---------------------------------------------------------------------------
+# Full-Tree Validated-Target Highlight Metric (synthphylo-eval-v2)
+# ---------------------------------------------------------------------------
+
+
+def test_full_tree_validated_target_penalizes_missed_clade_and_preserves_matched_slices() -> None:
+    import pytest
+
+    from cognate_reconstruction.evaluation.synthphylo_eval import (
+        ProtoReconstructionEvaluation,
+        SynthPhyloRunSubmission,
+        evaluate_synthphylo_reconstruction,
+    )
+    from cognate_reconstruction.ingestion.synthphylo import (
+        DEFAULT_SYNTHPHYLO_REGIME,
+        DEFAULT_SYNTHPHYLO_VIEW,
+        SynthPhyloBranchRulesFile,
+        SynthPhyloDerivationTracesFile,
+        SynthPhyloEventsFile,
+        SynthPhyloMorphemeSlice,
+        SynthPhyloProtoForm,
+        SynthPhyloProtoLexicons,
+        SynthPhyloTruthBundle,
+        SynthPhyloViewValidity,
+    )
+    from cognate_reconstruction.schemas.historical import TargetValidity
+
+    def _mk_pf(
+        node_id: str,
+        concept_id: str,
+        tokens: tuple[str, ...],
+        validity: TargetValidity,
+    ) -> SynthPhyloProtoForm:
+        return SynthPhyloProtoForm(
+            form_id=f"{node_id}_{concept_id}",
+            node_id=node_id,
+            concept_id=concept_id,
+            tokens=tokens,
+            morpheme_slices=(
+                SynthPhyloMorphemeSlice(
+                    morph_id=f"M_{node_id}_{concept_id}",
+                    etymon_id=f"E_{concept_id}",
+                    start_index=1,
+                    end_index=len(tokens),
+                    tokens=tokens,
+                ),
+            ),
+            etymon_id=f"E_{concept_id}",
+            validity_by_view=(
+                SynthPhyloViewValidity(
+                    regime=DEFAULT_SYNTHPHYLO_REGIME,
+                    view=DEFAULT_SYNTHPHYLO_VIEW,
+                    validity=validity,
+                ),
+            ),
+        )
+
+    proto_forms = []
+    for nid in ("Root", "N01", "N02"):
+        proto_forms.extend(
+            [
+                _mk_pf(nid, "C01", ("p", "a", "t", "a"), TargetValidity.VALIDATED),
+                _mk_pf(nid, "C02", ("t", "o", "p"), TargetValidity.VALIDATED),
+                _mk_pf(nid, "C03", ("k", "i", "n"), TargetValidity.PROVISIONAL_PROXY),
+            ]
+        )
+
+    truth = SynthPhyloTruthBundle(
+        bundle_root="/tmp/full_tree_metric_test",
+        truth_dir="/tmp/full_tree_metric_test/truth",
+        family_id="FT_TEST",
+        tree_newick="((L01,L02)N01,(L03,L04)N02)Root;",
+        proto_lexicons=SynthPhyloProtoLexicons(
+            schema_version="synthphylo-truth-v1.1",
+            family_id="FT_TEST",
+            dataset_id="FT_TEST",
+            root_node_id="Root",
+            newick="((L01,L02)N01,(L03,L04)N02)Root;",
+            proto_forms=tuple(proto_forms),
+            blind_leaf_id_map={"L01": "L01", "L02": "L02", "L03": "L03", "L04": "L04"},
+        ),
+        branch_rules=SynthPhyloBranchRulesFile(
+            schema_version="synthphylo-truth-v1.1",
+            family_id="FT_TEST",
+            rules=(),
+        ),
+        events=SynthPhyloEventsFile(
+            schema_version="synthphylo-truth-v1.1",
+            family_id="FT_TEST",
+            events=(),
+        ),
+        derivation_traces=SynthPhyloDerivationTracesFile(
+            schema_version="synthphylo-truth-v1.1",
+            family_id="FT_TEST",
+            edges=(),
+        ),
+    )
+
+    # Submitted tree matches Root and N01, but collapses/misses ground-truth clade N02.
+    submission = SynthPhyloRunSubmission(
+        dataset_id="FT_TEST",
+        inferred_newick="((L01,L02)C_N01,L03,L04)C_Root;",
+        node_proto_forms={
+            "C_Root": {
+                "C01": ("p", "a", "t", "a"),  # exact
+                "C02": ("t", "o", "p"),       # exact
+                # C03 (provisional_proxy) intentionally omitted
+            },
+            "C_N01": {
+                "C01": ("p", "a", "t", "a"),  # exact
+                "C02": ("t", "ɒ", "p"),       # near-miss (vowel feature diff only)
+                # C03 (provisional_proxy) intentionally omitted
+            },
+        },
+    )
+
+    report = evaluate_synthphylo_reconstruction(truth, submission)
+    pr = report.proto_reconstruction
+
+    # Legacy matched-only slices remain unchanged (Root + N01 only; N02 excluded)
+    assert pr.overall.count == 6
+    assert pr.overall.evaluated_count == 4
+    assert pr.overall.raw_exact_rate == pytest.approx(3 / 6)
+
+    matched_vt = pr.by_target_validity["validated_target"]
+    assert matched_vt.count == 4
+    assert matched_vt.evaluated_count == 4
+    assert matched_vt.raw_exact_rate == pytest.approx(3 / 4)
+
+    # Full-tree slices include missed clade N02 with exact=0.0, token_ned=1.0, feature_ned=1.0
+    assert pr.full_tree_overall is not None
+    assert pr.full_tree_validated_target is not None
+
+    ft_all = pr.full_tree_overall
+    assert ft_all.count == 9
+    assert ft_all.evaluated_count == 4
+    assert ft_all.raw_exact_rate == pytest.approx(3 / 9)
+    assert ft_all.raw_mean_feature_ned > pr.overall.raw_mean_feature_ned
+
+    ft_vt = pr.full_tree_validated_target
+    assert ft_vt.count == 6
+    assert ft_vt.evaluated_count == 4
+    assert ft_vt.raw_exact_rate == pytest.approx(3 / 6)
+    assert ft_vt.raw_exact_rate < matched_vt.raw_exact_rate
+    # Missed clade adds two 1.0 penalties; near-miss on N01:C02 has 0 < feat_ned < tok_ned
+    expected_ft_vt_fned = (matched_vt.raw_mean_feature_ned * 4 + 2.0) / 6
+    expected_ft_vt_tned = (matched_vt.raw_mean_token_ned * 4 + 2.0) / 6
+    assert ft_vt.raw_mean_feature_ned == pytest.approx(expected_ft_vt_fned)
+    assert ft_vt.raw_mean_token_ned == pytest.approx(expected_ft_vt_tned)
+    assert matched_vt.raw_mean_feature_ned < ft_vt.raw_mean_feature_ned < ft_vt.raw_mean_token_ned
+
+    # Backward compatibility: legacy serialized JSON without full_tree_* fields loads cleanly
+    legacy_payload = pr.model_dump(mode="json")
+    legacy_payload.pop("full_tree_overall")
+    legacy_payload.pop("full_tree_validated_target")
+    reloaded = ProtoReconstructionEvaluation.model_validate(legacy_payload)
+    assert reloaded.full_tree_overall is None
+    assert reloaded.full_tree_validated_target is None

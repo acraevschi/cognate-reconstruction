@@ -191,19 +191,31 @@ def main(argv: list[str] | None = None) -> int:
         pr = report.proto_reconstruction
         summary_lines = [
             f"[synthphylo-eval-v2] {report.family_id} (regime={report.regime}, view={report.view})",
-            f"  Axis 1 Phylogeny: CID={p.generalized_rf_cid:.3f}, "
-            f"Unrooted P/R/F1={p.unrooted_splits.precision:.3f}/{p.unrooted_splits.recall:.3f}/{p.unrooted_splits.f1:.3f}, "
-            f"Rooted F1={p.rooted_splits.f1:.3f}, RootExact={p.root_exact} (dist={p.root_distance_edges})",
-            f"  Axis 2 Rules/Chronology: Ext F1={r.rule_extension_overall.f1:.3f}, "
-            f"RelOrderAcc={r.relative_order_precedence_accuracy}, TauB={r.relative_order_kendall_tau_b}",
-            f"  Axis 3 Borrowing: F1={b.loan_detection.f1:.3f}, "
-            f"DonorExact={b.donor_clade_exact_rate}, StratumContainment={b.relative_stratum_containment_rate}",
-            f"  Axis 4 Cognacy/Morph/Ortho: FormBCubed={c.form_cognacy_bcubed.f1:.3f}, "
-            f"MorphF1={c.morpheme_boundary_overall.f1:.3f}, FalseEmendRate={c.orthography_false_emendation_rate:.4f}",
-            f"  Axis 5 Proto: RawExact={pr.overall.raw_exact_rate:.3f}, "
-            f"RawNED={pr.overall.raw_mean_token_ned:.3f}, "
-            f"RelabelBCubed={pr.overall.raw_relabel_invariant_corpus_bcubed_f1:.3f}",
         ]
+        if pr.full_tree_validated_target is not None:
+            ft_vt = pr.full_tree_validated_target
+            summary_lines.append(
+                f"  ★ Highlight (Full-Tree Validated-Target, n={ft_vt.count}): "
+                f"Exact={ft_vt.raw_exact_rate:.3f} ({ft_vt.raw_exact_rate * 100:.1f}%), "
+                f"FeatNED={ft_vt.raw_mean_feature_ned:.3f}, "
+                f"TokNED={ft_vt.raw_mean_token_ned:.3f}"
+            )
+        summary_lines.extend(
+            [
+                f"  Axis 1 Phylogeny: CID={p.generalized_rf_cid:.3f}, "
+                f"Unrooted P/R/F1={p.unrooted_splits.precision:.3f}/{p.unrooted_splits.recall:.3f}/{p.unrooted_splits.f1:.3f}, "
+                f"Rooted F1={p.rooted_splits.f1:.3f}, RootExact={p.root_exact} (dist={p.root_distance_edges})",
+                f"  Axis 2 Rules/Chronology: Ext F1={r.rule_extension_overall.f1:.3f}, "
+                f"RelOrderAcc={r.relative_order_precedence_accuracy}, TauB={r.relative_order_kendall_tau_b}",
+                f"  Axis 3 Borrowing: F1={b.loan_detection.f1:.3f}, "
+                f"DonorExact={b.donor_clade_exact_rate}, StratumContainment={b.relative_stratum_containment_rate}",
+                f"  Axis 4 Cognacy/Morph/Ortho: FormBCubed={c.form_cognacy_bcubed.f1:.3f}, "
+                f"MorphF1={c.morpheme_boundary_overall.f1:.3f}, FalseEmendRate={c.orthography_false_emendation_rate:.4f}",
+                f"  Axis 5 Proto: RawExact={pr.overall.raw_exact_rate:.3f}, "
+                f"RawNED={pr.overall.raw_mean_token_ned:.3f}, "
+                f"RelabelBCubed={pr.overall.raw_relabel_invariant_corpus_bcubed_f1:.3f}",
+            ]
+        )
         if report.macro_promotion is not None:
             mp = report.macro_promotion
             summary_lines.append(
