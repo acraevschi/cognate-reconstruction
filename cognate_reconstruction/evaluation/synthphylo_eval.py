@@ -27,7 +27,9 @@ from cognate_reconstruction.evaluation.metrics import (
     normalized_edit_distance,
 )
 from cognate_reconstruction.evaluation.synthphylo_rules import (
+    ALL_RULE_OPERATIONS,
     InferredBranchRule,
+    MatchedRulePair,
     PrecisionRecallF1,
     RuleChronologyEvaluation,
     RuleFormChange,
@@ -664,6 +666,7 @@ def _evaluate_phylogeny_axis(
     PhylogenyRootingEvaluation,
     dict[str, str],
     dict[tuple[str, str], tuple[str, ...]],
+    dict[tuple[str, str], tuple[tuple[str, str], ...]],
     dict[str, frozenset[str]],
     dict[str, frozenset[str]],
     dict[str, str],
@@ -709,24 +712,47 @@ def _evaluate_phylogeny_axis(
     if inf_root_id == "internal:root" and "Root" not in inf_by_id:
         root_alias_map["Root"] = inf_root_id
 
-    # Compressed true path mapping P*(u* ~> v*) strictly 1-to-1 with inferred tree edges
+    # Aligned true path mapping P*(u* ~> v*) for every matched submission node v_sub:
+    # walk up submission parent pointers to its lowest matched proper ancestor u_sub.
+    # - Direct matched edge u_sub -> v_sub (chain length 1): key "u_sub->v_sub"
+    # - Multi-edge chain through unmatched intermediate subclades u_sub -> w_1 -> ... -> v_sub:
+    #   key "u_sub->w_1->...->v_sub", preserving the ordered edge chain for rule composition.
     branch_to_true_path: dict[tuple[str, str], tuple[str, ...]] = {}
+    branch_chains: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {}
     compressed_branch_paths: dict[str, tuple[str, ...]] = {}
 
-    def _walk_branches(node: TreeNode) -> None:
-        p_id = inf_id_map[id(node)]
-        p_true = matched_node_map.get(p_id)
-        for child in node.children:
-            c_id = inf_id_map[id(child)]
-            c_true = matched_node_map.get(c_id)
-            if p_true is not None and c_true is not None:
-                tpath = _true_ancestor_path(p_true, c_true, true_by_id, true_id_map)
+    def _walk_aligned_paths(node: TreeNode) -> None:
+        v_id = inf_id_map[id(node)]
+        v_true = matched_node_map.get(v_id)
+        if v_true is not None and node.parent is not None:
+            nodes_rev: list[str] = [v_id]
+            cur = node.parent
+            u_id: str | None = None
+            u_true: str | None = None
+            while cur is not None:
+                cid = inf_id_map[id(cur)]
+                nodes_rev.append(cid)
+                ctrue = matched_node_map.get(cid)
+                if ctrue is not None and ctrue != v_true:
+                    u_id = cid
+                    u_true = ctrue
+                    break
+                cur = cur.parent
+            if u_id is not None and u_true is not None:
+                tpath = _true_ancestor_path(u_true, v_true, true_by_id, true_id_map)
                 if tpath is not None:
-                    branch_to_true_path[(p_id, c_id)] = tpath
-                    compressed_branch_paths[f"{p_id}->{c_id}"] = tpath
-            _walk_branches(child)
+                    node_chain = tuple(reversed(nodes_rev))
+                    edge_chain = tuple(
+                        (node_chain[i], node_chain[i + 1])
+                        for i in range(len(node_chain) - 1)
+                    )
+                    branch_to_true_path[(u_id, v_id)] = tpath
+                    branch_chains[(u_id, v_id)] = edge_chain
+                    compressed_branch_paths["->".join(node_chain)] = tpath
+        for child in node.children:
+            _walk_aligned_paths(child)
 
-    _walk_branches(inf_root)
+    _walk_aligned_paths(inf_root)
 
     # Unrooted & rooted split P/R/F1
     inf_unrooted = _nontrivial_unrooted_splits(inf_node_leaves, all_true_leaves)
@@ -822,9 +848,241 @@ def _evaluate_phylogeny_axis(
         report,
         matched_node_map,
         branch_to_true_path,
+        branch_chains,
         inf_node_leaves,
         true_node_leaves,
         root_alias_map,
+    )
+
+
+def _safe_set_prf(
+    n_matched_inf: int,
+    n_total_inf: int,
+    n_matched_true: int,
+    n_total_true: int,
+) -> PrecisionRecallF1:
+    """Compute set-level P/R/F1 safely under polytomy compression and multi-edge chains."""
+    if n_total_inf == 0 and n_total_true == 0:
+        return PrecisionRecallF1(
+            precision=1.0,
+            recall=1.0,
+            f1=1.0,
+            true_positives=0,
+            false_positives=0,
+            false_negatives=0,
+        )
+    precision = (n_matched_inf / n_total_inf) if n_total_inf > 0 else 1.0
+    recall = (n_matched_true / n_total_true) if n_total_true > 0 else 0.0
+    denom = precision + recall
+    f1 = (
+        (2.0 * precision * recall / denom)
+        if (denom > 0 and precision > 0.0 and recall > 0.0)
+        else 0.0
+    )
+    return PrecisionRecallF1(
+        precision=precision,
+        recall=recall,
+        f1=f1,
+        true_positives=n_matched_true,
+        false_positives=max(0, n_total_inf - n_matched_inf),
+        false_negatives=max(0, n_total_true - n_matched_true),
+    )
+
+
+def _evaluate_branch_rules_with_chains(
+    *,
+    truth: SynthPhyloTruthBundle,
+    inferred_rules: Sequence[InferredBranchRule],
+    branch_to_true_path: Mapping[tuple[str, str], tuple[str, ...]],
+    branch_chains: Mapping[tuple[str, str], tuple[tuple[str, str], ...]],
+    inferred_node_proto_forms: Mapping[str, Mapping[str, Sequence[str]]],
+    matched_node_map: Mapping[str, str],
+    forward_leaf_predictions: Mapping[str, Mapping[str, Sequence[str]]],
+    match_threshold: float,
+) -> RuleChronologyEvaluation:
+    """Evaluate Axis 2 rules across direct matched edges and multi-edge composed chains.
+
+    When every aligned path is a single direct matched edge (no unmatched intermediate
+    submission nodes), delegates directly to :func:`evaluate_branch_rules_axis` for
+    bit-for-bit identical behavior.
+
+    When a submission inserts unmatched intermediate subclades (e.g., over-resolving a
+    true polytomy ``u_sub -> w_1 -> ... -> w_m -> v_sub``), composes the ordered rule
+    sequence ``[rules(u_sub -> w_1), ..., rules(w_m -> v_sub)]`` chronologically against
+    ``P*(u* ~> v*)``, maps matched pairs back to their original submission edges/IDs, and
+    deduplicates shared-prefix rules so every unique submitted rule
+    ``(parent_id, child_id, rule_id)`` is counted at most once in precision/FP accounting.
+    """
+    has_multi_edge_chain = any(len(chain) > 1 for chain in branch_chains.values())
+    if not has_multi_edge_chain:
+        return evaluate_branch_rules_axis(
+            truth=truth,
+            inferred_rules=inferred_rules,
+            branch_to_true_path=branch_to_true_path,
+            inferred_node_proto_forms=inferred_node_proto_forms,
+            matched_node_map=matched_node_map,
+            forward_leaf_predictions=forward_leaf_predictions,
+            match_threshold=match_threshold,
+        )
+
+    orig_by_edge: dict[tuple[str, str], list[InferredBranchRule]] = defaultdict(list)
+    for ir in inferred_rules:
+        orig_by_edge[(ir.parent_id, ir.child_id)].append(ir)
+    for edge_key in orig_by_edge:
+        orig_by_edge[edge_key].sort(key=lambda r: (r.step_order, r.rule_id))
+
+    composed_rules: list[InferredBranchRule] = []
+    synth_to_orig: dict[tuple[str, str], InferredBranchRule] = {}
+
+    for chain_idx, ((u_sub, v_sub), edge_chain) in enumerate(
+        sorted(branch_chains.items())
+    ):
+        if (u_sub, v_sub) not in branch_to_true_path:
+            continue
+        composed_branch_str = f"{u_sub}->{v_sub}"
+        composed_pos = 0
+        for edge in edge_chain:
+            for orig_ir in orig_by_edge.get(edge, ()):
+                synth_rid = f"__chain_{chain_idx}_{composed_pos}__:{orig_ir.rule_id}"
+                synth_to_orig[(composed_branch_str, synth_rid)] = orig_ir
+                composed_rules.append(
+                    orig_ir.model_copy(
+                        update={
+                            "parent_id": u_sub,
+                            "child_id": v_sub,
+                            "step_order": composed_pos,
+                            "rule_id": synth_rid,
+                        }
+                    )
+                )
+                composed_pos += 1
+
+    raw_eval = evaluate_branch_rules_axis(
+        truth=truth,
+        inferred_rules=tuple(composed_rules),
+        branch_to_true_path=branch_to_true_path,
+        inferred_node_proto_forms=inferred_node_proto_forms,
+        matched_node_map=matched_node_map,
+        forward_leaf_predictions=forward_leaf_predictions,
+        match_threshold=match_threshold,
+    )
+
+    # Map synthetic composed matches back to original submission edges/IDs and deduplicate
+    # shared-prefix matches targeting the exact same (true_branch, true_rule_id).
+    dedup_pairs: dict[
+        tuple[str, str, str, str], tuple[MatchedRulePair, InferredBranchRule]
+    ] = {}
+    for mr in raw_eval.matched_rules:
+        orig_ir = synth_to_orig.get((mr.inferred_branch, mr.inferred_rule_id))
+        if orig_ir is None:
+            continue
+        orig_branch_str = f"{orig_ir.parent_id}->{orig_ir.child_id}"
+        remapped_mr = mr.model_copy(
+            update={
+                "inferred_branch": orig_branch_str,
+                "inferred_rule_id": orig_ir.rule_id,
+            }
+        )
+        pair_key = (orig_branch_str, orig_ir.rule_id, mr.true_branch, mr.true_rule_id)
+        existing = dedup_pairs.get(pair_key)
+        if existing is None or (
+            remapped_mr.similarity > existing[0].similarity
+            or (
+                remapped_mr.similarity == existing[0].similarity
+                and (remapped_mr.inferred_order, remapped_mr.true_order)
+                < (existing[0].inferred_order, existing[0].true_order)
+            )
+        ):
+            dedup_pairs[pair_key] = (remapped_mr, orig_ir)
+
+    # Order deterministically with highest similarity last per (inferred_branch, inferred_rule_id)
+    # so single-entry downstream lookups (e.g. HTML visualizer) reflect the strongest match.
+    ordered_entries = sorted(
+        dedup_pairs.values(),
+        key=lambda item: (
+            item[0].inferred_branch,
+            item[0].inferred_order,
+            item[0].inferred_rule_id,
+            item[0].similarity,
+            item[0].true_branch,
+            item[0].true_rule_id,
+        ),
+    )
+
+    remapped_matched_pairs: list[MatchedRulePair] = []
+    matched_true_keys: set[tuple[str, str]] = set()
+    matched_orig_inf_keys: set[tuple[str, str, str]] = set()
+    matched_true_by_op: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    matched_orig_inf_by_op: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
+    nat_class_f1s: list[float] = []
+
+    best_qual_map: dict[str, tuple[float, str]] = {}
+    best_bare_map: dict[str, tuple[float, str]] = {}
+
+    for remapped_mr, orig_ir in ordered_entries:
+        remapped_matched_pairs.append(remapped_mr)
+        t_key = (remapped_mr.true_branch, remapped_mr.true_rule_id)
+        i_key = (orig_ir.parent_id, orig_ir.child_id, orig_ir.rule_id)
+        matched_true_keys.add(t_key)
+        matched_orig_inf_keys.add(i_key)
+        matched_true_by_op[remapped_mr.true_operation].add(t_key)
+        matched_orig_inf_by_op[orig_ir.operation].add(i_key)
+        if remapped_mr.natural_class_f1 is not None:
+            nat_class_f1s.append(remapped_mr.natural_class_f1)
+
+        true_target_str = f"{remapped_mr.true_branch}:{remapped_mr.true_rule_id}"
+        qual_key = f"{remapped_mr.inferred_branch}:{orig_ir.rule_id}"
+        prev_q = best_qual_map.get(qual_key)
+        if prev_q is None or remapped_mr.similarity >= prev_q[0]:
+            best_qual_map[qual_key] = (remapped_mr.similarity, true_target_str)
+        prev_b = best_bare_map.get(orig_ir.rule_id)
+        if prev_b is None or remapped_mr.similarity >= prev_b[0]:
+            best_bare_map[orig_ir.rule_id] = (remapped_mr.similarity, true_target_str)
+
+    inferred_to_true_rule_map: dict[str, str] = {}
+    for bare_id, (_, t_str) in best_bare_map.items():
+        inferred_to_true_rule_map[bare_id] = t_str
+    for qual_key, (_, t_str) in best_qual_map.items():
+        inferred_to_true_rule_map[qual_key] = t_str
+
+    all_true_keys = {(tr.branch_id, tr.rule_id) for tr in truth.branch_rules.rules}
+    all_orig_inf_keys = {
+        (ir.parent_id, ir.child_id, ir.rule_id) for ir in inferred_rules
+    }
+    overall_prf = _safe_set_prf(
+        len(matched_orig_inf_keys),
+        len(all_orig_inf_keys),
+        len(matched_true_keys),
+        len(all_true_keys),
+    )
+
+    true_by_op: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for tr in truth.branch_rules.rules:
+        true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
+    inf_by_op: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
+    for ir in inferred_rules:
+        inf_by_op[ir.operation].add((ir.parent_id, ir.child_id, ir.rule_id))
+
+    per_operation: dict[str, PrecisionRecallF1] = {
+        op: _safe_set_prf(
+            len(matched_orig_inf_by_op[op]),
+            len(inf_by_op[op]),
+            len(matched_true_by_op[op]),
+            len(true_by_op[op]),
+        )
+        for op in ALL_RULE_OPERATIONS
+    }
+
+    nat_f1_mean = statistics.fmean(nat_class_f1s) if nat_class_f1s else None
+
+    return raw_eval.model_copy(
+        update={
+            "rule_extension_overall": overall_prf,
+            "per_operation": per_operation,
+            "natural_class_generalization_f1": nat_f1_mean,
+            "matched_rules": tuple(remapped_matched_pairs),
+            "inferred_to_true_rule_map": inferred_to_true_rule_map,
+        }
     )
 
 
@@ -1856,6 +2114,7 @@ def evaluate_synthphylo_reconstruction(
         phylogeny_eval,
         matched_node_map,
         branch_to_true_path,
+        branch_chains,
         inf_node_leaves,
         true_node_leaves,
         root_alias_map,
@@ -1880,10 +2139,11 @@ def evaluate_synthphylo_reconstruction(
         normalized_proto_forms[_norm_node(nid)] = cmap
 
     # Axis 2: Relative Chronology & Ordered Branch Rules
-    rules_eval = evaluate_branch_rules_axis(
+    rules_eval = _evaluate_branch_rules_with_chains(
         truth=truth,
         inferred_rules=normalized_rules,
         branch_to_true_path=branch_to_true_path,
+        branch_chains=branch_chains,
         inferred_node_proto_forms=normalized_proto_forms,
         matched_node_map=matched_node_map,
         forward_leaf_predictions=submission.forward_leaf_predictions,
