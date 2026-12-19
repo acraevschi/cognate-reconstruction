@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -56,6 +57,83 @@ def _split_thought_signature(call_id: str) -> tuple[str, str | None]:
 
 
 _MAX_RAW_ARGUMENTS_PREVIEW = 4096
+_CONTROL_TOKEN_RE = re.compile(r"<\|[^|<>]+\|>")
+_INVOKE_TOOL_MARKER = "<|content_invoke_tool_json|>"
+
+
+def strip_model_control_markup(text: str) -> str:
+    """Strip leaked special-token control markup (e.g. ``<|end_message|>``) and invoke blocks."""
+    _, cleaned = recover_leaked_tool_calls(text)
+    return cleaned
+
+
+def recover_leaked_tool_calls(content: str) -> tuple[list[LLMToolCall], str]:
+    """Recover tool calls leaked inside ``<|content_invoke_tool_json|>`` blocks and strip control tags."""
+    recovered: list[LLMToolCall] = []
+    remove_spans: list[tuple[int, int]] = []
+    if _INVOKE_TOOL_MARKER in content:
+        decoder = json.JSONDecoder()
+        pos = 0
+        while True:
+            marker_idx = content.find(_INVOKE_TOOL_MARKER, pos)
+            if marker_idx == -1:
+                break
+            after_marker = marker_idx + len(_INVOKE_TOOL_MARKER)
+            scan = after_marker
+            while scan < len(content) and content[scan].isspace():
+                scan += 1
+            parsed_obj: Any = None
+            end_pos = scan
+            if scan < len(content) and content[scan] == "{":
+                try:
+                    parsed_obj, end_pos = decoder.raw_decode(content, scan)
+                except json.JSONDecodeError:
+                    parsed_obj = None
+            if isinstance(parsed_obj, Mapping):
+                raw_name = parsed_obj.get("name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    if "args" in parsed_obj:
+                        raw_args = parsed_obj["args"]
+                    elif "arguments" in parsed_obj:
+                        raw_args = parsed_obj["arguments"]
+                    else:
+                        raw_args = {}
+                    if raw_args is None:
+                        raw_args = {}
+                    parsed_args, parse_error = _parse_tool_arguments(raw_args)
+                    if parse_error is not None:
+                        parsed_args = _malformed_arguments_payload(raw_args, parse_error)
+                    assert parsed_args is not None
+                    recovered.append(
+                        LLMToolCall(
+                            call_id=f"call_recovered_{len(recovered)}",
+                            name=raw_name.strip(),
+                            arguments=parsed_args,
+                        )
+                    )
+                    span_end = end_pos
+                    while span_end < len(content) and content[span_end].isspace():
+                        span_end += 1
+                    if content.startswith("<|end_message|>", span_end):
+                        span_end += len("<|end_message|>")
+                    remove_spans.append((marker_idx, span_end))
+                    pos = span_end
+                    continue
+            pos = after_marker
+
+    if remove_spans:
+        parts: list[str] = []
+        cursor = 0
+        for start, end in remove_spans:
+            if start > cursor:
+                parts.append(content[cursor:start])
+            cursor = end
+        if cursor < len(content):
+            parts.append(content[cursor:])
+        cleaned = _CONTROL_TOKEN_RE.sub("", "".join(parts)).strip()
+    else:
+        cleaned = _CONTROL_TOKEN_RE.sub("", content).strip()
+    return recovered, cleaned
 
 
 def _unpack_schema_defs(
@@ -533,12 +611,21 @@ class LiteLLMProvider:
                 cost_source=cost_source,
                 provider_reported_cost_usd=reported_cost,
             )
+        content = _value(raw_message, "content")
+        if isinstance(content, str) and "<|" in content:
+            if not calls and _INVOKE_TOOL_MARKER in content:
+                recovered_calls, cleaned = recover_leaked_tool_calls(content)
+                if recovered_calls:
+                    calls.extend(recovered_calls)
+                content = (cleaned or None) if calls else cleaned
+            else:
+                cleaned = _CONTROL_TOKEN_RE.sub("", content).strip()
+                content = (cleaned or None) if calls else cleaned
         reasoning_text = _value(raw_message, "reasoning_content")
         if self.reasoning_history is not None and calls and isinstance(reasoning_text, str) and reasoning_text.strip():
             # Without a reported count, about four characters per token.
             count = int(reasoning_tokens) if reasoning_tokens is not None else len(reasoning_text) // 4 + 1
             self._reasoning[calls[0].call_id] = (reasoning_text, count)
-        content = _value(raw_message, "content")
         if content is None and not calls:
             # Gemini cut off at max_output_tokens while thinking returns no
             # text and no call. Kept as an empty turn, the orchestrator's

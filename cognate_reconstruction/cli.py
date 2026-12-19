@@ -2069,6 +2069,23 @@ def _resolve_initial_prompt_priors(
     return None
 
 
+def _resolve_blind_workspace_cli_budgets(
+    args: argparse.Namespace,
+) -> tuple[int | None, int | None]:
+    """Resolve effective ``(max_turns, max_tool_calls)`` for ``--mode blind-workspace`` CLI runs."""
+    explicit: set[str] = set(getattr(args, "_explicit_cli_flags", ()))
+    turns_explicit = "max_turns" in explicit
+    calls_explicit = "max_tool_calls" in explicit
+    return resolve_family_session_budgets(
+        max_turns=args.max_turns if turns_explicit else None,
+        max_turns_explicit=turns_explicit,
+        max_tool_calls=args.max_tool_calls if calls_explicit else None,
+        max_tool_calls_explicit=calls_explicit,
+        max_total_cost_usd=getattr(args, "max_total_cost_usd", None),
+        max_run_seconds=getattr(args, "max_run_seconds", None),
+    )
+
+
 def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
     """Execute or resume a unified FamilyWorkspace session under ``--mode blind-workspace``."""
     explicit: set[str] = set(getattr(args, "_explicit_cli_flags", ()))
@@ -2192,14 +2209,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_tokens=int(max_tok) if isinstance(max_tok, int) and not isinstance(max_tok, bool) else None,
         )
 
-    eff_max_turns, eff_max_tool_calls = resolve_family_session_budgets(
-        max_turns=args.max_turns,
-        max_turns_explicit="max_turns" in explicit,
-        max_tool_calls=args.max_tool_calls,
-        max_tool_calls_explicit="max_tool_calls" in explicit,
-        max_total_cost_usd=args.max_total_cost_usd,
-        max_run_seconds=args.max_run_seconds,
-    )
+    eff_max_turns, eff_max_tool_calls = _resolve_blind_workspace_cli_budgets(args)
     if resume_max_turns is not None:
         eff_max_turns = None if resume_max_turns == 0 else resume_max_turns
     if resume_max_tool_calls is not None:
@@ -2232,6 +2242,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_tool_calls_explicit=True,
             max_total_cost_usd=args.max_total_cost_usd,
             max_run_seconds=args.max_run_seconds,
+            require_explicit_finalize=True,
             intervention_queue=intervention_queue,
             event_bus=event_bus,
             enable_ask_linguist=enable_ask_linguist,
@@ -2339,6 +2350,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_tool_calls_explicit=True,
             max_total_cost_usd=args.max_total_cost_usd,
             max_run_seconds=args.max_run_seconds,
+            require_explicit_finalize=True,
             intervention_queue=intervention_queue,
             event_bus=event_bus,
             checkpoint_callback=_save_pause_checkpoint,
@@ -2366,6 +2378,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_tool_calls_explicit=True,
             max_total_cost_usd=args.max_total_cost_usd,
             max_run_seconds=args.max_run_seconds,
+            require_explicit_finalize=True,
             intervention_queue=intervention_queue,
             event_bus=event_bus,
             checkpoint_callback=_save_pause_checkpoint,

@@ -21,7 +21,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cognate_reconstruction.alignment.short_ids import (
     WorkspaceIdAllocator,
@@ -65,11 +65,12 @@ from cognate_reconstruction.schemas.workspace import (
     TreeNodeState,
     WorkspaceSnapshot,
 )
-from cognate_reconstruction.traversal.checkpoint import (
-    CheckpointStore,
-    FamilyCheckpoint,
-    WorkspaceSessionCheckpoint,
-)
+if TYPE_CHECKING:
+    from cognate_reconstruction.traversal.checkpoint import (
+        CheckpointStore,
+        FamilyCheckpoint,
+        WorkspaceSessionCheckpoint,
+    )
 from cognate_reconstruction.workspace.snapshots import WorkspaceSnapshotStore
 from cognate_reconstruction.workspace.state import FamilyWorkspace
 
@@ -246,6 +247,12 @@ def load_subsession_workspace_and_dossier(
     if cp_ref:
         cp_path = Path(cp_ref).expanduser()
         if cp_path.exists():
+            from cognate_reconstruction.traversal.checkpoint import (
+                CheckpointStore,
+                FamilyCheckpoint,
+                WorkspaceSessionCheckpoint,
+            )
+
             raw_text = cp_path.read_text(encoding="utf-8")
             session_state: WorkspaceSessionCheckpoint | None = None
             try:

@@ -8,5 +8,9 @@
     "enable_thinking": true,
     "enable_tools": false,
     "permission_mode": "off"
+  },
+  "_harness": {
+    "context_window_tokens": 500096,
+    "default_compaction_watermark_tokens": 120000
   }
 }

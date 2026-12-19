@@ -817,6 +817,8 @@ class HierarchicalFamilyOrchestrator:
         max_tool_calls_explicit: bool = False,
         max_total_cost_usd: float | None = None,
         max_run_seconds: float | None = None,
+        require_explicit_finalize: bool = True,
+        max_no_tool_turns: int = 3,
         intervention_queue: InterventionQueue | None = None,
         event_listener: EventListener | None = None,
         event_bus: WorkspaceEventBus | None = None,
@@ -854,6 +856,8 @@ class HierarchicalFamilyOrchestrator:
         self.max_tool_calls_explicit = max_tool_calls_explicit
         self.max_total_cost_usd = max_total_cost_usd
         self.max_run_seconds = max_run_seconds
+        self.require_explicit_finalize = bool(require_explicit_finalize)
+        self.max_no_tool_turns = max(1, int(max_no_tool_turns))
         self.intervention_queue = intervention_queue
         self.event_listener = event_listener
         self.event_bus = event_bus
@@ -1009,6 +1013,8 @@ class HierarchicalFamilyOrchestrator:
             max_tool_calls_explicit=self.max_tool_calls_explicit,
             max_total_cost_usd=self.max_total_cost_usd,
             max_run_seconds=self.max_run_seconds,
+            require_explicit_finalize=self.require_explicit_finalize,
+            max_no_tool_turns=self.max_no_tool_turns,
             enable_ask_linguist=self.enable_ask_linguist,
             ask_linguist_responder=self.ask_linguist_responder,
             max_ask_linguist_calls=self.max_ask_linguist_calls,
@@ -1103,6 +1109,8 @@ class HierarchicalFamilyOrchestrator:
                 max_tool_calls_explicit=self.max_tool_calls_explicit,
                 max_total_cost_usd=self.max_total_cost_usd,
                 max_run_seconds=self.max_run_seconds,
+                require_explicit_finalize=self.require_explicit_finalize,
+                max_no_tool_turns=self.max_no_tool_turns,
                 intervention_queue=self.intervention_queue,
                 event_listener=self.event_listener,
                 event_bus=self.event_bus,
@@ -1300,6 +1308,8 @@ class HierarchicalFamilyOrchestrator:
                 max_tool_calls_explicit=self.max_tool_calls_explicit,
                 max_total_cost_usd=self.max_total_cost_usd,
                 max_run_seconds=self.max_run_seconds,
+                require_explicit_finalize=self.require_explicit_finalize,
+                max_no_tool_turns=self.max_no_tool_turns,
                 intervention_queue=self.intervention_queue,
                 event_listener=self.event_listener,
                 event_bus=self.event_bus,

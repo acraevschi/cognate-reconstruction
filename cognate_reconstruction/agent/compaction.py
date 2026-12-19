@@ -531,7 +531,9 @@ def build_compaction_request_prompt(
         "— Python deterministically appends WorkingBoard [rev=R], ActiveRuntimeHandles, and "
         "verbatim HumanInterventionsLog immediately after this turn.\n"
         f"2. Deferred tool calls ({deferred_summary}) will be auto-delivered immediately in the "
-        "next message; do NOT re-issue them."
+        "next message; do NOT re-issue them.\n"
+        "3. Keep internal thinking brief (<= 400 tokens) — do not re-derive forms during "
+        "compaction; emit the CompactionNotebook JSON immediately."
     )
 
 

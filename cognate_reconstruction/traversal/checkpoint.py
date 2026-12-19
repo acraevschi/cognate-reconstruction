@@ -64,6 +64,7 @@ class WorkspaceSessionCheckpoint(WorkbenchModel):
     )
     human_reply_shield_active: bool = False
     finalized: bool = False
+    finalize_rejection_count: int = Field(default=0, ge=0)
     ask_linguist_calls_used: int = Field(default=0, ge=0)
     last_ask_linguist_turn: int | None = None
     initial_survey_tools_called: tuple[NonEmptyStr, ...] = ()

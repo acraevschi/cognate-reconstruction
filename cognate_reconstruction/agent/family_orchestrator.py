@@ -52,6 +52,9 @@ from cognate_reconstruction.agent.orchestrator import (
 )
 from cognate_reconstruction.agent.providers.protocol import LLMProvider
 from cognate_reconstruction.agent.providers.errors import ProviderError
+from cognate_reconstruction.agent.providers.litellm_provider import (
+    strip_model_control_markup,
+)
 from cognate_reconstruction.agent.schemas import (
     LLMMessage,
     LLMToolCall,
@@ -75,7 +78,11 @@ from cognate_reconstruction.hitl.intervention import (
     AskLinguistResponder,
     InterventionQueue,
 )
-from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
+from cognate_reconstruction.schemas.common import (
+    MORPHOLOGICAL_BOUNDARY_TOKENS,
+    NonEmptyStr,
+    WorkbenchModel,
+)
 from cognate_reconstruction.schemas.workspace import (
     HumanInterventionMessage,
     WorkingBoard,
@@ -155,14 +162,122 @@ def resolve_family_session_budgets(
 
 
 def build_initial_family_user_message(workspace: FamilyWorkspace) -> str:
-    """Build immutable Msg 1 [USER] containing WordlistInput and optional [INITIAL_LINGUIST_PRIORS]."""
+    """Build immutable Msg 1 [USER] containing compact zero-loss WordlistInput and optional priors."""
     wl = workspace.wordlist_input
+
+    taxon_lines: list[str] = []
+    for taxon in wl.taxa:
+        details: list[str] = [f"origin={taxon.origin}"]
+        if taxon.subsession_id is not None:
+            details.append(f"subsession_id={taxon.subsession_id}")
+        if taxon.member_leaf_ids:
+            details.append(f"member_leaf_ids=[{', '.join(taxon.member_leaf_ids)}]")
+        if taxon.promoted_inventory:
+            details.append(f"promoted_inventory=[{' '.join(taxon.promoted_inventory)}]")
+        if taxon.subsession_checkpoint_ref is not None:
+            details.append(
+                f"subsession_checkpoint_ref={taxon.subsession_checkpoint_ref}"
+            )
+        taxon_lines.append(f"- {taxon.taxon_id} [{'; '.join(details)}]")
+
     header = (
         f"Reconstruct the language family `{wl.dataset_id}` from the WordlistInput below.\n"
-        f"Taxa ({len(wl.taxa)}): {', '.join(wl.taxon_ids)}\n"
-        f"Concepts ({len(wl.concept_ids)}): {wl.concept_ids[0]} .. {wl.concept_ids[-1]}\n"
+        f"Taxa ({len(wl.taxa)}):\n"
+        + "\n".join(taxon_lines)
+        + "\n"
+        f"Concepts ({len(wl.concept_ids)}): {', '.join(wl.concept_ids)}\n"
+        f"include_paradigms: {wl.include_paradigms}"
     )
-    sections = [header, wl.model_dump_json()]
+    sections: list[str] = [header]
+
+    if wl.leaf_phoneme_classes is not None:
+        resolved_cls = wl.leaf_phoneme_classes.resolved_classes()
+        if resolved_cls:
+            cls_lines = ["[LEAF_PHONEME_CLASSES]"]
+            for cls_def in resolved_cls:
+                scope_suffix = (
+                    f" [scope={','.join(cls_def.scope_node_ids)}]"
+                    if cls_def.scope_node_ids
+                    else ""
+                )
+                cls_lines.append(
+                    f"${cls_def.class_id}{scope_suffix}: {' '.join(cls_def.members)}"
+                )
+            sections.append("\n".join(cls_lines))
+
+    has_any_meta = False
+    form_rows: list[tuple[str, str, str, str, str]] = []
+    for form in wl.forms:
+        meta: dict[str, Any] = {}
+        if form.origin != "attested":
+            meta["origin"] = form.origin
+        if form.pos is not None:
+            meta["pos"] = form.pos
+        if form.candidate_rank is not None:
+            meta["candidate_rank"] = form.candidate_rank
+        if form.confidence is not None:
+            meta["confidence"] = form.confidence
+        if form.ambiguous_slots:
+            meta["ambiguous_slots"] = {
+                str(slot): list(opts)
+                for slot, opts in sorted(form.ambiguous_slots.items())
+            }
+        if form.witness_role is not None:
+            meta["witness_role"] = form.witness_role
+        if form.witness_support_count is not None:
+            meta["witness_support_count"] = form.witness_support_count
+        if form.morphological_boundary_tokens != MORPHOLOGICAL_BOUNDARY_TOKENS:
+            meta["morphological_boundary_tokens"] = sorted(
+                form.morphological_boundary_tokens
+            )
+        meta_str = (
+            json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+            if meta
+            else ""
+        )
+        if meta_str:
+            has_any_meta = True
+        form_rows.append(
+            (
+                form.form_id,
+                form.taxon_id,
+                form.concept_id,
+                " ".join(form.segments),
+                meta_str,
+            )
+        )
+
+    tsv_header = (
+        "form_id\ttaxon_id\tconcept_id\tsegments\tmeta"
+        if has_any_meta
+        else "form_id\ttaxon_id\tconcept_id\tsegments"
+    )
+    tsv_lines = ["[FORMS_TSV]", tsv_header]
+    for fid, tid, cid, segs, meta_str in form_rows:
+        if meta_str:
+            tsv_lines.append(f"{fid}\t{tid}\t{cid}\t{segs}\t{meta_str}")
+        else:
+            tsv_lines.append(f"{fid}\t{tid}\t{cid}\t{segs}")
+    sections.append("\n".join(tsv_lines))
+
+    if wl.include_paradigms and wl.paradigms:
+        paradigm_taxa = sorted({p.variety_id for p in wl.paradigms})
+        paradigm_concepts = sorted({p.concept_id for p in wl.paradigms})
+        total_cells = sum(len(p.cells) for p in wl.paradigms)
+        sections.append(
+            "[PARADIGMS]\n"
+            f"Inflectional paradigms supplied: {len(wl.paradigms)} lexeme paradigm(s) "
+            f"({total_cells} cells) across {len(paradigm_taxa)} taxa "
+            f"({', '.join(paradigm_taxa)}) and {len(paradigm_concepts)} concepts. "
+            "Inspect them via `inspect_paradigms`."
+        )
+
+    if wl.partial_priors is not None:
+        priors_json = wl.partial_priors.model_dump_json(
+            exclude_defaults=True, exclude_none=True
+        )
+        sections.append(f"[PARTIAL_STRUCTURED_PRIORS]\n{priors_json}")
+
     if wl.prompt_priors is not None:
         sections.append(
             f"[INITIAL_LINGUIST_PRIORS source={wl.prompt_priors.source_label}]\n"
@@ -215,6 +330,7 @@ class FamilySessionContext:
         self.human_interventions_log: list[HumanInterventionMessage] = []
         self.finalized: bool = False
         self.finalize_payload: dict[str, Any] | None = None
+        self.finalize_rejection_count: int = 0
         self.enable_ask_linguist: bool = bool(enable_ask_linguist)
         self.max_ask_linguist_calls: int = int(max_ask_linguist_calls)
         self.min_turns_between_asks: int = int(min_turns_between_asks)
@@ -369,6 +485,8 @@ class FamilySessionOrchestrator:
         max_repeated_tool_failures: int = 3,
         stall_window_calls: int | None = None,
         max_truncated_responses: int = 3,
+        require_explicit_finalize: bool = False,
+        max_no_tool_turns: int = 3,
         hitl_drain_fn: HitlDrainFn | None = None,
         intervention_queue: InterventionQueue | None = None,
         event_listener: EventListener | None = None,
@@ -414,6 +532,8 @@ class FamilySessionOrchestrator:
             2 * max_repeated_tool_failures, self.stall_window_calls
         )
         self.max_truncated_responses = max_truncated_responses
+        self.require_explicit_finalize = bool(require_explicit_finalize)
+        self.max_no_tool_turns = max(1, int(max_no_tool_turns))
         self.hitl_drain_fn = hitl_drain_fn
         self.intervention_queue = intervention_queue
         self.event_bus = event_bus
@@ -474,6 +594,7 @@ class FamilySessionOrchestrator:
         self._human_reply_shield_active: bool = False
         self._human_shield_min_clear_turn: int | None = None
         self._truncated_count: int = 0
+        self._consecutive_no_tool_turns: int = 0
         self._failure_window: deque[tuple[str, str] | None] = deque(
             maxlen=self.stall_window_calls
         )
@@ -1080,6 +1201,8 @@ class FamilySessionOrchestrator:
                 "auto_delivered_count": len(auto_delivered),
             },
         )
+        if self.checkpoint_callback is not None:
+            self.checkpoint_callback(self)
         return notebook
 
     def run(self) -> FamilySessionResult:
@@ -1097,6 +1220,39 @@ class FamilySessionOrchestrator:
             ),
         )
 
+        # Resume guard: if resuming an unfinalized session whose prompt ends with an ASSISTANT
+        # message lacking tool_calls (e.g. a leaked-markup or plain-text stop), sanitize raw
+        # <|...|> control markup and append a USER continuation message.
+        if (
+            not self.session_context.finalized
+            and self._messages.prompt
+            and self._messages.prompt[-1].role is MessageRole.ASSISTANT
+            and not self._messages.prompt[-1].tool_calls
+        ):
+            trailing = self._messages.prompt[-1]
+            raw_trailing = trailing.content or ""
+            cleaned_trailing = strip_model_control_markup(raw_trailing)
+            if not cleaned_trailing:
+                cleaned_trailing = "[unregistered tool attempt omitted]"
+            if cleaned_trailing != raw_trailing:
+                self._messages.prompt[-1] = trailing.model_copy(
+                    update={"content": cleaned_trailing}
+                )
+            self._messages.append(
+                LLMMessage(
+                    role=MessageRole.USER,
+                    content=(
+                        "Session resumed before finalization (the previous turn emitted no "
+                        "registered workspace tool call). Continue using only registered "
+                        "workspace tools (e.g., link_semantic_shift, edit_cognate_clusters, "
+                        "mark_borrowing, test_proto_assembly, commit_node_proto_lexicon) "
+                        "and call finalize_reconstruction when complete."
+                    ),
+                )
+            )
+            self._latest_prompt_tokens = _estimate_prompt_tokens(self._messages.prompt)
+            self._sync_context_telemetry()
+
         while True:
             # Turn-boundary pause (checkpoint + 0-token idle until resumed) and stop check
             self._wait_if_paused_at_turn_boundary()
@@ -1109,6 +1265,7 @@ class FamilySessionOrchestrator:
                 )
             self._check_run_budget()
             self._turn_count += 1
+            prev_rev = self.workspace.rev
             self._sync_context_telemetry()
 
             # Turn-boundary HITL drain (verbatim injection + 1-turn Human-Reply Shield)
@@ -1143,12 +1300,27 @@ class FamilySessionOrchestrator:
 
             if not reply.tool_calls:
                 # Model responded with plain text (no tool calls); wait/finish only if finalized
-                if self.session_context.finalized:
+                if self.session_context.finalized or not self.require_explicit_finalize:
                     break
-                # End cleanly if provider returned a stop message without requesting further tools
-                break
+                self._consecutive_no_tool_turns += 1
+                if self._consecutive_no_tool_turns >= self.max_no_tool_turns:
+                    break
+                self._messages.append(
+                    LLMMessage(
+                        role=MessageRole.USER,
+                        content=(
+                            "No registered workspace tool call was emitted, and the session is "
+                            "not yet finalized. Call a registered workspace tool (e.g., "
+                            "link_semantic_shift, edit_cognate_clusters, mark_borrowing, "
+                            "test_proto_assembly, commit_node_proto_lexicon, edit_branch_rules) "
+                            "to continue, or call finalize_reconstruction when complete."
+                        ),
+                    )
+                )
+                continue
 
             self._truncated_count = 0
+            self._consecutive_no_tool_turns = 0
             turn_delta_tokens = self.tool_bpt_tracker.estimate_tokens(
                 _message_utf8_bytes(reply)
             )
@@ -1397,6 +1569,12 @@ class FamilySessionOrchestrator:
                 idx = c_run_end
 
             if self.session_context.finalized:
+                if (
+                    self.workspace.rev != prev_rev
+                    and self.checkpoint_callback is not None
+                ):
+                    self._sync_context_telemetry()
+                    self.checkpoint_callback(self)
                 break
 
             # Advance projected prompt tokens if we did not compact this turn
@@ -1455,6 +1633,14 @@ class FamilySessionOrchestrator:
                 self._human_reply_shield_active = False
                 self._human_shield_min_clear_turn = None
 
+            if (
+                not compacted_this_turn
+                and self.workspace.rev != prev_rev
+                and self.checkpoint_callback is not None
+            ):
+                self._sync_context_telemetry()
+                self.checkpoint_callback(self)
+
         final_board = self.workspace.render_working_board(
             context_tokens_used=self._latest_prompt_tokens,
             context_ceiling_tokens=self.thresholds.ceiling_tokens,
@@ -1505,6 +1691,7 @@ class FamilySessionOrchestrator:
             compaction_watermark_tokens=self.thresholds.ceiling_tokens,
             human_reply_shield_active=self._human_reply_shield_active,
             finalized=self.session_context.finalized,
+            finalize_rejection_count=self.session_context.finalize_rejection_count,
             ask_linguist_calls_used=self.session_context.ask_linguist_calls_used,
             last_ask_linguist_turn=self.session_context.last_ask_linguist_turn,
             initial_survey_tools_called=tuple(
@@ -1535,6 +1722,8 @@ class FamilySessionOrchestrator:
         max_tool_calls_explicit: bool = False,
         max_total_cost_usd: float | None = None,
         max_run_seconds: float | None = None,
+        require_explicit_finalize: bool = False,
+        max_no_tool_turns: int = 3,
         hitl_drain_fn: HitlDrainFn | None = None,
         intervention_queue: InterventionQueue | None = None,
         event_listener: EventListener | None = None,
@@ -1576,6 +1765,8 @@ class FamilySessionOrchestrator:
             max_tool_calls_explicit=max_tool_calls_explicit,
             max_total_cost_usd=max_total_cost_usd,
             max_run_seconds=max_run_seconds,
+            require_explicit_finalize=require_explicit_finalize,
+            max_no_tool_turns=max_no_tool_turns,
             hitl_drain_fn=hitl_drain_fn,
             intervention_queue=intervention_queue,
             event_listener=event_listener,
@@ -1619,6 +1810,9 @@ class FamilySessionOrchestrator:
                 ],
             )
         orch.session_context.finalized = bool(session_state.finalized)
+        orch.session_context.finalize_rejection_count = int(
+            getattr(session_state, "finalize_rejection_count", 0)
+        )
         orch.session_context.ask_linguist_calls_used = int(
             getattr(session_state, "ask_linguist_calls_used", 0)
         )
