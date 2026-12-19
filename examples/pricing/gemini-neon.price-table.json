@@ -1,0 +1,27 @@
+{
+  "price_table_version": "price-table-v1",
+  "prices": [
+    {
+      "model": "gemini/gemini-4-neon",
+      "input_usd_per_million": 3.00,
+      "output_usd_per_million": 15.00,
+      "cached_input_usd_per_million": 0.15,
+      "valid_from": null,
+      "valid_through": "2027-12-31",
+      "tier": "Gemini API paid standard tier; flat pricing across full 1M context window (no >200k threshold); output price includes thinking tokens; 95% implicit cache discount",
+      "source_url": "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-neon",
+      "read_on": "2026-12-19"
+    },
+    {
+      "model": "gemini/gemini-neon",
+      "input_usd_per_million": 3.00,
+      "output_usd_per_million": 15.00,
+      "cached_input_usd_per_million": 0.15,
+      "valid_from": null,
+      "valid_through": "2027-12-31",
+      "tier": "Gemini API paid standard tier; flat pricing across full 1M context window (no >200k threshold); output price includes thinking tokens; 95% implicit cache discount",
+      "source_url": "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-neon",
+      "read_on": "2026-12-19"
+    }
+  ]
+}

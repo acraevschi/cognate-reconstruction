@@ -26,6 +26,7 @@ from tests.workbench.test_resume_integrity import _prepare
 REPO = Path(__file__).resolve().parents[2]
 GEMINI_TABLE = REPO / "examples/pricing/gemini-3.8-flash.price-table.json"
 GEMINI_HELIUM_TABLE = REPO / "examples/pricing/gemini-helium.price-table.json"
+GEMINI_NEON_TABLE = REPO / "examples/pricing/gemini-neon.price-table.json"
 _DEFAULT_CACHED = object()
 
 
@@ -111,6 +112,21 @@ def test_committed_gemini_helium_table_covers_both_aliases():
         ) == (1.50, 7.50, 0.075)
         assert priced_cost(price, 1_000_000, 100_000, 800_000) == pytest.approx(
             0.20 * 1.50 + 0.80 * 0.075 + 0.10 * 7.50
+        )
+    assert len(sha) == 64
+
+
+def test_committed_gemini_neon_table_covers_both_aliases():
+    table, sha = load_price_table(GEMINI_NEON_TABLE)
+    for model in ("gemini/gemini-4-neon", "gemini/gemini-neon"):
+        price = price_for(table, model, date(2026, 12, 19))
+        assert (
+            price.input_usd_per_million,
+            price.output_usd_per_million,
+            price.cached_input_usd_per_million,
+        ) == (3.00, 15.00, 0.15)
+        assert priced_cost(price, 1_000_000, 100_000, 800_000) == pytest.approx(
+            0.20 * 3.00 + 0.80 * 0.15 + 0.10 * 15.00
         )
     assert len(sha) == 64
 

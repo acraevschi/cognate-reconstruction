@@ -687,6 +687,8 @@ def test_the_reasoning_budget_reaches_the_provider_and_the_digest(
         ("gemini-3.8-flash", "low"),
         ("gemini-4-helium", "medium"),
         ("gemini-helium", "medium"),
+        ("gemini-4-neon", "high"),
+        ("gemini-neon", "high"),
     ],
 )
 def test_gemini_3_thinking_level_reaches_the_request_as_selected(monkeypatch, model, level) -> None:
