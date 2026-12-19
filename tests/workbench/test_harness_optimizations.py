@@ -1236,7 +1236,9 @@ def test_post_repair_finalize_convergence_and_structural_guards() -> None:
     assert "downgraded to non-blocking advisories" in fin1.summary
     assert ctx.finalize_rejection_count == 1
 
-    # 3. Structural defect (vacuous 0-application rule) MUST stay strictly blocking even on Call 2!
+    # 3. Structural defect (vacuous 0-application rule) MUST stay strictly blocking!
+    #    Moreover, on Attempt #2 (prior_rejections == 1), an unimproved failing branch ('Root->A')
+    #    stays blocking until measurable improvement OR Attempt #3+ (deadlock prevention).
     edit_branch_rules(
         EditBranchRulesArgs(
             rationale="Append vacuous rule z > q to verify structural defects never downgrade.",
@@ -1256,21 +1258,35 @@ def test_post_repair_finalize_convergence_and_structural_guards() -> None:
     )
     fin_vac = finalize_reconstruction(
         FinalizeReconstructionArgs(
-            rationale="Second finalization attempt while a vacuous 0-application rule still exists.",
+            rationale="Second finalization attempt while a vacuous 0-application rule still exists and Root->A did not improve.",
         ),
         ctx,
         "fin-vac",
     )
     assert fin_vac.accepted is False
     assert fin_vac.status == "rejected"
-    assert [f.subject_id for f in fin_vac.blocking_defects] == ["A_VAC"]
+    assert [f.subject_id for f in fin_vac.blocking_defects] == ["A_VAC", "Root->A"]
+    assert ctx.finalize_rejection_count == 2
+
+    # 3b. On Attempt #3 (prior_rejections == 2), empirical 'Root->A' downgrades to advisory while
+    #     structural defect 'A_VAC' STILL stays strictly blocking!
+    fin_vac3 = finalize_reconstruction(
+        FinalizeReconstructionArgs(
+            rationale="Third finalization attempt while vacuous rule A_VAC is still present.",
+        ),
+        ctx,
+        "fin-vac-3",
+    )
+    assert fin_vac3.accepted is False
+    assert fin_vac3.status == "rejected"
+    assert [f.subject_id for f in fin_vac3.blocking_defects] == ["A_VAC"]
     assert any(
         f.check_kind == "forward_cascade_residual_mismatch"
         and f.subject_id == "Root->A"
         and f.severity == "advisory"
-        for f in fin_vac.advisory_warnings
+        for f in fin_vac3.advisory_warnings
     )
-    assert ctx.finalize_rejection_count == 2
+    assert ctx.finalize_rejection_count == 3
 
     # 4. Remove the vacuous rule -> now only empirical branch residual mismatch remains -> CONVERGES!
     edit_branch_rules(
@@ -2116,8 +2132,10 @@ def test_meillet_per_missing_concept_descendant_witness_fallback_at_root() -> No
         "prop-bc-meillet",
     )
 
-    # Assemble & commit Proto_BC: only C001..C006 align inside Proto_BC (6/12 concepts)!
-    # Give C001 a distinct committed Proto_BC override ('b a t a') to verify proto takes precedence over raw leaves.
+    # Assemble Proto_BC: C001..C006 align across both L02 & L03, AND under Dollo/Meillet
+    # outgroup corroboration (Fix B1), C007..C012 (attested in 1 Proto_BC child + outgroup L01)
+    # are also recovered directly at Proto_BC (12/12 concepts)!
+    # Give C001 a distinct Proto_BC override ('b a t a') to verify proto takes precedence over raw leaves.
     asm_bc = workspace_test_proto_assembly(
         WorkspaceTestProtoAssemblyArgs(
             node_id="Proto_BC",
@@ -2126,15 +2144,33 @@ def test_meillet_per_missing_concept_descendant_witness_fallback_at_root() -> No
         ws,
         "asm-bc-meillet",
     )
-    assert asm_bc.assembled_concept_count == 6
-    commit_node_proto_lexicon(
-        CommitNodeProtoLexiconArgs(
-            rationale="Commit partial 6/12 Proto_BC proto-lexicon to test Meillet fallback at Root.",
-            node_id="Proto_BC",
-            hypothesis_id=asm_bc.hypothesis_id,
-        ),
-        ws,
-        "cm-bc-meillet",
+    assert asm_bc.assembled_concept_count == 12
+    # Also test Meillet per-missing-concept descendant witness fallback at Root when Proto_BC
+    # carries only a partial 6/12 committed proto-lexicon (C001..C006):
+    from cognate_reconstruction.schemas.workspace import NodeProtoLexiconState
+
+    partial_bc_protos = {
+        cid: ws._node_hypotheses[asm_bc.hypothesis_id]["proto_forms_by_concept"][cid]
+        for cid in concepts[:6]
+    }
+    ws.commit_mutation(
+        "commit_node_proto_lexicon",
+        "Commit partial 6/12 Proto_BC proto-lexicon to verify Meillet fallback at Root.",
+        lambda snap, _alloc: {
+            "node_proto_lexicons": {
+                **snap.node_proto_lexicons,
+                "Proto_BC": NodeProtoLexiconState(
+                    node_id="Proto_BC",
+                    hypothesis_id=asm_bc.hypothesis_id,
+                    committed_at_rev=snap.rev + 1,
+                    proto_forms_by_concept=partial_bc_protos,
+                    reconstructed_concept_count=len(partial_bc_protos),
+                    total_target_concepts=len(concepts),
+                    unaccounted_column_rate=0.0,
+                    status="draft",
+                ),
+            }
+        },
     )
 
     # At Root, Proto_BC's committed proto-forms apply to C001..C006 AND descendant leaf witnesses
