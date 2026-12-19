@@ -15,7 +15,11 @@ from typing import Literal
 
 from pydantic import Field
 
-from cognate_reconstruction.phonology.features import is_consonant_segment, is_tone_token
+from cognate_reconstruction.phonology.features import (
+    is_consonant_segment,
+    is_tone_token,
+    is_vowel_segment,
+)
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     NonEmptyStr,
@@ -33,6 +37,8 @@ class ChildConservatismReport(WorkbenchModel):
     coda_segment_count: int = Field(ge=0)
     coda_entropy_bits: float = Field(ge=0.0)
     mean_word_length: float = Field(ge=0.0)
+    mean_vowel_count: float = Field(default=0.0, ge=0.0)
+    mean_consonant_count: float = Field(default=0.0, ge=0.0)
     correspondence_collapse_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     erosion_flags: tuple[str, ...] = ()
     conservatism_score: float = Field(default=0.0)
@@ -87,7 +93,10 @@ def compute_child_conservatism_reports(
     # Measure raw metrics per taxon.
     seg_counts_by_taxon: dict[str, Counter[str]] = {}
     coda_counts_by_taxon: dict[str, Counter[str]] = {}
+    coda_rate_by_taxon: dict[str, float] = {}
     mean_len_by_taxon: dict[str, float] = {}
+    mean_v_by_taxon: dict[str, float] = {}
+    mean_c_by_taxon: dict[str, float] = {}
     form_count_by_taxon: dict[str, int] = {}
 
     for tid in ordered_taxa:
@@ -95,19 +104,29 @@ def compute_child_conservatism_reports(
         seg_counts: Counter[str] = Counter()
         coda_counts: Counter[str] = Counter()
         lengths: list[int] = []
+        v_counts: list[int] = []
+        c_counts: list[int] = []
+        coda_hits = 0
         for raw_form in forms:
             toks = _strip_boundaries(raw_form)
             non_tone = [t for t in toks if not is_tone_token(t)]
             if not non_tone:
                 continue
             lengths.append(len(non_tone))
+            v_counts.append(sum(1 for t in non_tone if is_vowel_segment(t)))
+            c_counts.append(sum(1 for t in non_tone if is_consonant_segment(t)))
             seg_counts.update(non_tone)
-            # Word-final consonant is a direct blind proxy for coda retention.
+            # Word-final consonant is a direct blind proxy for surface codas.
             if is_consonant_segment(non_tone[-1]):
                 coda_counts[non_tone[-1]] += 1
+                coda_hits += 1
+        n_valid = len(lengths)
         seg_counts_by_taxon[tid] = seg_counts
         coda_counts_by_taxon[tid] = coda_counts
-        mean_len_by_taxon[tid] = (sum(lengths) / len(lengths)) if lengths else 0.0
+        coda_rate_by_taxon[tid] = (coda_hits / float(n_valid)) if n_valid else 0.0
+        mean_len_by_taxon[tid] = (sum(lengths) / float(n_valid)) if n_valid else 0.0
+        mean_v_by_taxon[tid] = (sum(v_counts) / float(n_valid)) if n_valid else 0.0
+        mean_c_by_taxon[tid] = (sum(c_counts) / float(n_valid)) if n_valid else 0.0
         form_count_by_taxon[tid] = len(forms)
 
     # Compute correspondence collapse ratio from sister correspondence tuples.
@@ -136,39 +155,89 @@ def compute_child_conservatism_reports(
                     collapsed_patterns / float(max(1, total_distinct)),
                 )
 
-    max_phoneme_ent = max((_shannon_entropy(c) for c in seg_counts_by_taxon.values()), default=0.0)
-    max_coda_ent = max((_shannon_entropy(c) for c in coda_counts_by_taxon.values()), default=0.0)
-    max_coda_types = max((len(c) for c in coda_counts_by_taxon.values()), default=0)
+    phoneme_ent_by_taxon = {tid: _shannon_entropy(seg_counts_by_taxon[tid]) for tid in ordered_taxa}
+    coda_ent_by_taxon = {tid: _shannon_entropy(coda_counts_by_taxon[tid]) for tid in ordered_taxa}
+    coda_types_by_taxon = {tid: len(coda_counts_by_taxon[tid]) for tid in ordered_taxa}
+
+    max_phoneme_ent = max(phoneme_ent_by_taxon.values(), default=0.0)
     max_mean_len = max(mean_len_by_taxon.values(), default=0.0)
+    max_mean_v = max(mean_v_by_taxon.values(), default=0.0)
 
     raw_scores: dict[str, float] = {}
     drafts: list[dict[str, object]] = []
     for tid in ordered_taxa:
-        p_ent = _shannon_entropy(seg_counts_by_taxon[tid])
-        c_ent = _shannon_entropy(coda_counts_by_taxon[tid])
-        c_types = len(coda_counts_by_taxon[tid])
+        p_ent = phoneme_ent_by_taxon[tid]
+        c_ent = coda_ent_by_taxon[tid]
+        c_types = coda_types_by_taxon[tid]
+        c_rate = coda_rate_by_taxon[tid]
         m_len = mean_len_by_taxon[tid]
+        m_v = mean_v_by_taxon[tid]
+        m_c = mean_c_by_taxon[tid]
         collapse = collapse_ratio_by_taxon[tid]
 
+        v_ratio = (m_v / max_mean_v) if max_mean_v > 0.0 else 1.0
+        len_ratio = (m_len / max_mean_len) if max_mean_len > 0.0 else 1.0
+        vowel_deficit = max(0.0, max_mean_v - m_v)
+        len_deficit = max(0.0, max_mean_len - m_len)
+
         flags: list[str] = []
-        if (
-            max_coda_ent >= 0.8
+        # True coda erosion only occurs relative to a high-coda peer that is NOT
+        # merely shorter / vowel-apocopated (e.g. *puk > pu or -p/-t/-k > -ʔ, NOT
+        # open-syllable retention *puki > puk where the low-coda taxon is longer
+        # and retains more vowels per word).
+        is_true_coda_erosion = any(
+            peer != tid
+            and coda_ent_by_taxon[peer] >= 0.8
             and (
-                c_ent < 0.60 * max_coda_ent
-                or (max_coda_types >= 4 and c_types <= int(0.65 * max_coda_types) and c_ent < 0.72 * max_coda_ent)
+                c_ent < 0.60 * coda_ent_by_taxon[peer]
+                or (
+                    coda_types_by_taxon[peer] >= 4
+                    and c_types <= int(0.65 * coda_types_by_taxon[peer])
+                    and c_ent < 0.72 * coda_ent_by_taxon[peer]
+                )
             )
-        ):
+            and m_len <= mean_len_by_taxon[peer] + 0.05
+            and m_v <= mean_v_by_taxon[peer] + 0.15
+            for peer in ordered_taxa
+        )
+        if is_true_coda_erosion:
             flags.append("coda_erosion")
         if max_phoneme_ent >= 1.5 and p_ent < 0.80 * max_phoneme_ent:
             flags.append("inventory_reduction")
         if max_mean_len >= 2.5 and m_len < 0.80 * max_mean_len:
             flags.append("length_truncation")
+        # Vowel apocope/syncope: taxon lost a disproportionate share of vowels
+        # (and overall word length) relative to a vowel-retaining sibling,
+        # exposing medial consonants as surface pseudo-codas.
+        is_vowel_apocope = (
+            max_mean_v >= 1.2
+            and v_ratio < 0.80
+            and len_ratio < 0.92
+            and v_ratio < len_ratio
+        )
+        if is_vowel_apocope:
+            flags.append("vowel_apocope")
         if collapse >= 0.35:
             flags.append("contrast_collapse")
 
+        # Attenuate coda_entropy_bits credit when surface codas are plausibly
+        # newly exposed by vowel apocope/syncope rather than ancestral codas:
+        # every deleted final vowel lowers mean_vowel_count by 1/N and raises
+        # surface coda rate by at most 1/N, so (coda_rate - vowel_deficit) / coda_rate
+        # bounds the genuinely ancestral coda fraction.
+        coda_apocope_scale = 1.0
+        if (
+            max_mean_v >= 1.2
+            and vowel_deficit >= 0.25
+            and len_deficit >= 0.20
+            and v_ratio < len_ratio
+            and c_rate > 0.0
+        ):
+            coda_apocope_scale = max(0.0, min(1.0, (c_rate - vowel_deficit) / c_rate))
+
         score = (
             p_ent
-            + 0.85 * c_ent
+            + 0.85 * coda_apocope_scale * c_ent
             + 0.45 * m_len
             - 2.2 * collapse
             - 0.35 * len(flags)
@@ -183,6 +252,8 @@ def compute_child_conservatism_reports(
                 "coda_segment_count": len(coda_counts_by_taxon[tid]),
                 "coda_entropy_bits": round(c_ent, 4),
                 "mean_word_length": round(m_len, 4),
+                "mean_vowel_count": round(m_v, 4),
+                "mean_consonant_count": round(m_c, 4),
                 "correspondence_collapse_ratio": round(collapse, 4),
                 "erosion_flags": tuple(flags),
                 "conservatism_score": round(score, 4),
