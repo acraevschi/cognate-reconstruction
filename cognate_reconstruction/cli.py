@@ -390,6 +390,55 @@ def _unsloth_studio_models(
     )
 
 
+def _unsloth_studio_per_slot_watermark(
+    api_base: str,
+    api_key: str | None,
+    raw_model: str,
+    default_ceiling: int = DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+    *,
+    model_entry: Mapping[str, Any] | None = None,
+) -> int | None:
+    """Derive a per-slot compaction watermark from Unsloth Studio's ``/v1/models`` metadata.
+
+    When Unsloth Studio loads a model with ``parallel_slots > 1`` and the per-slot
+    KV budget (``context_length // parallel_slots``) is below ``default_ceiling``,
+    returns ``max(32_768, int(per_slot_tokens * 0.92))`` so compaction triggers
+    before per-slot KV eviction. Otherwise returns ``None`` so the standard ceiling
+    applies untouched.
+    """
+    entry = model_entry
+    if entry is None:
+        entries = _unsloth_studio_models_payload(api_base, api_key)
+        entry = next(
+            (item for item in entries if str(item.get("id")) == raw_model),
+            None,
+        )
+    if not isinstance(entry, Mapping):
+        return None
+    raw_context = entry.get("context_length")
+    if (
+        isinstance(raw_context, bool)
+        or not isinstance(raw_context, int)
+        or raw_context <= 0
+    ):
+        return None
+    raw_slots = entry.get("parallel_slots")
+    if raw_slots is None:
+        parallel_slots = 1
+    elif (
+        isinstance(raw_slots, bool)
+        or not isinstance(raw_slots, int)
+        or raw_slots < 1
+    ):
+        return None
+    else:
+        parallel_slots = raw_slots
+    per_slot_tokens = raw_context // max(1, parallel_slots)
+    if parallel_slots > 1 and per_slot_tokens < default_ceiling:
+        return max(32_768, int(per_slot_tokens * 0.92))
+    return None
+
+
 def _command_unsloth_studio_models(args: argparse.Namespace) -> None:
     api_key = _resolve_unsloth_studio_api_key(args.api_key_env)
     entries = _unsloth_studio_models_payload(args.api_base, api_key)
@@ -1221,6 +1270,7 @@ def _provider_and_configuration(
             effective_compaction_watermark_tokens,
             max_tokens=max_tok,
         )
+    auto_compaction_watermark_tokens: int | None = None
     lm_studio_flag = bool(getattr(args, "lm_studio", False))
     unsloth_studio_flag = bool(getattr(args, "unsloth_studio", False))
     if lm_studio_flag and unsloth_studio_flag:
@@ -1321,6 +1371,29 @@ def _provider_and_configuration(
                     f"model {raw_model!r} is not loaded in Unsloth Studio; "
                     f"loaded: {loaded_rendered}"
                 )
+            if effective_compaction_watermark_tokens is None:
+                auto_compaction_watermark_tokens = _unsloth_studio_per_slot_watermark(
+                    api_base,
+                    api_key,
+                    raw_model,
+                    model_entry=by_id[raw_model],
+                )
+                if auto_compaction_watermark_tokens is not None:
+                    effective_compaction_watermark_tokens = (
+                        auto_compaction_watermark_tokens
+                    )
+                    if harness_config is not None:
+                        raw_max_tok = options.get("max_tokens")
+                        max_tok = (
+                            int(raw_max_tok)
+                            if isinstance(raw_max_tok, int)
+                            and not isinstance(raw_max_tok, bool)
+                            else None
+                        )
+                        harness_config.validate_watermark(
+                            effective_compaction_watermark_tokens,
+                            max_tokens=max_tok,
+                        )
         model = f"openai/{raw_model}"
         existing_extra_body = options.get("extra_body")
         if existing_extra_body is None:
@@ -1455,6 +1528,7 @@ def _provider_and_configuration(
             settings["phoneme_classes_file_sha256"] = phoneme_classes_file_sha256
     provider.reasoning_decision = {**history_record, **(
         reasoning_history.setting() if reasoning_history is not None else {"mode": "drop"})}
+    provider.auto_compaction_watermark_tokens = auto_compaction_watermark_tokens
     retry_settings = {
         "max_retries": args.max_retries,
         "retry_backoff_seconds": args.retry_backoff_seconds,
@@ -2184,6 +2258,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
         if (args.resume and checkpoint is not None and checkpoint.workspace_session is not None)
         else None
     )
+    auto_provider_watermark = getattr(provider, "auto_compaction_watermark_tokens", None)
     effective_watermark = (
         resume_compaction_wm
         if resume_compaction_wm is not None
@@ -2197,7 +2272,11 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                     harness_cfg.default_compaction_watermark_tokens
                     if harness_cfg is not None
                     and harness_cfg.default_compaction_watermark_tokens is not None
-                    else DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS
+                    else (
+                        auto_provider_watermark
+                        if auto_provider_watermark is not None
+                        else DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS
+                    )
                 )
             )
         )

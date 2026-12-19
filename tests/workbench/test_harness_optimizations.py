@@ -1402,7 +1402,7 @@ def test_proto_assembly_unaligned_concept_overrides_and_unmatched_pattern_prunin
 
 
 # ---------------------------------------------------------------------------
-# Round-2 Item 3: examples/sampling/inkling-2-mini.json _harness watermark
+# Round-2 Item 3: examples/sampling/inkling-2-mini.json _harness config
 # ---------------------------------------------------------------------------
 
 
@@ -1415,13 +1415,19 @@ def test_inkling_2_mini_sampling_config_harness_watermark() -> None:
     assert options["max_tokens"] == 16384
     assert harness is not None
     assert harness.context_window_tokens == 500096
-    assert harness.default_compaction_watermark_tokens == 120000
+    # No static default watermark is hardcoded: single-slot runs use the standard 400k ceiling
+    # while multi-slot Unsloth Studio loads derive a per-slot watermark dynamically during preflight.
+    assert harness.default_compaction_watermark_tokens is None
 
-    # Explicit watermark check passes with max_tokens=16384 and yields 99k soft / 108k hard reserve
-    harness.validate_watermark(120000, max_tokens=options["max_tokens"])
-    thresholds = compute_compaction_thresholds(harness.default_compaction_watermark_tokens)
-    assert thresholds.opportunistic_soft_watermark == 99_000
-    assert thresholds.hard_reserve_watermark == 108_000
+    # Both the standard 400k single-slot ceiling and the 4-slot auto watermark (115022) validate cleanly
+    harness.validate_watermark(400_000, max_tokens=options["max_tokens"])
+    harness.validate_watermark(115_022, max_tokens=options["max_tokens"])
+    thresholds_single = compute_compaction_thresholds(400_000)
+    assert thresholds_single.opportunistic_soft_watermark == 330_000
+    assert thresholds_single.hard_reserve_watermark == 388_000
+    thresholds = compute_compaction_thresholds(115_022)
+    assert thresholds.opportunistic_soft_watermark == 94_893
+    assert thresholds.hard_reserve_watermark == 103_022
 
     # Phase-A compaction prompt explicitly instructs concise <= 400-token thinking
     ws_tiny = FamilyWorkspace(_build_3lang_65concept_wordlist())

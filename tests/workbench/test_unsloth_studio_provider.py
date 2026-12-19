@@ -605,3 +605,346 @@ def test_operator_driver_supports_unsloth_studio_preset(tmp_path: Path, monkeypa
     assert parsed.model == "Inkling-2-Mini-oQ4e-mtp"
     assert parsed.reasoning_effort == "xhigh"
     assert parsed.temperature == 1.0
+
+
+def test_unsloth_studio_per_slot_watermark_helper(monkeypatch) -> None:
+    entries_ref: list[tuple[dict, ...]] = [()]
+
+    monkeypatch.setattr(
+        cli,
+        "_unsloth_studio_models_payload",
+        lambda base, key: entries_ref[0],
+    )
+
+    # parallel_slots=4 on 500096 context -> 125024 per slot -> int(125024 * 0.92) = 115022
+    entries_ref[0] = (
+        {
+            "id": "Inkling-2-Mini-oQ4e-mtp",
+            "context_length": 500096,
+            "parallel_slots": 4,
+            "loaded": True,
+        },
+    )
+    assert (
+        cli._unsloth_studio_per_slot_watermark(
+            cli.DEFAULT_UNSLOTH_STUDIO_BASE,
+            None,
+            "Inkling-2-Mini-oQ4e-mtp",
+        )
+        == 115022
+    )
+
+    # parallel_slots=1 on 500096 context -> None (standard 400,000 ceiling applies)
+    entries_ref[0] = (
+        {
+            "id": "Inkling-2-Mini-oQ4e-mtp",
+            "context_length": 500096,
+            "parallel_slots": 1,
+            "loaded": True,
+        },
+    )
+    assert (
+        cli._unsloth_studio_per_slot_watermark(
+            cli.DEFAULT_UNSLOTH_STUDIO_BASE,
+            None,
+            "Inkling-2-Mini-oQ4e-mtp",
+        )
+        is None
+    )
+
+    # Missing parallel_slots defaults to 1 -> None
+    entries_ref[0] = (
+        {
+            "id": "Inkling-2-Mini-oQ4e-mtp",
+            "context_length": 500096,
+            "loaded": True,
+        },
+    )
+    assert (
+        cli._unsloth_studio_per_slot_watermark(
+            cli.DEFAULT_UNSLOTH_STUDIO_BASE,
+            None,
+            "Inkling-2-Mini-oQ4e-mtp",
+        )
+        is None
+    )
+
+    # Missing context_length -> None
+    entries_ref[0] = (
+        {
+            "id": "Inkling-2-Mini-oQ4e-mtp",
+            "parallel_slots": 4,
+            "loaded": True,
+        },
+    )
+    assert (
+        cli._unsloth_studio_per_slot_watermark(
+            cli.DEFAULT_UNSLOTH_STUDIO_BASE,
+            None,
+            "Inkling-2-Mini-oQ4e-mtp",
+        )
+        is None
+    )
+
+    # Very small per-slot budget clamps to 32,768 floor
+    entries_ref[0] = (
+        {
+            "id": "Inkling-2-Mini-oQ4e-mtp",
+            "context_length": 65536,
+            "parallel_slots": 4,
+            "loaded": True,
+        },
+    )
+    assert (
+        cli._unsloth_studio_per_slot_watermark(
+            cli.DEFAULT_UNSLOTH_STUDIO_BASE,
+            None,
+            "Inkling-2-Mini-oQ4e-mtp",
+        )
+        == 32_768
+    )
+
+    # Per-slot budget >= default_ceiling (500,000 >= 400,000) -> None
+    entries_ref[0] = (
+        {
+            "id": "Inkling-2-Mini-oQ4e-mtp",
+            "context_length": 1_000_000,
+            "parallel_slots": 2,
+            "loaded": True,
+        },
+    )
+    assert (
+        cli._unsloth_studio_per_slot_watermark(
+            cli.DEFAULT_UNSLOTH_STUDIO_BASE,
+            None,
+            "Inkling-2-Mini-oQ4e-mtp",
+        )
+        is None
+    )
+
+
+def test_unsloth_studio_dynamic_watermark_and_override_precedence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from cognate_reconstruction.agent.compaction import (
+        DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+        CompactionTelemetry,
+        ToolBptState,
+    )
+    from cognate_reconstruction.schemas.wordlist_input import (
+        InputForm,
+        TaxonSpec,
+        WordlistInput,
+    )
+
+    monkeypatch.delenv("UNSLOTH_STUDIO_API_KEY", raising=False)
+    monkeypatch.delenv("UNSLOTH_STUDIO_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(
+        cli,
+        "locate_unsloth_studio_template",
+        lambda model: SimpleNamespace(
+            text=INKLING_TEMPLATE,
+            source="mlx-community/Inkling-2-Mini-oQ4e-mtp/chat_template.jinja",
+            variables={},
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "probe_reasoning_consumption",
+        lambda base, key, model, *, extra_body=None: {
+            "prompt_tokens_without": 80,
+            "prompt_tokens_with": 320,
+            "consumed": True,
+        },
+    )
+
+    # Write a minimal valid blind-workspace WordlistInput
+    concepts = tuple(f"C{i:03d}" for i in range(1, 11))
+    forms = tuple(
+        InputForm(
+            form_id=f"{taxon}:{cid}:1",
+            taxon_id=taxon,
+            concept_id=cid,
+            segments=("p", "a", "t", "a"),
+        )
+        for cid in concepts
+        for taxon in ("A", "B")
+    )
+    wl = WordlistInput(
+        dataset_id="unsloth_wm_test",
+        taxa=(TaxonSpec(taxon_id="A"), TaxonSpec(taxon_id="B")),
+        concept_ids=concepts,
+        forms=forms,
+    )
+    input_path = tmp_path / "wordlist.json"
+    input_path.write_text(wl.model_dump_json(indent=2), encoding="utf-8")
+
+    # Provider config with explicit _harness.default_compaction_watermark_tokens
+    explicit_harness_cfg = tmp_path / "explicit_harness.json"
+    explicit_harness_cfg.write_text(
+        json.dumps(
+            {
+                "max_tokens": 16384,
+                "extra_body": {"enable_tools": False},
+                "_harness": {
+                    "context_window_tokens": 500096,
+                    "default_compaction_watermark_tokens": 96000,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    model_entry_ref: list[dict] = [{}]
+    monkeypatch.setattr(
+        cli,
+        "_unsloth_studio_models_payload",
+        lambda base, key: (model_entry_ref[0],),
+    )
+
+    captured_watermarks: list[int] = []
+
+    class _StubOrchestrator:
+        def __init__(self, provider, workspace, *, compaction_watermark_tokens, **kwargs):
+            captured_watermarks.append(compaction_watermark_tokens)
+            self.workspace = workspace
+
+        def run(self):
+            return SimpleNamespace(
+                final_rev=0,
+                turn_count=0,
+                tool_call_count=0,
+                finalized=False,
+                compaction_telemetry=CompactionTelemetry(),
+                tool_bpt_state=ToolBptState(),
+                model_dump_json=lambda indent=2: json.dumps({"ok": True}, indent=indent),
+            )
+
+    monkeypatch.setattr(cli, "FamilySessionOrchestrator", _StubOrchestrator)
+
+    def _run_blind(tag: str, *extra: str) -> tuple[int, int]:
+        out_path = tmp_path / tag / "result.json"
+        argv = [
+            "infer",
+            "--mode",
+            "blind-workspace",
+            "--input",
+            str(input_path),
+            "--output",
+            str(out_path),
+            "--model",
+            "Inkling-2-Mini-oQ4e-mtp",
+            "--preset",
+            "unsloth-studio",
+            *extra,
+        ]
+        args = cli._parser().parse_args(argv)
+        captured_watermarks.clear()
+        cli._command_infer_blind_workspace(args)
+        summary = json.loads((out_path.parent / "run_summary.json").read_text(encoding="utf-8"))
+        assert len(captured_watermarks) == 1
+        return captured_watermarks[0], summary["compaction_watermark_tokens"]
+
+    # 1. parallel_slots=4 on 500096 context -> auto per-slot watermark 115022
+    model_entry_ref[0] = {
+        "id": "Inkling-2-Mini-oQ4e-mtp",
+        "context_length": 500096,
+        "parallel_slots": 4,
+        "loaded": True,
+    }
+    provider_4, _, _, components_4 = cli._provider_and_configuration(
+        _unsloth_infer_args(
+            "--provider-config",
+            "examples/sampling/inkling-2-mini.json",
+            preflight=True,
+        )
+    )
+    assert provider_4.auto_compaction_watermark_tokens == 115022
+    assert components_4[cli.COMPACTION_COMPONENT] == cli._hash_json(
+        {"compaction_watermark_tokens": 115022}
+    )
+    assert _run_blind("slots4", "--provider-config", "examples/sampling/inkling-2-mini.json") == (
+        115022,
+        115022,
+    )
+
+    # 2. parallel_slots=1 on 500096 context -> None / standard 400,000 ceiling untouched
+    model_entry_ref[0] = {
+        "id": "Inkling-2-Mini-oQ4e-mtp",
+        "context_length": 500096,
+        "parallel_slots": 1,
+        "loaded": True,
+    }
+    provider_1, _, _, components_1 = cli._provider_and_configuration(
+        _unsloth_infer_args(
+            "--provider-config",
+            "examples/sampling/inkling-2-mini.json",
+            preflight=True,
+        )
+    )
+    assert provider_1.auto_compaction_watermark_tokens is None
+    assert components_1[cli.COMPACTION_COMPONENT] == cli._hash_json(
+        {"compaction_watermark_tokens": None}
+    )
+    assert _run_blind("slots1", "--provider-config", "examples/sampling/inkling-2-mini.json") == (
+        DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+        DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+    )
+
+    # 3. Explicit --compaction-watermark-tokens overrides dynamic per-slot sizing even when parallel_slots=4
+    model_entry_ref[0] = {
+        "id": "Inkling-2-Mini-oQ4e-mtp",
+        "context_length": 500096,
+        "parallel_slots": 4,
+        "loaded": True,
+    }
+    provider_override, _, _, _ = cli._provider_and_configuration(
+        _unsloth_infer_args(
+            "--provider-config",
+            "examples/sampling/inkling-2-mini.json",
+            "--compaction-watermark-tokens",
+            "250000",
+            preflight=True,
+        )
+    )
+    assert provider_override.auto_compaction_watermark_tokens is None
+    assert _run_blind(
+        "explicit_cli",
+        "--provider-config",
+        "examples/sampling/inkling-2-mini.json",
+        "--compaction-watermark-tokens",
+        "250000",
+    ) == (250000, 250000)
+
+    # 4. Explicit _harness.default_compaction_watermark_tokens takes precedence over dynamic per-slot sizing
+    provider_harness, _, _, _ = cli._provider_and_configuration(
+        _unsloth_infer_args(
+            "--provider-config",
+            str(explicit_harness_cfg),
+            preflight=True,
+        )
+    )
+    assert provider_harness.auto_compaction_watermark_tokens is None
+    assert _run_blind("explicit_harness", "--provider-config", str(explicit_harness_cfg)) == (
+        96000,
+        96000,
+    )
+
+    # 5. --no-preflight skips dynamic per-slot lookup and leaves the standard 400,000 ceiling
+    provider_nopreflight, _, _, _ = cli._provider_and_configuration(
+        _unsloth_infer_args(
+            "--provider-config",
+            "examples/sampling/inkling-2-mini.json",
+            preflight=False,
+        )
+    )
+    assert provider_nopreflight.auto_compaction_watermark_tokens is None
+    assert _run_blind(
+        "no_preflight",
+        "--provider-config",
+        "examples/sampling/inkling-2-mini.json",
+        "--no-preflight",
+    ) == (
+        DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+        DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
+    )
