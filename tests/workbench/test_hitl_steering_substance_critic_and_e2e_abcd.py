@@ -392,7 +392,8 @@ def test_intervention_queue_pause_and_message_injection_turn_boundary(
         )
         cp_store.save(cp)
         checkpoint_saves.append(active_orch.workspace.rev)
-        pause_seen.set()
+        if any(ev.kind == "session_paused" for ev in bus.events()):
+            pause_seen.set()
 
     class _HitlScriptedProvider:
         def __init__(self) -> None:
@@ -497,7 +498,8 @@ def test_intervention_queue_pause_and_message_injection_turn_boundary(
     # Wait for orchestrator to enter turn-boundary pause and persist FamilyCheckpoint v4.0
     assert pause_seen.wait(timeout=5.0), "Orchestrator did not pause at turn boundary"
     assert queue.is_paused is True
-    assert len(checkpoint_saves) == 1
+    assert len(checkpoint_saves) >= 1
+    assert checkpoint_saves[-1] == 1
     assert cp_store.path.exists()
     # Zero token cost while paused: provider.calls stays strictly at 1!
     time.sleep(0.05)
@@ -1623,7 +1625,8 @@ def test_e2e_4lang_abcd_trace_rev0_to_rev7(tmp_path: Path) -> None:
             workspace_session=active_orch.export_workspace_checkpoint_state(),
         )
         cp_store.save(cp)
-        pause_hit.set()
+        if any(ev.kind == "session_paused" for ev in bus.events()):
+            pause_hit.set()
 
     # Deliberately seed 1 slightly wrong concept in Proto_West Pass 1 (C002 -> *m o ð u)
     # so Pass 2 downward verification + delta_and_residuals patches it in-place to *m o θ u!

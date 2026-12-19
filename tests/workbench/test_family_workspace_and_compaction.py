@@ -1807,25 +1807,26 @@ def test_resume_v3_256k_to_400k_and_v4_workspace_resume(
     ws_ckpt_path = tmp_path / "ws_checkpoint.json"
     ws_out_path = tmp_path / "ws_result.json"
 
-    ws_calls = {"count": 0}
+    ws_calls = {"count": 0, "resumed": False, "resumed_calls": 0}
 
     def _fake_blind_complete(self, messages, tools, *, tool_choice="auto", **kwargs):
         ws_calls["count"] += 1
-        if ws_calls["count"] == 1:
-            return _response(
-                tool_calls=(
-                    LLMToolCall(
-                        call_id="ws-focus-1",
-                        name="set_board_focus",
-                        arguments={"rationale": "Focus on language A to inspect reflexes.", "node_ids": ["A"]},
+        if not ws_calls["resumed"]:
+            if ws_calls["count"] == 1:
+                return _response(
+                    tool_calls=(
+                        LLMToolCall(
+                            call_id="ws-focus-1",
+                            name="set_board_focus",
+                            arguments={"rationale": "Focus on language A to inspect reflexes.", "node_ids": ["A"]},
+                        ),
                     ),
-                ),
-                input_tokens=4_000,
-            )
-        if ws_calls["count"] == 2:
-            # End first run after Turn 1's tool call so we can test --resume from rev=1!
+                    input_tokens=4_000,
+                )
+            # End first run after Turn 1's tool call (exhausting require_explicit_finalize retries) so we can test --resume from rev=1!
             return _response(content="Pausing after rev=1.", input_tokens=4_500)
-        if ws_calls["count"] == 3:
+        ws_calls["resumed_calls"] += 1
+        if ws_calls["resumed_calls"] == 1:
             # Resumed session: verify prior conversation + rev=1 focus survived!
             return _response(
                 tool_calls=(
@@ -1867,6 +1868,7 @@ def test_resume_v3_256k_to_400k_and_v4_workspace_resume(
     assert ws_summary1["compaction_watermark_tokens"] == 400_000
 
     # Resume the exact v4.0 checkpoint and advance rev=1 -> rev=2!
+    ws_calls["resumed"] = True
     cli.main(
         [
             "infer",
