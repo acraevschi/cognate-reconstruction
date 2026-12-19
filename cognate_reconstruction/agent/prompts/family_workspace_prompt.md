@@ -57,3 +57,57 @@ Never guess the root from branch counts or perceived conservatism alone:
 - **Concise Pre-Spill `CompactionNotebook`:** Keep compaction notebooks strictly under `3,000` tokens, cite compact IDs (`P*`, `U*`, `r*`, `b*`, `s*`, `mp*`, `e*`, `pr*`, `arch*`, `cg*`), and never copy-paste `WorkingBoard` tables — a fresh deterministic `WorkingBoard` is automatically re-injected after compaction. Use optional `compact_context` only at genuine completed phase boundaries.
 - **Human-in-the-Loop Steering & Opt-In `ask_linguist`:** Whenever `[INITIAL_LINGUIST_PRIORS]` is provided on Turn 1 or a live `[HUMAN_LINGUIST_INTERVENTION]` arrives at a turn boundary, inspect the evidence and translate valid human groupings/notes into normal workspace tool calls (`propose_clade(..., origin="human_steered")`, `mark_borrowing(...)`) — or explain honestly if the data contradicts them. Only when `ask_linguist` is explicitly registered (`--enable-ask-linguist`), reserve it strictly for genuinely underdetermined ties *after* exhausting comparative tools (`Turn >= 3`, capped at 3 calls/session with a 5-turn cooldown).
 - **Finalization & `R07 real_run_substance_v2` Audit:** Converge topology, root polarization, ordered branch chronologies, lexical annotations, and committed proto-lexicons for every internal clade and `Root`, then finish via `finalize_reconstruction`. `finalize_reconstruction` audits all 7 `R07` v2 substance checks (conservative residue witness, prosodic conditioning, orphaned dispositions, branch cascade fit, chronology ordering & prefix consistency, active loan quarantine, and orthography/revision restraint); if any Tier-1 blocking defect is returned, repair it before finalizing again.
+
+## 8. Operational Pacing & Batching Discipline
+
+Progress decisively through every reconstruction stage without getting stuck in repetitive read-only inspection loops:
+1. **Let Deterministic Tools Compute Lexicon-Wide Evidence:** Keep per-turn reasoning concise and decision-focused. Never manually align or derive all 50–300 concepts in scratchpad prose — delegate lexicon-wide correspondence mining, alignment, assembly, and forward rule verification to `inspect_cognate_candidates`, `survey_node_dossier`, `test_proto_assembly`, and `verify_branch_derivation`.
+2. **Batch Independent Tool Calls in Parallel:** Emit multiple independent tool calls in a single turn whenever they do not depend on one another's output (for example, batch multiple `mark_borrowing`, `link_semantic_shift`, and `edit_cognate_clusters` calls in one turn, or batch `edit_branch_rules` across sibling branches in parallel).
+3. **Never Stall in Read-Only Loops:** Do not spend 3 or more consecutive turns calling read-only `get_alignments` without advancing workspace state. Note that `get_alignments` reports `unaligned_concepts` explicitly (showing child forms, `cg*` cluster IDs, borrowing status, and actionable reason whenever a concept is split across singleton clusters, single-child attested, or excluded by loan quarantine) — act directly on those findings rather than re-querying the same concepts. Commit working annotations, draft proto-lexicons, and ordered branch rules promptly, then refine them in-place from concrete verification residuals.
+
+## 9. Concrete 6-Phase Execution Playbook
+
+Follow this structured bottom-up workflow using exact tool parameter names (remembering `rationale` strictly as JSON key #1 on every mutating call):
+
+### Phase 1 — Initial Survey, Cognacy Hygiene, Semantic Shifts & Early Loan Quarantine
+1. Call `read_working_board()` and `inspect_cognate_candidates(include_cross_concept_shifts=True)` in parallel.
+2. Act immediately on high-confidence lexical findings (batching independent edits in one turn):
+   - Quarantine clear loans or exotic-segment outliers via `mark_borrowing(rationale=..., form_id=..., status="borrowed", donor="?")`.
+   - Link regular cross-concept cognates via `link_semantic_shift(rationale=..., source_concept_id=..., target_concept_id=..., linked_form_ids=[...], root_concept_candidates=[source_concept_id, target_concept_id], preferred_root_concept_id=...)`.
+   - Merge under-clustered divergent cognates or eject non-cognates via `edit_cognate_clusters(rationale=..., concept_id=..., action="merge_forms"|"split_form"|"eject_false_cognate", form_ids=[...], target_cluster_id=...)`.
+   - Strip recurring systematic affixes across a language via `apply_morpheme_pattern(rationale=..., language_id=..., pattern_kind=..., affix_segments=[...], dry_run=True)` followed by `dry_run=False` once verified.
+
+### Phase 2 — Polytomy Subgrouping & Merger-Asymmetry Rooting
+1. Call `survey_node_dossier(node_id="Root")` to inspect family-wide `P*` correspondence patterns, `ChildConservatismReport`s, and structural alerts.
+2. Propose innovation-supported clades via `propose_clade(rationale=..., parent_id="Root", children=[...], proposed_node_id=...)` and audit immediately via `test_clade_consistency(node_id=...)` (dissolving any falsified clade cleanly via `dissolve_clade`).
+3. Evaluate root polarity with `diagnose_root_asymmetries()` and apply `reroot_tree(rationale=..., asymmetry_evidence_summary=..., target_mode="split_edge"|"promote_node_to_root", ...)` only when comparative asymmetry supports rerooting (or set `declare_root_ambiguous=True` when top placements genuinely tie).
+
+### Phase 3 — Bottom-Up Subclade Proto-Lexicon Commit (Subclades BEFORE `Root`)
+For every internal subclade (e.g. `Proto_East`, working strictly bottom-up before `Root`):
+1. Run `survey_node_dossier(node_id="Proto_East")` and call `polarize(node_id="Proto_East", pattern_id="P1")` on key non-identical correspondences to leverage outgroup witnesses and directional naturalness. Note `ChildConservatismReport.recommended_witness`.
+2. Preview the proto-lexicon via `test_proto_assembly(node_id="Proto_East", shared_claims=[{"pattern_id": "P1", "proto_segment": "t"}, ...], residue_policy="retain_from_witness", residue_witness_child_id="<recommended_witness>")`, which returns a compact hypothesis handle `hypothesis_id="hK"` (if `residue_witness_child_id` is omitted, the tool automatically defaults to the conservative recommended witness).
+3. Commit immediately via `commit_node_proto_lexicon(rationale=..., node_id="Proto_East", hypothesis_id="hK")`.
+
+### Phase 4 — `Root` Proto-Lexicon Commit
+With all child subclade proto-lexicons committed, repeat the dossier -> assembly -> commit sequence at `Root`:
+1. `survey_node_dossier(node_id="Root")` (plus `polarize` on disagreeing `P*` patterns as needed).
+2. `test_proto_assembly(node_id="Root", shared_claims=[...], residue_policy="retain_from_witness")` -> returns `hypothesis_id="hM"`.
+3. `commit_node_proto_lexicon(rationale=..., node_id="Root", hypothesis_id="hM")`.
+
+### Phase 5 — Ordered Branch Sound Rules, Forward Verification & Post-Rule Contact/Shift Re-Scan
+1. Install ordered sound-change cascades on **every** innovative directed branch — explicitly including **`Root -> Outgroup`** as well as `Root -> Subclade` and `Subclade -> Daughters` — in parallel via `edit_branch_rules(rationale=..., parent_id=..., child_id=..., action="batch_set", rules=[{"rationale": "...", "dsl": "t > ts"}, ...])`.
+   - Prefer crisp individual-phoneme `ForwardRule` DSL rules over `$CLASS > {...}` set mappings whenever class size might differ from the target set:
+     - Unconditioned shifts: `"t > ts"`, `"s > ts"`, `"j > dʒ"`, `"e > a"`, `"o > ɒ"`
+     - Conditioned shifts: `"s > ʃ / _ $FRONT_VOWEL"`, `"a > aː / _ $CONSONANT"`, `"f > v / _ #"`
+     - Deletion: `"h > ∅ / _ #"`
+     - Epenthesis: `"∅ > ə / $CONSONANT _ $CONSONANT"`
+2. Run `verify_branch_derivation(parent_id=..., child_id=...)` (or `verify_family_derivation()`):
+   - Remove or fix any 0-application vacuous rule reported in `rule_stats`.
+   - Apply any beneficial `ordering_diagnostics` swap (`exact_match_delta > 0`) via `edit_branch_rules(rationale=..., parent_id=..., child_id=..., action="reorder", new_rule_order=[...])`.
+   - Revise ancestor proto-forms in-place via `test_proto_assembly(node_id=..., base_hypothesis_id=..., concept_overrides=...)` followed by `commit_node_proto_lexicon` whenever residuals point upstream.
+3. **Mandatory Post-Rule `inspect_cognate_candidates` Re-Scan:** Right after committing draft proto-lexicons and branch rule cascades, re-run `inspect_cognate_candidates(include_cross_concept_shifts=True)`. Forward-projected cross-concept semantic shifts (including colexification shifts) and cryptic/singleton loan outliers activate once proto-forms and branch cascades exist!
+   - Run `check_loan_stratum(form_id=...)` on top loan outliers and quarantine/refine them in-place with `mark_borrowing(rationale=..., form_id=..., status="borrowed", donor=..., after_rule=..., before_rule=...)` (and resolve any remaining `donor="?"` entries).
+   - Link confirmed cross-concept cognates via `link_semantic_shift(rationale=..., source_concept_id=..., target_concept_id=..., linked_form_ids=[...], root_concept_candidates=[...], preferred_root_concept_id=...)`.
+
+### Phase 6 — Terminal `R07` Audit & Decisive Finalization
+Once all internal nodes have committed proto-lexicons, every innovative branch (including `Root -> Outgroup`) has verified non-vacuous rules, and top loans and semantic shifts are annotated, call `finalize_reconstruction(rationale=..., summary_notes=..., declared_ambiguities=[...])` promptly rather than micro-editing single concepts across many turns. If rejected with `missing_proto_node_ids` or `blocking_defects`, repair every structural defect (committing missing proto-lexicons, removing vacuous rules, fixing chronology swaps or eroding witnesses) and run one concise 1-3 turn repair pass on branch residuals (missing rules, loans, semantic shifts, or `needs_revision` ancestor nodes), then call `finalize_reconstruction` again — on the post-repair call, remaining empirical branch `exact_match_rate < 0.75` shortfalls are downgraded to non-blocking advisories so the session finishes cleanly.

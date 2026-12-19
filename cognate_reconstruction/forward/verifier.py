@@ -544,7 +544,18 @@ def verify_branch_derivation(
             for tok in (*pf.segments, *(t for cf in cfs for t in cf.segments))
         }
     )
-    engine = ForwardRuleEngine(candidate_inventory=inv_tokens)
+    phoneme_classes = (
+        {
+            cls_spec.class_id: cls_spec.members
+            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
+        }
+        if workspace.wordlist_input.leaf_phoneme_classes is not None
+        else None
+    )
+    engine = ForwardRuleEngine(
+        phoneme_classes=phoneme_classes,
+        candidate_inventory=inv_tokens,
+    )
     try:
         parsed_rules = _compile_branch_rules(engine, branch_rules)
     except ValueError as err:
@@ -711,7 +722,18 @@ def verify_family_derivation(
             for tok in segs
         }
     )
-    engine = ForwardRuleEngine(candidate_inventory=all_tokens)
+    phoneme_classes = (
+        {
+            cls_spec.class_id: cls_spec.members
+            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
+        }
+        if workspace.wordlist_input.leaf_phoneme_classes is not None
+        else None
+    )
+    engine = ForwardRuleEngine(
+        phoneme_classes=phoneme_classes,
+        candidate_inventory=all_tokens,
+    )
     compiled_by_edge: dict[str, tuple[ParsedForwardRule, ...]] = {}
     branch_rollups: list[FamilyBranchRollup] = []
     branch_results_by_edge: dict[str, VerifyBranchDerivationResult] = {}

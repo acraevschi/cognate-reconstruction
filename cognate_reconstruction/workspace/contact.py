@@ -497,7 +497,18 @@ def check_loan_stratum(
                 inv_tokens.update(phon)
         forms_by_taxon_for_marginal[tid] = entries
 
-    engine = ForwardRuleEngine(candidate_inventory=sorted(inv_tokens))
+    phoneme_classes = (
+        {
+            cls_spec.class_id: cls_spec.members
+            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
+        }
+        if workspace.wordlist_input.leaf_phoneme_classes is not None
+        else None
+    )
+    engine = ForwardRuleEngine(
+        phoneme_classes=phoneme_classes,
+        candidate_inventory=sorted(inv_tokens),
+    )
     compiled_rec = _compile_rules(engine, rec_rule_objs)
     m = len(compiled_rec)
 

@@ -222,6 +222,17 @@ def _resolve_workspace(context: Any) -> FamilyWorkspace:
     )
 
 
+def _workspace_phoneme_classes(
+    workspace: FamilyWorkspace,
+) -> dict[str, tuple[str, ...]] | None:
+    if workspace.wordlist_input.leaf_phoneme_classes is None:
+        return None
+    return {
+        cls_spec.class_id: cls_spec.members
+        for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
+    }
+
+
 def edit_branch_rules(
     raw_arguments: WorkbenchModel,
     context: Any,
@@ -255,7 +266,7 @@ def edit_branch_rules(
     edge_key = f"{args.parent_id}->{args.child_id}"
     # Validate every supplied DSL via ForwardRuleEngine BEFORE mutating state,
     # capturing resolved operation/tier so default "substitute" never hides structural DSL ops.
-    engine = ForwardRuleEngine()
+    engine = ForwardRuleEngine(phoneme_classes=_workspace_phoneme_classes(workspace))
     parsed_by_idx: dict[int, Any] = {}
     for idx, spec in enumerate(args.rules):
         if spec.rule_id is not None:
@@ -485,7 +496,7 @@ def workspace_test_sound_law(
             code="empty-scope",
             remediation="Specify a leaf taxon or an internal node with a drafted proto-lexicon.",
         )
-    engine = ForwardRuleEngine()
+    engine = ForwardRuleEngine(phoneme_classes=_workspace_phoneme_classes(workspace))
     try:
         parsed = engine.parse(args.dsl, operation=args.operation, rule_id="preview", tier=args.tier)
     except ValueError as err:
@@ -554,7 +565,7 @@ def workspace_test_rule_cascade(
             remediation="Specify a leaf taxon or an internal node with a drafted proto-lexicon.",
         )
 
-    engine = ForwardRuleEngine()
+    engine = ForwardRuleEngine(phoneme_classes=_workspace_phoneme_classes(workspace))
     parsed_rules = []
     for idx, spec in enumerate(args.rules, start=1):
         rid = spec.rule_id or f"p{idx}"

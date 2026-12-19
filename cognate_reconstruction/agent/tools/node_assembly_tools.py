@@ -213,9 +213,12 @@ def _resolve_child_lexicons_for_node(
             exclude_borrowed=True,
             apply_morpheme_patterns=True,
         )
-        is_proto_child = (not is_leaf_child) and bool(forms_map)
-        if not forms_map and not is_leaf_child:
-            # Fallback to descendant leaf witnesses until child clade proto-lexicon is drafted.
+        proto_concepts: set[str] = set(forms_map) if not is_leaf_child else set()
+        if not is_leaf_child:
+            # Meillet per-missing-concept fallback: committed proto-forms always take precedence,
+            # while any concept absent from proto_concepts falls back to cid's best descendant
+            # leaf witness so parent nodes (e.g. Root) retain visibility into outgroup +
+            # single-daughter cognates.
             desc_leaves = sorted(workspace.descendant_leaves(cid))
             merged_desc: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
             for lid in desc_leaves:
@@ -234,6 +237,8 @@ def _resolve_child_lexicons_for_node(
                             if (cg is not None and cg.origin == "semantic_shift")
                             else rf.concept_id
                         )
+                        if eff_c in proto_concepts:
+                            continue
                         if concept_filter and eff_c not in concept_filter:
                             continue
                         cur_list = merged_desc[eff_c]
@@ -246,13 +251,15 @@ def _resolve_child_lexicons_for_node(
                             new_sz = len(cg.form_ids) if cg is not None else 0
                             if new_sz > prev_sz:
                                 cur_list[0] = rf
-            forms_map = dict(merged_desc)
+            if merged_desc:
+                forms_map = {**merged_desc, **forms_map}
 
         indexed_resolved: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
         lex_forms: list[LexicalForm] = []
         for concept, flist in sorted(forms_map.items()):
+            is_proto_concept = concept in proto_concepts
             for f in flist:
-                if is_proto_child:
+                if is_proto_concept:
                     lex_concept = concept
                     dom_cg = _dominant_cluster_for_internal_child(workspace, cid, concept)
                     lex_cog_id = dom_cg if dom_cg is not None else concept
@@ -1066,12 +1073,28 @@ class WorkspaceConceptAlignment(WorkbenchModel):
     rows: tuple[WorkspaceAlignmentRow, ...]
 
 
+class WorkspaceUnalignedChildForm(WorkbenchModel):
+    taxon_id: NonEmptyStr
+    badge: NonEmptyStr
+    form_id: NonEmptyStr
+    segments: tuple[str, ...]
+    cluster_id: str | None = None
+    borrowing_status: str | None = None
+
+
+class WorkspaceUnalignedConcept(WorkbenchModel):
+    concept_id: NonEmptyStr
+    reason: NonEmptyStr
+    child_forms: tuple[WorkspaceUnalignedChildForm, ...] = ()
+
+
 class WorkspaceGetAlignmentsResult(WorkbenchModel):
     rev: int = Field(ge=0)
     node_id: NonEmptyStr
     evidence_revision: NonEmptyStr | None = None
     child_node_ids: tuple[NonEmptyStr, ...]
     alignments: tuple[WorkspaceConceptAlignment, ...] = ()
+    unaligned_concepts: tuple[WorkspaceUnalignedConcept, ...] = ()
 
 
 def workspace_get_alignments(
@@ -1156,12 +1179,173 @@ def workspace_get_alignments(
                 rows=tuple(rows),
             )
         )
+
+    aligned_concepts = {aln.concept_id for aln in out_alns}
+    missing_concepts = tuple(
+        cid for cid in dict.fromkeys(target_concepts) if cid not in aligned_concepts
+    )
+    unaligned_out: list[WorkspaceUnalignedConcept] = []
+    if missing_concepts:
+        snap = workspace.current_snapshot
+        known_concepts = set(workspace.wordlist_input.concept_ids)
+        form_to_cluster: dict[str, Any] = {}
+        for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+            for fid in cg.form_ids:
+                form_to_cluster[fid] = cg
+
+        # Collect all direct-child forms (including quarantined loans) for unaligned concepts.
+        unaligned_forms_by_concept: dict[str, list[WorkspaceUnalignedChildForm]] = defaultdict(list)
+        for cid in child_ids:
+            base_badge = badges.get(cid, cid)
+            is_leaf_child = snap.nodes[cid].is_leaf
+            if is_leaf_child:
+                all_c_forms, _ = resolve_node_forms(
+                    workspace,
+                    cid,
+                    concept_ids=missing_concepts,
+                    exclude_borrowed=False,
+                    apply_morpheme_patterns=True,
+                )
+                for c_id in missing_concepts:
+                    for rf in all_c_forms.get(c_id, ()):
+                        b_ann = snap.borrowings.get(rf.form_id)
+                        b_status = b_ann.status if b_ann is not None else None
+                        if b_status == "borrowed":
+                            row_badge = f"{base_badge} [borrowed-loan]"
+                        elif b_status == "suspect":
+                            row_badge = f"{base_badge} [suspect-loan]"
+                        else:
+                            row_badge = base_badge
+                        cg = form_to_cluster.get(rf.form_id)
+                        unaligned_forms_by_concept[c_id].append(
+                            WorkspaceUnalignedChildForm(
+                                taxon_id=cid,
+                                badge=row_badge,
+                                form_id=rf.form_id,
+                                segments=rf.segments,
+                                cluster_id=cg.cluster_id if cg is not None else None,
+                                borrowing_status=b_status,
+                            )
+                        )
+            else:
+                proto_forms_map, _ = resolve_node_forms(
+                    workspace,
+                    cid,
+                    concept_ids=missing_concepts,
+                    exclude_borrowed=False,
+                    apply_morpheme_patterns=True,
+                )
+                concepts_needing_desc: list[str] = []
+                for c_id in missing_concepts:
+                    if proto_forms_map.get(c_id):
+                        dom_cg = _dominant_cluster_for_internal_child(workspace, cid, c_id)
+                        for rf in proto_forms_map[c_id]:
+                            unaligned_forms_by_concept[c_id].append(
+                                WorkspaceUnalignedChildForm(
+                                    taxon_id=cid,
+                                    badge=base_badge,
+                                    form_id=rf.form_id,
+                                    segments=rf.segments,
+                                    cluster_id=dom_cg,
+                                    borrowing_status=None,
+                                )
+                            )
+                    else:
+                        concepts_needing_desc.append(c_id)
+                if concepts_needing_desc:
+                    desc_cids = tuple(concepts_needing_desc)
+                    for lid in sorted(workspace.descendant_leaves(cid)):
+                        leaf_map, _ = resolve_node_forms(
+                            workspace,
+                            lid,
+                            concept_ids=desc_cids,
+                            exclude_borrowed=False,
+                            apply_morpheme_patterns=True,
+                        )
+                        for c_id in desc_cids:
+                            for rf in leaf_map.get(c_id, ()):
+                                b_ann = snap.borrowings.get(rf.form_id)
+                                b_status = b_ann.status if b_ann is not None else None
+                                tag = (
+                                    f" [{b_status}-loan]"
+                                    if b_status in ("borrowed", "suspect")
+                                    else ""
+                                )
+                                cg = form_to_cluster.get(rf.form_id)
+                                unaligned_forms_by_concept[c_id].append(
+                                    WorkspaceUnalignedChildForm(
+                                        taxon_id=cid,
+                                        badge=f"{base_badge} (via {lid}){tag}",
+                                        form_id=rf.form_id,
+                                        segments=rf.segments,
+                                        cluster_id=cg.cluster_id if cg is not None else None,
+                                        borrowing_status=b_status,
+                                    )
+                                )
+
+        for c_id in missing_concepts:
+            c_forms = tuple(unaligned_forms_by_concept.get(c_id, ()))
+            non_borrowed = [cf for cf in c_forms if cf.borrowing_status != "borrowed"]
+            non_borrowed_children = {cf.taxon_id for cf in non_borrowed}
+            borrowed_children = {
+                cf.taxon_id for cf in c_forms if cf.borrowing_status == "borrowed"
+            }
+            all_children_present = {cf.taxon_id for cf in c_forms}
+            shifted_anchors = sorted(
+                {
+                    snap.cognate_clusters[cf.cluster_id].concept_id
+                    for cf in non_borrowed
+                    if cf.cluster_id is not None
+                    and cf.cluster_id in snap.cognate_clusters
+                    and snap.cognate_clusters[cf.cluster_id].origin == "semantic_shift"
+                    and snap.cognate_clusters[cf.cluster_id].concept_id != c_id
+                }
+            )
+            if not c_forms:
+                reason = (
+                    "unknown_concept_id (not present in WordlistInput.concept_ids)"
+                    if c_id not in known_concepts
+                    else "unattested_in_children (no forms attested under direct children of this node)"
+                )
+            elif (
+                len(non_borrowed_children) < 2
+                and bool(borrowed_children)
+                and (len(all_children_present) >= 2 or len(non_borrowed_children) == 0)
+            ):
+                reason = (
+                    "excluded_by_borrowing_quarantine "
+                    "(quarantined status='borrowed' form(s) leave fewer than 2 inherited child witnesses)"
+                )
+            elif shifted_anchors:
+                reason = (
+                    f"linked_to_semantic_shift_anchor ({', '.join(shifted_anchors)}; "
+                    "inspect alignment under the anchor concept)"
+                )
+            elif len(non_borrowed_children) == 1:
+                reason = (
+                    "single_child_attested "
+                    "(only 1 direct child attests a non-borrowed form; cannot form multi-child alignment)"
+                )
+            else:
+                reason = (
+                    "split_across_singleton_cognate_clusters "
+                    "(inspect for mark_borrowing, link_semantic_shift, or edit_cognate_clusters action='merge_forms')"
+                )
+            unaligned_out.append(
+                WorkspaceUnalignedConcept(
+                    concept_id=c_id,
+                    reason=reason,
+                    child_forms=c_forms,
+                )
+            )
+
     return WorkspaceGetAlignmentsResult(
         rev=workspace.rev,
         node_id=args.node_id,
         evidence_revision=aln_map.evidence_revision,
         child_node_ids=child_ids,
         alignments=tuple(out_alns),
+        unaligned_concepts=tuple(unaligned_out),
     )
 
 
@@ -1626,6 +1810,15 @@ def _assemble_node_proto_candidates(
         beam_by_concept[cid] = normalized
         unaccounted_by_concept[cid] = concept_unacc
 
+    # Honor explicit concept_overrides even for concepts without a multi-witness alignment at node_id.
+    for cid, raw_override in sorted(concept_overrides.items()):
+        if cid in proto_by_concept:
+            continue
+        override_segs = tuple(unicodedata.normalize("NFC", t) for t in raw_override)
+        proto_by_concept[cid] = override_segs
+        beam_by_concept[cid] = [(override_segs, 1.0)]
+        unaccounted_by_concept[cid] = 0
+
     unacc_rate = round(total_unaccounted / float(max(1, total_cols)), 6)
     return proto_by_concept, beam_by_concept, unaccounted_by_concept, unacc_rate
 
@@ -1739,6 +1932,37 @@ def _rebind_stored_hypotheses_for_node(
     return last_summary
 
 
+def _select_default_residue_witness(
+    child_ids: tuple[str, ...],
+    resolved_by_child: Mapping[str, Mapping[str, Sequence[ResolvedNodeForm]]],
+    pat_sets: Sequence[Any],
+) -> str:
+    """Pick the conservative ``recommended_witness`` across ``child_ids`` (fallback ``child_ids[0]``)."""
+    forms_for_cons = {
+        cid: [
+            f.segments
+            for flist in resolved_by_child.get(cid, {}).values()
+            for f in flist
+        ]
+        for cid in child_ids
+    }
+    corresp_tuples = [
+        cset.segments
+        for cset in pat_sets
+        for _ in range(max(1, cset.support))
+    ]
+    cons_reports = compute_child_conservatism_reports(
+        forms_for_cons,
+        correspondence_tuples=corresp_tuples,
+        taxon_order=child_ids,
+    )
+    recommended = next(
+        (rep.taxon_id for rep in cons_reports if rep.recommended_witness),
+        None,
+    )
+    return recommended if recommended in child_ids else child_ids[0]
+
+
 def workspace_test_proto_assembly(
     raw_arguments: WorkbenchModel,
     context: Any,
@@ -1756,16 +1980,33 @@ def workspace_test_proto_assembly(
     pat_reflexes_by_id: dict[str, tuple[str | None, ...]] = {
         cset.set_id: cset.segments for cset in pat_sets_cur
     }
+    local_set_ids_cur: set[str] = {cset.set_id for cset in inv_cur.sets}
     reflexes_to_pat_id: dict[tuple[str | None, ...], str] = {
         cset.segments: cset.set_id for cset in pat_sets_cur
     }
+
+    if args.concept_overrides:
+        valid_concepts = set(workspace.wordlist_input.concept_ids)
+        unknown_concepts = sorted(
+            cid for cid in args.concept_overrides if cid not in valid_concepts
+        )
+        if unknown_concepts:
+            raise ToolInputError(
+                f"Unknown concept_ids in concept_overrides for {args.node_id!r}: {unknown_concepts}.",
+                code="empty-scope",
+                remediation="Supply only concept_ids present in WordlistInput.concept_ids.",
+            )
 
     # Load base hypothesis if patching incrementally.
     base_record: dict[str, Any] | None = None
     claims_map: dict[str, WorkspaceSharedClaimSpec] = {}
     concept_overrides: dict[str, tuple[str, ...]] = {}
     res_policy: Literal["retain_from_witness", "drop"] = "retain_from_witness"
-    res_witness: str | None = child_ids[0]
+    res_witness: str | None = (
+        _select_default_residue_witness(child_ids, resolved_by_child, pat_sets_cur)
+        if args.base_hypothesis_id is None and args.residue_witness_child_id is None
+        else child_ids[0]
+    )
 
     if args.base_hypothesis_id is not None:
         base_record = workspace._node_hypotheses.get(args.base_hypothesis_id)
@@ -1802,13 +2043,22 @@ def workspace_test_proto_assembly(
         res_policy = base_record["residue_policy"]
         res_witness = base_record["residue_witness_child_id"]
         if res_witness not in child_ids:
-            res_witness = child_ids[0]
+            res_witness = (
+                _select_default_residue_witness(child_ids, resolved_by_child, pat_sets_cur)
+                if args.residue_witness_child_id is None
+                else child_ids[0]
+            )
 
     # Apply incremental patches.
     for drop_pid in args.drop_pattern_ids:
         claims_map.pop(drop_pid, None)
     for sc in args.shared_claims:
         claims_map[sc.pattern_id] = sc
+    pruned_pattern_ids: list[str] = []
+    for pid in sorted(list(claims_map.keys())):
+        if pid not in pat_reflexes_by_id and pid not in local_set_ids_cur:
+            claims_map.pop(pid, None)
+            pruned_pattern_ids.append(pid)
     for cid, segs in args.concept_overrides.items():
         concept_overrides[cid] = tuple(segs)
     if args.residue_policy is not None:
@@ -1871,7 +2121,13 @@ def workspace_test_proto_assembly(
         evaluate_node_substance_v2_advisories,
     )
 
-    advisories: list[str] = list(
+    advisories: list[str] = []
+    if pruned_pattern_ids:
+        advisories.append(
+            f"Pruned unmatched pattern_id(s) {pruned_pattern_ids} not present at "
+            f"current evidence_revision={aln_map.evidence_revision}."
+        )
+    advisories.extend(
         evaluate_node_substance_v2_advisories(
             workspace,
             args.node_id,
@@ -2576,6 +2832,8 @@ __all__ = [
     "WorkspaceSummarizeCorrespondencesResult",
     "WorkspaceTestProtoAssemblyArgs",
     "WorkspaceTestProtoAssemblyResult",
+    "WorkspaceUnalignedChildForm",
+    "WorkspaceUnalignedConcept",
     "commit_node_proto_lexicon",
     "node_assembly_tool_specs",
     "register_node_assembly_tools",

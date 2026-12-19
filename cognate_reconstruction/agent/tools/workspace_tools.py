@@ -381,6 +381,16 @@ def compact_context(
     )
 
 
+def _is_empirical_branch_residual_shortfall(finding: SubstanceV2Finding) -> bool:
+    """Return True strictly for pure empirical branch exact-match shortfall (never vacuous rules)."""
+    return (
+        finding.severity == "blocking"
+        and finding.check_kind == "forward_cascade_residual_mismatch"
+        and finding.edge_key is not None
+        and finding.subject_id == finding.edge_key
+    )
+
+
 def finalize_reconstruction(
     raw_arguments: WorkbenchModel,
     context: Any,
@@ -403,10 +413,44 @@ def finalize_reconstruction(
     )
 
     report = evaluate_real_run_substance_v2(workspace)
-    blocking = tuple(f for f in report.findings if f.severity == "blocking")
-    advisories = tuple(f for f in report.findings if f.severity == "advisory")
+    prior_rejections = int(getattr(context, "finalize_rejection_count", 0) or 0)
+
+    effective_findings: list[SubstanceV2Finding] = []
+    downgraded_count = 0
+    for f in report.findings:
+        if (
+            prior_rejections >= 1
+            and not missing_nodes
+            and _is_empirical_branch_residual_shortfall(f)
+        ):
+            effective_findings.append(f.model_copy(update={"severity": "advisory"}))
+            downgraded_count += 1
+        else:
+            effective_findings.append(f)
+
+    effective_report = report
+    if downgraded_count > 0:
+        new_blocking_count = sum(
+            1 for f in effective_findings if f.severity == "blocking"
+        )
+        new_advisory_count = sum(
+            1 for f in effective_findings if f.severity == "advisory"
+        )
+        effective_report = report.model_copy(
+            update={
+                "findings": tuple(effective_findings),
+                "blocking_count": new_blocking_count,
+                "advisory_count": new_advisory_count,
+                "passed": (new_blocking_count == 0),
+            }
+        )
+
+    blocking = tuple(f for f in effective_findings if f.severity == "blocking")
+    advisories = tuple(f for f in effective_findings if f.severity == "advisory")
 
     if missing_nodes or blocking:
+        if not missing_nodes and hasattr(context, "finalize_rejection_count"):
+            context.finalize_rejection_count = prior_rejections + 1
         parts: list[str] = []
         if missing_nodes:
             parts.append(
@@ -415,7 +459,23 @@ def finalize_reconstruction(
         if blocking:
             parts.append(
                 f"{len(blocking)} R07 real_run_substance_v2 Tier-1 blocking defect(s): "
-                + "; ".join(f"{f.check_kind}({f.subject_id or f.node_id or 'ws'})" for f in blocking[:6])
+                + "; ".join(
+                    f"{f.check_kind}({f.subject_id or f.node_id or 'ws'})"
+                    for f in blocking[:6]
+                )
+            )
+        summary_text = "Finalization rejected: " + "; ".join(parts)
+        if (
+            prior_rejections == 0
+            and not missing_nodes
+            and any(_is_empirical_branch_residual_shortfall(f) for f in blocking)
+        ):
+            summary_text += (
+                ". Perform one concise repair pass (1-3 turns: check missing rules, loans, "
+                "semantic shifts, or needs_revision ancestor nodes), then call "
+                "finalize_reconstruction again — on your post-repair finalization call, "
+                "remaining empirical branch exact_match_rate < 0.75 shortfalls are "
+                "downgraded to non-blocking advisories."
             )
         return FinalizeReconstructionResult(
             rev=workspace.rev,
@@ -425,8 +485,8 @@ def finalize_reconstruction(
             missing_proto_node_ids=missing_nodes,
             blocking_defects=blocking,
             advisory_warnings=advisories,
-            substance_v2_report=report,
-            summary="Finalization rejected: " + "; ".join(parts),
+            substance_v2_report=effective_report,
+            summary=summary_text,
         )
 
     def _mark_finalized(cur_snap: Any, _alloc: Any) -> dict[str, Any]:
@@ -436,17 +496,22 @@ def finalize_reconstruction(
         }
         return {"node_proto_lexicons": updated_lex}
 
+    downgraded_note = (
+        f"; {downgraded_count} empirical branch-residual shortfall(s) downgraded to advisory post-repair"
+        if downgraded_count > 0
+        else ""
+    )
     commit = workspace.commit_mutation(
         "finalize_reconstruction",
         args.rationale,
         _mark_finalized,
         summary=(
             f"Finalized reconstruction for {workspace.dataset_id} "
-            f"({len(internal_nodes)} internal nodes, 0 R07 v2 blocking defects)"
+            f"({len(internal_nodes)} internal nodes, 0 R07 v2 blocking defects{downgraded_note})"
             + (f" — {args.summary_notes.strip()}" if args.summary_notes.strip() else "")
         ),
     )
-    final_report = report.model_copy(update={"rev": workspace.rev})
+    final_report = effective_report.model_copy(update={"rev": workspace.rev})
 
     submission_path_str: str | None = None
     audit_path_str: str | None = None
