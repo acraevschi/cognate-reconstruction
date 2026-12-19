@@ -248,11 +248,14 @@ def _directional_change_cost(
     right_front_ratio: float = 0.0,
     word_final_ratio: float = 0.0,
     intervocalic_ratio: float = 0.0,
+    paragoge_symmetric: bool = False,
 ) -> tuple[float, str]:
     """Return ``(cost, mechanism_label)`` for diachronic change ``src -> dst`` (no branch lengths)."""
     if src == dst:
         return (0.0, "retention")
     if src is None:
+        if paragoge_symmetric and _is_vowel(dst):
+            return (1.1, "word_edge_paragoge")
         return (4.5, "unnatural_epenthesis")
     if dst is None:
         if word_final_ratio >= 0.55 and _is_vowel(src):
@@ -371,6 +374,9 @@ class _MergerPair:
     support_a: int
     support_b: int
     shared_contexts: tuple[str, ...]
+    conditioning_separation: float = 0.0
+    conditioning_view: str | None = None
+    is_conditioned_split: bool = False
 
 
 def _apply_morpheme_patterns(
@@ -760,7 +766,10 @@ def _extract_correspondence_patterns(
 
     # Detect irreversible 2-to-1 merger pairs across non-complementary patterns
     mergers = _detect_merger_pairs(patterns)
-    merger_pids = {m.pattern_a_id for m in mergers} | {m.pattern_b_id for m in mergers}
+    unconditioned_mergers = [m for m in mergers if not m.is_conditioned_split]
+    merger_pids = {m.pattern_a_id for m in unconditioned_mergers} | {
+        m.pattern_b_id for m in unconditioned_mergers
+    }
     from cognate_reconstruction.phonology.naturalness import rule_specificity_weight as _rsw
 
     merger_bits = _rsw(is_merger=True)
@@ -770,6 +779,105 @@ def _extract_correspondence_patterns(
             pat.specificity_bits = max(pat.specificity_bits, merger_bits)
 
     return patterns, mergers
+
+
+def _coarse_env_class(tok: str) -> str:
+    if tok == "#":
+        return "#"
+    if _is_vowel(tok):
+        return "V"
+    return "C"
+
+
+def _env_distribution_tvd(c1: Counter[str], c2: Counter[str]) -> tuple[float, float, int]:
+    """Return ``(total_variation_distance, max_class_purity, total_n)`` between two env histograms."""
+    n1 = sum(c1.values())
+    n2 = sum(c2.values())
+    if n1 < 2 or n2 < 2:
+        return (0.0, 0.0, n1 + n2)
+    keys = set(c1) | set(c2)
+    tvd = 0.5 * sum(abs((c1[k] / float(n1)) - (c2[k] / float(n2))) for k in keys)
+    max_purity = max(max(c1.values()) / float(n1), max(c2.values()) / float(n2))
+    return (tvd, max_purity, n1 + n2)
+
+
+def _assess_merger_conditioning(
+    pa: _CorrespondencePattern,
+    pb: _CorrespondencePattern,
+    *,
+    merged_taxa: frozenset[str],
+    distinguishing_taxa: frozenset[str],
+    merged_reflex: str,
+    all_patterns: Sequence[_CorrespondencePattern],
+) -> tuple[float, str | None, bool]:
+    """Measure whether reflexes ``{ra, rb}`` in ``distinguishing_taxa`` are environmentally conditioned.
+
+    A candidate 2-to-1 merger pair ``(pa, pb)`` where side B has ``merged_reflex`` and side A
+    shows two reflexes ``{ra, rb}`` can instead be a **conditioned split** ``r0 > r2 / env``
+    in side A whenever phonological context strongly separates ``ra`` from ``rb`` across the
+    attesting forms (even if 1–2 loan/noise exceptions prevented strict disjointness).
+    """
+    pair_by_taxon: dict[str, tuple[str, str]] = {}
+    for tid in distinguishing_taxa:
+        ra_t = pa.reflexes.get(tid)
+        rb_t = pb.reflexes.get(tid)
+        if ra_t is not None and rb_t is not None and ra_t != rb_t:
+            pair_by_taxon[tid] = (ra_t, rb_t)
+    if not pair_by_taxon:
+        return (0.0, None, False)
+
+    view_names = ("right_coarse", "left_coarse", "right_front", "left_front", "intervocalic")
+    views_a: dict[str, Counter[str]] = {v: Counter() for v in view_names}
+    views_b: dict[str, Counter[str]] = {v: Counter() for v in view_names}
+    seen_occ: set[tuple[str, int, str]] = set()
+
+    for pat in all_patterns:
+        if not (
+            any(pat.reflexes.get(t) == merged_reflex for t in merged_taxa)
+            and all(pat.reflexes.get(t) in {merged_reflex, None} for t in merged_taxa)
+        ):
+            continue
+        for w in pat.witnesses:
+            for tid, (ra_t, rb_t) in pair_by_taxon.items():
+                val = w.reflexes.get(tid)
+                if val not in {ra_t, rb_t}:
+                    continue
+                occ = (w.group_id, w.column_index, tid)
+                if occ in seen_occ:
+                    continue
+                seen_occ.add(occ)
+                ltok = w.left_context.get(tid, "#")
+                rtok = w.right_context.get(tid, "#")
+                dst = views_a if val == ra_t else views_b
+                dst["right_coarse"][_coarse_env_class(rtok)] += 1
+                dst["left_coarse"][_coarse_env_class(ltok)] += 1
+                dst["right_front"]["V_front" if _is_front_vowel(rtok) else "other"] += 1
+                dst["left_front"]["V_front" if _is_front_vowel(ltok) else "other"] += 1
+                dst["intervocalic"][
+                    "V_V" if (_is_vowel(ltok) and _is_vowel(rtok)) else "other"
+                ] += 1
+
+    best_tvd = 0.0
+    best_purity = 0.0
+    best_n = 0
+    best_view: str | None = None
+    for vname in view_names:
+        tvd, purity, total_n = _env_distribution_tvd(views_a[vname], views_b[vname])
+        if tvd > best_tvd:
+            best_tvd = tvd
+            best_purity = purity
+            best_n = total_n
+            best_view = vname
+
+    # High contextual separation (TVD >= 0.65 => balanced accuracy >= 82.5%) with a strongly
+    # concentrated conditioning environment (>= 80% purity; 100% purity for small samples N < 8)
+    # indicates a conditioned split in distinguishing_taxa rather than an irreversible merger.
+    is_conditioned = (
+        best_tvd >= 0.65
+        and best_purity >= 0.80
+        and (best_n >= 8 or best_purity >= 0.999)
+    )
+    return (round(best_tvd, 4), best_view, is_conditioned)
 
 
 def _pattern_context_signature(pat: _CorrespondencePattern) -> set[tuple[str, str]]:
@@ -845,6 +953,14 @@ def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_Me
             if dedup_key in seen_keys:
                 continue
             seen_keys.add(dedup_key)
+            cond_tvd, cond_view, is_cond_split = _assess_merger_conditioning(
+                pa,
+                pb,
+                merged_taxa=frozenset(merged_taxa),
+                distinguishing_taxa=frozenset(distinguished_taxa),
+                merged_reflex=merged_reflex,
+                all_patterns=patterns,
+            )
             mergers.append(
                 _MergerPair(
                     pattern_a_id=pa.pattern_id,
@@ -856,6 +972,9 @@ def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_Me
                     support_a=pa.support,
                     support_b=pb.support,
                     shared_contexts=tuple(sorted(f"{l}_{r}" for l, r in shared_ctx))[:4],
+                    conditioning_separation=cond_tvd,
+                    conditioning_view=cond_view,
+                    is_conditioned_split=is_cond_split,
                 )
             )
 
@@ -2418,6 +2537,8 @@ def _sankoff_directional_cost(
     oriented_children: Mapping[str, tuple[str, ...]],
     root_key: str,
     pat: _CorrespondencePattern,
+    *,
+    paragoge_symmetric: bool = False,
 ) -> float:
     """Compute exact minimum directional Sankoff parsimony cost for one pattern on one rooted tree."""
     observed = set(pat.reflexes.values())
@@ -2448,6 +2569,7 @@ def _sankoff_directional_cost(
                         right_front_ratio=pat.right_front_ratio,
                         word_final_ratio=pat.word_final_ratio,
                         intervocalic_ratio=pat.intervocalic_ratio,
+                        paragoge_symmetric=paragoge_symmetric,
                     )
                     cand_total = c_cost + step_cost
                     if cand_total < best_child:
@@ -2463,29 +2585,82 @@ def _sankoff_directional_cost(
 def _detect_lost_trigger_witnesses(
     patterns: Sequence[_CorrespondencePattern],
 ) -> list[dict[str, Any]]:
-    """Detect columns where a conditioning trigger (e.g. final vowel) is deleted in one subset but preserved elsewhere."""
+    """Detect regular word-edge vowel deletion columns while recognizing paragoge/apocope symmetry."""
     lost_triggers: list[dict[str, Any]] = []
+    # Track per-taxon uniform solo word-edge vowel distributions across multi-deleted columns
+    # so uniform single-taxon paragoge/prothesis (e.g. Ø > i / C _ #) is distinguished from
+    # genuine multi-vowel lexical retention (-a/-i/-u).
+    solo_edge_vowel_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    raw_entries: list[tuple[dict[str, Any], bool, str | None, str | None]] = []
+
     for pat in patterns:
+        if pat.support < 2:
+            continue
         null_taxa = frozenset(t for t, v in pat.reflexes.items() if v is None)
         non_null_taxa = frozenset(t for t, v in pat.reflexes.items() if v is not None)
         if not null_taxa or not non_null_taxa:
             continue
         non_null_vals = {pat.reflexes[t] for t in non_null_taxa if pat.reflexes[t] is not None}
-        if pat.word_final_ratio >= 0.55 and all(_is_vowel(v) for v in non_null_vals):
-            lost_triggers.append(
-                {
-                    "pattern_id": pat.pattern_id,
-                    "support": pat.support,
-                    "deleted_taxa": null_taxa,
-                    "preserved_taxa": non_null_taxa,
-                    "deleted_segments": sorted(non_null_vals),
-                    "description": (
-                        f"{pat.pattern_id} (support={pat.support}): final vowel(s) "
-                        f"{sorted(non_null_vals)} deleted in {sorted(null_taxa)} "
-                        f"but preserved in {sorted(non_null_taxa)}."
-                    ),
-                }
+        if not (pat.word_final_ratio >= 0.55 and all(_is_vowel(v) for v in non_null_vals)):
+            continue
+
+        is_solo_edge_candidate = False
+        solo_taxon: str | None = None
+        solo_vowel: str | None = None
+        if len(non_null_taxa) == 1 and len(non_null_vals) == 1 and pat.witnesses:
+            solo_taxon = next(iter(non_null_taxa))
+            solo_vowel = next(iter(non_null_vals))
+            n_w = float(len(pat.witnesses))
+            after_c_final = sum(
+                1
+                for w in pat.witnesses
+                if w.right_context.get(solo_taxon, "#") == "#"
+                and w.left_context.get(solo_taxon, "#") != "#"
+                and not _is_vowel(w.left_context.get(solo_taxon, "#"))
             )
+            before_c_init = sum(
+                1
+                for w in pat.witnesses
+                if w.left_context.get(solo_taxon, "#") == "#"
+                and w.right_context.get(solo_taxon, "#") != "#"
+                and not _is_vowel(w.right_context.get(solo_taxon, "#"))
+            )
+            if (after_c_final / n_w) >= 0.70 or (before_c_init / n_w) >= 0.70:
+                is_solo_edge_candidate = True
+                if len(null_taxa) >= 2:
+                    solo_edge_vowel_counts[solo_taxon][solo_vowel] += pat.support
+
+        entry = {
+            "pattern_id": pat.pattern_id,
+            "support": pat.support,
+            "deleted_taxa": null_taxa,
+            "preserved_taxa": non_null_taxa,
+            "deleted_segments": sorted(non_null_vals),
+            "paragoge_apocope_symmetric": False,
+            "description": (
+                f"{pat.pattern_id} (support={pat.support}): final vowel(s) "
+                f"{sorted(non_null_vals)} absent in {sorted(null_taxa)} "
+                f"and present in {sorted(non_null_taxa)}."
+            ),
+        }
+        raw_entries.append((entry, is_solo_edge_candidate, solo_taxon, solo_vowel))
+
+    for entry, is_solo_edge, solo_taxon, solo_vowel in raw_entries:
+        if is_solo_edge and solo_taxon is not None and solo_vowel is not None:
+            v_counts = solo_edge_vowel_counts.get(solo_taxon)
+            if not v_counts:
+                # Single-taxon edge vowel with only 1 deleted peer: symmetric by construction.
+                entry["paragoge_apocope_symmetric"] = True
+            else:
+                total_solo = sum(v_counts.values())
+                top_share = (v_counts[solo_vowel] / float(total_solo)) if total_solo > 0 else 1.0
+                if top_share >= 0.70:
+                    entry["paragoge_apocope_symmetric"] = True
+                    entry["description"] += (
+                        " [discounted: single-taxon uniform word-edge vowel is "
+                        "paragoge/apocope-symmetric]"
+                    )
+        lost_triggers.append(entry)
     return lost_triggers
 
 
@@ -2576,6 +2751,9 @@ def diagnose_root_asymmetries(
     variable_patterns = [
         p for p in patterns if len(set(p.reflexes.values())) >= 2
     ]
+    symmetric_paragoge_pids = frozenset(
+        lt["pattern_id"] for lt in lost_triggers if lt.get("paragoge_apocope_symmetric", False)
+    )
 
     # Collect explicit branch-rule merger hints if already authored on branches
     branch_merger_notes: list[str] = []
@@ -2593,6 +2771,11 @@ def diagnose_root_asymmetries(
         merger_score = 0.0
 
         for m in mergers:
+            if m.is_conditioned_split:
+                # Conditioned split in distinguishing_taxa (e.g., i > e / _ C) is NOT an
+                # unconditioned irreversible merger in merged_taxa and must not fabricate
+                # impossible_splits or root-placement asymmetry.
+                continue
             subtrees_with_merged = [
                 idx for idx, st in enumerate(cand.primary_subtrees) if st & m.merged_taxa
             ]
@@ -2600,6 +2783,8 @@ def diagnose_root_asymmetries(
                 idx for idx, st in enumerate(cand.primary_subtrees) if st & m.distinguishing_taxa
             ]
             weight = math.log2(1.0 + min(m.support_a, m.support_b))
+            if m.conditioning_separation >= 0.45:
+                weight *= max(0.1, 1.0 - m.conditioning_separation)
 
             if len(subtrees_with_merged) >= 2 and len(subtrees_with_dist) == 1:
                 # Merged taxa span >= 2 primary root branches while distinguishing taxa sit inside ONE branch ->
@@ -2613,10 +2798,13 @@ def diagnose_root_asymmetries(
                     f"{{{m.distinguished_reflexes[0]}, {m.distinguished_reflexes[1]}}} "
                     f"({m.pattern_a_id}[{m.support_a}] + {m.pattern_b_id}[{m.support_b}])."
                 )
-            elif len(subtrees_with_merged) == 1 and (
-                set(subtrees_with_dist) - set(subtrees_with_merged)
+            elif (
+                len(m.merged_taxa) >= 2
+                and len(subtrees_with_merged) == 1
+                and (set(subtrees_with_dist) - set(subtrees_with_merged))
             ):
-                # Merged clade cleanly confined to one primary root branch; contrast preserved across root!
+                # Multi-taxon merged clade cleanly confined to one primary root branch;
+                # contrast preserved across root! (Single-leaf mergers cannot polarize root.)
                 merger_score += 4.0 * weight
                 polarized_mergers.append(
                     f"Cleanly polarizes irreversible merger {{{m.distinguished_reflexes[0]}, "
@@ -2628,6 +2816,10 @@ def diagnose_root_asymmetries(
         lost_trigger_violations: list[str] = []
         lost_trigger_score = 0.0
         for lt in lost_triggers:
+            if lt.get("paragoge_apocope_symmetric", False):
+                # Single-taxon uniform word-edge vowel ([V, None, ...]) is equally explained
+                # by single-branch paragoge/prothesis (Ø > V / C _ #) vs multi-branch apocope.
+                continue
             del_subtrees = [
                 idx for idx, st in enumerate(cand.primary_subtrees) if st & lt["deleted_taxa"]
             ]
@@ -2642,13 +2834,22 @@ def diagnose_root_asymmetries(
                     f"forcing unconditioned epenthesis of {lt['deleted_segments']} in {sorted(lt['preserved_taxa'])} "
                     f"({lt['pattern_id']})."
                 )
-            elif len(del_subtrees) == 1 and (set(pres_subtrees) - set(del_subtrees)):
+            elif (
+                len(lt["deleted_taxa"]) >= 2
+                and len(del_subtrees) == 1
+                and (set(pres_subtrees) - set(del_subtrees))
+            ):
                 lost_trigger_score += 1.5 * lt_w
 
         # 3. Directional Phonetic Naturalness (exact Sankoff directional parsimony; ZERO branch lengths)
         directional_cost_total = 0.0
         for pat in variable_patterns:
-            p_cost = _sankoff_directional_cost(cand.oriented_children, cand.root_key, pat)
+            p_cost = _sankoff_directional_cost(
+                cand.oriented_children,
+                cand.root_key,
+                pat,
+                paragoge_symmetric=(pat.pattern_id in symmetric_paragoge_pids),
+            )
             directional_cost_total += p_cost * math.log2(1.0 + pat.support)
 
         # Higher naturalness_score = better (lower directional cost)
@@ -2731,6 +2932,9 @@ def diagnose_root_asymmetries(
                 "support_a": m.support_a,
                 "support_b": m.support_b,
                 "shared_contexts": list(m.shared_contexts),
+                "conditioning_separation": m.conditioning_separation,
+                "conditioning_view": m.conditioning_view,
+                "is_conditioned_split": m.is_conditioned_split,
             }
             for m in mergers
         ],
@@ -2740,6 +2944,7 @@ def diagnose_root_asymmetries(
                 "support": lt["support"],
                 "deleted_taxa": sorted(lt["deleted_taxa"]),
                 "preserved_taxa": sorted(lt["preserved_taxa"]),
+                "paragoge_apocope_symmetric": lt.get("paragoge_apocope_symmetric", False),
                 "description": lt["description"],
             }
             for lt in lost_triggers

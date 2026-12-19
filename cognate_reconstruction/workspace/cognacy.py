@@ -308,13 +308,24 @@ def inspect_cognate_candidates(
     }
 
     def _project_from_nearest_ancestor(
-        leaf_id: str, concept_id: str
+        leaf_id: str,
+        concept_id: str,
+        *,
+        obs_len: int = 2,
     ) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None:
         """Return ``(anc_id, proto_segs, predicted_segs, applied_rule_ids)`` from nearest ancestor with proto."""
         cur = snap.nodes[leaf_id].parent_id if leaf_id in snap.nodes else None
         while cur is not None:
             p_segs = proto_by_node.get(cur, {}).get(concept_id)
             if p_segs:
+                p_phon = tuple(
+                    t for t in p_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                # Skip degenerate 1-segment reconstructed proto stubs (e.g. ['l'], ['ʔ'])
+                # when comparing against multi-segment leaf forms.
+                if len(p_phon) < 2 and obs_len >= 2:
+                    cur = snap.nodes[cur].parent_id
+                    continue
                 path = _lineage_path(snap, cur, leaf_id)
                 if path is not None:
                     compiled = _compile_rules_safe(engine, _path_ordered_rules(snap, path))
@@ -327,173 +338,127 @@ def inspect_cognate_candidates(
             cur = snap.nodes[cur].parent_id
         return None
 
+    def _is_direct_sister(taxon_a: str, taxon_b: str) -> bool:
+        na = snap.nodes.get(taxon_a)
+        nb = snap.nodes.get(taxon_b)
+        return (
+            na is not None
+            and nb is not None
+            and na.parent_id is not None
+            and na.parent_id != "Root"
+            and na.parent_id == nb.parent_id
+        )
+
+    def _evaluate_donor_corroboration(
+        m: ResolvedNodeForm,
+        fwd_ned: float,
+    ) -> tuple[bool, float, float, list[str]]:
+        """Check whether divergent form ``m`` has plausible external donor corroboration.
+
+        Returns ``(is_loan_candidate, donor_rank_ned, best_external_ned, donor_reasons)``.
+        Separates donor-corroborated loans from uncorroborated lexical-replacement coinages.
+        """
+        same_concept_others = [
+            other
+            for other in by_concept.get(m.concept_id, [])
+            if other.taxon_id != m.taxon_id and other.phonetic_segments
+        ]
+        best_external_ned = 1.0
+        best_direct: tuple[float, float, ResolvedNodeForm] | None = None
+        for other in same_concept_others:
+            d_ned = round(sequence_feature_ned(m.phonetic_segments, other.phonetic_segments), 6)
+            if d_ned < best_external_ned:
+                best_external_ned = d_ned
+            max_direct_ned = 0.22 if _is_direct_sister(m.taxon_id, other.taxon_id) else 0.30
+            d_pmi = scorer.score_forms(m.form_id, other.form_id)
+            if (
+                d_ned <= max_direct_ned
+                and d_ned < fwd_ned - 0.08
+                and (d_pmi >= 0.55 or d_ned <= 0.08)
+            ):
+                cand = (d_ned, -d_pmi, other)
+                if best_direct is None or cand[:2] < best_direct[:2]:
+                    best_direct = cand
+
+        if best_direct is not None:
+            d_ned, neg_pmi, donor_rf = best_direct
+            return (
+                True,
+                d_ned,
+                best_external_ned,
+                [
+                    f"close cross-taxon donor match {donor_rf.taxon_id}:{donor_rf.form_id} "
+                    f"'{''.join(donor_rf.phonetic_segments)}' on {m.concept_id} "
+                    f"(NED={d_ned:.2f} < fwd_NED={fwd_ned:.2f}, PMI={-neg_pmi:.2f})"
+                ],
+            )
+
+        from cognate_reconstruction.workspace.contact import check_loan_stratum
+
+        stratum = check_loan_stratum(workspace, form_id=m.form_id)
+        donor_reasons: list[str] = []
+        is_loan = False
+        rank_ned = best_external_ned
+
+        best_cand = stratum.candidates[0] if stratum.candidates else None
+        if (
+            best_cand is not None
+            and best_cand.feature_ned <= 0.18
+            and best_cand.feature_ned < fwd_ned - 0.08
+        ):
+            donor_pmi = 0.0
+            if best_cand.donor_form_id and best_cand.donor_form_id in by_fid:
+                donor_pmi = scorer.score_forms(m.form_id, best_cand.donor_form_id)
+            else:
+                donor_pmi = max(
+                    (
+                        scorer.score_forms(m.form_id, o.form_id)
+                        for o in same_concept_others
+                        if o.taxon_id == best_cand.donor_id
+                    ),
+                    default=0.0,
+                )
+            if best_cand.feature_ned <= 0.08 or (
+                donor_pmi >= 0.65 and best_cand.feature_ned < fwd_ned - 0.12
+            ):
+                is_loan = True
+                rank_ned = min(rank_ned, best_cand.feature_ned)
+                donor_reasons.append(
+                    f"donor stratum match {best_cand.donor_id} "
+                    f"(predicted '{''.join(best_cand.predicted_recipient_segments)}', "
+                    f"NED={best_cand.feature_ned:.2f} <= 0.18)"
+                )
+
+        # Only genuine singleton-taxon ultra-rare segments (<= 2 occurrences, < 2% freq)
+        # qualify as exotic substrate loan signals — never pan-family native phonemes!
+        true_exotic = [
+            mp
+            for mp in stratum.exotic_segment_signals
+            if mp.is_singleton_taxon
+            and mp.occurrence_count <= 2
+            and mp.relative_frequency < 0.02
+        ]
+        if true_exotic:
+            is_loan = True
+            rank_ned = min(rank_ned, 0.25)
+            exotic_segs = [mp.segment for mp in true_exotic[:4]]
+            donor_reasons.append(f"exotic/marginal singleton-taxon substrate signal(s): {exotic_segs}")
+
+        return (is_loan, rank_ned, best_external_ned, donor_reasons)
+
     # ------------------------------------------------------------------
-    # (b) Cluster outliers (candidates for eject_false_cognate or mark_borrowing)
+    # (b) Cluster outliers:
+    #   Tier 0: Asymmetric donor-phoneme loan signals (highest precision)
+    #   Tier 1: Donor-corroborated / singleton-substrate loan outliers
+    #   Tier 2: Uncorroborated multi-member false cognates (eject_false_cognate)
+    #   Tier 3: Uncorroborated divergent singletons (non-cognate lexical innovations)
     # ------------------------------------------------------------------
     outliers_raw: list[tuple[tuple[int, float, float, str, str], ClusterOutlierCandidate]] = []
     emitted_outlier_fids: set[str] = set()
-    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
-        if cg.concept_id not in target_set:
-            continue
-        members = [by_fid[fid] for fid in cg.form_ids if fid in by_fid]
-        if not members:
-            continue
-        if len(members) == 1:
-            m = members[0]
-            proj = _project_from_nearest_ancestor(m.taxon_id, cg.concept_id)
-            if proj is None:
-                continue
-            _, _, pred_phon, _ = proj
-            fwd_ned = round(sequence_feature_ned(pred_phon, m.phonetic_segments), 6)
-            if fwd_ned < OUTLIER_FORWARD_NED_THRESHOLD:
-                continue
 
-            best_other_taxon_ned = min(
-                (
-                    sequence_feature_ned(m.phonetic_segments, other.phonetic_segments)
-                    for other in by_concept.get(m.concept_id, [])
-                    if other.taxon_id != m.taxon_id
-                ),
-                default=1.0,
-            )
-            loan_reasons: list[str] = [
-                f"singleton cluster forward derivation mismatch (predicted '{''.join(pred_phon)}' vs "
-                f"observed '{''.join(m.phonetic_segments)}', NED={fwd_ned:.2f})"
-            ]
-            is_loan_candidate = False
-            if best_other_taxon_ned <= 0.22:
-                is_loan_candidate = True
-                loan_reasons.append(
-                    f"close cross-taxon match on {cg.concept_id} "
-                    f"(best_other_taxon_ned={best_other_taxon_ned:.2f} <= 0.22)"
-                )
-            else:
-                from cognate_reconstruction.workspace.contact import check_loan_stratum
-
-                stratum = check_loan_stratum(workspace, form_id=m.form_id)
-                best_cand = stratum.candidates[0] if stratum.candidates else None
-                if best_cand is not None and best_cand.feature_ned <= 0.18:
-                    is_loan_candidate = True
-                    loan_reasons.append(
-                        f"donor stratum match {best_cand.donor_id} "
-                        f"(predicted '{''.join(best_cand.predicted_recipient_segments)}', "
-                        f"NED={best_cand.feature_ned:.2f} <= 0.18)"
-                    )
-                if stratum.exotic_segment_signals:
-                    is_loan_candidate = True
-                    exotic_segs = [mp.segment for mp in stratum.exotic_segment_signals[:4]]
-                    loan_reasons.append(f"exotic/marginal segment signal(s): {exotic_segs}")
-
-            if not is_loan_candidate:
-                continue
-
-            other_concept_forms = [
-                o for o in by_concept.get(cg.concept_id, []) if o.form_id != m.form_id
-            ]
-            mean_pmi = (
-                round(
-                    sum(scorer.score_forms(m.form_id, o.form_id) for o in other_concept_forms)
-                    / float(len(other_concept_forms)),
-                    6,
-                )
-                if other_concept_forms
-                else 0.0
-            )
-            outliers_raw.append(
-                (
-                    (1, mean_pmi, -fwd_ned, cg.concept_id, m.form_id),
-                    ClusterOutlierCandidate(
-                        concept_id=cg.concept_id,
-                        cluster_id=cg.cluster_id,
-                        form_id=m.form_id,
-                        taxon_id=m.taxon_id,
-                        segments=m.phonetic_segments,
-                        mean_cluster_pmi=mean_pmi,
-                        forward_predicted_segments=pred_phon,
-                        forward_feature_ned=fwd_ned,
-                        recommended_action="check_loan_stratum",
-                        reason="; ".join(loan_reasons),
-                    ),
-                )
-            )
-            emitted_outlier_fids.add(m.form_id)
-            continue
-        fwd_by_fid: dict[str, tuple[tuple[str, ...], float]] = {}
-        for m in members:
-            proj = _project_from_nearest_ancestor(m.taxon_id, cg.concept_id)
-            if proj is not None:
-                _, _, pred_phon, _ = proj
-                f_ned = round(sequence_feature_ned(pred_phon, m.phonetic_segments), 6)
-                fwd_by_fid[m.form_id] = (pred_phon, f_ned)
-        min_other_fwd_ned = (
-            min(val[1] for val in fwd_by_fid.values()) if fwd_by_fid else None
-        )
-
-        for m in members:
-            others = [o for o in members if o.form_id != m.form_id]
-            if not others:
-                continue
-            mean_pmi = round(
-                sum(scorer.score_forms(m.form_id, o.form_id) for o in others) / float(len(others)),
-                6,
-            )
-            pred_segs: tuple[str, ...] | None = None
-            fwd_ned: float | None = None
-            if m.form_id in fwd_by_fid:
-                pred_segs, fwd_ned = fwd_by_fid[m.form_id]
-
-            low_pmi = mean_pmi < OUTLIER_MAX_MEAN_PMI
-            bad_forward = (
-                fwd_ned is not None
-                and fwd_ned >= OUTLIER_FORWARD_NED_THRESHOLD
-                and (min_other_fwd_ned is None or min_other_fwd_ned < 0.15)
-            )
-            if not (low_pmi or bad_forward):
-                continue
-
-            # Check if the form closely matches a non-sister taxon (loan hint) vs unrelated lexical root.
-            best_other_taxon_ned = min(
-                (
-                    sequence_feature_ned(m.phonetic_segments, other.phonetic_segments)
-                    for other in by_concept.get(m.concept_id, [])
-                    if other.taxon_id != m.taxon_id
-                ),
-                default=1.0,
-            )
-            rec_action: Literal["eject_false_cognate", "check_loan_stratum"] = (
-                "check_loan_stratum"
-                if (bad_forward and best_other_taxon_ned <= 0.22)
-                else "eject_false_cognate"
-            )
-            reasons: list[str] = []
-            if low_pmi:
-                reasons.append(f"low mean cluster LexStat-PMI ({mean_pmi:.2f} < {OUTLIER_MAX_MEAN_PMI:.2f})")
-            if bad_forward and pred_segs is not None and fwd_ned is not None:
-                reasons.append(
-                    f"forward derivation mismatch (predicted '{''.join(pred_segs)}' vs "
-                    f"observed '{''.join(m.phonetic_segments)}', NED={fwd_ned:.2f})"
-                )
-            outliers_raw.append(
-                (
-                    (1, mean_pmi, -(fwd_ned or 0.0), cg.concept_id, m.form_id),
-                    ClusterOutlierCandidate(
-                        concept_id=cg.concept_id,
-                        cluster_id=cg.cluster_id,
-                        form_id=m.form_id,
-                        taxon_id=m.taxon_id,
-                        segments=m.phonetic_segments,
-                        mean_cluster_pmi=mean_pmi,
-                        forward_predicted_segments=pred_segs,
-                        forward_feature_ned=fwd_ned,
-                        recommended_action=rec_action,
-                        reason="; ".join(reasons),
-                    ),
-                )
-            )
-            emitted_outlier_fids.add(m.form_id)
-
-    # (b.2) High-precision per-taxon asymmetric donor-phoneme loan signal:
-    # catches loans carrying a phoneme rare in the recipient (<=1 form, <=2 tokens, <=1.5% freq)
+    # (b.1) Tier 0 — High-precision per-taxon asymmetric donor-phoneme loan signal:
+    # runs FIRST so Tier-0 donor-phoneme signals are never shadowed by cluster scans.
+    # Catches loans carrying a phoneme rare in the recipient (<=1 form, <=2 tokens, <=1.5% freq)
     # that is common (>=6 tokens, >=2.5% freq) in another taxon with a matching same-concept form (NED<=0.15).
     taxon_seg_token_counts: dict[str, Counter[str]] = defaultdict(Counter)
     taxon_seg_form_counts: dict[str, Counter[str]] = defaultdict(Counter)
@@ -586,7 +551,7 @@ def inspect_cognate_candidates(
             if other_for_pmi
             else 0.0
         )
-        proj = _project_from_nearest_ancestor(m.taxon_id, m.concept_id)
+        proj = _project_from_nearest_ancestor(m.taxon_id, m.concept_id, obs_len=len(m_phon))
         pred_segs = proj[2] if proj is not None else None
         fwd_ned = (
             round(sequence_feature_ned(pred_segs, m_phon), 6)
@@ -618,6 +583,174 @@ def inspect_cognate_candidates(
             )
         )
         emitted_outlier_fids.add(m.form_id)
+
+    # (b.2) Cognate-cluster forward-derivation & PMI outlier scan (Tiers 1, 2, 3)
+    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+        if cg.concept_id not in target_set:
+            continue
+        members = [by_fid[fid] for fid in cg.form_ids if fid in by_fid]
+        if not members:
+            continue
+        if len(members) == 1:
+            m = members[0]
+            if m.form_id in emitted_outlier_fids:
+                continue
+            proj = _project_from_nearest_ancestor(
+                m.taxon_id, cg.concept_id, obs_len=len(m.phonetic_segments)
+            )
+            if proj is None:
+                continue
+            _, _, pred_phon, _ = proj
+            fwd_ned = round(sequence_feature_ned(pred_phon, m.phonetic_segments), 6)
+            if fwd_ned < OUTLIER_FORWARD_NED_THRESHOLD:
+                continue
+
+            is_loan_candidate, donor_rank_ned, best_ext_ned, donor_reasons = (
+                _evaluate_donor_corroboration(m, fwd_ned)
+            )
+            other_concept_forms = [
+                o for o in by_concept.get(cg.concept_id, []) if o.form_id != m.form_id
+            ]
+            mean_pmi = (
+                round(
+                    sum(scorer.score_forms(m.form_id, o.form_id) for o in other_concept_forms)
+                    / float(len(other_concept_forms)),
+                    6,
+                )
+                if other_concept_forms
+                else 0.0
+            )
+            if is_loan_candidate:
+                reasons = [
+                    f"singleton cluster forward derivation mismatch (predicted '{''.join(pred_phon)}' vs "
+                    f"observed '{''.join(m.phonetic_segments)}', NED={fwd_ned:.2f})",
+                    *donor_reasons,
+                ]
+                outliers_raw.append(
+                    (
+                        (1, donor_rank_ned, -fwd_ned, cg.concept_id, m.form_id),
+                        ClusterOutlierCandidate(
+                            concept_id=cg.concept_id,
+                            cluster_id=cg.cluster_id,
+                            form_id=m.form_id,
+                            taxon_id=m.taxon_id,
+                            segments=m.phonetic_segments,
+                            mean_cluster_pmi=mean_pmi,
+                            forward_predicted_segments=pred_phon,
+                            forward_feature_ned=fwd_ned,
+                            recommended_action="check_loan_stratum",
+                            reason="; ".join(reasons),
+                        ),
+                    )
+                )
+            else:
+                non_loan_reason = (
+                    f"singleton lexical replacement/innovation (predicted '{''.join(pred_phon)}' vs "
+                    f"observed '{''.join(m.phonetic_segments)}', NED={fwd_ned:.2f}); "
+                    f"no close external donor witness (best_external_ned={best_ext_ned:.2f}); "
+                    "keep separate as non-cognate lexical innovation via edit_cognate_clusters "
+                    "rather than mark_borrowing"
+                )
+                outliers_raw.append(
+                    (
+                        (3, mean_pmi, -fwd_ned, cg.concept_id, m.form_id),
+                        ClusterOutlierCandidate(
+                            concept_id=cg.concept_id,
+                            cluster_id=cg.cluster_id,
+                            form_id=m.form_id,
+                            taxon_id=m.taxon_id,
+                            segments=m.phonetic_segments,
+                            mean_cluster_pmi=mean_pmi,
+                            forward_predicted_segments=pred_phon,
+                            forward_feature_ned=fwd_ned,
+                            recommended_action="eject_false_cognate",
+                            reason=non_loan_reason,
+                        ),
+                    )
+                )
+            emitted_outlier_fids.add(m.form_id)
+            continue
+
+        fwd_by_fid: dict[str, tuple[tuple[str, ...], float]] = {}
+        for m in members:
+            proj = _project_from_nearest_ancestor(
+                m.taxon_id, cg.concept_id, obs_len=len(m.phonetic_segments)
+            )
+            if proj is not None:
+                _, _, pred_phon, _ = proj
+                f_ned = round(sequence_feature_ned(pred_phon, m.phonetic_segments), 6)
+                fwd_by_fid[m.form_id] = (pred_phon, f_ned)
+        min_other_fwd_ned = (
+            min(val[1] for val in fwd_by_fid.values()) if fwd_by_fid else None
+        )
+
+        for m in members:
+            if m.form_id in emitted_outlier_fids:
+                continue
+            others = [o for o in members if o.form_id != m.form_id]
+            if not others:
+                continue
+            mean_pmi = round(
+                sum(scorer.score_forms(m.form_id, o.form_id) for o in others) / float(len(others)),
+                6,
+            )
+            pred_segs: tuple[str, ...] | None = None
+            fwd_ned: float | None = None
+            if m.form_id in fwd_by_fid:
+                pred_segs, fwd_ned = fwd_by_fid[m.form_id]
+
+            low_pmi = mean_pmi < OUTLIER_MAX_MEAN_PMI
+            bad_forward = (
+                fwd_ned is not None
+                and fwd_ned >= OUTLIER_FORWARD_NED_THRESHOLD
+                and (min_other_fwd_ned is None or min_other_fwd_ned < 0.15)
+            )
+            if not (low_pmi or bad_forward):
+                continue
+
+            is_loan_candidate = False
+            donor_rank_ned = 1.0
+            donor_reasons: list[str] = []
+            if bad_forward and fwd_ned is not None:
+                is_loan_candidate, donor_rank_ned, _, donor_reasons = (
+                    _evaluate_donor_corroboration(m, fwd_ned)
+                )
+
+            rec_action: Literal["eject_false_cognate", "check_loan_stratum"] = (
+                "check_loan_stratum" if is_loan_candidate else "eject_false_cognate"
+            )
+            reasons = []
+            if low_pmi:
+                reasons.append(f"low mean cluster LexStat-PMI ({mean_pmi:.2f} < {OUTLIER_MAX_MEAN_PMI:.2f})")
+            if bad_forward and pred_segs is not None and fwd_ned is not None:
+                reasons.append(
+                    f"forward derivation mismatch (predicted '{''.join(pred_segs)}' vs "
+                    f"observed '{''.join(m.phonetic_segments)}', NED={fwd_ned:.2f})"
+                )
+            reasons.extend(donor_reasons)
+            sort_key = (
+                (1, donor_rank_ned, -(fwd_ned or 0.0), cg.concept_id, m.form_id)
+                if is_loan_candidate
+                else (2, mean_pmi, -(fwd_ned or 0.0), cg.concept_id, m.form_id)
+            )
+            outliers_raw.append(
+                (
+                    sort_key,
+                    ClusterOutlierCandidate(
+                        concept_id=cg.concept_id,
+                        cluster_id=cg.cluster_id,
+                        form_id=m.form_id,
+                        taxon_id=m.taxon_id,
+                        segments=m.phonetic_segments,
+                        mean_cluster_pmi=mean_pmi,
+                        forward_predicted_segments=pred_segs,
+                        forward_feature_ned=fwd_ned,
+                        recommended_action=rec_action,
+                        reason="; ".join(reasons),
+                    ),
+                )
+            )
+            emitted_outlier_fids.add(m.form_id)
 
     outliers_raw.sort(key=lambda item: item[0])
     cluster_outliers = tuple(item[1] for item in outliers_raw[:limit])
@@ -697,6 +830,13 @@ def inspect_cognate_candidates(
                     seen_ancs.add(anc_id)
                     p_segs = proto_by_node.get(anc_id, {}).get(src_cid)
                     if not p_segs:
+                        continue
+                    # Filter out degenerate 1-segment reconstructed proto stubs (e.g. ['l'], ['ʔ'])
+                    # BEFORE rule projection so paragoge/epenthesis cannot turn stubs into false shifts.
+                    p_phon = tuple(
+                        t for t in p_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    )
+                    if len(p_phon) < 2:
                         continue
                     path = _lineage_path(snap, anc_id, probe_tid)
                     if path is None:
