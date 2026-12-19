@@ -681,8 +681,8 @@ def test_realtime_checkpoint_flushing_on_rev_advance_and_compaction() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _build_imperfect_branch_workspace() -> FamilyWorkspace:
-    """Build a 3-taxon workspace where Root->A has 50% exact fit (imperfect empirical branch)."""
+def _build_imperfect_branch_workspace(*, matching_count: int = 4) -> FamilyWorkspace:
+    """Build a 3-taxon workspace where Root->A has ``matching_count/10`` exact fit."""
     concepts = tuple(f"C{i:03d}" for i in range(1, 11))
     stems = (
         ("p", "a", "t", "a"),
@@ -698,8 +698,8 @@ def _build_imperfect_branch_workspace() -> FamilyWorkspace:
     )
     forms: list[InputForm] = []
     for idx, (cid, segs) in enumerate(zip(concepts, stems, strict=True)):
-        # Branch A: regular p>f on C001..C005, irregular vowel/coda mismatches on C006..C010 (5/10 = 50% fit)
-        if idx < 5:
+        # Branch A: regular p>f on matching_count concepts, irregular vowel/coda mismatches on the rest
+        if idx < matching_count:
             a_segs = tuple("f" if s == "p" else s for s in segs)
         else:
             a_segs = (segs[0], "ɔ", segs[2], "i")
@@ -733,7 +733,7 @@ def _build_imperfect_branch_workspace() -> FamilyWorkspace:
         ws,
         "cm-root",
     )
-    # Add real non-vacuous rule p > f on Root -> A (applies 5 times, leaves 5/10 residuals)
+    # Add real non-vacuous rule p > f on Root -> A (applies 5 times, leaves 10 - matching_count residuals)
     edit_branch_rules(
         EditBranchRulesArgs(
             rationale="Add labial spirantization p > f on Root -> A.",
@@ -755,17 +755,50 @@ def _build_imperfect_branch_workspace() -> FamilyWorkspace:
 
 
 def test_post_repair_finalize_convergence_and_structural_guards() -> None:
-    ws = _build_imperfect_branch_workspace()
+    ws = _build_imperfect_branch_workspace(matching_count=4)
 
-    # 1. Standalone evaluate_real_run_substance_v2 stays 100% strict (blocking)!
+    # 1. Standalone evaluate_real_run_substance_v2 stays strictly blocking for < 0.50 exact fit!
     raw_report = evaluate_real_run_substance_v2(ws)
     assert raw_report.passed is False
     assert raw_report.blocking_count == 1
     assert raw_report.findings[0].check_kind == "forward_cascade_residual_mismatch"
+    assert raw_report.findings[0].severity == "blocking"
     assert raw_report.findings[0].subject_id == "Root->A"
     assert raw_report.findings[0].edge_key == "Root->A"
 
-    # 2. First finalize_reconstruction rejects and increments finalize_rejection_count (0 -> 1).
+    # 1b. Healthy 0.50–0.74 branches are advisory (NOT blocking) and finalize cleanly on Attempt #1!
+    for advisory_matches in (5, 7):
+        ws_adv = _build_imperfect_branch_workspace(matching_count=advisory_matches)
+        adv_report = evaluate_real_run_substance_v2(ws_adv)
+        assert adv_report.passed is True
+        assert adv_report.blocking_count == 0
+        assert adv_report.advisory_count == 1
+        assert adv_report.findings[0].check_kind == "forward_cascade_residual_mismatch"
+        assert adv_report.findings[0].severity == "advisory"
+        assert adv_report.findings[0].subject_id == "Root->A"
+
+        ctx_adv = FamilySessionContext(ws_adv, thresholds=compute_compaction_thresholds())
+        fin_adv = finalize_reconstruction(
+            FinalizeReconstructionArgs(
+                rationale=f"Attempt #1 finalization with {advisory_matches}/10 exact branch fit.",
+            ),
+            ctx_adv,
+            f"fin-adv-{advisory_matches}",
+        )
+        assert fin_adv.accepted is True
+        assert fin_adv.status == "finalized"
+        assert fin_adv.blocking_defects == ()
+        assert len(fin_adv.advisory_warnings) == 1
+        assert ctx_adv.finalize_rejection_count == 0
+
+    # 1c. Branches >= 0.75 emit zero forward_cascade_residual_mismatch findings.
+    ws_clean = _build_imperfect_branch_workspace(matching_count=8)
+    clean_report = evaluate_real_run_substance_v2(ws_clean)
+    assert clean_report.passed is True
+    assert clean_report.blocking_count == 0
+    assert clean_report.advisory_count == 0
+
+    # 2. First finalize_reconstruction rejects (< 0.50) and increments finalize_rejection_count (0 -> 1).
     ctx = FamilySessionContext(ws, thresholds=compute_compaction_thresholds())
     assert ctx.finalize_rejection_count == 0
     fin1 = finalize_reconstruction(
@@ -780,6 +813,7 @@ def test_post_repair_finalize_convergence_and_structural_guards() -> None:
     assert len(fin1.blocking_defects) == 1
     assert fin1.blocking_defects[0].subject_id == "Root->A"
     assert "Perform one concise repair pass" in fin1.summary
+    assert "exact_match_rate < 0.50" in fin1.summary
     assert "downgraded to non-blocking advisories" in fin1.summary
     assert ctx.finalize_rejection_count == 1
 

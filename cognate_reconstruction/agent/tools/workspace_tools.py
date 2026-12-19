@@ -474,7 +474,7 @@ def finalize_reconstruction(
                 ". Perform one concise repair pass (1-3 turns: check missing rules, loans, "
                 "semantic shifts, or needs_revision ancestor nodes), then call "
                 "finalize_reconstruction again — on your post-repair finalization call, "
-                "remaining empirical branch exact_match_rate < 0.75 shortfalls are "
+                "remaining empirical branch exact_match_rate < 0.50 shortfalls are "
                 "downgraded to non-blocking advisories."
             )
         return FinalizeReconstructionResult(
