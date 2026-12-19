@@ -91,6 +91,7 @@ CLASS_B_TOOLS: frozenset[str] = frozenset(
 CLASS_C_TOOLS: frozenset[str] = frozenset(
     {
         "read_working_board",
+        "read_lexicon_slice",
         "query_workspace_ledger",
         "test_clade_consistency",
         "diagnose_root_asymmetries",

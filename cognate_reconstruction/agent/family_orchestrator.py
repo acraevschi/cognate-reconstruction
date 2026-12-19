@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import statistics
 import time
 import uuid
-from collections import deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -72,6 +74,7 @@ from cognate_reconstruction.agent.tools.registry import ToolRegistry
 from cognate_reconstruction.agent.tools.workspace_tools import (
     CompactContextArgs,
     default_workspace_tool_registry,
+    format_forms_grid_row,
 )
 from cognate_reconstruction.hitl.events import WorkspaceEventBus
 from cognate_reconstruction.hitl.intervention import (
@@ -91,6 +94,7 @@ from cognate_reconstruction.workspace.state import EventListener, FamilyWorkspac
 
 DEFAULT_FAMILY_MAX_TURNS = 120
 DEFAULT_FAMILY_MAX_TOOL_CALLS = 320
+DEFAULT_MAX_INLINE_LEXICON_TOKENS = 45_000
 DEFAULT_FAMILY_SYSTEM_INSTRUCTIONS: str = load_family_workspace_instructions()
 
 HitlDrainFn = Callable[[], Sequence[HumanInterventionMessage]]
@@ -161,7 +165,154 @@ def resolve_family_session_budgets(
     return resolved_turns, resolved_calls
 
 
-def build_initial_family_user_message(workspace: FamilyWorkspace) -> str:
+def _estimate_inline_lexicon_tokens(text: str) -> int:
+    """Conservative UTF-8 byte estimate (utf8_bytes / 2.6) for inline ``[FORMS_GRID]`` budgeting."""
+    if not text:
+        return 0
+    return math.ceil(len(text.encode("utf-8")) / 2.6)
+
+
+def _extract_non_default_form_meta(form: Any) -> dict[str, Any]:
+    """Return sparse non-default metadata dict for one ``InputForm`` (empty on default attested forms)."""
+    meta: dict[str, Any] = {}
+    if form.origin != "attested":
+        meta["origin"] = form.origin
+    if form.pos is not None:
+        meta["pos"] = form.pos
+    if form.candidate_rank is not None:
+        meta["candidate_rank"] = form.candidate_rank
+    if form.confidence is not None:
+        meta["confidence"] = form.confidence
+    if form.ambiguous_slots:
+        meta["ambiguous_slots"] = {
+            str(slot): list(opts)
+            for slot, opts in sorted(form.ambiguous_slots.items())
+        }
+    if form.witness_role is not None:
+        meta["witness_role"] = form.witness_role
+    if form.witness_support_count is not None:
+        meta["witness_support_count"] = form.witness_support_count
+    if form.morphological_boundary_tokens != MORPHOLOGICAL_BOUNDARY_TOKENS:
+        meta["morphological_boundary_tokens"] = sorted(
+            form.morphological_boundary_tokens
+        )
+    return meta
+
+
+def _build_lexicon_profile_section(wl: Any) -> str:
+    """Build compact 1-line-per-taxon ``[LEXICON_PROFILE]`` summary right before ``[FORMS_GRID]``."""
+    taxa_order = [taxon.taxon_id for taxon in wl.taxa]
+    total_concepts = len(wl.concept_ids)
+
+    forms_by_taxon: dict[str, list[Any]] = {tid: [] for tid in taxa_order}
+    cell_counts_by_taxon: dict[str, dict[str, int]] = {
+        tid: defaultdict(int) for tid in taxa_order
+    }
+    prefix_counts: dict[str, Counter[tuple[str, ...]]] = {tid: Counter() for tid in taxa_order}
+    suffix_counts: dict[str, Counter[tuple[str, ...]]] = {tid: Counter() for tid in taxa_order}
+    phon_form_counts: dict[str, int] = {tid: 0 for tid in taxa_order}
+
+    for form in wl.forms:
+        tid = form.taxon_id
+        forms_by_taxon[tid].append(form)
+        cell_counts_by_taxon[tid][form.concept_id] += 1
+        phon = form.phonetic_segments
+        if not phon:
+            continue
+        phon_form_counts[tid] += 1
+        n_phon = len(phon)
+        for k in (1, 2):
+            if n_phon >= k + 2:
+                prefix_counts[tid][phon[:k]] += 1
+                suffix_counts[tid][phon[-k:]] += 1
+
+    profile_lines = ["[LEXICON_PROFILE]"]
+    for tid in taxa_order:
+        t_forms = forms_by_taxon[tid]
+        n_forms = len(t_forms)
+        n_phon_forms = phon_form_counts[tid]
+        doublets = sum(1 for cnt in cell_counts_by_taxon[tid].values() if cnt > 1)
+
+        seg_counts: Counter[str] = Counter()
+        for form in t_forms:
+            seg_counts.update(form.phonetic_segments)
+        rare_segs = sorted(
+            ((cnt, seg) for seg, cnt in seg_counts.items() if cnt <= 2),
+            key=lambda item: (item[0], item[1]),
+        )[:5]
+
+        # Exact integer ceil(0.20 * n_taxon_forms) = (n + 4) // 5
+        min_edge_count = max(5, (n_phon_forms + 4) // 5)
+        qualifying_edges: list[tuple[str, tuple[str, ...], int, float, float]] = []
+        if n_phon_forms > 0:
+            for kind, counts_map in (("prefix", prefix_counts), ("suffix", suffix_counts)):
+                for gram, cnt in counts_map[tid].items():
+                    if cnt < min_edge_count:
+                        continue
+                    rate = cnt / float(n_phon_forms)
+                    other_rates = [
+                        counts_map[other_tid].get(gram, 0) / float(phon_form_counts[other_tid])
+                        for other_tid in taxa_order
+                        if other_tid != tid and phon_form_counts[other_tid] > 0
+                    ]
+                    med_other = statistics.median(other_rates) if other_rates else 0.0
+                    if rate + 1e-12 >= 2.0 * med_other:
+                        qualifying_edges.append((kind, gram, cnt, rate, med_other))
+
+        two_seg_prefix = {
+            gram: cnt
+            for kind, gram, cnt, _, _ in qualifying_edges
+            if kind == "prefix" and len(gram) == 2
+        }
+        two_seg_suffix = {
+            gram: cnt
+            for kind, gram, cnt, _, _ in qualifying_edges
+            if kind == "suffix" and len(gram) == 2
+        }
+        filtered_edges: list[tuple[str, tuple[str, ...], int, float, float]] = []
+        for item in qualifying_edges:
+            kind, gram, cnt, _rate, _med_other = item
+            if len(gram) == 1:
+                if kind == "prefix" and any(
+                    g2[0] == gram[0] and c2 == cnt for g2, c2 in two_seg_prefix.items()
+                ):
+                    continue
+                if kind == "suffix" and any(
+                    g2[-1] == gram[0] and c2 == cnt for g2, c2 in two_seg_suffix.items()
+                ):
+                    continue
+            filtered_edges.append(item)
+
+        filtered_edges.sort(
+            key=lambda it: (-(it[3] - it[4]), -len(it[1]), -it[2], it[0], it[1])
+        )
+        top_edges = filtered_edges[:5]
+
+        parts = [f"forms={n_forms}/{total_concepts}"]
+        if doublets > 0:
+            parts.append(f"doublets={doublets}")
+        if rare_segs:
+            rare_str = ", ".join(f"{seg} ({cnt})" for cnt, seg in rare_segs)
+            parts.append(f"rare_segs=[{rare_str}]")
+        if top_edges:
+            edge_strs = [
+                (
+                    f"{' '.join(gram)}- ({cnt}/{n_phon_forms})"
+                    if kind == "prefix"
+                    else f"-{' '.join(gram)} ({cnt}/{n_phon_forms})"
+                )
+                for kind, gram, cnt, _, _ in top_edges
+            ]
+            parts.append(f"frequent_edges=[{', '.join(edge_strs)}]")
+        profile_lines.append(f"{tid}: {'; '.join(parts)}")
+    return "\n".join(profile_lines)
+
+
+def build_initial_family_user_message(
+    workspace: FamilyWorkspace,
+    *,
+    max_inline_lexicon_tokens: int = DEFAULT_MAX_INLINE_LEXICON_TOKENS,
+) -> str:
     """Build immutable Msg 1 [USER] containing compact zero-loss WordlistInput and optional priors."""
     wl = workspace.wordlist_input
 
@@ -205,60 +356,68 @@ def build_initial_family_user_message(workspace: FamilyWorkspace) -> str:
                 )
             sections.append("\n".join(cls_lines))
 
-    has_any_meta = False
-    form_rows: list[tuple[str, str, str, str, str]] = []
-    for form in wl.forms:
-        meta: dict[str, Any] = {}
-        if form.origin != "attested":
-            meta["origin"] = form.origin
-        if form.pos is not None:
-            meta["pos"] = form.pos
-        if form.candidate_rank is not None:
-            meta["candidate_rank"] = form.candidate_rank
-        if form.confidence is not None:
-            meta["confidence"] = form.confidence
-        if form.ambiguous_slots:
-            meta["ambiguous_slots"] = {
-                str(slot): list(opts)
-                for slot, opts in sorted(form.ambiguous_slots.items())
-            }
-        if form.witness_role is not None:
-            meta["witness_role"] = form.witness_role
-        if form.witness_support_count is not None:
-            meta["witness_support_count"] = form.witness_support_count
-        if form.morphological_boundary_tokens != MORPHOLOGICAL_BOUNDARY_TOKENS:
-            meta["morphological_boundary_tokens"] = sorted(
-                form.morphological_boundary_tokens
-            )
-        meta_str = (
-            json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
-            if meta
-            else ""
-        )
-        if meta_str:
-            has_any_meta = True
-        form_rows.append(
-            (
-                form.form_id,
-                form.taxon_id,
-                form.concept_id,
-                " ".join(form.segments),
-                meta_str,
-            )
-        )
+    sections.append(_build_lexicon_profile_section(wl))
 
-    tsv_header = (
-        "form_id\ttaxon_id\tconcept_id\tsegments\tmeta"
-        if has_any_meta
-        else "form_id\ttaxon_id\tconcept_id\tsegments"
+    taxa_order = [taxon.taxon_id for taxon in wl.taxa]
+    cells_by_concept: dict[str, dict[str, list[tuple[str, tuple[str, ...], str]]]] = {}
+    for form in wl.forms:
+        cells_by_concept.setdefault(form.concept_id, {}).setdefault(
+            form.taxon_id, []
+        ).append((form.form_id, form.segments, ""))
+
+    concept_entries: list[tuple[int, str, int, str]] = []
+    for idx, cid in enumerate(wl.concept_ids):
+        c_cells = cells_by_concept.get(cid)
+        if not c_cells:
+            continue
+        row = format_forms_grid_row(cid, taxa_order, c_cells)
+        if row is not None:
+            concept_entries.append((idx, cid, len(c_cells), row))
+
+    grid_header_lines = [
+        "[FORMS_GRID]",
+        "# Format: <concept_id>: <taxon_id> = <space-separated segments> | ... (multiple forms in one cell separated by ' / ')",
+        "# form_id rule: F_<taxon_id>_<concept_id>_<k:02d> (1-based index k in cell, e.g. F_L01_CONCEPT_044_01; tools also accept '<taxon_id>:<concept_id>' or '<taxon_id>:<concept_id>#<k>').",
+    ]
+    full_grid_text = "\n".join(
+        [*grid_header_lines, *(entry[3] for entry in concept_entries)]
     )
-    tsv_lines = ["[FORMS_TSV]", tsv_header]
-    for fid, tid, cid, segs, meta_str in form_rows:
-        if meta_str:
-            tsv_lines.append(f"{fid}\t{tid}\t{cid}\t{segs}\t{meta_str}")
-        else:
-            tsv_lines.append(f"{fid}\t{tid}\t{cid}\t{segs}")
-    sections.append("\n".join(tsv_lines))
+    if _estimate_inline_lexicon_tokens(full_grid_text) <= max_inline_lexicon_tokens:
+        shown_entries = concept_entries
+        remaining_cids: list[str] = []
+    else:
+        prioritized = sorted(concept_entries, key=lambda entry: (-entry[2], entry[0]))
+        used_tokens = _estimate_inline_lexicon_tokens("\n".join(grid_header_lines))
+        selected_indices: set[int] = set()
+        for idx, _cid, _cov, row in prioritized:
+            row_tokens = _estimate_inline_lexicon_tokens("\n" + row)
+            if used_tokens + row_tokens <= max_inline_lexicon_tokens:
+                selected_indices.add(idx)
+                used_tokens += row_tokens
+            else:
+                break
+        shown_entries = [entry for entry in concept_entries if entry[0] in selected_indices]
+        remaining_cids = [entry[1] for entry in concept_entries if entry[0] not in selected_indices]
+
+    grid_lines = [*grid_header_lines, *(entry[3] for entry in shown_entries)]
+    if remaining_cids:
+        grid_lines.append(
+            f"[FORMS_GRID_OVERFLOW: showed {len(shown_entries)}/{len(concept_entries)} concepts; "
+            f"remaining concept_ids=[{', '.join(remaining_cids)}] -> inspect via read_lexicon_slice]"
+        )
+    sections.append("\n".join(grid_lines))
+
+    shown_cid_set = {entry[1] for entry in shown_entries}
+    meta_lines: list[str] = []
+    for form in wl.forms:
+        if remaining_cids and form.concept_id not in shown_cid_set:
+            continue
+        meta = _extract_non_default_form_meta(form)
+        if meta:
+            meta_json = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+            meta_lines.append(f"{form.form_id}\t{meta_json}")
+    if meta_lines:
+        sections.append("\n".join(["[FORM_META]", *meta_lines]))
 
     if wl.include_paradigms and wl.paradigms:
         paradigm_taxa = sorted({p.variety_id for p in wl.paradigms})
@@ -1857,6 +2016,7 @@ __all__ = [
     "DEFAULT_FAMILY_MAX_TOOL_CALLS",
     "DEFAULT_FAMILY_MAX_TURNS",
     "DEFAULT_FAMILY_SYSTEM_INSTRUCTIONS",
+    "DEFAULT_MAX_INLINE_LEXICON_TOKENS",
     "FamilySessionContext",
     "FamilySessionOrchestrator",
     "FamilySessionResult",

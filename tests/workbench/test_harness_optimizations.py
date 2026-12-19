@@ -64,7 +64,9 @@ from cognate_reconstruction.agent.tools.topology_tools import (
 )
 from cognate_reconstruction.agent.tools.workspace_tools import (
     FinalizeReconstructionArgs,
+    ReadLexiconSliceArgs,
     finalize_reconstruction,
+    read_lexicon_slice,
 )
 from cognate_reconstruction.evaluation.substance_critic import (
     evaluate_real_run_substance_v2,
@@ -203,17 +205,21 @@ def test_compact_initial_family_user_message_size_and_zero_loss() -> None:
     assert "[LEAF_PHONEME_CLASSES]" in compact_msg
     assert "$FRONT_VOWEL: e i" in compact_msg
     assert "$STOP: k p t" in compact_msg
-    assert "[FORMS_TSV]\nform_id\ttaxon_id\tconcept_id\tsegments\n" in compact_msg
-    assert "form_id\ttaxon_id\tconcept_id\tsegments\tmeta" not in compact_msg
+    assert "[LEXICON_PROFILE]" in compact_msg
+    assert "[FORMS_GRID]" in compact_msg
+    assert compact_msg.index("[LEXICON_PROFILE]") < compact_msg.index("[FORMS_GRID]")
+    assert "[FORMS_TSV]" not in compact_msg
+    assert "[FORM_META]" not in compact_msg
+    assert "[FORMS_GRID_OVERFLOW:" not in compact_msg
+    # Non-canonical IDs (West:C001:1) carry explicit ID tag before ' = ' preserving phoneme spacing
+    for cid in wl.concept_ids:
+        assert f"\n{cid}: West[West:{cid}:1] = " in compact_msg
     for form in wl.forms:
-        expected_row = (
-            f"{form.form_id}\t{form.taxon_id}\t{form.concept_id}\t"
-            f"{' '.join(form.segments)}"
-        )
-        assert expected_row in compact_msg
+        expected_cell = f"{form.taxon_id}[{form.form_id}] = {' '.join(form.segments)}"
+        assert expected_cell in compact_msg
 
     # 1B. Non-default promoted taxa, form metadata, paradigms, partial_priors, prompt_priors
-    # are all preserved losslessly.
+    # are all preserved losslessly via [FORMS_GRID] + sparse [FORM_META].
     concepts10 = tuple(f"C{i:03d}" for i in range(1, 11))
     rich_forms: list[InputForm] = []
     for idx, cid in enumerate(concepts10):
@@ -310,27 +316,30 @@ def test_compact_initial_family_user_message_size_and_zero_loss() -> None:
     assert "promoted_inventory=[a o p t]" in msg_rich
     assert "subsession_checkpoint_ref=sub_s1/checkpoint.json" in msg_rich
     assert "$VOWEL [scope=ISO]: a o" in msg_rich
-    assert "[FORMS_TSV]\nform_id\ttaxon_id\tconcept_id\tsegments\tmeta\n" in msg_rich
+    assert "[FORMS_GRID]" in msg_rich
+    assert "[FORM_META]" in msg_rich
+    assert msg_rich.index("[FORMS_GRID]") < msg_rich.index("[FORM_META]")
+    assert (
+        "C001: Proto_Sub[Proto_Sub:C001:1] = p a t a | "
+        "Proto_Sub[Proto_Sub:C001:relic] = p a t o | ISO[ISO:C001:1] = p o t o"
+        in msg_rich
+    )
 
-    # Parse back TSV meta column on C001 promoted form and C001 attested form
-    rows_by_fid: dict[str, list[str]] = {}
-    in_tsv = False
+    # Parse back sparse [FORM_META] section: ONLY non-default forms appear!
+    meta_by_fid: dict[str, dict[str, Any]] = {}
+    in_meta = False
     for line in msg_rich.splitlines():
-        if line == "[FORMS_TSV]":
-            in_tsv = True
+        if line == "[FORM_META]":
+            in_meta = True
             continue
-        if in_tsv:
+        if in_meta:
             if not line or line.startswith("["):
-                in_tsv = False
+                in_meta = False
                 continue
-            if line.startswith("form_id\t"):
-                continue
-            parts = line.split("\t")
-            rows_by_fid[parts[0]] = parts
+            fid, meta_json = line.split("\t", 1)
+            meta_by_fid[fid] = json.loads(meta_json)
 
-    assert len(rows_by_fid["Proto_Sub:C001:1"]) == 5
-    meta_c1 = json.loads(rows_by_fid["Proto_Sub:C001:1"][4])
-    assert meta_c1 == {
+    assert meta_by_fid["Proto_Sub:C001:1"] == {
         "origin": "llm_reconstructed",
         "pos": "N",
         "candidate_rank": 1,
@@ -339,14 +348,12 @@ def test_compact_initial_family_user_message_size_and_zero_loss() -> None:
         "witness_role": "primary_proto",
         "witness_support_count": 2,
     }
-    # Attested form with default fields has NO 5th column
-    assert len(rows_by_fid["ISO:C001:1"]) == 4
-    # Attested form with non-default pos DOES carry compact meta
-    assert len(rows_by_fid["ISO:C002:1"]) == 5
-    assert json.loads(rows_by_fid["ISO:C002:1"][4]) == {"pos": "V"}
-    # Relic archaism preserved
-    meta_relic = json.loads(rows_by_fid["Proto_Sub:C001:relic"][4])
-    assert meta_relic["witness_role"] == "relic_archaism"
+    # Attested form with default fields is OMITTED from sparse [FORM_META]
+    assert "ISO:C001:1" not in meta_by_fid
+    # Attested form with non-default pos DOES appear in [FORM_META]
+    assert meta_by_fid["ISO:C002:1"] == {"pos": "V"}
+    # Relic archaism preserved losslessly
+    assert meta_by_fid["Proto_Sub:C001:relic"]["witness_role"] == "relic_archaism"
 
     assert "[PARADIGMS]" in msg_rich
     assert "inspect_paradigms" in msg_rich
@@ -356,6 +363,418 @@ def test_compact_initial_family_user_message_size_and_zero_loss() -> None:
     assert "cognate_clusters" not in msg_rich.split("[PARTIAL_STRUCTURED_PRIORS]", 1)[1].split("\n\n", 1)[0]
     assert "[INITIAL_LINGUIST_PRIORS source=field_notes]" in msg_rich
     assert "ISO shows archaic final vowel retention." in msg_rich
+
+
+def test_forms_grid_canonical_spacing_doublets_and_non_canonical_tags() -> None:
+    """Verify mandatory ' = ' spacing, ' / ' doublets, omitted missing cells, and mixed IDs."""
+    concepts = tuple(f"CONCEPT_{i:03d}" for i in range(1, 11))
+    taxa = (
+        TaxonSpec(taxon_id="L01"),
+        TaxonSpec(taxon_id="L02"),
+        TaxonSpec(taxon_id="L03"),
+    )
+    forms: list[InputForm] = [
+        InputForm(form_id="F_L01_CONCEPT_001_01", taxon_id="L01", concept_id="CONCEPT_001", segments=("k", "aː", "n", "aː", "n")),
+        InputForm(form_id="F_L02_CONCEPT_001_01", taxon_id="L02", concept_id="CONCEPT_001", segments=("k", "a", "n", "a", "n")),
+        InputForm(form_id="F_L03_CONCEPT_001_01", taxon_id="L03", concept_id="CONCEPT_001", segments=("k", "e", "n", "e", "n")),
+        # Doublet cell in L02
+        InputForm(form_id="F_L01_CONCEPT_002_01", taxon_id="L01", concept_id="CONCEPT_002", segments=("ts", "aː", "ts", "ɒ")),
+        InputForm(form_id="F_L02_CONCEPT_002_01", taxon_id="L02", concept_id="CONCEPT_002", segments=("ts", "a", "ts", "a")),
+        InputForm(form_id="F_L02_CONCEPT_002_02", taxon_id="L02", concept_id="CONCEPT_002", segments=("ts", "e", "ts", "e")),
+        InputForm(form_id="F_L03_CONCEPT_002_01", taxon_id="L03", concept_id="CONCEPT_002", segments=("ts", "e", "ts", "e")),
+        # Missing L02 cell -> omitted completely with no placeholder
+        InputForm(form_id="F_L01_CONCEPT_003_01", taxon_id="L01", concept_id="CONCEPT_003", segments=("p", "a", "t", "a")),
+        InputForm(form_id="F_L03_CONCEPT_003_01", taxon_id="L03", concept_id="CONCEPT_003", segments=("p", "e", "t", "e")),
+    ]
+    for cid in concepts[3:]:
+        for tid in ("L01", "L02", "L03"):
+            forms.append(
+                InputForm(
+                    form_id=f"F_{tid}_{cid}_01",
+                    taxon_id=tid,
+                    concept_id=cid,
+                    segments=("m", "a", "l", "a"),
+                )
+            )
+    ws = FamilyWorkspace(
+        WordlistInput(dataset_id="canonical_grid", taxa=taxa, concept_ids=concepts, forms=tuple(forms))
+    )
+    msg = build_initial_family_user_message(ws)
+    assert "[FORM_META]" not in msg
+    assert "CONCEPT_001: L01 = k aː n aː n | L02 = k a n a n | L03 = k e n e n" in msg
+    assert "CONCEPT_002: L01 = ts aː ts ɒ | L02 = ts a ts a / ts e ts e | L03 = ts e ts e" in msg
+    assert "CONCEPT_003: L01 = p a t a | L03 = p e t e" in msg
+    assert "—" not in msg
+
+    # Extract grid data lines and assert zero per-form '[...]' tags and mandatory ' = ' spacing
+    grid_block = msg.split("[FORMS_GRID]\n", 1)[1]
+    data_lines = [ln for ln in grid_block.splitlines() if ln and not ln.startswith("#")]
+    assert len(data_lines) == 10
+    for ln in data_lines:
+        assert "[" not in ln and "]" not in ln
+        _, _, body = ln.partition(": ")
+        for cell in body.split(" | "):
+            assert " = " in cell
+            lhs, rhs = cell.split(" = ", 1)
+            assert lhs in {"L01", "L02", "L03"}
+            assert rhs == rhs.strip() and not rhs.startswith("=")
+
+    # Mixed canonical + non-canonical forms (including non-canonical doublet + custom boundary tokens)
+    mixed_forms = list(forms)
+    mixed_forms[1] = InputForm(
+        form_id="f_custom_L02",
+        taxon_id="L02",
+        concept_id="CONCEPT_001",
+        segments=("k", "a", "n", "a", "n"),
+        morphological_boundary_tokens=frozenset({"+"}),
+    )
+    mixed_forms[4] = InputForm(
+        form_id="id1", taxon_id="L02", concept_id="CONCEPT_002", segments=("ts", "a", "ts", "a")
+    )
+    mixed_forms[5] = InputForm(
+        form_id="id2", taxon_id="L02", concept_id="CONCEPT_002", segments=("ts", "e", "ts", "e")
+    )
+    ws_mixed = FamilyWorkspace(
+        WordlistInput(dataset_id="mixed_grid", taxa=taxa, concept_ids=concepts, forms=tuple(mixed_forms))
+    )
+    msg_mixed = build_initial_family_user_message(ws_mixed)
+    assert (
+        "CONCEPT_001: L01 = k aː n aː n | L02[f_custom_L02] = k a n a n | L03 = k e n e n"
+        in msg_mixed
+    )
+    assert (
+        "CONCEPT_002: L01 = ts aː ts ɒ | L02[id1] = ts a ts a | L02[id2] = ts e ts e | L03 = ts e ts e"
+        in msg_mixed
+    )
+    assert "[FORM_META]" in msg_mixed
+    assert 'f_custom_L02\t{"morphological_boundary_tokens":["+"]}' in msg_mixed
+
+
+def test_workspace_resolve_form_ref_and_tool_wiring() -> None:
+    """Verify resolve_form_ref across canonical, shorthand, doublet #k, ambiguity, and all wired tools."""
+    import pytest
+
+    from cognate_reconstruction.workspace.cognacy import edit_cognate_clusters
+    from cognate_reconstruction.workspace.contact import (
+        check_loan_stratum,
+        link_semantic_shift,
+        mark_borrowing,
+    )
+    from cognate_reconstruction.workspace.lexical_repairs import (
+        apply_morpheme_pattern,
+        emend_form_orthography,
+    )
+
+    concepts = tuple(f"CONCEPT_{i:03d}" for i in range(1, 13))
+    taxa = (TaxonSpec(taxon_id="L01"), TaxonSpec(taxon_id="L02"), TaxonSpec(taxon_id="L03"))
+    forms: list[InputForm] = [
+        # CONCEPT_001: custom non-canonical form_id on L01, canonical on L02/L03
+        InputForm(form_id="custom_l01_c1", taxon_id="L01", concept_id="CONCEPT_001", segments=("p", "a", "t", "a")),
+        InputForm(form_id="F_L02_CONCEPT_001_01", taxon_id="L02", concept_id="CONCEPT_001", segments=("p", "a", "t", "a")),
+        InputForm(form_id="F_L03_CONCEPT_001_01", taxon_id="L03", concept_id="CONCEPT_001", segments=("p", "a", "t", "a")),
+        # CONCEPT_002: doublet in L02
+        InputForm(form_id="F_L01_CONCEPT_002_01", taxon_id="L01", concept_id="CONCEPT_002", segments=("k", "a", "n", "a")),
+        InputForm(form_id="F_L02_CONCEPT_002_01", taxon_id="L02", concept_id="CONCEPT_002", segments=("k", "a", "n", "a")),
+        InputForm(form_id="F_L02_CONCEPT_002_02", taxon_id="L02", concept_id="CONCEPT_002", segments=("q", "u", "r", "u")),
+        InputForm(form_id="F_L03_CONCEPT_002_01", taxon_id="L03", concept_id="CONCEPT_002", segments=("k", "a", "n", "a")),
+    ]
+    # CONCEPT_003..CONCEPT_012: include recurring -t a suffix on L01 for morpheme pattern testing
+    stems = (
+        ("m", "a", "l", "u"),
+        ("n", "o", "r", "i"),
+        ("s", "e", "p", "a"),
+        ("l", "i", "m", "o"),
+        ("r", "u", "k", "e"),
+        ("b", "a", "n", "o"),
+        ("d", "o", "s", "i"),
+        ("g", "e", "l", "u"),
+        ("v", "i", "r", "a"),
+        ("z", "o", "p", "e"),
+    )
+    for idx, cid in enumerate(concepts[2:]):
+        st = stems[idx]
+        l01_segs = (*st, "t", "a") if idx < 5 else st
+        forms.append(InputForm(form_id=f"F_L01_{cid}_01", taxon_id="L01", concept_id=cid, segments=l01_segs))
+        forms.append(InputForm(form_id=f"F_L02_{cid}_01", taxon_id="L02", concept_id=cid, segments=st))
+        forms.append(InputForm(form_id=f"F_L03_{cid}_01", taxon_id="L03", concept_id=cid, segments=st))
+
+    ws = FamilyWorkspace(
+        WordlistInput(dataset_id="resolve_ref_demo", taxa=taxa, concept_ids=concepts, forms=tuple(forms))
+    )
+
+    # 1. Exact ID, canonical ID over non-canonical underlying ID, shorthand, doublet #k
+    assert ws.resolve_form_ref("custom_l01_c1") == "custom_l01_c1"
+    assert ws.resolve_form_ref("F_L01_CONCEPT_001_01") == "custom_l01_c1"
+    assert ws.resolve_form_ref("L01:CONCEPT_001") == "custom_l01_c1"
+    assert ws.resolve_form_ref("L01:CONCEPT_001#1") == "custom_l01_c1"
+    assert ws.resolve_form_ref("F_L02_CONCEPT_002_02") == "F_L02_CONCEPT_002_02"
+    assert ws.resolve_form_ref("L02:CONCEPT_002#1") == "F_L02_CONCEPT_002_01"
+    assert ws.resolve_form_ref("L02:CONCEPT_002#2") == "F_L02_CONCEPT_002_02"
+
+    # 2. Ambiguous doublet without #k raises ambiguous-form-reference
+    with pytest.raises(ToolInputError) as exc_amb:
+        ws.resolve_form_ref("L02:CONCEPT_002")
+    assert exc_amb.value.code == "ambiguous-form-reference"
+    assert "F_L02_CONCEPT_002_01" in (exc_amb.value.remediation or "")
+    assert "L02:CONCEPT_002#1..#2" in (exc_amb.value.remediation or "")
+
+    # 3. Unknown / out-of-range raises unknown-form
+    with pytest.raises(ToolInputError) as exc_oob:
+        ws.resolve_form_ref("L02:CONCEPT_002#3")
+    assert exc_oob.value.code == "unknown-form"
+    with pytest.raises(ToolInputError) as exc_unk:
+        ws.resolve_form_ref("L99:CONCEPT_999")
+    assert exc_unk.value.code == "unknown-form"
+
+    # 4. End-to-end tool wiring with shorthand refs
+    stratum = check_loan_stratum(ws, form_id="L02:CONCEPT_002#2")
+    assert stratum.form_id == "F_L02_CONCEPT_002_02"
+
+    b_res = mark_borrowing(
+        ws,
+        rationale="Quarantine divergent L02 doublet #2 containing marginal uvular q.",
+        form_id="L02:CONCEPT_002#2",
+        status="borrowed",
+        donor="?",
+    )
+    assert b_res.form_id == "F_L02_CONCEPT_002_02"
+
+    s_res = link_semantic_shift(
+        ws,
+        rationale="Link cross-concept reflex between CONCEPT_008 and CONCEPT_009.",
+        source_concept_id="CONCEPT_008",
+        target_concept_id="CONCEPT_009",
+        linked_form_ids=("L01:CONCEPT_008", "L02:CONCEPT_009"),
+        root_concept_candidates=("CONCEPT_008", "CONCEPT_009"),
+        preferred_root_concept_id="CONCEPT_008",
+    )
+    assert s_res.linked_form_ids == ("F_L01_CONCEPT_008_01", "F_L02_CONCEPT_009_01")
+
+    cg_res = edit_cognate_clusters(
+        ws,
+        rationale="Merge L01 and L02 reflexes on CONCEPT_001 via shorthand refs.",
+        concept_id="CONCEPT_001",
+        action="merge_forms",
+        form_ids=("L01:CONCEPT_001", "L02:CONCEPT_001"),
+    )
+    assert any(
+        {"custom_l01_c1", "F_L02_CONCEPT_001_01"} <= set(cg.form_ids)
+        for cg in cg_res.updated_clusters
+    )
+
+    em_res = emend_form_orthography(
+        ws,
+        rationale="Correct verified fieldwork typo on L01 CONCEPT_010 stem vowel.",
+        ruling_out_untouched_retention="All sister languages attest /e/ in this position with zero regular shift.",
+        ruling_out_unrecognized_conditioning="No adjacent palatal or nasal trigger exists in this environment.",
+        ruling_out_borrowing_or_analogy="No donor language or paradigm neighbor has this vowel quality.",
+        form_id="L01:CONCEPT_010",
+        error_kind="ocr_glitch",
+        original_segments=("g", "e", "l", "u"),
+        emended_segments=("g", "a", "l", "u"),
+    )
+    assert em_res.form_id == "F_L01_CONCEPT_010_01"
+
+    mp_res = apply_morpheme_pattern(
+        ws,
+        rationale="Commit recurring -t a suffix across L01 while excluding root-internal CONCEPT_001 via shorthand ref.",
+        language_id="L01",
+        pattern_kind="suffix",
+        affix_segments=("t", "a"),
+        exclude_form_ids=("L01:CONCEPT_001",),
+        exclude_rationales={"L01:CONCEPT_001": "Root-internal -ta across all sister languages."},
+        dry_run=False,
+    )
+    assert mp_res.excluded_count == 1
+    assert "custom_l01_c1" not in mp_res.affected_form_ids
+    assert mp_res.matched_count == 5
+    assert mp_res.pattern_rule is not None
+    assert mp_res.pattern_rule.exclude_form_ids == ("custom_l01_c1",)
+    assert "custom_l01_c1" in mp_res.pattern_rule.exclude_rationales
+
+
+def test_lexicon_profile_frequent_edges_rare_segments_and_doublets() -> None:
+    """Verify [LEXICON_PROFILE] detects taxon-specific prefix/suffix edges, rare segs, and doublets."""
+    concepts = tuple(f"C{i:03d}" for i in range(1, 26))
+    taxa = (TaxonSpec(taxon_id="L01"), TaxonSpec(taxon_id="L02"), TaxonSpec(taxon_id="L03"))
+    base_stems = (
+        ("p", "o", "k", "u"),
+        ("k", "i", "n", "e"),
+        ("s", "u", "l", "o"),
+        ("n", "e", "r", "i"),
+        ("l", "o", "p", "u"),
+        ("r", "i", "s", "e"),
+        ("b", "u", "n", "o"),
+        ("d", "e", "l", "i"),
+    )
+    forms: list[InputForm] = []
+    for idx, cid in enumerate(concepts):
+        st = base_stems[idx % len(base_stems)]
+        # Make half of all stems end in shared inherited -a across ALL taxa (must NOT trigger frequent_edges!)
+        shared = (*st[:3], "a") if idx % 2 == 0 else st
+        # L01 attaches 2-seg suffix -t a on 8/25 forms (>= max(5, ceil(0.2*26))=6 and >= 2x median 0)
+        l01_segs = (*shared, "t", "a") if idx < 8 else (
+            ("q", *shared[1:]) if idx == 24 else shared
+        )
+        # L02 attaches 1-seg prefix m- on 7/25 forms (>= max(5, ceil(0.2*25))=5 and >= 2x median 0)
+        l02_segs = ("m", *shared) if idx < 7 else shared
+        l03_segs = shared
+        forms.append(InputForm(form_id=f"F_L01_{cid}_01", taxon_id="L01", concept_id=cid, segments=l01_segs))
+        forms.append(InputForm(form_id=f"F_L02_{cid}_01", taxon_id="L02", concept_id=cid, segments=l02_segs))
+        forms.append(InputForm(form_id=f"F_L03_{cid}_01", taxon_id="L03", concept_id=cid, segments=l03_segs))
+    # Add 1 doublet cell on L01 C020
+    forms.append(
+        InputForm(form_id="F_L01_C020_02", taxon_id="L01", concept_id="C020", segments=("v", "u", "r", "i"))
+    )
+
+    ws = FamilyWorkspace(
+        WordlistInput(dataset_id="profile_demo", taxa=taxa, concept_ids=concepts, forms=tuple(forms))
+    )
+    msg = build_initial_family_user_message(ws)
+    profile_block = msg.split("[LEXICON_PROFILE]\n", 1)[1].split("\n\n", 1)[0]
+    lines_by_taxon = {ln.split(": ", 1)[0]: ln for ln in profile_block.splitlines()}
+
+    assert "forms=26/25; doublets=1" in lines_by_taxon["L01"]
+    assert "rare_segs=[" in lines_by_taxon["L01"] and "q (1)" in lines_by_taxon["L01"]
+    assert "frequent_edges=[-t a (8/26)]" in lines_by_taxon["L01"]
+    assert "-a (" not in lines_by_taxon["L01"]
+
+    assert "forms=25/25" in lines_by_taxon["L02"]
+    assert "doublets=" not in lines_by_taxon["L02"]
+    assert "frequent_edges=[m- (7/25)]" in lines_by_taxon["L02"]
+
+    assert "forms=25/25" in lines_by_taxon["L03"]
+    assert "frequent_edges=" not in lines_by_taxon["L03"]
+
+
+def test_forms_grid_overflow_and_read_lexicon_slice_filtering_pagination() -> None:
+    """Verify max_inline_lexicon_tokens coverage-priority overflow + read_lexicon_slice filtering & status tags."""
+    from cognate_reconstruction.agent.compaction import (
+        InterruptibilityClass,
+        classify_tool_interruptibility,
+        is_mutating_tool,
+    )
+    from cognate_reconstruction.workspace.contact import mark_borrowing
+    from cognate_reconstruction.workspace.lexical_repairs import (
+        apply_morpheme_pattern,
+        emend_form_orthography,
+    )
+
+    concepts = tuple(f"C{i:03d}" for i in range(1, 21))
+    taxa = (TaxonSpec(taxon_id="L01"), TaxonSpec(taxon_id="L02"), TaxonSpec(taxon_id="L03"))
+    forms: list[InputForm] = []
+    for idx, cid in enumerate(concepts):
+        if idx < 5:
+            # Low-coverage concepts (1/3 taxa only)
+            forms.append(
+                InputForm(form_id=f"F_L01_{cid}_01", taxon_id="L01", concept_id=cid, segments=("z", "a", "m", "a"))
+            )
+        else:
+            # High-coverage concepts (3/3 taxa); first 5 carry -t a suffix in L01
+            l01_segs = ("p", "a", "k", "u", "t", "a") if idx < 10 else ("k", "i", "n", "o")
+            l02_segs = ("q", "a", "k", "u") if idx == 10 else ("p", "a", "k", "u")
+            l03_segs = ("p", "a", "k", "u")
+            forms.append(InputForm(form_id=f"F_L01_{cid}_01", taxon_id="L01", concept_id=cid, segments=l01_segs))
+            forms.append(InputForm(form_id=f"F_L02_{cid}_01", taxon_id="L02", concept_id=cid, segments=l02_segs))
+            forms.append(InputForm(form_id=f"F_L03_{cid}_01", taxon_id="L03", concept_id=cid, segments=l03_segs))
+
+    ws = FamilyWorkspace(
+        WordlistInput(dataset_id="overflow_slice_demo", taxa=taxa, concept_ids=concepts, forms=tuple(forms))
+    )
+
+    # 1. Overflow prioritizes highest-taxon-coverage concepts (C006..C020) over 1-taxon concepts (C001..C005)
+    msg_capped = build_initial_family_user_message(ws, max_inline_lexicon_tokens=320)
+    assert "[FORMS_GRID_OVERFLOW: showed " in msg_capped
+    assert "-> inspect via read_lexicon_slice]" in msg_capped
+    overflow_line = next(
+        ln for ln in msg_capped.splitlines() if ln.startswith("[FORMS_GRID_OVERFLOW:")
+    )
+    for low_cov_cid in ("C001", "C002", "C003", "C004", "C005"):
+        assert low_cov_cid in overflow_line
+        assert f"\n{low_cov_cid}: " not in msg_capped
+    assert "\nC006: L01 = p a k u t a | L02 = p a k u | L03 = p a k u" in msg_capped
+
+    # 2. Classification & prompt documentation check
+    assert classify_tool_interruptibility("read_lexicon_slice") is InterruptibilityClass.C
+    assert is_mutating_tool("read_lexicon_slice") is False
+    prompt = load_family_workspace_instructions()
+    assert "[FORMS_GRID]" in prompt
+    assert "[LEXICON_PROFILE]" in prompt
+    assert "read_lexicon_slice" in prompt
+
+    # 3. Mutate workspace with borrowing, orthography emendation, and morpheme suffix stripping
+    mark_borrowing(
+        ws,
+        rationale="Quarantine L02 C011 carrying exotic uvular q as borrowed.",
+        form_id="L02:C011",
+        status="borrowed",
+        donor="?",
+    )
+    emend_form_orthography(
+        ws,
+        rationale="Correct verified transcription typo on L03 C012.",
+        ruling_out_untouched_retention="No regular correspondence yields initial p here in other roots.",
+        ruling_out_unrecognized_conditioning="Environment is identical to all non-mutated stems.",
+        ruling_out_borrowing_or_analogy="No external donor or paradigm neighbor carries this variant.",
+        form_id="L03:C012",
+        error_kind="ocr_glitch",
+        original_segments=("p", "a", "k", "u"),
+        emended_segments=("b", "a", "k", "u"),
+    )
+    apply_morpheme_pattern(
+        ws,
+        rationale="Strip recurring -t a suffix across L01.",
+        language_id="L01",
+        pattern_kind="suffix",
+        affix_segments=("t", "a"),
+        dry_run=False,
+    )
+
+    # 4. read_lexicon_slice: inspect overflow concepts, active status tags, segment filters & pagination
+    res_overflow = read_lexicon_slice(
+        ReadLexiconSliceArgs(concept_ids=("C001", "C002")), ws, "slice-1"
+    )
+    assert res_overflow.total_matching_concepts == 2
+    assert res_overflow.returned_concept_count == 2
+    assert res_overflow.next_offset is None
+    assert "C001: L01 = z a m a" in res_overflow.rendered_grid
+    assert "C002: L01 = z a m a" in res_overflow.rendered_grid
+
+    res_status = read_lexicon_slice(
+        ReadLexiconSliceArgs(concept_ids=("C006", "C011", "C012")), ws, "slice-2"
+    )
+    assert "C006: L01 = p a k u [emended/stripped] | L02 = p a k u | L03 = p a k u" in res_status.rendered_grid
+    assert "C011: L01 = k i n o | L02 = q a k u [borrowed] | L03 = p a k u" in res_status.rendered_grid
+    assert "C012: L01 = k i n o | L02 = p a k u | L03 = b a k u [emended/stripped]" in res_status.rendered_grid
+
+    res_contains = read_lexicon_slice(
+        ReadLexiconSliceArgs(contains_segment="q"), ws, "slice-3"
+    )
+    assert res_contains.total_matching_concepts == 1
+    assert res_contains.rendered_grid.startswith("C011: ")
+
+    res_starts = read_lexicon_slice(
+        ReadLexiconSliceArgs(taxon_ids=("L01",), starts_with=("z", "a")), ws, "slice-4"
+    )
+    assert res_starts.total_matching_concepts == 5
+    assert "L02" not in res_starts.rendered_grid
+
+    res_ends = read_lexicon_slice(
+        ReadLexiconSliceArgs(taxon_ids=("L01",), ends_with=("n", "o")), ws, "slice-5"
+    )
+    assert res_ends.total_matching_concepts == 10
+
+    # Pagination
+    page1 = read_lexicon_slice(ReadLexiconSliceArgs(limit=6, offset=0), ws, "slice-p1")
+    assert page1.total_matching_concepts == 20
+    assert page1.returned_concept_count == 6
+    assert page1.next_offset == 6
+    page2 = read_lexicon_slice(ReadLexiconSliceArgs(limit=6, offset=6), ws, "slice-p2")
+    assert page2.returned_concept_count == 6
+    assert page2.next_offset == 12
+    page4 = read_lexicon_slice(ReadLexiconSliceArgs(limit=6, offset=18), ws, "slice-p4")
+    assert page4.returned_concept_count == 2
+    assert page4.next_offset is None
 
 
 # ---------------------------------------------------------------------------

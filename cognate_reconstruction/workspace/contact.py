@@ -140,13 +140,8 @@ def mark_borrowing(
 ) -> MarkBorrowingResult:
     """Quarantine, watchlist, update in-place, or clear borrowing metadata on ``form_id``."""
     snap = workspace.current_snapshot
-    form = workspace.forms_by_id.get(form_id)
-    if form is None:
-        _raise_tool_error(
-            f"Unknown form_id {form_id!r} in mark_borrowing.",
-            code="unknown-form",
-            remediation="Supply a valid form_id from WordlistInput.forms.",
-        )
+    form_id = workspace.resolve_form_ref(form_id)
+    form = workspace.forms_by_id[form_id]
 
     recipient_taxon = form.taxon_id
     concept_id = form.concept_id
@@ -407,13 +402,8 @@ def check_loan_stratum(
 ) -> CheckLoanStratumResult:
     """Run ``ForwardRuleEngine`` across donor stages & recipient rule prefixes ``(p, q)`` + exotic segments."""
     snap = workspace.current_snapshot
-    form = workspace.forms_by_id.get(form_id)
-    if form is None:
-        _raise_tool_error(
-            f"Unknown form_id {form_id!r} in check_loan_stratum.",
-            code="unknown-form",
-            remediation="Supply a valid form_id from WordlistInput.forms.",
-        )
+    form_id = workspace.resolve_form_ref(form_id)
+    form = workspace.forms_by_id[form_id]
 
     recipient_taxon = form.taxon_id
     concept_id = form.concept_id
@@ -822,13 +812,13 @@ def link_semantic_shift(
             remediation="Choose preferred_root_concept_id from root_concept_candidates, or pass null.",
         )
 
-    ordered_fids = tuple(linked_form_ids)
-    if len(ordered_fids) < 2:
+    if len(linked_form_ids) < 2:
         _raise_tool_error(
             "link_semantic_shift requires at least 2 linked_form_ids.",
             code="invalid-semantic-shift",
             remediation="Provide >= 2 cognate form_ids spanning >= 2 taxa across both concepts.",
         )
+    ordered_fids = tuple(workspace.resolve_form_ref(fid) for fid in linked_form_ids)
     if len(set(ordered_fids)) != len(ordered_fids):
         _raise_tool_error(
             f"Duplicate form_ids in linked_form_ids: {list(ordered_fids)}.",
@@ -840,13 +830,7 @@ def link_semantic_shift(
     touched_taxa: set[str] = set()
     seen_concepts: set[str] = set()
     for fid in ordered_fids:
-        form = workspace.forms_by_id.get(fid)
-        if form is None:
-            _raise_tool_error(
-                f"Unknown form_id {fid!r} in link_semantic_shift.",
-                code="unknown-form",
-                remediation="Supply valid form_ids from WordlistInput.forms.",
-            )
+        form = workspace.forms_by_id[fid]
         if form.concept_id not in allowed_concepts:
             _raise_tool_error(
                 f"Form {fid!r} belongs to concept {form.concept_id!r}, outside "

@@ -2606,20 +2606,15 @@ def workspace_segment_morphemes(
     seen_fids: set[str] = set()
     updates: dict[str, tuple[str, ...]] = {}
     for item in args.segmentations:
-        if item.form_id in seen_fids:
+        resolved_fid = workspace.resolve_form_ref(item.form_id)
+        if resolved_fid in seen_fids:
             raise ToolInputError(
-                f"Duplicate form_id {item.form_id!r} in segment_morphemes.",
+                f"Duplicate form_id {resolved_fid!r} in segment_morphemes.",
                 code="overlay-invalid-edit",
                 remediation="Edit each form_id at most once per segment_morphemes call.",
             )
-        seen_fids.add(item.form_id)
-        orig = workspace.forms_by_id.get(item.form_id)
-        if orig is None:
-            raise ToolInputError(
-                f"Unknown form_id {item.form_id!r} in segment_morphemes.",
-                code="unknown-form",
-                remediation="Supply valid form_ids from WordlistInput.",
-            )
+        seen_fids.add(resolved_fid)
+        orig = workspace.forms_by_id[resolved_fid]
         if orig.origin != "attested":
             raise ToolInputError(
                 f"segment_morphemes is restricted strictly to origin='attested' forms; "
@@ -2633,19 +2628,19 @@ def workspace_segment_morphemes(
                     f"concept_id={orig.concept_id!r}) and update via revise_promoted_proto_form."
                 ),
             )
-        em = workspace.current_snapshot.orthography_emendations.get(item.form_id)
+        em = workspace.current_snapshot.orthography_emendations.get(resolved_fid)
         base_raw_segs = em.emended_segments if em is not None else orig.segments
         orig_phon = tuple(t for t in base_raw_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
         new_segs = tuple(unicodedata.normalize("NFC", t) for t in item.segments)
         new_phon = tuple(t for t in new_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
         if orig_phon != new_phon:
             raise ToolInputError(
-                f"segment_morphemes must preserve exact phonetic segments on {item.form_id!r}: "
+                f"segment_morphemes must preserve exact phonetic segments on {resolved_fid!r}: "
                 f"expected {list(orig_phon)}, got {list(new_phon)}.",
                 code="overlay-invalid-edit",
                 remediation="Insert or remove only '+' or '-' boundary tokens.",
             )
-        updates[item.form_id] = new_segs
+        updates[resolved_fid] = new_segs
 
     cur_snap = workspace.current_snapshot
     base_id = args.base_overlay_id or cur_snap.active_segmentation_overlay_id

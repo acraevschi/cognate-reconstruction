@@ -120,6 +120,8 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "unknown-node": ToolErrorCategory.PROTOCOL,
         # A referenced form ID does not exist.
         "unknown-form": ToolErrorCategory.PROTOCOL,
+        # A shorthand '<taxon_id>:<concept_id>' matched multiple doublet forms in one cell.
+        "ambiguous-form-reference": ToolErrorCategory.PROTOCOL,
         # The alignment backend refused the requested selection.
         "alignment-failed": ToolErrorCategory.PROTOCOL,
         # An anomaly cites a form or concept outside the active evidence.

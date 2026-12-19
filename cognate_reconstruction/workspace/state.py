@@ -314,6 +314,16 @@ class FamilyWorkspace:
         self.forms_by_id: dict[str, InputForm] = {
             form.form_id: form for form in wordlist_input.forms
         }
+        forms_by_cell_lists: dict[tuple[str, str], list[InputForm]] = {}
+        for form in wordlist_input.forms:
+            forms_by_cell_lists.setdefault((form.taxon_id, form.concept_id), []).append(form)
+        self._forms_by_cell: dict[tuple[str, str], tuple[InputForm, ...]] = {
+            cell: tuple(cell_forms) for cell, cell_forms in forms_by_cell_lists.items()
+        }
+        self._canonical_ref_to_form_id: dict[str, str] = {}
+        for (tid, cid), cell_forms in self._forms_by_cell.items():
+            for idx, form in enumerate(cell_forms, start=1):
+                self._canonical_ref_to_form_id[f"F_{tid}_{cid}_{idx:02d}"] = form.form_id
         self._event_listeners: list[EventListener] = (
             [event_listener] if event_listener is not None else []
         )
@@ -625,6 +635,80 @@ class FamilyWorkspace:
         """Return the attached in-memory ``PromotedCladeDossier`` for ``taxon_id`` if present."""
         return self._promoted_clade_dossiers.get(taxon_id)
 
+    def resolve_form_ref(self, raw_ref: str) -> str:
+        """Resolve an exact ``form_id``, canonical ``F_<taxon>_<concept>_<k:02d>``, or ``<taxon>:<concept>[#<k>]`` ref.
+
+        Returns the underlying ``InputForm.form_id`` present in ``self.forms_by_id``.
+        Raises ``ToolInputError`` with ``code='ambiguous-form-reference'`` when
+        ``<taxon_id>:<concept_id>`` omits ``#<k>`` on a doublet cell, or
+        ``code='unknown-form'`` when no matching form exists.
+        """
+        if raw_ref in self.forms_by_id:
+            return raw_ref
+        ref = raw_ref.strip()
+        if ref in self.forms_by_id:
+            return ref
+        canonical_hit = self._canonical_ref_to_form_id.get(ref)
+        if canonical_hit is not None:
+            return canonical_hit
+
+        from cognate_reconstruction.agent.error_codes import ToolInputError
+
+        base_ref = ref
+        explicit_k: int | None = None
+        if "#" in ref:
+            left, _, suffix = ref.rpartition("#")
+            if suffix.isdigit():
+                explicit_k = int(suffix)
+                base_ref = left
+
+        if ":" in base_ref:
+            tid, _, cid = base_ref.partition(":")
+            cell_forms = self._forms_by_cell.get((tid, cid))
+            if cell_forms is None:
+                for known_tid in self.taxa_by_id:
+                    prefix = f"{known_tid}:"
+                    if base_ref.startswith(prefix):
+                        cand_cid = base_ref[len(prefix) :]
+                        hit = self._forms_by_cell.get((known_tid, cand_cid))
+                        if hit is not None:
+                            tid, cid, cell_forms = known_tid, cand_cid, hit
+                            break
+            if cell_forms is not None:
+                matching_form_ids = [f.form_id for f in cell_forms]
+                if explicit_k is not None:
+                    if 1 <= explicit_k <= len(cell_forms):
+                        return cell_forms[explicit_k - 1].form_id
+                    raise ToolInputError(
+                        f"Form reference {raw_ref!r} index #{explicit_k} is out of range for "
+                        f"cell ({tid}, {cid}) with {len(cell_forms)} form(s).",
+                        code="unknown-form",
+                        remediation=(
+                            f"Specify one of {matching_form_ids} or "
+                            f"{tid}:{cid}#1..#{len(matching_form_ids)}."
+                        ),
+                    )
+                if len(cell_forms) == 1:
+                    return cell_forms[0].form_id
+                raise ToolInputError(
+                    f"Ambiguous form reference {raw_ref!r}: cell ({tid}, {cid}) has "
+                    f"{len(matching_form_ids)} forms ({matching_form_ids}).",
+                    code="ambiguous-form-reference",
+                    remediation=(
+                        f"Specify one of {matching_form_ids} or "
+                        f"{tid}:{cid}#1..#{len(matching_form_ids)}."
+                    ),
+                )
+
+        raise ToolInputError(
+            f"Unknown form_id {raw_ref!r}.",
+            code="unknown-form",
+            remediation=(
+                "Supply a valid form_id from [FORMS_GRID] (e.g. 'F_<taxon_id>_<concept_id>_01', "
+                "'<taxon_id>:<concept_id>', or '<taxon_id>:<concept_id>#<k>')."
+            ),
+        )
+
     def descendant_leaves(self, node_id: str) -> frozenset[str]:
         """Return the set of leaf taxon IDs descending from ``node_id`` in the current snapshot."""
         nodes = self.current_snapshot.nodes
@@ -881,6 +965,12 @@ class FamilyWorkspace:
         """Pure read-only paginated inspection of all 9 FamilyWorkspace ledgers."""
         snap = self.current_snapshot
         items: list[dict[str, Any]] = []
+        resolved_scope_fid: str | None = None
+        if scope is not None:
+            try:
+                resolved_scope_fid = self.resolve_form_ref(scope)
+            except Exception:
+                resolved_scope_fid = None
 
         def _taxon_for_form(fid: str) -> str | None:
             if fid in self.forms_by_id:
@@ -906,7 +996,11 @@ class FamilyWorkspace:
                     )
         elif kind == "borrowings":
             for b in sorted(snap.borrowings.values(), key=lambda x: x.borrowing_id):
-                if scope and scope not in (b.taxon_id, b.donor, b.concept_id, b.form_id):
+                if (
+                    scope
+                    and scope not in (b.taxon_id, b.donor, b.concept_id, b.form_id)
+                    and resolved_scope_fid != b.form_id
+                ):
                     continue
                 if unresolved_only and not (b.status == "borrowed" and b.donor == "?"):
                     continue
@@ -934,7 +1028,11 @@ class FamilyWorkspace:
             for em in sorted(
                 snap.orthography_emendations.values(), key=lambda x: x.emendation_id
             ):
-                if scope and scope not in (em.taxon_id, em.concept_id, em.form_id):
+                if (
+                    scope
+                    and scope not in (em.taxon_id, em.concept_id, em.form_id)
+                    and resolved_scope_fid != em.form_id
+                ):
                     continue
                 items.append(em.model_dump(mode="json"))
         elif kind == "promoted_proto_revisions":

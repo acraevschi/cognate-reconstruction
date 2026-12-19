@@ -60,6 +60,7 @@ from cognate_reconstruction.agent.tools.registry import ToolRegistry, ToolSpec
 from cognate_reconstruction.agent.tools.workspace_tools import (
     CompactContextArgs,
     QueryWorkspaceLedgerArgs,
+    ReadLexiconSliceArgs,
     ReadWorkingBoardArgs,
     SetBoardFocusArgs,
     default_workspace_tool_registry,
@@ -541,6 +542,7 @@ def test_set_board_focus_query_ledger_and_voluntary_compact_context() -> None:
     # Strict omission of rationale on read-only workspace tools
     for tool_name, cls in (
         ("read_working_board", ReadWorkingBoardArgs),
+        ("read_lexicon_slice", ReadLexiconSliceArgs),
         ("query_workspace_ledger", QueryWorkspaceLedgerArgs),
     ):
         for schema in (
@@ -799,6 +801,7 @@ def test_4class_interruptibility_mixed_batch_prefix_drain_and_suffix_deferral() 
     assert classify_tool_interruptibility("verify_family_derivation") is InterruptibilityClass.C
     assert classify_tool_interruptibility("test_proto_assembly") is InterruptibilityClass.C
     assert classify_tool_interruptibility("read_working_board") is InterruptibilityClass.C
+    assert classify_tool_interruptibility("read_lexicon_slice") is InterruptibilityClass.C
     assert classify_tool_interruptibility("query_workspace_ledger") is InterruptibilityClass.C
 
     # Build a test registry with A2 (mark_borrowing), bulky C (verify_branch_derivation), and B (finalize_reconstruction)

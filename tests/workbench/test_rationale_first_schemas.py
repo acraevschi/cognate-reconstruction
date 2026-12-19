@@ -38,6 +38,7 @@ from cognate_reconstruction.agent.tools.topology_tools import (
 from cognate_reconstruction.agent.tools.workspace_tools import (
     CompactContextArgs,
     QueryWorkspaceLedgerArgs,
+    ReadLexiconSliceArgs,
     ReadWorkingBoardArgs,
     SetBoardFocusArgs,
 )
@@ -828,6 +829,7 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
     }
     expected_read_only: dict[str, type[Any]] = {
         "read_working_board": ReadWorkingBoardArgs,
+        "read_lexicon_slice": ReadLexiconSliceArgs,
         "query_workspace_ledger": QueryWorkspaceLedgerArgs,
         "test_clade_consistency": TestCladeConsistencyArgs,
         "diagnose_root_asymmetries": DiagnoseRootAsymmetriesArgs,

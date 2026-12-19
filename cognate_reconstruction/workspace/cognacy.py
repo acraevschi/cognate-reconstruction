@@ -859,13 +859,13 @@ def edit_cognate_clusters(
             remediation="Pass a valid concept_id from WordlistInput.concept_ids.",
         )
 
-    ordered_fids = tuple(form_ids)
-    if not ordered_fids:
+    if not form_ids:
         _raise_tool_error(
             "edit_cognate_clusters requires at least one form_id.",
             code="invalid-cognate-edit",
             remediation="Supply one or more valid form_ids.",
         )
+    ordered_fids = tuple(workspace.resolve_form_ref(fid) for fid in form_ids)
     if len(set(ordered_fids)) != len(ordered_fids):
         _raise_tool_error(
             f"Duplicate form_ids in edit_cognate_clusters: {list(ordered_fids)}.",
@@ -881,13 +881,7 @@ def edit_cognate_clusters(
 
     touched_taxa: set[str] = set()
     for fid in ordered_fids:
-        form = workspace.forms_by_id.get(fid)
-        if form is None:
-            _raise_tool_error(
-                f"Unknown form_id {fid!r} in edit_cognate_clusters.",
-                code="unknown-form",
-                remediation="Supply valid form_ids from WordlistInput.forms.",
-            )
+        form = workspace.forms_by_id[fid]
         if form.concept_id != concept_id and fid not in shift_members_for_concept:
             _raise_tool_error(
                 f"Form {fid!r} belongs to concept {form.concept_id!r}, not {concept_id!r}.",

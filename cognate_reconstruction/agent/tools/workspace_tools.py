@@ -1,14 +1,16 @@
-"""Workspace board, ledger query, and voluntary compaction tools.
+"""Workspace board, ledger query, lexicon slice, and voluntary compaction tools.
 
 Follows strict rationale-first Pydantic field ordering:
 - Mutating / milestone tools (``set_board_focus``, ``compact_context``) declare
   ``rationale`` strictly as key #1.
-- Pure read-only tools (``read_working_board``, ``query_workspace_ledger``)
-  strictly omit ``rationale``.
+- Pure read-only tools (``read_working_board``, ``read_lexicon_slice``,
+  ``query_workspace_ledger``) strictly omit ``rationale``.
 """
 
 from __future__ import annotations
 
+import unicodedata
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,7 +23,9 @@ from cognate_reconstruction.evaluation.substance_critic import (
     SubstanceV2Finding,
     evaluate_real_run_substance_v2,
 )
+from cognate_reconstruction.forward.synthesizer import resolve_leaf_active_forms
 from cognate_reconstruction.schemas.common import (
+    MORPHOLOGICAL_BOUNDARY_TOKENS,
     MinLen10Str,
     MinLen12Str,
     MinLen16Str,
@@ -118,6 +122,87 @@ class QueryWorkspaceLedgerResult(WorkbenchModel):
     limit: int = Field(ge=1, le=200)
     next_offset: int | None = Field(default=None, ge=0)
     items: tuple[dict[str, Any], ...] = ()
+
+
+class ReadLexiconSliceArgs(WorkbenchModel):
+    """Pure read-only paginated filter & inspection of active wordlist forms (no rationale)."""
+
+    concept_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Optional concept_id filter; empty inspects all concepts in wordlist order.",
+    )
+    taxon_ids: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Optional taxon_id filter; empty inspects all taxa in wordlist order.",
+    )
+    starts_with: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Optional leading segment sequence filter matched against active phonetic forms.",
+    )
+    ends_with: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Optional trailing segment sequence filter matched against active phonetic forms.",
+    )
+    contains_segment: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional single segment token filter matched against active forms.",
+    )
+    limit: int = Field(
+        default=50,
+        ge=1,
+        le=150,
+        description="Maximum matching concept rows returned on this page (1..150).",
+    )
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description="0-based offset across matching concepts for pagination.",
+    )
+
+
+class ReadLexiconSliceResult(WorkbenchModel):
+    """Compact read-only slice of active forms in tokenizer-safe ``[FORMS_GRID]`` format."""
+
+    rev: int = Field(ge=0)
+    total_matching_concepts: int = Field(ge=0)
+    returned_concept_count: int = Field(ge=0)
+    next_offset: int | None = Field(default=None, ge=0)
+    rendered_grid: str = ""
+
+
+def format_forms_grid_row(
+    concept_id: str,
+    taxa_order: Sequence[str],
+    cells_by_taxon: Mapping[str, Sequence[tuple[str, Sequence[str], str]]],
+) -> str | None:
+    """Render one tokenizer-safe ``[FORMS_GRID]`` row with mandatory spaces around ``=``.
+
+    Each item in ``cells_by_taxon[taxon_id]`` is ``(form_id, segments, status_suffix)``.
+    Cells whose forms all match canonical ``F_<taxon_id>_<concept_id>_<k:02d>`` emit
+    zero per-form ID tags (joining doublets with ``' / '``); any cell containing a
+    non-canonical ``form_id`` renders explicit ``<taxon_id>[<form_id>] = <segments>``
+    entries separated by ``' | '`` so every phoneme stays space-separated on both sides.
+    """
+    cell_parts: list[str] = []
+    for taxon_id in taxa_order:
+        cell_forms = cells_by_taxon.get(taxon_id)
+        if not cell_forms:
+            continue
+        all_canonical = all(
+            fid == f"F_{taxon_id}_{concept_id}_{k:02d}"
+            for k, (fid, _segs, _suffix) in enumerate(cell_forms, start=1)
+        )
+        if all_canonical:
+            rendered_forms = " / ".join(
+                f"{' '.join(segs)}{suffix}" for _fid, segs, suffix in cell_forms
+            )
+            cell_parts.append(f"{taxon_id} = {rendered_forms}")
+        else:
+            for fid, segs, suffix in cell_forms:
+                cell_parts.append(f"{taxon_id}[{fid}] = {' '.join(segs)}{suffix}")
+    if not cell_parts:
+        return None
+    return f"{concept_id}: {' | '.join(cell_parts)}"
 
 
 class CompactContextArgs(WorkbenchModel):
@@ -299,6 +384,168 @@ def query_workspace_ledger(
         limit=data["limit"],
         next_offset=data["next_offset"],
         items=tuple(data["items"]),
+    )
+
+
+def read_lexicon_slice(
+    raw_arguments: WorkbenchModel,
+    context: Any,
+    call_id: str,
+) -> ReadLexiconSliceResult:
+    """Return a compact read-only paginated slice of active wordlist forms in ``[FORMS_GRID]`` format."""
+    del call_id
+    arguments = ReadLexiconSliceArgs.model_validate(raw_arguments)
+    workspace = _resolve_workspace(context)
+    wl = workspace.wordlist_input
+    snap = workspace.current_snapshot
+
+    if arguments.taxon_ids:
+        unknown_taxa = [t for t in arguments.taxon_ids if t not in workspace.taxa_by_id]
+        if unknown_taxa:
+            raise ToolInputError(
+                f"read_lexicon_slice references unknown taxon_ids: {unknown_taxa}.",
+                code="unknown-node",
+                remediation=f"Choose taxon_ids from {list(wl.taxon_ids)}.",
+            )
+        target_taxa = tuple(dict.fromkeys(arguments.taxon_ids))
+    else:
+        target_taxa = wl.taxon_ids
+
+    valid_concepts = set(wl.concept_ids)
+    if arguments.concept_ids:
+        unknown_concepts = [c for c in arguments.concept_ids if c not in valid_concepts]
+        if unknown_concepts:
+            raise ToolInputError(
+                f"read_lexicon_slice references unknown concept_ids: {unknown_concepts}.",
+                code="empty-scope",
+                remediation="Supply concept_ids present in WordlistInput.concept_ids.",
+            )
+        target_concepts = tuple(dict.fromkeys(arguments.concept_ids))
+    else:
+        target_concepts = wl.concept_ids
+
+    starts_with_norm = tuple(unicodedata.normalize("NFC", s) for s in arguments.starts_with)
+    ends_with_norm = tuple(unicodedata.normalize("NFC", s) for s in arguments.ends_with)
+    contains_norm = (
+        unicodedata.normalize("NFC", arguments.contains_segment)
+        if arguments.contains_segment is not None
+        else None
+    )
+    has_seg_filter = bool(starts_with_norm or ends_with_norm or contains_norm is not None)
+
+    active_by_fid: dict[str, tuple[str, ...]] = {}
+    for tid in target_taxa:
+        resolved_map, _ = resolve_leaf_active_forms(
+            workspace,
+            tid,
+            concept_ids=target_concepts,
+            exclude_borrowed=False,
+            apply_morpheme_patterns=True,
+            include_relic_archaisms=True,
+            apply_semantic_shifts=False,
+        )
+        for flist in resolved_map.values():
+            for rf in flist:
+                active_by_fid[rf.form_id] = rf.segments
+
+    # Pre-group forms in deterministic WordlistInput.forms order by (concept_id, taxon_id)
+    target_taxon_set = set(target_taxa)
+    target_concept_set = set(target_concepts)
+    raw_cells: dict[str, dict[str, list[Any]]] = {}
+    for form in wl.forms:
+        if form.taxon_id not in target_taxon_set or form.concept_id not in target_concept_set:
+            continue
+        raw_cells.setdefault(form.concept_id, {}).setdefault(form.taxon_id, []).append(form)
+
+    def _matches_filters(segs: tuple[str, ...]) -> bool:
+        phon = tuple(t for t in segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
+        if starts_with_norm and (
+            len(phon) < len(starts_with_norm) or phon[: len(starts_with_norm)] != starts_with_norm
+        ):
+            return False
+        if ends_with_norm and (
+            len(phon) < len(ends_with_norm) or phon[-len(ends_with_norm) :] != ends_with_norm
+        ):
+            return False
+        if contains_norm is not None:
+            if contains_norm in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                if contains_norm not in segs:
+                    return False
+            elif contains_norm not in phon:
+                return False
+        return True
+
+    matching_rows: list[str] = []
+    for cid in target_concepts:
+        by_tid = raw_cells.get(cid)
+        if not by_tid:
+            continue
+        rendered_cells: dict[str, list[tuple[str, tuple[str, ...], str]]] = {}
+        concept_matched = not has_seg_filter
+        for tid in target_taxa:
+            c_forms = by_tid.get(tid)
+            if not c_forms:
+                continue
+            entries: list[tuple[str, tuple[str, ...], str]] = []
+            for form in c_forms:
+                raw_segs = tuple(unicodedata.normalize("NFC", t) for t in form.segments)
+                b_ann = snap.borrowings.get(form.form_id)
+                is_borrowed = b_ann is not None and b_ann.status == "borrowed"
+                if is_borrowed:
+                    # Borrowed forms are excluded from morpheme stripping; honor only explicit e*/pr* edits.
+                    active_segs = raw_segs
+                    pr_key = f"{form.taxon_id}:{form.concept_id}"
+                    if (
+                        form.origin == "llm_reconstructed"
+                        and form.witness_role != "relic_archaism"
+                        and pr_key in snap.promoted_proto_revisions
+                    ):
+                        active_segs = tuple(
+                            unicodedata.normalize("NFC", t)
+                            for t in snap.promoted_proto_revisions[pr_key].revised_segments
+                        )
+                    elif (
+                        form.origin == "attested"
+                        and form.form_id in snap.orthography_emendations
+                    ):
+                        active_segs = tuple(
+                            unicodedata.normalize("NFC", t)
+                            for t in snap.orthography_emendations[form.form_id].emended_segments
+                        )
+                else:
+                    active_segs = active_by_fid.get(form.form_id, raw_segs)
+
+                if has_seg_filter and _matches_filters(active_segs):
+                    concept_matched = True
+
+                status_suffix = ""
+                if is_borrowed:
+                    status_suffix += " [borrowed]"
+                if active_segs != raw_segs:
+                    status_suffix += " [emended/stripped]"
+                entries.append((form.form_id, active_segs, status_suffix))
+            if entries:
+                rendered_cells[tid] = entries
+
+        if not concept_matched:
+            continue
+        row = format_forms_grid_row(cid, target_taxa, rendered_cells)
+        if row is not None:
+            matching_rows.append(row)
+
+    total_matching = len(matching_rows)
+    page_rows = matching_rows[arguments.offset : arguments.offset + arguments.limit]
+    next_offset = (
+        arguments.offset + len(page_rows)
+        if arguments.offset + len(page_rows) < total_matching
+        else None
+    )
+    return ReadLexiconSliceResult(
+        rev=snap.rev,
+        total_matching_concepts=total_matching,
+        returned_concept_count=len(page_rows),
+        next_offset=next_offset,
+        rendered_grid="\n".join(page_rows),
     )
 
 
@@ -585,7 +832,7 @@ def register_finalize_tool(registry: ToolRegistry) -> ToolRegistry:
 
 
 def workspace_tool_specs() -> tuple[ToolSpec, ...]:
-    """Return ToolSpecs for the 4 M2 workspace board, ledger, and compaction tools."""
+    """Return ToolSpecs for the 5 M2 workspace board, lexicon slice, ledger, and compaction tools."""
     return (
         ToolSpec(
             name="read_working_board",
@@ -595,6 +842,16 @@ def workspace_tool_specs() -> tuple[ToolSpec, ...]:
             ),
             args_model=ReadWorkingBoardArgs,
             handler=read_working_board,
+        ),
+        ToolSpec(
+            name="read_lexicon_slice",
+            description=(
+                "Pure read-only paginated filter over active wordlist forms rendered in compact "
+                "tokenizer-safe [FORMS_GRID] format (filterable by concept_ids, taxon_ids, "
+                "starts_with, ends_with, and contains_segment; flags [borrowed] and [emended/stripped])."
+            ),
+            args_model=ReadLexiconSliceArgs,
+            handler=read_lexicon_slice,
         ),
         ToolSpec(
             name="set_board_focus",
@@ -629,7 +886,7 @@ def workspace_tool_specs() -> tuple[ToolSpec, ...]:
 
 
 def register_workspace_tools(registry: ToolRegistry) -> ToolRegistry:
-    """Register all 4 workspace board/ledger/compaction tools into ``registry``."""
+    """Register all 5 workspace board/lexicon/ledger/compaction tools into ``registry``."""
     for spec in workspace_tool_specs():
         registry.register(spec)
     return registry
@@ -644,7 +901,7 @@ def default_workspace_tool_registry(
     """Create a fresh ``ToolRegistry`` pre-populated with all workspace tools.
 
     Always registers:
-    - 4 workspace board/ledger/compaction tools
+    - 5 workspace board/lexicon/ledger/compaction tools
     - 7 polytomy topology & rooting tools
     - 5 branch chronology & forward verification tools
     - 8 multi-pass node synthesis & localized ``units-v3`` overlay tools
@@ -702,6 +959,8 @@ __all__ = [
     "FinalizeReconstructionResult",
     "QueryWorkspaceLedgerArgs",
     "QueryWorkspaceLedgerResult",
+    "ReadLexiconSliceArgs",
+    "ReadLexiconSliceResult",
     "ReadWorkingBoardArgs",
     "SetBoardFocusArgs",
     "SetBoardFocusResult",
@@ -709,7 +968,9 @@ __all__ = [
     "default_workspace_tool_registry",
     "finalize_reconstruction",
     "finalize_reconstruction_tool_spec",
+    "format_forms_grid_row",
     "query_workspace_ledger",
+    "read_lexicon_slice",
     "read_working_board",
     "register_finalize_tool",
     "register_workspace_tools",

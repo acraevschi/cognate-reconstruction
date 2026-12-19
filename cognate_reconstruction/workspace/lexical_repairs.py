@@ -764,16 +764,20 @@ def apply_morpheme_pattern(
     norm_affix = tuple(_norm_tok(t) for t in affix_segments)
     validate_morpheme_pattern_spec(pattern_kind, norm_affix)
 
-    excl_fids = tuple(dict.fromkeys(exclude_form_ids))
-    excl_rat_map = dict(exclude_rationales or {})
+    from cognate_reconstruction.agent.error_codes import ToolInputError
+
+    excl_fids = tuple(
+        dict.fromkeys(workspace.resolve_form_ref(fid) for fid in exclude_form_ids)
+    )
+    excl_rat_map: dict[str, str] = {}
+    for raw_k, raw_v in (exclude_rationales or {}).items():
+        try:
+            resolved_k = workspace.resolve_form_ref(raw_k)
+        except ToolInputError:
+            resolved_k = raw_k
+        excl_rat_map[resolved_k] = raw_v
     for fid in excl_fids:
-        f_obj = workspace.forms_by_id.get(fid)
-        if f_obj is None:
-            _raise_tool_error(
-                f"exclude_form_ids references unknown form_id {fid!r}.",
-                code="unknown-form",
-                remediation="Supply valid form_ids belonging to language_id.",
-            )
+        f_obj = workspace.forms_by_id[fid]
         if f_obj.taxon_id != language_id:
             _raise_tool_error(
                 f"exclude_form_ids contains {fid!r} from taxon {f_obj.taxon_id!r}, not {language_id!r}.",
@@ -795,27 +799,23 @@ def apply_morpheme_pattern(
             remediation="List every justified form_id in exclude_form_ids as well.",
         )
 
-    exc_fids = tuple(dict.fromkeys(exception_form_ids))
-    if not irregular_exception and exc_fids:
+    if not irregular_exception and exception_form_ids:
         _raise_tool_error(
             "exception_form_ids is forbidden when irregular_exception=False.",
             code="invalid-morpheme-pattern",
             remediation="Omit exception_form_ids for regular lexicon-wide patterns, or set irregular_exception=True for documented fossils.",
         )
-    if irregular_exception and not exc_fids:
+    if irregular_exception and not exception_form_ids:
         _raise_tool_error(
             "irregular_exception=True requires explicit exception_form_ids.",
             code="invalid-morpheme-pattern",
             remediation="Specify the exact fossilized form_id(s) in exception_form_ids.",
         )
+    exc_fids = tuple(
+        dict.fromkeys(workspace.resolve_form_ref(fid) for fid in exception_form_ids)
+    )
     for fid in exc_fids:
-        f_obj = workspace.forms_by_id.get(fid)
-        if f_obj is None:
-            _raise_tool_error(
-                f"exception_form_ids references unknown form_id {fid!r}.",
-                code="unknown-form",
-                remediation="Supply valid form_ids belonging to language_id.",
-            )
+        f_obj = workspace.forms_by_id[fid]
         if f_obj.taxon_id != language_id:
             _raise_tool_error(
                 f"exception_form_ids contains {fid!r} from taxon {f_obj.taxon_id!r}, not {language_id!r}.",
@@ -1225,13 +1225,8 @@ def emend_form_orthography(
 ) -> EmendFormOrthographyResult:
     """Record a conservative, non-destructive orthography overlay (``e*``) strictly on ``origin == 'attested'`` forms."""
     snap = workspace.current_snapshot
-    form = workspace.forms_by_id.get(form_id)
-    if form is None:
-        _raise_tool_error(
-            f"Unknown form_id {form_id!r} in emend_form_orthography.",
-            code="unknown-form",
-            remediation="Supply a valid origin='attested' form_id from WordlistInput.forms.",
-        )
+    form_id = workspace.resolve_form_ref(form_id)
+    form = workspace.forms_by_id[form_id]
 
     # STRICT EPISTEMIC GUARD FIRST (§7.3): NEVER allow orthography emendation on non-attested forms!
     if form.origin != "attested":
