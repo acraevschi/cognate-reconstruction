@@ -26,6 +26,8 @@ checkpoint-restored ``FamilyWorkspace`` while leaving legacy ``r07-critic-v1``
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -80,7 +82,9 @@ ALL_SUBSTANCE_V2_CHECKS: tuple[SubstanceV2CheckKind, ...] = (
 SubstanceV2Severity = Literal["blocking", "advisory"]
 
 DEFAULT_MAX_EMENDATION_RATE = 0.02
+DEFAULT_HARD_BLOCKING_BRANCH_EXACT_THRESHOLD = 0.30
 DEFAULT_BLOCKING_BRANCH_EXACT_THRESHOLD = 0.50
+DEFAULT_BLOCKING_BRANCH_MEAN_FEATURE_NED_THRESHOLD = 0.10
 DEFAULT_ADVISORY_BRANCH_EXACT_THRESHOLD = 0.75
 
 _STOPWORDS: frozenset[str] = frozenset(
@@ -170,6 +174,8 @@ class RealRunSubstanceV2Report(WorkbenchModel):
     blocking_count: int = Field(default=0, ge=0)
     advisory_count: int = Field(default=0, ge=0)
     counts_by_check: dict[SubstanceV2CheckKind, int] = Field(default_factory=dict)
+    backfilled_proto_slot_count: int = Field(default=0, ge=0)
+    backfilled_proto_slots_by_node: dict[NonEmptyStr, int] = Field(default_factory=dict)
     passed: bool = True
 
     def concise_advisories(self, *, max_items: int = 12) -> tuple[str, ...]:
@@ -562,7 +568,9 @@ def evaluate_real_run_substance_v2(
     precomputed_branch_verifications: Mapping[str, VerifyBranchDerivationResult] | None = None,
     extra_dispositions: Sequence[Mapping[str, Any]] = (),
     max_emendation_rate: float = DEFAULT_MAX_EMENDATION_RATE,
+    hard_blocking_branch_exact_threshold: float = DEFAULT_HARD_BLOCKING_BRANCH_EXACT_THRESHOLD,
     blocking_branch_exact_threshold: float = DEFAULT_BLOCKING_BRANCH_EXACT_THRESHOLD,
+    blocking_branch_mean_feature_ned_threshold: float = DEFAULT_BLOCKING_BRANCH_MEAN_FEATURE_NED_THRESHOLD,
     advisory_branch_exact_threshold: float = DEFAULT_ADVISORY_BRANCH_EXACT_THRESHOLD,
 ) -> RealRunSubstanceV2Report:
     """Run all 7 ``R07 real_run_substance_v2`` linguistic-substance checks over ``FamilyWorkspace``."""
@@ -763,11 +771,26 @@ def evaluate_real_run_substance_v2(
                         )
                     )
 
-        # High unexplained branch residual rate -> Check 4
+        # High unexplained branch residual rate -> Check 4 (2D exact_match_rate x mean_feature_ned gate)
+        is_hard_blocking_exact = (
+            br_res.exact_match_rate < hard_blocking_branch_exact_threshold
+        )
+        is_moderate_exact_with_high_ned = (
+            hard_blocking_branch_exact_threshold
+            <= br_res.exact_match_rate
+            < blocking_branch_exact_threshold
+            and br_res.mean_feature_ned > blocking_branch_mean_feature_ned_threshold
+        )
+        is_moderate_exact_with_low_ned = (
+            hard_blocking_branch_exact_threshold
+            <= br_res.exact_match_rate
+            < blocking_branch_exact_threshold
+            and br_res.mean_feature_ned <= blocking_branch_mean_feature_ned_threshold
+        )
         if (
             br_res.evaluated_concept_count >= 3
             and br_res.residual_count >= 2
-            and br_res.exact_match_rate < blocking_branch_exact_threshold
+            and (is_hard_blocking_exact or is_moderate_exact_with_high_ned)
         ):
             findings.append(
                 SubstanceV2Finding(
@@ -779,17 +802,53 @@ def evaluate_real_run_substance_v2(
                     summary=(
                         f"Branch {edge_key} has high unexplained residual rate "
                         f"({br_res.residual_count}/{br_res.evaluated_concept_count} residuals; "
-                        f"exact_match_rate={br_res.exact_match_rate:.3f} < {blocking_branch_exact_threshold:.2f})."
+                        f"exact_match_rate={br_res.exact_match_rate:.3f}, "
+                        f"mean_feature_ned={br_res.mean_feature_ned:.3f})."
                     ),
                     evidence={
                         "evaluated_concept_count": br_res.evaluated_concept_count,
                         "residual_count": br_res.residual_count,
                         "exact_match_rate": br_res.exact_match_rate,
                         "mean_feature_ned": br_res.mean_feature_ned,
+                        "hard_blocking_exact_threshold": hard_blocking_branch_exact_threshold,
+                        "blocking_exact_threshold": blocking_branch_exact_threshold,
+                        "blocking_mean_feature_ned_threshold": blocking_branch_mean_feature_ned_threshold,
                     },
                     remediation=(
                         f"Inspect verify_branch_derivation(parent_id={parent_id!r}, child_id={child_id!r}) "
                         "to add missing sound changes, fix rule ordering, quarantine loans, or revise parent proto-forms."
+                    ),
+                )
+            )
+        elif (
+            br_res.evaluated_concept_count >= 3
+            and br_res.residual_count >= 2
+            and is_moderate_exact_with_low_ned
+        ):
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="forward_cascade_residual_mismatch",
+                    severity="advisory",
+                    node_id=child_id,
+                    edge_key=edge_key,
+                    subject_id=edge_key,
+                    summary=(
+                        f"Branch {edge_key} shows moderate exact-match shortfall "
+                        f"({br_res.residual_count}/{br_res.evaluated_concept_count} residuals; "
+                        f"exact_match_rate={br_res.exact_match_rate:.3f}) but low phonetic error "
+                        f"(mean_feature_ned={br_res.mean_feature_ned:.3f} <= "
+                        f"{blocking_branch_mean_feature_ned_threshold:.2f}); downgraded to advisory."
+                    ),
+                    evidence={
+                        "evaluated_concept_count": br_res.evaluated_concept_count,
+                        "residual_count": br_res.residual_count,
+                        "exact_match_rate": br_res.exact_match_rate,
+                        "mean_feature_ned": br_res.mean_feature_ned,
+                        "downgraded_by_low_feature_ned": True,
+                        "blocking_mean_feature_ned_threshold": blocking_branch_mean_feature_ned_threshold,
+                    },
+                    remediation=(
+                        f"Inspect minor sporadic/phonetic residuals on {edge_key} via verify_branch_derivation."
                     ),
                 )
             )
@@ -814,6 +873,7 @@ def evaluate_real_run_substance_v2(
                         "evaluated_concept_count": br_res.evaluated_concept_count,
                         "residual_count": br_res.residual_count,
                         "exact_match_rate": br_res.exact_match_rate,
+                        "mean_feature_ned": br_res.mean_feature_ned,
                     },
                     remediation=(
                         f"Inspect remaining residuals on {edge_key} via verify_branch_derivation."
@@ -936,6 +996,129 @@ def evaluate_real_run_substance_v2(
                 non_vac += 1
         return non_vac
 
+    # Precompute non-borrowed taxa by concept and active morpheme pattern groups for Check 5d
+    # non-phonological synapomorphy accounting (morphological, semantic-shift, exclusive lexical).
+    def _is_borrowed_fid(fid: str) -> bool:
+        b_ann = snap.borrowings.get(fid)
+        return b_ann is not None and b_ann.status in {"borrowed", "suspect", "uncertain_borrowing"}
+
+    non_borrowed_taxa_by_concept: dict[str, set[str]] = defaultdict(set)
+    for wf in workspace.wordlist_input.forms:
+        if not _is_borrowed_fid(wf.form_id):
+            non_borrowed_taxa_by_concept[wf.concept_id].add(wf.taxon_id)
+
+    morph_groups_taxa: dict[tuple[str, tuple[str, ...]], set[str]] = defaultdict(set)
+    morph_groups_ids: dict[tuple[str, tuple[str, ...]], list[str]] = defaultdict(list)
+    for mp in snap.morpheme_patterns:
+        if not mp.affected_form_ids:
+            continue
+        m_key = (
+            mp.pattern_kind,
+            tuple(unicodedata.normalize("NFC", t) for t in mp.affix_segments),
+        )
+        morph_groups_ids[m_key].append(mp.pattern_id)
+        if mp.language_id in snap.nodes:
+            morph_groups_taxa[m_key].update(workspace.descendant_leaves(mp.language_id))
+        else:
+            morph_groups_taxa[m_key].add(mp.language_id)
+        for fid in mp.affected_form_ids:
+            f_obj = workspace.forms_by_id.get(fid)
+            if f_obj is not None and not _is_borrowed_fid(fid):
+                morph_groups_taxa[m_key].add(f_obj.taxon_id)
+
+    def _count_non_phonological_synapomorphies(
+        target_nid: str,
+    ) -> tuple[int, int, int, dict[str, Any]]:
+        t_node = snap.nodes[target_nid]
+        inside_leaves = workspace.descendant_leaves(target_nid)
+        child_leaf_sets = {ch: workspace.descendant_leaves(ch) for ch in t_node.children}
+
+        # 1. Shared morphological innovations (>= 2 child branches of target_nid, 0 outside)
+        morph_hits: list[str] = []
+        for m_key, m_taxa in sorted(morph_groups_taxa.items()):
+            if m_taxa - inside_leaves:
+                continue
+            hit_branches = {ch for ch, cleaves in child_leaf_sets.items() if m_taxa & cleaves}
+            if len(hit_branches) >= 2:
+                morph_hits.append(f"{m_key[0]}:{''.join(m_key[1])}")
+
+        # 2. Shared semantic-shift innovations (>= 2 child branches of target_nid, 0 outside)
+        shift_hits: list[str] = []
+        for sh in snap.semantic_shifts:
+            if sh.preferred_root_concept_id == sh.source_concept_id:
+                candidate_shifted_concepts: tuple[str, ...] = (sh.target_concept_id,)
+            elif sh.preferred_root_concept_id == sh.target_concept_id:
+                candidate_shifted_concepts = (sh.source_concept_id,)
+            else:
+                candidate_shifted_concepts = (sh.target_concept_id, sh.source_concept_id)
+
+            all_shift_fids = list(sh.linked_form_ids)
+            if (
+                sh.target_cognate_cluster_id is not None
+                and sh.target_cognate_cluster_id in snap.cognate_clusters
+            ):
+                all_shift_fids.extend(
+                    snap.cognate_clusters[sh.target_cognate_cluster_id].form_ids
+                )
+            matched_shift = False
+            for shifted_cid in candidate_shifted_concepts:
+                shifted_taxa: set[str] = set()
+                for fid in all_shift_fids:
+                    if _is_borrowed_fid(fid):
+                        continue
+                    f_obj = workspace.forms_by_id.get(fid)
+                    if f_obj is not None and f_obj.concept_id == shifted_cid:
+                        shifted_taxa.add(f_obj.taxon_id)
+                if not shifted_taxa or (shifted_taxa - inside_leaves):
+                    continue
+                hit_branches = {
+                    ch for ch, cleaves in child_leaf_sets.items() if shifted_taxa & cleaves
+                }
+                if len(hit_branches) >= 2:
+                    matched_shift = True
+                    break
+            if matched_shift:
+                shift_hits.append(sh.shift_id)
+
+        # 3. Exclusive lexical innovations (CognateCluster in >= 2 child branches, 0 outside,
+        #    and >= 1 external taxon attests a different non-borrowed word for that concept)
+        lex_concepts: set[str] = set()
+        lex_cluster_ids: list[str] = []
+        for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+            if cg.origin == "semantic_shift":
+                continue
+            cg_taxa: set[str] = set()
+            for fid in cg.form_ids:
+                if _is_borrowed_fid(fid):
+                    continue
+                f_obj = workspace.forms_by_id.get(fid)
+                if f_obj is not None and f_obj.concept_id == cg.concept_id:
+                    cg_taxa.add(f_obj.taxon_id)
+            if not cg_taxa or (cg_taxa - inside_leaves):
+                continue
+            hit_branches = {ch for ch, cleaves in child_leaf_sets.items() if cg_taxa & cleaves}
+            if len(hit_branches) < 2:
+                continue
+            ext_taxa_for_concept = (
+                non_borrowed_taxa_by_concept.get(cg.concept_id, set()) - inside_leaves
+            )
+            if not ext_taxa_for_concept:
+                continue
+            if cg.concept_id not in lex_concepts:
+                lex_concepts.add(cg.concept_id)
+                lex_cluster_ids.append(cg.cluster_id)
+
+        details = {
+            "morph_innovations": len(morph_hits),
+            "shift_innovations": len(shift_hits),
+            "exclusive_lexical_innovations": len(lex_concepts),
+            "morph_synapomorphies": morph_hits[:8],
+            "shift_synapomorphies": shift_hits[:8],
+            "exclusive_lexical_concepts": sorted(lex_concepts)[:8],
+            "exclusive_lexical_cluster_ids": lex_cluster_ids[:8],
+        }
+        return len(morph_hits), len(shift_hits), len(lex_concepts), details
+
     root_children = snap.nodes["Root"].children
     for nid in internal_node_ids:
         if nid == "Root":
@@ -950,35 +1133,75 @@ def evaluate_real_run_substance_v2(
 
         if parent_id != "Root":
             if non_vac_count == 0:
-                findings.append(
-                    SubstanceV2Finding(
-                        check_kind="chronology_ordering_inconsistency",
-                        severity="blocking",
-                        node_id=nid,
-                        edge_key=edge_key,
-                        subject_id=f"zero_innovation_subclade:{nid}",
-                        summary=(
-                            f"Zero-innovation agent-proposed nested subclade {nid!r} under {parent_id!r}: "
-                            f"incoming edge {edge_key} has 0 non-vacuous branch rules "
-                            f"(raw_rules={raw_rule_count})."
-                        ),
-                        evidence={
-                            "check_subkind": "zero_innovation_subclade",
-                            "node_id": nid,
-                            "parent_id": parent_id,
-                            "edge_key": edge_key,
-                            "origin": node.origin,
-                            "raw_rule_count": raw_rule_count,
-                            "non_vacuous_rule_count": 0,
-                            "children": list(node.children),
-                        },
-                        remediation=(
-                            f"Call dissolve_clade(node_id={nid!r}, ...) to restore the polytomy under "
-                            f"{parent_id!r}, or establish non-vacuous shared phonological innovations "
-                            f"on {edge_key} via edit_branch_rules."
-                        ),
+                morph_n, shift_n, lex_n, syn_details = _count_non_phonological_synapomorphies(nid)
+                has_non_phon_synapomorphy = (morph_n + shift_n >= 1) or (lex_n >= 3)
+                if has_non_phon_synapomorphy:
+                    findings.append(
+                        SubstanceV2Finding(
+                            check_kind="chronology_ordering_inconsistency",
+                            severity="advisory",
+                            node_id=nid,
+                            edge_key=edge_key,
+                            subject_id=f"zero_innovation_subclade:{nid}",
+                            summary=(
+                                f"Agent-proposed nested subclade {nid!r} under {parent_id!r} has "
+                                f"0 non-vacuous phonological rules on {edge_key} (raw_rules={raw_rule_count}), "
+                                f"but is supported by non-phonological synapomorphies "
+                                f"(morph={morph_n}, semantic_shifts={shift_n}, "
+                                f"exclusive_lexical={lex_n}); downgraded to advisory."
+                            ),
+                            evidence={
+                                "check_subkind": "zero_innovation_subclade",
+                                "node_id": nid,
+                                "parent_id": parent_id,
+                                "edge_key": edge_key,
+                                "origin": node.origin,
+                                "raw_rule_count": raw_rule_count,
+                                "non_vacuous_rule_count": 0,
+                                "children": list(node.children),
+                                "downgraded_by_non_phonological_synapomorphies": True,
+                                **syn_details,
+                            },
+                            remediation=(
+                                f"Verify non-phonological synapomorphies supporting {nid!r} "
+                                f"(morph={morph_n}, shifts={shift_n}, exclusive_lexical={lex_n}) "
+                                "or add trunk phonological innovations if missed."
+                            ),
+                        )
                     )
-                )
+                else:
+                    findings.append(
+                        SubstanceV2Finding(
+                            check_kind="chronology_ordering_inconsistency",
+                            severity="blocking",
+                            node_id=nid,
+                            edge_key=edge_key,
+                            subject_id=f"zero_innovation_subclade:{nid}",
+                            summary=(
+                                f"Zero-innovation agent-proposed nested subclade {nid!r} under {parent_id!r}: "
+                                f"incoming edge {edge_key} has 0 non-vacuous branch rules "
+                                f"(raw_rules={raw_rule_count}) and insufficient non-phonological "
+                                f"synapomorphies (morph={morph_n}, semantic_shifts={shift_n}, "
+                                f"exclusive_lexical={lex_n})."
+                            ),
+                            evidence={
+                                "check_subkind": "zero_innovation_subclade",
+                                "node_id": nid,
+                                "parent_id": parent_id,
+                                "edge_key": edge_key,
+                                "origin": node.origin,
+                                "raw_rule_count": raw_rule_count,
+                                "non_vacuous_rule_count": 0,
+                                "children": list(node.children),
+                                **syn_details,
+                            },
+                            remediation=(
+                                f"Call dissolve_clade(node_id={nid!r}, ...) to restore the polytomy under "
+                                f"{parent_id!r}, or establish non-vacuous shared phonological, morphological, "
+                                f"semantic-shift, or >= 3 exclusive lexical innovations on {edge_key}."
+                            ),
+                        )
+                    )
             elif (
                 non_vac_count == 1
                 and len(node.children) == 2
@@ -1334,6 +1557,13 @@ def evaluate_real_run_substance_v2(
     for f in findings:
         counts_by_check[f.check_kind] += 1
 
+    backfilled_by_node: dict[str, int] = {
+        nid: len(lex.backfilled_concepts)
+        for nid, lex in sorted(snap.node_proto_lexicons.items())
+        if lex.backfilled_concepts
+    }
+    total_backfilled_slots = sum(backfilled_by_node.values())
+
     return RealRunSubstanceV2Report(
         dataset_id=workspace.dataset_id,
         rev=workspace.rev,
@@ -1342,6 +1572,8 @@ def evaluate_real_run_substance_v2(
         blocking_count=blocking_count,
         advisory_count=advisory_count,
         counts_by_check=counts_by_check,
+        backfilled_proto_slot_count=total_backfilled_slots,
+        backfilled_proto_slots_by_node=backfilled_by_node,
         passed=(blocking_count == 0),
     )
 
@@ -1411,6 +1643,8 @@ __all__ = [
     "ALL_SUBSTANCE_V2_CHECKS",
     "DEFAULT_ADVISORY_BRANCH_EXACT_THRESHOLD",
     "DEFAULT_BLOCKING_BRANCH_EXACT_THRESHOLD",
+    "DEFAULT_BLOCKING_BRANCH_MEAN_FEATURE_NED_THRESHOLD",
+    "DEFAULT_HARD_BLOCKING_BRANCH_EXACT_THRESHOLD",
     "DEFAULT_MAX_EMENDATION_RATE",
     "RealRunSubstanceV2Report",
     "SUBSTANCE_V2_AUDIT_MODE",

@@ -123,6 +123,24 @@ def _phonetic(segments: Sequence[str]) -> tuple[str, ...]:
     )
 
 
+def _is_close_colexified_cognate(a: Sequence[str], b: Sequence[str]) -> bool:
+    """Return True when two same-taxon forms are phonetically close colexifications."""
+    pa = _phonetic(a)
+    pb = _phonetic(b)
+    if not pa or not pb:
+        return False
+    if pa == pb:
+        return True
+    if len(pa) < 2 or len(pb) < 2:
+        return False
+    feat_ned = sequence_feature_ned(pa, pb)
+    if feat_ned > 0.18:
+        return False
+    if feat_ned <= 0.10:
+        return True
+    return normalized_edit_distance(pa, pb) <= 0.60
+
+
 # ---------------------------------------------------------------------------
 # 1. mark_borrowing (Class A2; rationale key #1; in-place stratum updates)
 # ---------------------------------------------------------------------------
@@ -947,8 +965,8 @@ def link_semantic_shift(
 
         # Merge linked_form_ids with any compatible non-overlapping existing members of dest_cg_id.
         # If dest_cg_id previously contained another form for a taxon already present in linked_form_ids:
-        # - Keep it inside dest_cg_id when it is a colexification of the same etymon in the other concept
-        #   (BIPA feature NED <= 0.25);
+        # - Keep it inside dest_cg_id when it is a phonetically close colexification of the same
+        #   etymon in the other concept (calibrated BIPA feature NED <= 0.18);
         # - Otherwise split out the unshifted lexical replacement into its own separate cluster.
         merged_fids: list[str] = list(ordered_fids)
         if existing_dest is not None:
@@ -960,19 +978,12 @@ def link_semantic_shift(
                     continue
                 taxon_linked_fids = linked_fids_by_taxon.get(old_form.taxon_id)
                 if taxon_linked_fids:
-                    old_phon = _phonetic(old_form.segments)
                     is_colexified = any(
                         workspace.forms_by_id[lfid].concept_id != old_form.concept_id
-                        and sequence_feature_ned(
-                            old_phon,
-                            _phonetic(workspace.forms_by_id[lfid].segments),
+                        and _is_close_colexified_cognate(
+                            old_form.segments,
+                            workspace.forms_by_id[lfid].segments,
                         )
-                        <= 0.12
-                        and normalized_edit_distance(
-                            old_phon,
-                            _phonetic(workspace.forms_by_id[lfid].segments),
-                        )
-                        <= 0.50
                         for lfid in taxon_linked_fids
                     )
                     if is_colexified:

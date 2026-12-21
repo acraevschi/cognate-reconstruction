@@ -372,6 +372,7 @@ class NodeProtoLexiconState(WorkbenchModel):
     beam_candidates_by_concept: dict[
         NonEmptyStr, tuple[tuple[tuple[NonEmptyStr, ...], float], ...]
     ] = Field(default_factory=dict)
+    backfilled_concepts: tuple[NonEmptyStr, ...] = ()
     anomalies: tuple[AnomalyReport, ...] = ()
     reconstructed_concept_count: int = Field(ge=0)
     total_target_concepts: int = Field(ge=0)

@@ -279,6 +279,8 @@ class FinalizeReconstructionResult(WorkbenchModel):
     status: Literal["finalized", "rejected"]
     finalized_node_ids: tuple[NonEmptyStr, ...] = ()
     missing_proto_node_ids: tuple[NonEmptyStr, ...] = ()
+    backfilled_proto_slot_count: int = Field(default=0, ge=0)
+    backfilled_proto_slots_by_node: dict[NonEmptyStr, int] = Field(default_factory=dict)
     blocking_defects: tuple[SubstanceV2Finding, ...] = ()
     advisory_warnings: tuple[SubstanceV2Finding, ...] = ()
     substance_v2_report: RealRunSubstanceV2Report
@@ -659,6 +661,44 @@ def finalize_reconstruction(
         or not snap.node_proto_lexicons[nid].proto_forms_by_concept
     )
 
+    # Refresh ancestor-descendant pass-through backfill BEFORE running R07 so that
+    # every projected proto slot is provenance-tagged and audited by R07!
+    if len(snap.node_proto_lexicons) >= 2:
+        from cognate_reconstruction.agent.tools.node_assembly_tools import (
+            backfill_ancestor_descendant_proto_gaps,
+        )
+
+        refreshed_lex, filled_gaps = backfill_ancestor_descendant_proto_gaps(
+            workspace, snap.node_proto_lexicons
+        )
+        if refreshed_lex != snap.node_proto_lexicons:
+            def _sync_pre_r07_backfill(_cur_snap: Any, _alloc: Any) -> dict[str, Any]:
+                return {"node_proto_lexicons": refreshed_lex}
+
+            workspace.commit_mutation(
+                "backfill_ancestor_descendant_proto_gaps",
+                args.rationale,
+                _sync_pre_r07_backfill,
+                summary=(
+                    f"Pre-R07 ancestor-descendant pass-through backfill refresh "
+                    f"({len(filled_gaps)} projected slot(s) refreshed)"
+                ),
+            )
+            snap = workspace.current_snapshot
+            missing_nodes = tuple(
+                nid
+                for nid in internal_nodes
+                if nid not in snap.node_proto_lexicons
+                or not snap.node_proto_lexicons[nid].proto_forms_by_concept
+            )
+
+    backfilled_by_node: dict[str, int] = {
+        nid: len(lex.backfilled_concepts)
+        for nid, lex in sorted(snap.node_proto_lexicons.items())
+        if lex.backfilled_concepts
+    }
+    total_backfilled_slots = sum(backfilled_by_node.values())
+
     report = evaluate_real_run_substance_v2(workspace)
     prior_rejections = int(getattr(context, "finalize_rejection_count", 0) or 0)
 
@@ -803,23 +843,18 @@ def finalize_reconstruction(
             status="rejected",
             finalized_node_ids=(),
             missing_proto_node_ids=missing_nodes,
+            backfilled_proto_slot_count=total_backfilled_slots,
+            backfilled_proto_slots_by_node=backfilled_by_node,
             blocking_defects=blocking,
             advisory_warnings=advisories,
             substance_v2_report=effective_report,
             summary=summary_text,
         )
 
-    from cognate_reconstruction.agent.tools.node_assembly_tools import (
-        backfill_ancestor_descendant_proto_gaps,
-    )
-
     def _mark_finalized(cur_snap: Any, _alloc: Any) -> dict[str, Any]:
-        backfilled_lex, _filled = backfill_ancestor_descendant_proto_gaps(
-            workspace, cur_snap.node_proto_lexicons
-        )
         updated_lex = {
             nid: lex.model_copy(update={"status": "finalized"})
-            for nid, lex in backfilled_lex.items()
+            for nid, lex in cur_snap.node_proto_lexicons.items()
         }
         return {"node_proto_lexicons": updated_lex}
 
@@ -828,13 +863,19 @@ def finalize_reconstruction(
         if downgraded_count > 0
         else ""
     )
+    backfill_note = (
+        f"; backfilled_proto_slots={total_backfilled_slots}"
+        if total_backfilled_slots > 0
+        else ""
+    )
     commit = workspace.commit_mutation(
         "finalize_reconstruction",
         args.rationale,
         _mark_finalized,
         summary=(
             f"Finalized reconstruction for {workspace.dataset_id} "
-            f"({len(internal_nodes)} internal nodes, 0 R07 v2 blocking defects{downgraded_note})"
+            f"({len(internal_nodes)} internal nodes, 0 R07 v2 blocking defects"
+            f"{downgraded_note}{backfill_note})"
             + (f" — {args.summary_notes.strip()}" if args.summary_notes.strip() else "")
         ),
     )
@@ -871,6 +912,8 @@ def finalize_reconstruction(
             payload_excerpt={
                 "finalized_node_ids": internal_nodes,
                 "advisory_count": len(advisories),
+                "backfilled_proto_slot_count": total_backfilled_slots,
+                "backfilled_proto_slots_by_node": backfilled_by_node,
                 "submission_path": submission_path_str,
             },
         )
@@ -881,6 +924,8 @@ def finalize_reconstruction(
         status="finalized",
         finalized_node_ids=tuple(internal_nodes),
         missing_proto_node_ids=(),
+        backfilled_proto_slot_count=total_backfilled_slots,
+        backfilled_proto_slots_by_node=backfilled_by_node,
         blocking_defects=(),
         advisory_warnings=advisories,
         substance_v2_report=final_report,

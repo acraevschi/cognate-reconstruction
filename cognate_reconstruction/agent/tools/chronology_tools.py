@@ -324,6 +324,8 @@ def edit_branch_rules(
                 remediation=f"Supply an exact permutation of {existing_ids}.",
             )
 
+    refreshed_nodes_holder: list[str] = []
+
     def _delta(cur_snap: Any, alloc: Any) -> dict[str, Any]:
         # Pre-observe ALL explicit rule_ids in the batch before auto-minting None entries (#58 Note 1).
         for spec in args.rules:
@@ -406,11 +408,36 @@ def edit_branch_rules(
         new_diags = tuple(
             d for d in cur_snap.open_diagnostics if edge_key not in d or "reorientation" not in d.lower()
         )
-        return {
+        updates: dict[str, Any] = {
             "branch_rules": new_branch_rules,
             "nodes": new_nodes,
             "open_diagnostics": new_diags,
         }
+
+        # Re-evaluate all missing & previously backfilled intermediate proto slots against
+        # the updated branch rule cascades (eliminates Phase-4 -> Phase-5 stale unshifted forms!).
+        if len(cur_snap.node_proto_lexicons) >= 2:
+            from cognate_reconstruction.agent.tools.node_assembly_tools import (
+                backfill_ancestor_descendant_proto_gaps,
+            )
+
+            refreshed_lexicons, _refreshed_gaps = backfill_ancestor_descendant_proto_gaps(
+                workspace,
+                cur_snap.node_proto_lexicons,
+                branch_rules_override=new_branch_rules,
+                nodes_override=new_nodes,
+            )
+            if refreshed_lexicons != cur_snap.node_proto_lexicons:
+                updates["node_proto_lexicons"] = refreshed_lexicons
+                refreshed_nodes_holder.clear()
+                refreshed_nodes_holder.extend(
+                    sorted(
+                        nid
+                        for nid in set(refreshed_lexicons) | set(cur_snap.node_proto_lexicons)
+                        if refreshed_lexicons.get(nid) != cur_snap.node_proto_lexicons.get(nid)
+                    )
+                )
+        return updates
 
     before_count = len(existing)
     commit = workspace.commit_mutation(
@@ -420,6 +447,24 @@ def edit_branch_rules(
         auto_focus_node_ids=(args.parent_id,) if args.parent_id in snap.nodes else None,
         summary=f"edit_branch_rules({args.action}) on {edge_key} (from {before_count} rule(s))",
     )
+    if refreshed_nodes_holder:
+        from cognate_reconstruction.agent.tools.node_assembly_tools import (
+            _build_node_units_v3_map,
+        )
+
+        cur_snap = workspace.current_snapshot
+        bf_parents = {
+            cur_snap.nodes[bf_nid].parent_id
+            for bf_nid in refreshed_nodes_holder
+            if bf_nid in cur_snap.nodes
+        }
+        for bf_parent in sorted(p for p in bf_parents if p is not None):
+            for ak in ("feature_msa", "syllable_tier"):
+                ck = f"{bf_parent}:{ak}"
+                if ck in workspace._node_alignment_maps:
+                    _build_node_units_v3_map(
+                        workspace, bf_parent, aligner_kind=ak, use_rebind_cache=True
+                    )
     final_ids = tuple(
         r.rule_id for r in workspace.current_snapshot.branch_rules.get(edge_key, ())
     )
