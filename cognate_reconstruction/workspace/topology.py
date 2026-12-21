@@ -344,6 +344,7 @@ class _ColumnWitness:
     reflexes: dict[str, str | None]
     left_context: dict[str, str]
     right_context: dict[str, str]
+    prev_vowel: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -376,6 +377,7 @@ class _MergerPair:
     shared_contexts: tuple[str, ...]
     conditioning_separation: float = 0.0
     conditioning_view: str | None = None
+    conditioning_p_value: float = 1.0
     is_conditioned_split: bool = False
 
 
@@ -600,6 +602,7 @@ def _extract_correspondence_patterns(
             ambig_opts_by_tid: dict[str, tuple[str, ...]] = {}
             left_ctx: dict[str, str] = {}
             right_ctx: dict[str, str] = {}
+            prev_v_ctx: dict[str, str | None] = {}
             for tid in sorted(aligned.keys()):
                 row = aligned[tid]
                 tok = row[col_idx]
@@ -608,12 +611,16 @@ def _extract_correspondence_patterns(
                 af = forms_by_tid.get(tid)
                 if af is not None and seg_pos is not None and seg_pos in af.ambiguous_slots:
                     ambig_opts_by_tid[tid] = af.ambiguous_slots[seg_pos]
-                # Find nearest non-gap left and right neighbor for context analysis
+                # Find nearest non-gap left and right neighbor and preceding stem vowel
                 left_tok = "#"
+                prev_v: str | None = None
                 for j in range(col_idx - 1, -1, -1):
                     if row[j] is not None:
-                        left_tok = row[j] or "#"
-                        break
+                        if left_tok == "#":
+                            left_tok = row[j] or "#"
+                        if prev_v is None and _is_vowel(row[j]):
+                            prev_v = row[j]
+                            break
                 right_tok = "#"
                 for j in range(col_idx + 1, width):
                     if row[j] is not None:
@@ -621,6 +628,7 @@ def _extract_correspondence_patterns(
                         break
                 left_ctx[tid] = left_tok
                 right_ctx[tid] = right_tok
+                prev_v_ctx[tid] = prev_v
             # Skip all-gap columns
             if all(v is None for v in reflexes.values()):
                 continue
@@ -647,6 +655,7 @@ def _extract_correspondence_patterns(
                     reflexes=reflexes,
                     left_context=left_ctx,
                     right_context=right_ctx,
+                    prev_vowel=prev_v_ctx,
                 )
             )
 
@@ -801,6 +810,34 @@ def _env_distribution_tvd(c1: Counter[str], c2: Counter[str]) -> tuple[float, fl
     return (tvd, max_purity, n1 + n2)
 
 
+def _log_comb(n: int, k: int) -> float:
+    if k < 0 or k > n:
+        return float("-inf")
+    return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+
+
+def _fisher_exact_2x2_two_sided(a: int, b: int, c: int, d: int) -> float:
+    """Exact two-sided Fisher hypergeometric p-value for a 2x2 table ``[[a, b], [c, d]]``."""
+    r1 = a + b
+    r2 = c + d
+    c1 = a + c
+    n = r1 + r2
+    if r1 <= 0 or r2 <= 0 or c1 <= 0 or (b + d) <= 0:
+        return 1.0
+    denom = _log_comb(n, c1)
+    lo = max(0, c1 - r2)
+    hi = min(r1, c1)
+    log_p_obs = _log_comb(r1, a) + _log_comb(r2, c1 - a) - denom
+    p_obs = math.exp(log_p_obs)
+    tol = p_obs * (1.0 + 1e-12)
+    p_total = 0.0
+    for k in range(lo, hi + 1):
+        pk = math.exp(_log_comb(r1, k) + _log_comb(r2, c1 - k) - denom)
+        if pk <= tol:
+            p_total += pk
+    return min(1.0, p_total)
+
+
 def _assess_merger_conditioning(
     pa: _CorrespondencePattern,
     pb: _CorrespondencePattern,
@@ -809,13 +846,18 @@ def _assess_merger_conditioning(
     distinguishing_taxa: frozenset[str],
     merged_reflex: str,
     all_patterns: Sequence[_CorrespondencePattern],
-) -> tuple[float, str | None, bool]:
-    """Measure whether reflexes ``{ra, rb}`` in ``distinguishing_taxa`` are environmentally conditioned.
+) -> tuple[float, str | None, float, bool]:
+    """Test whether reflexes ``{ra, rb}`` in ``distinguishing_taxa`` are environmentally conditioned.
 
-    A candidate 2-to-1 merger pair ``(pa, pb)`` where side B has ``merged_reflex`` and side A
-    shows two reflexes ``{ra, rb}`` can instead be a **conditioned split** ``r0 > r2 / env``
-    in side A whenever phonological context strongly separates ``ra`` from ``rb`` across the
-    attesting forms (even if 1–2 loan/noise exceptions prevented strict disjointness).
+    Uses exact 2x2 Fisher tests across all 5 phonological views and all binary
+    environment splits (``M = 9`` Bonferroni-corrected tests), requiring:
+    1. Minimum per-reflex support ``n1 >= 3`` and ``n2 >= 3``;
+    2. Bonferroni-corrected significance ``p_bonf < 0.02``;
+    3. Merged-taxa environment check: ``merged_reflex`` in ``merged_taxa`` must
+       occur both inside and outside the conditioning environment explaining the
+       split in ``distinguishing_taxa``.
+
+    Returns ``(best_tvd, best_view, best_p_bonf, is_conditioned_split)``.
     """
     pair_by_taxon: dict[str, tuple[str, str]] = {}
     for tid in distinguishing_taxa:
@@ -824,60 +866,132 @@ def _assess_merger_conditioning(
         if ra_t is not None and rb_t is not None and ra_t != rb_t:
             pair_by_taxon[tid] = (ra_t, rb_t)
     if not pair_by_taxon:
-        return (0.0, None, False)
+        return (0.0, None, 1.0, False)
 
-    view_names = ("right_coarse", "left_coarse", "right_front", "left_front", "intervocalic")
+    view_splits: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("right_coarse", ("C", "V", "#")),
+        ("left_coarse", ("C", "V", "#")),
+        ("right_front", ("V_front",)),
+        ("left_front", ("V_front",)),
+        ("intervocalic", ("V_V",)),
+    )
+    view_names = tuple(v for v, _ in view_splits)
+    num_bonferroni_tests = sum(len(cats) for _, cats in view_splits)  # M = 9
+
     views_a: dict[str, Counter[str]] = {v: Counter() for v in view_names}
     views_b: dict[str, Counter[str]] = {v: Counter() for v in view_names}
-    seen_occ: set[tuple[str, int, str]] = set()
+    views_merged: dict[str, Counter[str]] = {v: Counter() for v in view_names}
+    seen_dist_occ: set[tuple[str, int, str]] = set()
+    seen_merged_occ: set[tuple[str, int, str]] = set()
+
+    def _record_env(dst: dict[str, Counter[str]], ltok: str, rtok: str) -> None:
+        dst["right_coarse"][_coarse_env_class(rtok)] += 1
+        dst["left_coarse"][_coarse_env_class(ltok)] += 1
+        dst["right_front"]["V_front" if _is_front_vowel(rtok) else "other"] += 1
+        dst["left_front"]["V_front" if _is_front_vowel(ltok) else "other"] += 1
+        dst["intervocalic"]["V_V" if (_is_vowel(ltok) and _is_vowel(rtok)) else "other"] += 1
 
     for pat in all_patterns:
-        if not (
-            any(pat.reflexes.get(t) == merged_reflex for t in merged_taxa)
-            and all(pat.reflexes.get(t) in {merged_reflex, None} for t in merged_taxa)
-        ):
+        # Pool all compatible witnesses where merged_taxa attest merged_reflex without
+        # contradiction, OR (for partial-coverage sets where none of merged_taxa are
+        # attested) at least one non-distinguishing taxon attests merged_reflex without
+        # conflict. This preserves full lexical support across partial cognate coverage
+        # without being blocked by an uninvolved extra taxon's private shift.
+        other_taxa = set(pat.reflexes.keys()) - distinguishing_taxa
+        if not other_taxa:
             continue
+        merged_present = [t for t in merged_taxa if pat.reflexes.get(t) is not None]
+        if merged_present:
+            if not all(pat.reflexes.get(t) == merged_reflex for t in merged_present):
+                continue
+        else:
+            if not (
+                any(pat.reflexes.get(t) == merged_reflex for t in other_taxa)
+                and all(pat.reflexes.get(t) in {merged_reflex, None} for t in other_taxa)
+            ):
+                continue
         for w in pat.witnesses:
+            has_dist_pair = False
             for tid, (ra_t, rb_t) in pair_by_taxon.items():
                 val = w.reflexes.get(tid)
                 if val not in {ra_t, rb_t}:
                     continue
+                has_dist_pair = True
                 occ = (w.group_id, w.column_index, tid)
-                if occ in seen_occ:
+                if occ in seen_dist_occ:
                     continue
-                seen_occ.add(occ)
-                ltok = w.left_context.get(tid, "#")
-                rtok = w.right_context.get(tid, "#")
-                dst = views_a if val == ra_t else views_b
-                dst["right_coarse"][_coarse_env_class(rtok)] += 1
-                dst["left_coarse"][_coarse_env_class(ltok)] += 1
-                dst["right_front"]["V_front" if _is_front_vowel(rtok) else "other"] += 1
-                dst["left_front"]["V_front" if _is_front_vowel(ltok) else "other"] += 1
-                dst["intervocalic"][
-                    "V_V" if (_is_vowel(ltok) and _is_vowel(rtok)) else "other"
-                ] += 1
+                seen_dist_occ.add(occ)
+                _record_env(
+                    views_a if val == ra_t else views_b,
+                    w.left_context.get(tid, "#"),
+                    w.right_context.get(tid, "#"),
+                )
+            if has_dist_pair:
+                for mt in merged_taxa:
+                    if w.reflexes.get(mt) != merged_reflex:
+                        continue
+                    m_occ = (w.group_id, w.column_index, mt)
+                    if m_occ in seen_merged_occ:
+                        continue
+                    seen_merged_occ.add(m_occ)
+                    _record_env(
+                        views_merged,
+                        w.left_context.get(mt, "#"),
+                        w.right_context.get(mt, "#"),
+                    )
 
+    # Require minimum per-reflex support n1 >= 3 and n2 >= 3 so tiny samples (2+2, 5+1) never fire.
+    n1 = sum(views_a["right_coarse"].values())
+    n2 = sum(views_b["right_coarse"].values())
+    if n1 < 3 or n2 < 3:
+        return (0.0, None, 1.0, False)
+
+    best_p_bonf = 1.0
     best_tvd = 0.0
-    best_purity = 0.0
-    best_n = 0
     best_view: str | None = None
-    for vname in view_names:
-        tvd, purity, total_n = _env_distribution_tvd(views_a[vname], views_b[vname])
-        if tvd > best_tvd:
-            best_tvd = tvd
-            best_purity = purity
-            best_n = total_n
-            best_view = vname
+    best_verified_in_merged = False
 
-    # High contextual separation (TVD >= 0.65 => balanced accuracy >= 82.5%) with a strongly
-    # concentrated conditioning environment (>= 80% purity; 100% purity for small samples N < 8)
-    # indicates a conditioned split in distinguishing_taxa rather than an irreversible merger.
-    is_conditioned = (
-        best_tvd >= 0.65
-        and best_purity >= 0.80
-        and (best_n >= 8 or best_purity >= 0.999)
-    )
-    return (round(best_tvd, 4), best_view, is_conditioned)
+    # Also track raw maximum TVD across views for diagnostic reporting even when non-significant.
+    raw_max_tvd = 0.0
+    raw_max_view: str | None = None
+
+    for vname, cats in view_splits:
+        ca = views_a[vname]
+        cb = views_b[vname]
+        cm = views_merged[vname]
+        m_total = sum(cm.values())
+        for cat in cats:
+            a_in = ca.get(cat, 0)
+            a_out = n1 - a_in
+            b_in = cb.get(cat, 0)
+            b_out = n2 - b_in
+            tvd = abs((a_in / float(n1)) - (b_in / float(n2)))
+            if tvd > raw_max_tvd:
+                raw_max_tvd = tvd
+                raw_max_view = vname
+            # Merged-taxa environment check: merged_reflex in merged_taxa must occur both
+            # inside and outside the conditioning environment `cat`!
+            m_in = cm.get(cat, 0)
+            m_out = m_total - m_in
+            if m_total > 0 and (m_in < 1 or m_out < 1):
+                continue
+            p_raw = _fisher_exact_2x2_two_sided(a_in, a_out, b_in, b_out)
+            p_bonf = min(1.0, p_raw * float(num_bonferroni_tests))
+            if (p_bonf < best_p_bonf) or (
+                abs(p_bonf - best_p_bonf) <= 1e-12 and tvd > best_tvd
+            ):
+                best_p_bonf = p_bonf
+                best_tvd = tvd
+                best_view = vname
+                best_verified_in_merged = m_total > 0
+
+    if not best_verified_in_merged:
+        return (round(raw_max_tvd, 4), raw_max_view, 1.0, False)
+
+    is_conditioned = best_p_bonf < 0.02 and best_tvd >= 0.65
+    report_tvd = best_tvd if best_p_bonf < 0.02 else raw_max_tvd
+    report_view = best_view if best_p_bonf < 0.02 else raw_max_view
+    return (round(report_tvd, 4), report_view, round(best_p_bonf, 6), is_conditioned)
 
 
 def _pattern_context_signature(pat: _CorrespondencePattern) -> set[tuple[str, str]]:
@@ -953,7 +1067,7 @@ def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_Me
             if dedup_key in seen_keys:
                 continue
             seen_keys.add(dedup_key)
-            cond_tvd, cond_view, is_cond_split = _assess_merger_conditioning(
+            cond_tvd, cond_view, cond_p, is_cond_split = _assess_merger_conditioning(
                 pa,
                 pb,
                 merged_taxa=frozenset(merged_taxa),
@@ -974,6 +1088,7 @@ def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_Me
                     shared_contexts=tuple(sorted(f"{l}_{r}" for l, r in shared_ctx))[:4],
                     conditioning_separation=cond_tvd,
                     conditioning_view=cond_view,
+                    conditioning_p_value=cond_p,
                     is_conditioned_split=is_cond_split,
                 )
             )
@@ -2584,14 +2699,43 @@ def _sankoff_directional_cost(
 
 def _detect_lost_trigger_witnesses(
     patterns: Sequence[_CorrespondencePattern],
+    *,
+    active_forms: Sequence[_ActiveForm] = (),
 ) -> list[dict[str, Any]]:
-    """Detect regular word-edge vowel deletion columns while recognizing paragoge/apocope symmetry."""
+    """Detect regular word-edge vowel deletion columns while recognizing predictable paragoge.
+
+    Marks a single-survivor word-edge ``[V, None, ...]`` pattern ``paragoge_apocope_symmetric``
+    ONLY when:
+    1. Across ALL single-survivor word-edge vowel columns for that taxon (``len(present) == 1``
+       and ``len(deleted) >= 1``, total ``>= 3``), the vowel is predictable — either a uniform
+       default epenthetic vowel (``top_share >= 0.75``) OR an echo-vowel copy of the preceding
+       stem vowel (``echo_share >= 0.75``, catching ``puk > puku, pit > piti, tal > tala``); AND
+    2. The solo taxon exhibits generalized coda-avoidance / paragogic distribution (low
+       obstruent-coda rate ``<= 0.25`` when active forms are available, and final ``-V``
+       specifically clustered after stem consonants where peers end in ``C#``) rather than
+       diverse unpredictable lexical final vowels.
+    """
+    from cognate_reconstruction.phonology.features import segment_matches_builtin_class
+
+    obstruent_coda_rate_by_taxon: dict[str, float] = {}
+    if active_forms:
+        by_tid_segs: dict[str, list[tuple[str, ...]]] = defaultdict(list)
+        for af in active_forms:
+            if af.segments:
+                by_tid_segs[af.taxon_id].append(af.segments)
+        for tid, seg_list in by_tid_segs.items():
+            obs_codas = sum(
+                1 for segs in seg_list if segment_matches_builtin_class(segs[-1], "OBSTRUENT")
+            )
+            obstruent_coda_rate_by_taxon[tid] = obs_codas / float(len(seg_list))
+
     lost_triggers: list[dict[str, Any]] = []
-    # Track per-taxon uniform solo word-edge vowel distributions across multi-deleted columns
-    # so uniform single-taxon paragoge/prothesis (e.g. Ø > i / C _ #) is distinguished from
-    # genuine multi-vowel lexical retention (-a/-i/-u).
+    # Populate across ALL single-survivor word-edge [V, None, ...] patterns (including 2-taxon
+    # len(null_taxa) == 1) so 2-taxon diverse lexical vowel retention is NEVER blindly flagged!
     solo_edge_vowel_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    raw_entries: list[tuple[dict[str, Any], bool, str | None, str | None]] = []
+    solo_echo_hits: Counter[str] = Counter()
+    solo_echo_total: Counter[str] = Counter()
+    raw_entries: list[tuple[dict[str, Any], bool, str | None, str | None, int, int]] = []
 
     for pat in patterns:
         if pat.support < 2:
@@ -2607,28 +2751,45 @@ def _detect_lost_trigger_witnesses(
         is_solo_edge_candidate = False
         solo_taxon: str | None = None
         solo_vowel: str | None = None
+        pat_echo_hits = 0
+        pat_echo_total = 0
         if len(non_null_taxa) == 1 and len(non_null_vals) == 1 and pat.witnesses:
             solo_taxon = next(iter(non_null_taxa))
             solo_vowel = next(iter(non_null_vals))
             n_w = float(len(pat.witnesses))
-            after_c_final = sum(
-                1
-                for w in pat.witnesses
-                if w.right_context.get(solo_taxon, "#") == "#"
-                and w.left_context.get(solo_taxon, "#") != "#"
-                and not _is_vowel(w.left_context.get(solo_taxon, "#"))
+            after_c_final = 0
+            before_c_init = 0
+            peer_c_final_hits = 0
+            for w in pat.witnesses:
+                ltok = w.left_context.get(solo_taxon, "#")
+                rtok = w.right_context.get(solo_taxon, "#")
+                if rtok == "#" and ltok != "#" and not _is_vowel(ltok):
+                    after_c_final += 1
+                    pv = w.prev_vowel.get(solo_taxon)
+                    if pv is not None:
+                        pat_echo_total += 1
+                        if _norm_tok(pv) == _norm_tok(solo_vowel):
+                            pat_echo_hits += 1
+                    if any(
+                        w.right_context.get(dt, "#") == "#"
+                        and w.left_context.get(dt, "#") != "#"
+                        and not _is_vowel(w.left_context.get(dt, "#"))
+                        for dt in null_taxa
+                    ):
+                        peer_c_final_hits += 1
+                elif ltok == "#" and rtok != "#" and not _is_vowel(rtok):
+                    before_c_init += 1
+
+            is_after_c_paragoge_shape = (
+                (after_c_final / n_w) >= 0.70 and (peer_c_final_hits / n_w) >= 0.65
             )
-            before_c_init = sum(
-                1
-                for w in pat.witnesses
-                if w.left_context.get(solo_taxon, "#") == "#"
-                and w.right_context.get(solo_taxon, "#") != "#"
-                and not _is_vowel(w.right_context.get(solo_taxon, "#"))
-            )
-            if (after_c_final / n_w) >= 0.70 or (before_c_init / n_w) >= 0.70:
+            is_before_c_prothesis_shape = (before_c_init / n_w) >= 0.70
+            if is_after_c_paragoge_shape or is_before_c_prothesis_shape:
                 is_solo_edge_candidate = True
-                if len(null_taxa) >= 2:
-                    solo_edge_vowel_counts[solo_taxon][solo_vowel] += pat.support
+                solo_edge_vowel_counts[solo_taxon][solo_vowel] += pat.support
+                if is_after_c_paragoge_shape:
+                    solo_echo_hits[solo_taxon] += pat_echo_hits
+                    solo_echo_total[solo_taxon] += pat_echo_total
 
         entry = {
             "pattern_id": pat.pattern_id,
@@ -2643,21 +2804,31 @@ def _detect_lost_trigger_witnesses(
                 f"and present in {sorted(non_null_taxa)}."
             ),
         }
-        raw_entries.append((entry, is_solo_edge_candidate, solo_taxon, solo_vowel))
+        raw_entries.append(
+            (entry, is_solo_edge_candidate, solo_taxon, solo_vowel, pat_echo_hits, pat_echo_total)
+        )
 
-    for entry, is_solo_edge, solo_taxon, solo_vowel in raw_entries:
+    for entry, is_solo_edge, solo_taxon, solo_vowel, pat_eh, pat_et in raw_entries:
         if is_solo_edge and solo_taxon is not None and solo_vowel is not None:
             v_counts = solo_edge_vowel_counts.get(solo_taxon)
-            if not v_counts:
-                # Single-taxon edge vowel with only 1 deleted peer: symmetric by construction.
-                entry["paragoge_apocope_symmetric"] = True
-            else:
-                total_solo = sum(v_counts.values())
-                top_share = (v_counts[solo_vowel] / float(total_solo)) if total_solo > 0 else 1.0
-                if top_share >= 0.70:
+            total_solo = sum(v_counts.values()) if v_counts else 0
+            obs_coda_rate = obstruent_coda_rate_by_taxon.get(solo_taxon, 0.0)
+            if total_solo >= 3 and obs_coda_rate <= 0.25 and v_counts:
+                top_share = v_counts[solo_vowel] / float(total_solo)
+                is_uniform_paragoge = top_share >= 0.75
+                taxon_et = solo_echo_total.get(solo_taxon, 0)
+                taxon_echo_share = (
+                    (solo_echo_hits.get(solo_taxon, 0) / float(taxon_et)) if taxon_et > 0 else 0.0
+                )
+                pat_echo_share = (pat_eh / float(pat_et)) if pat_et > 0 else 0.0
+                is_echo_paragoge = (
+                    taxon_et >= 3 and taxon_echo_share >= 0.75 and pat_et >= 1 and pat_echo_share >= 0.75
+                )
+                if is_uniform_paragoge or is_echo_paragoge:
                     entry["paragoge_apocope_symmetric"] = True
+                    kind = "echo-vowel" if (is_echo_paragoge and not is_uniform_paragoge) else "uniform"
                     entry["description"] += (
-                        " [discounted: single-taxon uniform word-edge vowel is "
+                        f" [discounted: single-taxon {kind} word-edge vowel is "
                         "paragoge/apocope-symmetric]"
                     )
         lost_triggers.append(entry)
@@ -2741,7 +2912,8 @@ def diagnose_root_asymmetries(
     """Score every unrooted edge and internal node purely by comparative asymmetry (ZERO branch lengths)."""
     snap = workspace.current_snapshot
     patterns, mergers = _extract_correspondence_patterns(workspace)
-    lost_triggers = _detect_lost_trigger_witnesses(patterns)
+    active_forms = _resolve_active_forms(workspace)
+    lost_triggers = _detect_lost_trigger_witnesses(patterns, active_forms=active_forms)
     paradigm_signals = (
         _extract_paradigm_ir_signals(workspace) if include_paradigms else []
     )
@@ -2771,11 +2943,6 @@ def diagnose_root_asymmetries(
         merger_score = 0.0
 
         for m in mergers:
-            if m.is_conditioned_split:
-                # Conditioned split in distinguishing_taxa (e.g., i > e / _ C) is NOT an
-                # unconditioned irreversible merger in merged_taxa and must not fabricate
-                # impossible_splits or root-placement asymmetry.
-                continue
             subtrees_with_merged = [
                 idx for idx, st in enumerate(cand.primary_subtrees) if st & m.merged_taxa
             ]
@@ -2783,10 +2950,18 @@ def diagnose_root_asymmetries(
                 idx for idx, st in enumerate(cand.primary_subtrees) if st & m.distinguishing_taxa
             ]
             weight = math.log2(1.0 + min(m.support_a, m.support_b))
-            if m.conditioning_separation >= 0.45:
-                weight *= max(0.1, 1.0 - m.conditioning_separation)
+            # Soft statistical downweighting (never hard 0.0 erase on multi-taxon clades):
+            # scale by (1 - 0.85 * TVD) when statistically significant (p_bonf < 0.02), and
+            # suppress impossible_splits when p_bonf < 0.02 and TVD >= 0.65.
+            if m.conditioning_p_value < 0.02:
+                weight *= max(0.05, 1.0 - 0.85 * m.conditioning_separation)
 
             if len(subtrees_with_merged) >= 2 and len(subtrees_with_dist) == 1:
+                if m.is_conditioned_split:
+                    # Statistically significant conditioned split (p_bonf < 0.02, TVD >= 0.65):
+                    # suppress impossible_splits veto so a private conditioned sound law does
+                    # not force an impossible unconditioned 1-to-2 split penalty.
+                    continue
                 # Merged taxa span >= 2 primary root branches while distinguishing taxa sit inside ONE branch ->
                 # Root reconstructs the merged phoneme, forcing an IMPOSSIBLE unconditioned 1-to-2 split!
                 merger_score -= 12.0 * weight
@@ -2803,6 +2978,10 @@ def diagnose_root_asymmetries(
                 and len(subtrees_with_merged) == 1
                 and (set(subtrees_with_dist) - set(subtrees_with_merged))
             ):
+                if m.is_conditioned_split and len(m.distinguishing_taxa) == 1:
+                    # A statistically significant conditioned split confined to a single leaf
+                    # must not pull root placement onto that leaf.
+                    continue
                 # Multi-taxon merged clade cleanly confined to one primary root branch;
                 # contrast preserved across root! (Single-leaf mergers cannot polarize root.)
                 merger_score += 4.0 * weight
@@ -2934,6 +3113,7 @@ def diagnose_root_asymmetries(
                 "shared_contexts": list(m.shared_contexts),
                 "conditioning_separation": m.conditioning_separation,
                 "conditioning_view": m.conditioning_view,
+                "conditioning_p_value": m.conditioning_p_value,
                 "is_conditioned_split": m.is_conditioned_split,
             }
             for m in mergers
