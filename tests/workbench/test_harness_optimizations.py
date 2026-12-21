@@ -1117,11 +1117,11 @@ def _build_imperfect_branch_workspace(*, matching_count: int = 4) -> FamilyWorks
     )
     forms: list[InputForm] = []
     for idx, (cid, segs) in enumerate(zip(concepts, stems, strict=True)):
-        # Branch A: regular p>f on matching_count concepts, irregular vowel/coda mismatches on the rest
+        # Branch A: regular p>f on matching_count concepts, genuinely divergent high-NED residuals on the rest
         if idx < matching_count:
             a_segs = tuple("f" if s == "p" else s for s in segs)
         else:
-            a_segs = (segs[0], "ɔ", segs[2], "i")
+            a_segs = ("q", "o", "z", "u", "m", "i")
         forms.append(InputForm(form_id=f"A:{cid}:1", taxon_id="A", concept_id=cid, segments=a_segs))
         forms.append(InputForm(form_id=f"B:{cid}:1", taxon_id="B", concept_id=cid, segments=segs))
         forms.append(InputForm(form_id=f"C:{cid}:1", taxon_id="C", concept_id=cid, segments=segs))
