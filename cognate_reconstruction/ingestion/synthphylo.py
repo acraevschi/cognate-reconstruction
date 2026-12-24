@@ -2641,7 +2641,14 @@ def load_synthphylo_solver_input(
         loaded_pc = load_phoneme_classes_file(leaf_pc_path)
         if not include_paradigms and manifest.include_paradigms:
             # Paired paradigm ablation on one identical bundle: project out paradigm-only tokens.
-            visible = {tok for form in base_input.forms for tok in form.segments}
+            visible: set[str] = set()
+            for form in base_input.forms:
+                for tok in form.segments:
+                    tok_nfc = unicodedata.normalize("NFC", tok)
+                    visible.add(tok_nfc)
+                    stripped_tok = tok_nfc.lstrip("ˈˌ")
+                    if stripped_tok:
+                        visible.add(stripped_tok)
             leaf_pc = _restrict_phoneme_classes_to_tokens(loaded_pc, visible)
         else:
             leaf_pc = loaded_pc

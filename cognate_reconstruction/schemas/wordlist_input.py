@@ -305,16 +305,31 @@ class WordlistInput(WorkbenchModel):
                     f"Promoted clade {taxon.taxon_id} forms must carry origin='llm_reconstructed' "
                     "(use witness_role='relic_archaism' for single-daughter relics)"
                 )
-            visible_tokens.update(form.segments)
+            for tok in form.segments:
+                tok_nfc = unicodedata.normalize("NFC", tok)
+                visible_tokens.add(tok_nfc)
+                stripped_tok = tok_nfc.lstrip("ˈˌ")
+                if stripped_tok:
+                    visible_tokens.add(stripped_tok)
             for opts in form.ambiguous_slots.values():
-                visible_tokens.update(opts)
+                for tok in opts:
+                    tok_nfc = unicodedata.normalize("NFC", tok)
+                    visible_tokens.add(tok_nfc)
+                    stripped_tok = tok_nfc.lstrip("ˈˌ")
+                    if stripped_tok:
+                        visible_tokens.add(stripped_tok)
         for p in self.paradigms:
             if p.variety_id not in taxa_map or p.concept_id not in concepts:
                 raise ValueError(
                     f"Paradigm ({p.variety_id}, {p.concept_id}) references unknown taxon/concept"
                 )
             for cell in p.cells:
-                visible_tokens.update(cell.segments)
+                for tok in cell.segments:
+                    tok_nfc = unicodedata.normalize("NFC", tok)
+                    visible_tokens.add(tok_nfc)
+                    stripped_tok = tok_nfc.lstrip("ˈˌ")
+                    if stripped_tok:
+                        visible_tokens.add(stripped_tok)
         if self.leaf_phoneme_classes is not None:
             class_members = {
                 unicodedata.normalize("NFC", seg)
