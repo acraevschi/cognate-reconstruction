@@ -42,6 +42,7 @@ Never guess the root from branch counts or perceived conservatism alone:
 
 - Every directed branch `(parent_id -> child_id)` stores an explicitly ordered rule cascade (`rules[0] >> rules[1] >> ...`). List order **is** historical relative chronology (feeding, bleeding, counterfeeding, counterbleeding, push/drag chains).
 - Alternate upward proto-form reconstruction with downward forward verification (`edit_branch_rules`, `verify_branch_derivation`, `verify_family_derivation` with exception-first defaults `failures_only=True`). Fix ordering swaps (e.g. counterbleeding intervocalic voicing before final vowel apocope) and revise ancestor drafts in place whenever residuals point to an earlier node.
+- **Prosodic Stress & Fieldwork Asymmetry:** Some doculects transcribe primary stress (`ˈ` on the stressed vowel) while others omit it; forward verification automatically ignores `ˈ` on stress-unmarked doculects while checking syllable-level stress placement on stress-marked doculects. When conditioned consonant splits (e.g. Verner-like voicing/lenition) or selective single-vowel syncope cannot be separated by segmental environments alone, consider hypothesizing ancestral stress (`ˈ` on the stressed vowel of reconstructed proto-forms) to condition `@stressed` / `@unstressed` (or `$VOWEL[@stressed]` context) rules, and use `STRESS > initial | penultimate | final | weight_sensitive | none` on branches where stress shifted.
 
 ## 6. Borrowings, Semantic Shifts, Morphemes & Strict Orthography Restraint
 

@@ -132,6 +132,9 @@ _ASCII_TONE_DIGITS = frozenset("0123456789")
 _TONE_CATEGORY_CHARS = _CHAO_CHARS | _SUPERSCRIPT_TONE_DIGITS
 _COMBINING_TONE_MARKS = frozenset({"\u0300", "\u0301", "\u0302", "\u0304", "\u030c", "\u030b", "\u030f"})
 _STRESS_MARKS = frozenset({"ˈ", "ˌ"})
+STRESS_MARKS = _STRESS_MARKS
+PRIMARY_STRESS_MARK = "ˈ"
+SECONDARY_STRESS_MARK = "ˌ"
 _HIGH_TONE_MARKERS = frozenset({"˥", "˦", "⁵", "⁴", "5", "4", "\u0301", "\u030b", "H"})
 _LOW_TONE_MARKERS = frozenset({"˨", "˩", "²", "¹", "2", "1", "\u0300", "\u030f", "L"})
 
@@ -630,6 +633,57 @@ def segment_features(token: str) -> Mapping[str, TernaryValue]:
     return parse_bipa_segment(token).features
 
 
+def strip_stress_marks(token: str) -> str:
+    """Strip IPA primary/secondary stress marks (``ˈ``, ``ˌ``) from ``token``."""
+    raw = unicodedata.normalize("NFC", token)
+    if not any(ch in _STRESS_MARKS for ch in raw):
+        return raw
+    return "".join(ch for ch in raw if ch not in _STRESS_MARKS)
+
+
+def strip_stress_from_segment(token: str) -> tuple[str, str]:
+    """Return ``(segment_without_stress, extracted_stress_mark)`` for ``token``."""
+    raw = unicodedata.normalize("NFC", token)
+    stress = ""
+    if PRIMARY_STRESS_MARK in raw:
+        stress = PRIMARY_STRESS_MARK
+    elif SECONDARY_STRESS_MARK in raw:
+        stress = SECONDARY_STRESS_MARK
+    if not stress:
+        return raw, ""
+    return "".join(ch for ch in raw if ch not in _STRESS_MARKS), stress
+
+
+def strip_stress_from_segments(segments: Sequence[str]) -> tuple[str, ...]:
+    """Strip ``ˈ``/``ˌ`` from every token in ``segments`` (dropping bare stress tokens)."""
+    out: list[str] = []
+    for tok in segments:
+        cleaned = strip_stress_marks(tok)
+        if cleaned:
+            out.append(cleaned)
+    return tuple(out)
+
+
+def apply_stress_mark(token: str, stress_mark: str) -> str:
+    """Prepend ``stress_mark`` (e.g. ``ˈ``) onto a segmental token without duplicating marks."""
+    if not stress_mark:
+        return unicodedata.normalize("NFC", token)
+    cleaned = strip_stress_marks(token)
+    if not cleaned or cleaned in MORPHOLOGICAL_BOUNDARY_TOKENS or is_tone_token(cleaned):
+        return unicodedata.normalize("NFC", token)
+    return f"{stress_mark}{cleaned}"
+
+
+def has_stress_mark(token: str) -> bool:
+    """Return True iff ``token`` carries primary ``ˈ`` or secondary ``ˌ`` stress."""
+    return any(ch in _STRESS_MARKS for ch in token)
+
+
+def has_primary_stress(token: str) -> bool:
+    """Return True iff ``token`` carries primary stress ``ˈ``."""
+    return PRIMARY_STRESS_MARK in token
+
+
 def strip_tone_from_segment(token: str) -> tuple[str, str | None]:
     """Return ``(segment_without_tone, extracted_tone)`` for ``token``."""
     parsed = parse_bipa_segment(token)
@@ -815,6 +869,8 @@ def apply_feature_delta(
     if parsed.is_boundary or parsed.is_tone_only:
         return segment
 
+    base_seg, stress_mark = strip_stress_from_segment(parsed.raw)
+
     if isinstance(delta, Mapping):
         updates = {normalize_feature_name(k): v for k, v in delta.items()}
     else:
@@ -825,14 +881,14 @@ def apply_feature_delta(
 
     # Clean compositional shortcuts for pure length / nasal / aspiration deltas.
     if set(updates) == {"long"}:
-        stem, tone = strip_tone_from_segment(parsed.raw)
+        stem, tone = strip_tone_from_segment(base_seg)
         if updates["long"] == "+":
             if not stem.endswith("ː"):
-                return f"{stem}ː{tone or ''}"
+                return apply_stress_mark(f"{stem}ː{tone or ''}", stress_mark)
             return parsed.raw
         if updates["long"] == "-":
             shortened = stem.replace("ː", "").replace("ˑ", "")
-            return f"{shortened}{tone or ''}"
+            return apply_stress_mark(f"{shortened}{tone or ''}", stress_mark)
 
     target = dict(parsed.features)
     target.update(updates)
@@ -864,22 +920,31 @@ def apply_feature_delta(
             if va != vb:
                 d += (0.5 if (va == "0" or vb == "0") else 1.0) * FEATURE_WEIGHTS[name]
         # Prefer exact match on unchanged features (e.g. roundness, height).
-        return (req_miss + syl_mismatch * 10, d, 0 if cand_tok != parsed.raw else 1, cand_tok)
+        return (req_miss + syl_mismatch * 10, d, 0 if cand_tok != base_seg else 1, cand_tok)
 
-    # First check candidate inventory for an exact delta-satisfying match.
+    # First check candidate inventory for an exact delta-satisfying match (stress-stripped
+    # so unstressed targets never inherit stray stress from inventory tokens).
     if candidate_inventory:
-        inv_pool = [t for t in dict.fromkeys(candidate_inventory) if t not in MORPHOLOGICAL_BOUNDARY_TOKENS]
+        inv_pool = [
+            s
+            for s in dict.fromkeys(
+                strip_stress_marks(t)
+                for t in candidate_inventory
+                if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            )
+            if s
+        ]
         if inv_pool:
             best_inv = min(inv_pool, key=_dist_to_target)
             if _dist_to_target(best_inv)[0] == 0 and _dist_to_target(best_inv)[1] <= 1.2:
-                return best_inv
+                return apply_stress_mark(best_inv, stress_mark)
 
-    # Fall back to canonical BIPA synthesis pool, preserving any attached tone.
-    _, tone = strip_tone_from_segment(parsed.raw)
+    # Fall back to canonical BIPA synthesis pool, preserving any attached tone and stress.
+    _, tone = strip_tone_from_segment(base_seg)
     best_canon = min(_SYNTHESIS_POOL, key=_dist_to_target)
     if tone and not parse_bipa_segment(best_canon).tone:
-        return f"{best_canon}{tone}"
-    return best_canon
+        return apply_stress_mark(f"{best_canon}{tone}", stress_mark)
+    return apply_stress_mark(best_canon, stress_mark)
 
 
 # 38 built-in BIPA natural classes defined purely via 28-feature predicates (>= 32 required).
@@ -981,12 +1046,18 @@ __all__ = [
     "BUILTIN_BIPA_NATURAL_CLASSES",
     "FEATURE_ALIASES",
     "FEATURE_WEIGHTS",
+    "PRIMARY_STRESS_MARK",
     "ParsedBipaSegment",
     "PhonationKind",
     "RegisterKind",
+    "SECONDARY_STRESS_MARK",
+    "STRESS_MARKS",
     "TernaryValue",
     "apply_feature_delta",
+    "apply_stress_mark",
     "feature_distance",
+    "has_primary_stress",
+    "has_stress_mark",
     "is_consonant_segment",
     "is_tone_token",
     "is_vowel_segment",
@@ -999,5 +1070,8 @@ __all__ = [
     "segment_matches_builtin_class",
     "segment_matches_features",
     "sequence_feature_ned",
+    "strip_stress_from_segment",
+    "strip_stress_from_segments",
+    "strip_stress_marks",
     "strip_tone_from_segment",
 ]

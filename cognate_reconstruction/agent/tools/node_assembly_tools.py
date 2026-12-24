@@ -57,6 +57,8 @@ from cognate_reconstruction.forward.synthesizer import (
     resolve_leaf_active_forms,
     resolve_node_forms,
     segments_match_target,
+    stress_aware_feature_ned,
+    taxon_has_explicit_stress,
 )
 from cognate_reconstruction.morphology.internal_reconstruction import (
     InternalReconstructionSignal,
@@ -73,7 +75,10 @@ from cognate_reconstruction.phonology.features import (
     feature_distance,
     sequence_feature_ned,
 )
-from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
+from cognate_reconstruction.rules.forward_engine import (
+    ForwardRuleEngine,
+    is_stress_shift_rule,
+)
 from cognate_reconstruction.phonology.naturalness import (
     candidate_naturalness_score,
     log_naturalness_prior,
@@ -2029,6 +2034,8 @@ def _is_wanderwort_vetoed(
     ext_phon: tuple[str, ...],
     concept_id: str,
     nodes_override: Mapping[str, Any] | None = None,
+    child_stress_transcribed: bool = False,
+    ext_stress_transcribed: bool = False,
 ) -> bool:
     """Detect unflagged horizontal loans / Wanderwörter across deep splits.
 
@@ -2041,7 +2048,11 @@ def _is_wanderwort_vetoed(
         return False
     if len(ch_phon) < 3 or len(ext_phon) < 3:
         return False
-    raw_ned = sequence_feature_ned(ch_phon, ext_phon)
+    raw_ned = stress_aware_feature_ned(
+        ch_phon,
+        ext_phon,
+        target_stress_transcribed=(child_stress_transcribed and ext_stress_transcribed),
+    )
     if raw_ned > 0.06:
         return False
     lca = _lowest_common_ancestor(
@@ -2057,16 +2068,30 @@ def _is_wanderwort_vetoed(
         pred_ch_self = _phonetic_tokens(
             _cascade_edge_path(engine, compiled_by_edge, child_path, ch_phon, concept_id=concept_id)
         )
-        if pred_ch_self != ch_phon:
+        ch_self_unchanged, _ = segments_match_target(
+            pred_ch_self,
+            ch_phon,
+            target_stress_transcribed=child_stress_transcribed,
+        )
+        if not ch_self_unchanged:
             pred_ext_to_ch = _phonetic_tokens(
                 _cascade_edge_path(
                     engine, compiled_by_edge, child_path, ext_phon, concept_id=concept_id
                 )
             )
-            exact_ext_to_ch, _ = segments_match_target(pred_ext_to_ch, ch_phon)
+            exact_ext_to_ch, _ = segments_match_target(
+                pred_ext_to_ch,
+                ch_phon,
+                target_stress_transcribed=child_stress_transcribed,
+            )
             if (
                 not exact_ext_to_ch
-                and sequence_feature_ned(pred_ext_to_ch, ch_phon) > raw_ned + 1e-6
+                and stress_aware_feature_ned(
+                    pred_ext_to_ch,
+                    ch_phon,
+                    target_stress_transcribed=child_stress_transcribed,
+                )
+                > raw_ned + 1e-6
             ):
                 return True
 
@@ -2077,16 +2102,30 @@ def _is_wanderwort_vetoed(
         pred_ext_self = _phonetic_tokens(
             _cascade_edge_path(engine, compiled_by_edge, ext_path, ext_phon, concept_id=concept_id)
         )
-        if pred_ext_self != ext_phon:
+        ext_self_unchanged, _ = segments_match_target(
+            pred_ext_self,
+            ext_phon,
+            target_stress_transcribed=ext_stress_transcribed,
+        )
+        if not ext_self_unchanged:
             pred_ch_to_ext = _phonetic_tokens(
                 _cascade_edge_path(
                     engine, compiled_by_edge, ext_path, ch_phon, concept_id=concept_id
                 )
             )
-            exact_ch_to_ext, _ = segments_match_target(pred_ch_to_ext, ext_phon)
+            exact_ch_to_ext, _ = segments_match_target(
+                pred_ch_to_ext,
+                ext_phon,
+                target_stress_transcribed=ext_stress_transcribed,
+            )
             if (
                 not exact_ch_to_ext
-                and sequence_feature_ned(pred_ch_to_ext, ext_phon) > raw_ned + 1e-6
+                and stress_aware_feature_ned(
+                    pred_ch_to_ext,
+                    ext_phon,
+                    target_stress_transcribed=ext_stress_transcribed,
+                )
+                > raw_ned + 1e-6
             ):
                 return True
 
@@ -2106,6 +2145,9 @@ def _invert_single_rule_candidates(
 
     seen: set[tuple[str, ...]] = {form}
     candidates: list[tuple[str, ...]] = [form]
+
+    if is_stress_shift_rule(rule):
+        return candidates
 
     def _try_add(cand: tuple[str, ...]) -> None:
         if not cand or cand in seen or len(candidates) >= max_candidates:
@@ -2207,6 +2249,7 @@ def _find_best_rule_preimage(
     ext_phons: Sequence[tuple[str, ...]],
     *,
     concept_id: str,
+    child_stress_transcribed: bool = False,
 ) -> tuple[tuple[str, ...], float, bool, float, bool] | None:
     """Find best pre-image candidate at parent node deriving ``ch_phon`` along ``edge_key``.
 
@@ -2223,7 +2266,12 @@ def _find_best_rule_preimage(
         for form in beam:
             for cand in _invert_single_rule_candidates(engine, rule, form, ref_tokens):
                 if cand not in expanded:
-                    expanded[cand] = min(sequence_feature_ned(cand, ep) for ep in ext_phons)
+                    expanded[cand] = min(
+                        stress_aware_feature_ned(
+                            cand, ep, target_stress_transcribed=False
+                        )
+                        for ep in ext_phons
+                    )
         beam = sorted(expanded.keys(), key=lambda c: (round(expanded[c], 6), c))[:16]
         if ch_phon not in beam:
             beam.append(ch_phon)
@@ -2237,11 +2285,22 @@ def _find_best_rule_preimage(
         pred = _phonetic_tokens(
             _cascade_edge_path(engine, compiled_by_edge, (edge_key,), cand, concept_id=concept_id)
         )
-        exact, _ = segments_match_target(pred, ch_phon)
-        fwd_ned = 0.0 if exact else sequence_feature_ned(pred, ch_phon)
+        exact, _ = segments_match_target(
+            pred, ch_phon, target_stress_transcribed=child_stress_transcribed
+        )
+        fwd_ned = (
+            0.0
+            if exact
+            else stress_aware_feature_ned(
+                pred, ch_phon, target_stress_transcribed=child_stress_transcribed
+            )
+        )
         if not (exact or _is_close_phonetic_cognate(pred, ch_phon, max_feature_ned=0.20)):
             continue
-        ext_ned = min(sequence_feature_ned(cand, ep) for ep in ext_phons)
+        ext_ned = min(
+            stress_aware_feature_ned(cand, ep, target_stress_transcribed=False)
+            for ep in ext_phons
+        )
         ext_compat = any(
             _is_close_phonetic_cognate(cand, ep, max_feature_ned=0.20) for ep in ext_phons
         )
@@ -2418,8 +2477,10 @@ def _collect_outgroup_corroborated_single_child_concepts(
                 )
 
                 # Filter external witnesses through Wanderwort / horizontal-loan veto.
+                ch_stress = taxon_has_explicit_stress(workspace, ch)
                 valid_ext_entries: list[tuple[str, tuple[str, ...], str | None, bool]] = []
                 for ext_nid, ext_phon, ext_cg_id, is_leaf_ext in ext_entries:
+                    ext_stress = taxon_has_explicit_stress(workspace, ext_nid)
                     if _is_wanderwort_vetoed(
                         snap,
                         engine,
@@ -2429,6 +2490,8 @@ def _collect_outgroup_corroborated_single_child_concepts(
                         ext_node_id=ext_nid,
                         ext_phon=ext_phon,
                         concept_id=cid,
+                        child_stress_transcribed=ch_stress,
+                        ext_stress_transcribed=ext_stress,
                     ):
                         continue
                     valid_ext_entries.append((ext_nid, ext_phon, ext_cg_id, is_leaf_ext))
@@ -2478,7 +2541,12 @@ def _collect_outgroup_corroborated_single_child_concepts(
                                 concept_id=cid,
                             )
                         )
-                        exact_child, _ = segments_match_target(proj_child, ch_phon)
+                        ch_stress = taxon_has_explicit_stress(workspace, ch)
+                        exact_child, _ = segments_match_target(
+                            proj_child,
+                            ch_phon,
+                            target_stress_transcribed=ch_stress,
+                        )
                         anc_vetoed = (not exact_child) and _is_wanderwort_vetoed(
                             snap,
                             engine,
@@ -2488,11 +2556,19 @@ def _collect_outgroup_corroborated_single_child_concepts(
                             ext_node_id=anc_id,
                             ext_phon=anc_segs,
                             concept_id=cid,
+                            child_stress_transcribed=ch_stress,
+                            ext_stress_transcribed=taxon_has_explicit_stress(workspace, anc_id),
                         )
                         if anc_vetoed:
                             break
                         proj_child_ned = (
-                            0.0 if exact_child else sequence_feature_ned(proj_child, ch_phon)
+                            0.0
+                            if exact_child
+                            else stress_aware_feature_ned(
+                                proj_child,
+                                ch_phon,
+                                target_stress_transcribed=ch_stress,
+                            )
                         )
                         proj_match = (not is_ejected_singleton) and (
                             exact_child
@@ -2528,6 +2604,7 @@ def _collect_outgroup_corroborated_single_child_concepts(
                             ch_phon,
                             valid_ext_phons,
                             concept_id=cid,
+                            child_stress_transcribed=ch_stress,
                         )
                         if pre is not None:
                             cand_proto, fwd_ned, fwd_exact, cand_ext_ned, cand_ext_compat = pre
@@ -2782,7 +2859,11 @@ def backfill_ancestor_descendant_proto_gaps(
                         engine, compiled_by_edge, path_node_to_d, pred_node, concept_id=cid
                     )
                 )
-                exact_d, _ = segments_match_target(pred_d, d_segs)
+                d_stress = taxon_has_explicit_stress(workspace, d_nid)
+                anc_stress = taxon_has_explicit_stress(workspace, anc_id)
+                exact_d, _ = segments_match_target(
+                    pred_d, d_segs, target_stress_transcribed=d_stress
+                )
                 if (not exact_d) and _is_wanderwort_vetoed(
                     snap,
                     engine,
@@ -2793,10 +2874,18 @@ def backfill_ancestor_descendant_proto_gaps(
                     ext_phon=anc_segs,
                     concept_id=cid,
                     nodes_override=nodes_map,
+                    child_stress_transcribed=d_stress,
+                    ext_stress_transcribed=anc_stress,
                 ):
                     continue
                 d_cg = _dominant_cluster_for_internal_child(workspace, d_nid, cid)
-                proj_d_ned = 0.0 if exact_d else sequence_feature_ned(pred_d, d_segs)
+                proj_d_ned = (
+                    0.0
+                    if exact_d
+                    else stress_aware_feature_ned(
+                        pred_d, d_segs, target_stress_transcribed=d_stress
+                    )
+                )
                 proj_d_match = exact_d or _is_close_phonetic_cognate(
                     pred_d, d_segs, max_feature_ned=0.22
                 ) or (
@@ -2831,7 +2920,11 @@ def backfill_ancestor_descendant_proto_gaps(
                         d_segs = rf.phonetic_segments
                         if not d_segs:
                             continue
-                        exact_d, _ = segments_match_target(pred_lid, d_segs)
+                        lid_stress = taxon_has_explicit_stress(workspace, lid)
+                        anc_stress = taxon_has_explicit_stress(workspace, anc_id)
+                        exact_d, _ = segments_match_target(
+                            pred_lid, d_segs, target_stress_transcribed=lid_stress
+                        )
                         if (not exact_d) and _is_wanderwort_vetoed(
                             snap,
                             engine,
@@ -2842,6 +2935,8 @@ def backfill_ancestor_descendant_proto_gaps(
                             ext_phon=anc_segs,
                             concept_id=cid,
                             nodes_override=nodes_map,
+                            child_stress_transcribed=lid_stress,
+                            ext_stress_transcribed=anc_stress,
                         ):
                             continue
                         d_cg_obj = form_to_cluster.get(rf.form_id)
@@ -2851,7 +2946,13 @@ def backfill_ancestor_descendant_proto_gaps(
                             and d_cg_obj.origin == "agent_edited"
                             and len(d_cg_obj.form_ids) == 1
                         )
-                        proj_lid_ned = 0.0 if exact_d else sequence_feature_ned(pred_lid, d_segs)
+                        proj_lid_ned = (
+                            0.0
+                            if exact_d
+                            else stress_aware_feature_ned(
+                                pred_lid, d_segs, target_stress_transcribed=lid_stress
+                            )
+                        )
                         proj_lid_match = exact_d or (
                             not is_ejected
                             and (
@@ -3141,11 +3242,18 @@ def _assemble_node_proto_candidates(
             )
             if not pred_ex or pred_ex == base:
                 continue
-            exact_ex, _ = segments_match_target(pred_ex, ex_phon)
+            ex_stress = taxon_has_explicit_stress(workspace, ex_ch)
+            exact_ex, _ = segments_match_target(
+                pred_ex, ex_phon, target_stress_transcribed=ex_stress
+            )
             if exact_ex:
                 return True
-            pred_ned = sequence_feature_ned(pred_ex, ex_phon)
-            raw_ned = sequence_feature_ned(base, ex_phon)
+            pred_ned = stress_aware_feature_ned(
+                pred_ex, ex_phon, target_stress_transcribed=ex_stress
+            )
+            raw_ned = stress_aware_feature_ned(
+                base, ex_phon, target_stress_transcribed=ex_stress
+            )
             if pred_ned <= 0.20 and pred_ned + 0.05 < raw_ned:
                 return True
         return False

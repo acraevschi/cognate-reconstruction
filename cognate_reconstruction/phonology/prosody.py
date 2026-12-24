@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Sequence
 from itertools import combinations
+import unicodedata
 
 from cognate_reconstruction.alignment.lingpy_adapter import (
     INCLUDE_BOUNDARIES_BY_DEFAULT,
@@ -23,10 +24,14 @@ from cognate_reconstruction.alignment.lingpy_adapter import (
     _strip_boundaries,
 )
 from cognate_reconstruction.phonology.features import (
+    PRIMARY_STRESS_MARK,
+    STRESS_MARKS,
+    apply_stress_mark,
     feature_distance,
     is_tone_token,
     is_vowel_segment,
     parse_bipa_segment,
+    strip_stress_marks,
 )
 from cognate_reconstruction.schemas.alignment import (
     AlignmentMember,
@@ -89,6 +94,8 @@ def _syllabify_domain(
     indices: list[int],
     segments: Sequence[str],
     start_syl_index: int,
+    *,
+    domain_has_explicit_stress: bool | None = None,
 ) -> list[SyllableTemplate]:
     """Syllabify one boundary-free contiguous span using Maximal Onset Principle."""
     if not indices:
@@ -217,7 +224,11 @@ def _syllabify_domain(
 
     # Build SyllableTemplates.
     templates: list[SyllableTemplate] = []
-    explicit_stress_found = any("ˈ" in segments[i] for i in indices)
+    explicit_stress_found = (
+        domain_has_explicit_stress
+        if domain_has_explicit_stress is not None
+        else any("ˈ" in segments[i] for i in indices)
+    )
     for s in range(num_syls):
         onset_toks = [segments[i] for i in onset_bins[s]]
         nuc_toks = [segments[i] for i in nuclei_spans[s]]
@@ -285,22 +296,42 @@ def analyze_prosodic_word(
         raise ValueError("Cannot analyze empty segment sequence")
 
     boundary_indices: list[int] = []
-    domains: list[list[int]] = []
+    # Group sub-domains by opaque '+' prosodic domain so explicit ˈ across '-' affixes
+    # suppresses default syllable-0 stress on an unstressed prefix in the same prosodic word.
+    plus_groups: list[list[list[int]]] = []
+    cur_group: list[list[int]] = []
     current: list[int] = []
     for idx, tok in enumerate(segs):
         if tok in boundary_tokens:
             boundary_indices.append(idx)
             if current:
-                domains.append(current)
+                cur_group.append(current)
                 current = []
+            if tok == "+":
+                if cur_group:
+                    plus_groups.append(cur_group)
+                    cur_group = []
         else:
             current.append(idx)
     if current:
-        domains.append(current)
+        cur_group.append(current)
+    if cur_group:
+        plus_groups.append(cur_group)
 
     syllables: list[SyllableTemplate] = []
-    for dom in domains:
-        syllables.extend(_syllabify_domain(dom, segs, start_syl_index=len(syllables)))
+    for grp in plus_groups:
+        grp_has_stress = any(
+            PRIMARY_STRESS_MARK in segs[i] for dom in grp for i in dom
+        )
+        for dom in grp:
+            syllables.extend(
+                _syllabify_domain(
+                    dom,
+                    segs,
+                    start_syl_index=len(syllables),
+                    domain_has_explicit_stress=grp_has_stress,
+                )
+            )
 
     roles: list[ProsodicSlotRole] = ["onset"] * len(segs)
     for b_idx in boundary_indices:
@@ -324,6 +355,153 @@ def analyze_prosodic_word(
         boundary_indices=tuple(boundary_indices),
         slot_roles=tuple(roles),
     )
+
+
+def explicit_stressed_syllable_indices(
+    segments: Sequence[str],
+    *,
+    boundary_tokens: frozenset[str] = MORPHOLOGICAL_BOUNDARY_TOKENS,
+) -> tuple[int, ...]:
+    """Return 0-based syllable indices carrying an explicit primary stress mark ``ˈ``.
+
+    Syllabifies transparently across affix ``-`` while splitting at compound ``+``.
+    Returns ``()`` when no token contains ``ˈ`` (never defaults to syllable 0).
+    """
+    segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+    if not segs or not any(PRIMARY_STRESS_MARK in tok for tok in segs):
+        return ()
+
+    plus_domains: list[list[int]] = []
+    cur: list[int] = []
+    for idx, tok in enumerate(segs):
+        if tok == "+":
+            if cur:
+                plus_domains.append(cur)
+                cur = []
+        elif tok in boundary_tokens:
+            continue
+        else:
+            cur.append(idx)
+    if cur:
+        plus_domains.append(cur)
+
+    stressed_indices: list[int] = []
+    syl_offset = 0
+    for dom in plus_domains:
+        syls = _syllabify_domain(
+            dom,
+            segs,
+            start_syl_index=syl_offset,
+            domain_has_explicit_stress=True,
+        )
+        for syl in syls:
+            if any(PRIMARY_STRESS_MARK in segs[i] for i in syl.all_indices):
+                stressed_indices.append(syl.syllable_index)
+        syl_offset += len(syls)
+    return tuple(stressed_indices)
+
+
+def explicit_stressed_vowel_indices(
+    segments: Sequence[str],
+    *,
+    boundary_tokens: frozenset[str] = MORPHOLOGICAL_BOUNDARY_TOKENS,
+) -> tuple[int, ...]:
+    """Return 0-based ordinals among vowel tokens carrying explicit primary stress ``ˈ``.
+
+    Invariant to hiatus ``VV`` vs. diphthong syllabification differences (e.g.
+    ``("l", "aː", "ˈi")`` -> ``(1,)``; ``("ˈl", "aː", "i")`` -> ``(0,)``).
+    Returns ``()`` when no token carries ``ˈ`` (never defaults to 0).
+    """
+    segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+    if not segs or not any(PRIMARY_STRESS_MARK in tok for tok in segs):
+        return ()
+    norm = normalize_stress_to_nucleus(segs, boundary_tokens=boundary_tokens)
+    stressed_ordinals: list[int] = []
+    vowel_ord = 0
+    for tok in norm:
+        if tok in boundary_tokens:
+            continue
+        if is_vowel_segment(tok):
+            if PRIMARY_STRESS_MARK in tok:
+                stressed_ordinals.append(vowel_ord)
+            vowel_ord += 1
+    return tuple(stressed_ordinals)
+
+
+def normalize_stress_to_nucleus(
+    segments: Sequence[str],
+    *,
+    boundary_tokens: frozenset[str] = MORPHOLOGICAL_BOUNDARY_TOKENS,
+) -> tuple[str, ...]:
+    """Normalize explicit ``ˈ`` onto each stressed syllable's vowel nucleus.
+
+    - If ``ˈ`` is already attached to a vowel token inside a syllable's nucleus
+      (including the second vowel of a hiatus ``VV`` span like ``l aː ˈi``), keeps
+      ``ˈ`` on that exact vowel token.
+    - Moves ``ˈ`` from non-syllabic onset/medial/coda tokens (``ˈt a`` -> ``t ˈa``)
+      onto the syllable's primary vowel nucleus.
+    - Strips ``ˌ`` and never invents ``ˈ`` on unmarked forms.
+    """
+    segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+    if not segs:
+        return ()
+    if not any(ch in STRESS_MARKS for tok in segs for ch in tok):
+        return segs
+
+    out = [
+        tok if tok in boundary_tokens else strip_stress_marks(tok)
+        for tok in segs
+    ]
+    if any(PRIMARY_STRESS_MARK in tok for tok in segs):
+        plus_domains: list[list[int]] = []
+        cur: list[int] = []
+        for idx, tok in enumerate(segs):
+            if tok == "+":
+                if cur:
+                    plus_domains.append(cur)
+                    cur = []
+            elif tok in boundary_tokens:
+                continue
+            else:
+                cur.append(idx)
+        if cur:
+            plus_domains.append(cur)
+
+        for dom in plus_domains:
+            syls = _syllabify_domain(
+                dom,
+                segs,
+                start_syl_index=0,
+                domain_has_explicit_stress=True,
+            )
+            for syl in syls:
+                if not any(PRIMARY_STRESS_MARK in segs[i] for i in syl.all_indices):
+                    continue
+                stressed_nuc_indices = [
+                    idx
+                    for idx in syl.nucleus_indices
+                    if PRIMARY_STRESS_MARK in segs[idx]
+                ]
+                if stressed_nuc_indices:
+                    for nuc_idx in stressed_nuc_indices:
+                        if out[nuc_idx]:
+                            out[nuc_idx] = apply_stress_mark(
+                                out[nuc_idx], PRIMARY_STRESS_MARK
+                            )
+                elif syl.nucleus_indices:
+                    nuc_idx = syl.nucleus_indices[0]
+                    if out[nuc_idx]:
+                        out[nuc_idx] = apply_stress_mark(
+                            out[nuc_idx], PRIMARY_STRESS_MARK
+                        )
+                elif syl.segmental_indices:
+                    for seg_idx in syl.segmental_indices:
+                        if out[seg_idx]:
+                            out[seg_idx] = apply_stress_mark(
+                                out[seg_idx], PRIMARY_STRESS_MARK
+                            )
+                            break
+    return tuple(tok for tok in out if tok)
 
 
 # ---------------------------------------------------------------------------
@@ -711,4 +889,7 @@ __all__ = [
     "SyllableTierAligner",
     "align_sequences_syllable_tier",
     "analyze_prosodic_word",
+    "explicit_stressed_syllable_indices",
+    "explicit_stressed_vowel_indices",
+    "normalize_stress_to_nucleus",
 ]

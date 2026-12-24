@@ -36,6 +36,7 @@ from cognate_reconstruction.alignment.short_ids import (
     format_pattern_id,
     validate_branch_rule_id,
 )
+from cognate_reconstruction.rules.forward_engine import is_stress_shift_dsl
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
 from cognate_reconstruction.schemas.wordlist_input import InputForm
 from cognate_reconstruction.schemas.workspace import (
@@ -1642,12 +1643,17 @@ def propose_clade(
                 code="dsl-parse-error",
                 remediation="Provide a valid sound-change rule containing '>' (e.g. 'p > f / _').",
             )
+        resolved_tier = (
+            "syllable"
+            if is_stress_shift_dsl(dsl_text)
+            else spec_dict.get("tier", "segmental")
+        )
         normalized_rule_specs.append(
             {
                 "rule_id": explicit_id,
                 "operation": spec_dict.get("operation", "substitute"),
                 "dsl": dsl_text,
-                "tier": spec_dict.get("tier", "segmental"),
+                "tier": resolved_tier,
                 "rationale": str(spec_dict.get("rationale", "")).strip(),
                 "notes": str(spec_dict.get("notes", "")),
             }

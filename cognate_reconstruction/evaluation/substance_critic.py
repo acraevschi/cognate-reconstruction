@@ -41,6 +41,7 @@ from cognate_reconstruction.alignment.correspondence_sets import (
 from cognate_reconstruction.forward.synthesizer import (
     resolve_node_forms,
     segments_match_target,
+    taxon_has_explicit_stress,
 )
 from cognate_reconstruction.phonology.conservatism import (
     compute_child_conservatism_reports,
@@ -1404,7 +1405,12 @@ def evaluate_real_run_substance_v2(
         em = snap.orthography_emendations.get(form_id)
         obs_segs = em.emended_segments if em is not None else raw_form.segments
         obs_phon = tuple(t for t in obs_segs if t not in {"+", "-"})
-        fits_regular, _ = segments_match_target(cur_segs, obs_phon)
+        leaf_stress = taxon_has_explicit_stress(workspace, leaf_id)
+        fits_regular, _ = segments_match_target(
+            cur_segs,
+            obs_phon,
+            target_stress_transcribed=leaf_stress,
+        )
         if fits_regular and (
             b_ann.donor == "?" and b_ann.after_rule is None and b_ann.before_rule is None
         ):

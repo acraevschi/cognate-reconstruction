@@ -7,6 +7,8 @@ from cognate_reconstruction.forward.synthesizer import (
     resolve_leaf_active_forms,
     resolve_node_forms,
     segments_match_target,
+    stress_aware_feature_ned,
+    taxon_has_explicit_stress,
 )
 from cognate_reconstruction.forward.verifier import (
     verify_branch_derivation,
@@ -20,6 +22,8 @@ __all__ = [
     "resolve_leaf_active_forms",
     "resolve_node_forms",
     "segments_match_target",
+    "stress_aware_feature_ned",
+    "taxon_has_explicit_stress",
     "verify_branch_derivation",
     "verify_family_derivation",
 ]

@@ -10,8 +10,11 @@ from cognate_reconstruction.forward.synthesizer import (
     ResolvedNodeForm,
     resolve_node_forms,
     segments_match_target,
+    stress_aware_feature_ned,
+    taxon_has_explicit_stress,
 )
-from cognate_reconstruction.phonology.features import sequence_feature_ned
+from cognate_reconstruction.phonology.features import strip_stress_from_segments
+from cognate_reconstruction.phonology.prosody import normalize_stress_to_nucleus
 from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
 from cognate_reconstruction.schemas.forward import (
     BranchDerivationItem,
@@ -94,24 +97,33 @@ def _compile_branch_rules(
 def _best_target_match(
     predicted: tuple[str, ...],
     targets: Sequence[ResolvedNodeForm],
+    *,
+    target_stress_transcribed: bool | None = None,
 ) -> tuple[ResolvedNodeForm, bool, bool, float]:
     """Pick the closest observed target form for a concept (handling synonyms)."""
-    best: tuple[float, int, ResolvedNodeForm, bool, bool] | None = None
+    best: tuple[float, int, ResolvedNodeForm, bool, bool, float] | None = None
     for idx, form in enumerate(targets):
         exact, used_ambig = segments_match_target(
-            predicted, form.segments, ambiguous_slots=form.ambiguous_slots
+            predicted,
+            form.segments,
+            ambiguous_slots=form.ambiguous_slots,
+            target_stress_transcribed=target_stress_transcribed,
         )
-        ned = 0.0 if exact else sequence_feature_ned(
-            predicted, form.segments, ambiguous_slots_b=form.ambiguous_slots
+        ned = (
+            0.0
+            if exact
+            else stress_aware_feature_ned(
+                predicted,
+                form.segments,
+                target_stress_transcribed=target_stress_transcribed,
+                ambiguous_slots_b=form.ambiguous_slots,
+            )
         )
         key = (0.0 if exact else 1.0 + ned, idx)
         if best is None or key < (best[0], best[1]):
-            best = (key[0], key[1], form, exact, used_ambig)
+            best = (key[0], key[1], form, exact, used_ambig, ned)
     assert best is not None
-    _, _, form, exact, used_ambig = best
-    ned = 0.0 if exact else sequence_feature_ned(
-        predicted, form.segments, ambiguous_slots_b=form.ambiguous_slots
-    )
+    _, _, form, exact, used_ambig, ned = best
     return form, exact, used_ambig, round(ned, 6)
 
 
@@ -123,6 +135,7 @@ def _evaluate_rule_sequence(
     leveling_form_ids: set[str],
     leveling_concept_ids: set[str],
     suspect_loan_form_ids: set[str] = frozenset(),  # type: ignore[assignment]
+    target_stress_transcribed: bool | None = None,
 ) -> tuple[
     list[BranchDerivationItem],
     dict[str, int],
@@ -157,7 +170,9 @@ def _evaluate_rule_sequence(
                 step_trace.append(f"{step.rule_id}:{''.join(step.output_segments)}")
 
         target_form, exact, used_ambig, ned = _best_target_match(
-            trace.predicted_segments, child_forms
+            trace.predicted_segments,
+            child_forms,
+            target_stress_transcribed=target_stress_transcribed,
         )
         is_masked = (
             target_form.form_id in leveling_form_ids
@@ -193,6 +208,8 @@ def _evaluate_rule_sequence(
 
 def _build_residual_clusters(
     items: Sequence[BranchDerivationItem],
+    *,
+    target_stress_transcribed: bool = False,
 ) -> tuple[ResidualCluster, ...]:
     """Cluster systematic residuals by predicted-vs-observed diff signature."""
     residuals = [it for it in items if not it.exact_match]
@@ -201,8 +218,18 @@ def _build_residual_clusters(
 
     buckets: dict[str, list[BranchDerivationItem]] = defaultdict(list)
     for it in residuals:
-        pred = [t for t in it.predicted_segments if t not in {"+", "-"}]
-        obs = [t for t in it.observed_segments if t not in {"+", "-"}]
+        raw_pred = (
+            normalize_stress_to_nucleus(it.predicted_segments)
+            if target_stress_transcribed
+            else strip_stress_from_segments(it.predicted_segments)
+        )
+        raw_obs = (
+            normalize_stress_to_nucleus(it.observed_segments)
+            if target_stress_transcribed
+            else strip_stress_from_segments(it.observed_segments)
+        )
+        pred = [t for t in raw_pred if t not in {"+", "-"}]
+        obs = [t for t in raw_obs if t not in {"+", "-"}]
         if len(pred) == len(obs):
             diffs = [
                 f"{p}->{o}@{('final' if k == len(pred) - 1 else 'initial' if k == 0 else 'medial')}"
@@ -329,6 +356,7 @@ def _detect_ordering_swaps(
     *,
     leveling_form_ids: set[str],
     leveling_concept_ids: set[str],
+    target_stress_transcribed: bool | None = None,
 ) -> tuple[OrderingSwapDiagnostic, ...]:
     """Probe rule-pair order swaps and classify feeding/bleeding/counterbleeding interactions."""
     k = len(parsed_rules)
@@ -377,6 +405,7 @@ def _detect_ordering_swaps(
                 paired_concepts,
                 leveling_form_ids=leveling_form_ids,
                 leveling_concept_ids=leveling_concept_ids,
+                target_stress_transcribed=target_stress_transcribed,
             )
             swap_items = [it for it in swap_all_items if not it.leveling_masked]
 
@@ -576,6 +605,7 @@ def verify_branch_derivation(
         for fid, b_ann in snap.borrowings.items()
         if b_ann.status == "suspect" and b_ann.taxon_id == child_id
     }
+    child_stress_transcribed = taxon_has_explicit_stress(workspace, child_id)
     all_items, app_counts, elig_counts, empty_counts, masked_count = _evaluate_rule_sequence(
         engine,
         parsed_rules,
@@ -583,6 +613,7 @@ def verify_branch_derivation(
         leveling_form_ids=lvl_forms,
         leveling_concept_ids=lvl_concepts,
         suspect_loan_form_ids=suspect_fids,
+        target_stress_transcribed=child_stress_transcribed,
     )
 
     # Exclude MORPHOLOGICAL_LEVELING masked items from the sound-law fit denominator.
@@ -634,7 +665,10 @@ def verify_branch_derivation(
             )
         )
 
-    clusters = _build_residual_clusters(unmasked_items)
+    clusters = _build_residual_clusters(
+        unmasked_items,
+        target_stress_transcribed=child_stress_transcribed,
+    )
     ordering_diags: tuple[OrderingSwapDiagnostic, ...] = ()
     if test_pairwise_order_swaps and len(parsed_rules) >= 2:
         ordering_diags = _detect_ordering_swaps(
@@ -645,6 +679,7 @@ def verify_branch_derivation(
             app_counts,
             leveling_form_ids=lvl_forms,
             leveling_concept_ids=lvl_concepts,
+            target_stress_transcribed=child_stress_transcribed,
         )
         for diag in ordering_diags:
             if diag.exact_match_delta > 0:
@@ -833,9 +868,14 @@ def verify_family_derivation(
     all_attributions: list[LeafResidualAttribution] = []
     residual_concept_counts: Counter[str] = Counter()
 
+    node_stress_cache: dict[str, bool] = {
+        nid: taxon_has_explicit_stress(workspace, nid) for nid in snap.nodes
+    }
+
     for lid in leaf_ids:
         path = _root_to_leaf_path(lid)
         l_forms = leaf_forms_map[lid]
+        leaf_stress = node_stress_cache.get(lid, False)
         for cid in sorted(set(root_forms) & set(l_forms)):
             root_segs = root_forms[cid][0].segments
             cur_segs = root_segs
@@ -854,12 +894,18 @@ def verify_family_derivation(
                     inter_proto = snap.node_proto_lexicons.get(c_id)
                     if inter_proto is not None and cid in inter_proto.proto_forms_by_concept:
                         expected_inter = inter_proto.proto_forms_by_concept[cid]
-                        ok_inter, _ = segments_match_target(cur_segs, expected_inter)
+                        ok_inter, _ = segments_match_target(
+                            cur_segs,
+                            expected_inter,
+                            target_stress_transcribed=node_stress_cache.get(c_id, False),
+                        )
                         if not ok_inter:
                             first_diverging = edge_key
 
             target_form, exact, _used_ambig, ned = _best_target_match(
-                cur_segs, l_forms[cid]
+                cur_segs,
+                l_forms[cid],
+                target_stress_transcribed=leaf_stress,
             )
             if target_form.form_id in lvl_forms or cid in lvl_concepts:
                 # Exclude executable MORPHOLOGICAL_LEVELING masks from sound-law fit denominator.

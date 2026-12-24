@@ -8,6 +8,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from cognate_reconstruction.phonology.features import (
+    PRIMARY_STRESS_MARK,
+    apply_stress_mark,
+    sequence_feature_ned,
+    strip_stress_from_segment,
+    strip_stress_from_segments,
+    strip_stress_marks,
+)
+from cognate_reconstruction.phonology.prosody import normalize_stress_to_nucleus
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.wordlist_input import InputForm, TaxonOrigin
 from cognate_reconstruction.schemas.workspace import MorphemePatternRule, WorkspaceSnapshot
@@ -284,17 +293,131 @@ def resolve_node_forms(
     return by_concept, 0
 
 
-def segments_match_target(
+def taxon_has_explicit_stress(
+    workspace: FamilyWorkspace,
+    node_id: str,
+) -> bool:
+    """Return True iff ``node_id`` carries explicit primary stress ``ˈ`` in its active forms.
+
+    - For leaf doculects: checks all non-borrowed active forms (with any active
+      orthography emendations / promoted revisions applied).
+    - For internal proto-nodes: checks committed ``NodeProtoLexiconState`` forms.
+    """
+    snap = workspace.current_snapshot
+    node = snap.nodes.get(node_id)
+    if node is None:
+        return False
+    if not node.is_leaf:
+        proto = snap.node_proto_lexicons.get(node_id)
+        if proto is None:
+            return False
+        return any(
+            PRIMARY_STRESS_MARK in tok
+            for segs in proto.proto_forms_by_concept.values()
+            for tok in segs
+        )
+
+    for form in workspace.wordlist_input.forms:
+        if form.taxon_id != node_id:
+            continue
+        if form.witness_role == "relic_archaism":
+            continue
+        b_ann = snap.borrowings.get(form.form_id)
+        if b_ann is not None and b_ann.status == "borrowed":
+            continue
+        segs: Sequence[str] = form.segments
+        pr_key = f"{form.taxon_id}:{form.concept_id}"
+        if (
+            form.origin == "llm_reconstructed"
+            and pr_key in snap.promoted_proto_revisions
+        ):
+            segs = snap.promoted_proto_revisions[pr_key].revised_segments
+        elif form.origin == "attested" and form.form_id in snap.orthography_emendations:
+            segs = snap.orthography_emendations[form.form_id].emended_segments
+        if any(PRIMARY_STRESS_MARK in tok for tok in segs):
+            return True
+    return False
+
+
+def _prepare_pair_for_stress_comparison(
     predicted: Sequence[str],
     observed: Sequence[str],
     *,
+    target_stress_transcribed: bool | None,
     ambiguous_slots: Mapping[int, Sequence[str]] | None = None,
     ignore_boundaries: bool = True,
-) -> tuple[bool, bool]:
-    """Check whether ``predicted`` matches ``observed``, honoring ``InputForm.ambiguous_slots``.
+) -> tuple[
+    list[str],
+    list[tuple[int, str]],
+    dict[int, tuple[str, ...]] | None,
+]:
+    """Normalize ``(predicted, observed, ambiguous_slots)`` for fieldwork-asymmetric stress matching."""
+    if target_stress_transcribed is False:
+        pred = [
+            cleaned
+            for t in predicted
+            if (not ignore_boundaries or t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
+            and (cleaned := strip_stress_marks(t))
+        ]
+        obs_indexed: list[tuple[int, str]] = []
+        for idx, t in enumerate(observed):
+            if ignore_boundaries and t in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                continue
+            cleaned = strip_stress_marks(t)
+            if cleaned:
+                obs_indexed.append((idx, cleaned))
+        norm_ambig = (
+            {
+                idx: tuple(
+                    cleaned
+                    for x in opts
+                    if (cleaned := strip_stress_marks(x))
+                )
+                for idx, opts in ambiguous_slots.items()
+            }
+            if ambiguous_slots
+            else None
+        )
+        return pred, obs_indexed, norm_ambig
 
-    Returns ``(is_match, used_ambiguous_slot)``.
-    """
+    if target_stress_transcribed is True:
+        pred_norm = normalize_stress_to_nucleus(predicted)
+        obs_norm = normalize_stress_to_nucleus(observed)
+        pred = [
+            t
+            for t in pred_norm
+            if not ignore_boundaries or t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ]
+        # Preserve original indices when token count is unchanged (standard attached-stress case).
+        obs_indexed = [
+            (idx, t)
+            for idx, t in enumerate(obs_norm)
+            if not ignore_boundaries or t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ]
+        norm_ambig = None
+        if ambiguous_slots and len(obs_norm) == len(observed):
+            norm_ambig = {}
+            for idx, opts in ambiguous_slots.items():
+                _, o_stress = (
+                    strip_stress_from_segment(obs_norm[idx])
+                    if 0 <= idx < len(obs_norm)
+                    else ("", "")
+                )
+                expanded: list[str] = []
+                for x in opts:
+                    xn = unicodedata.normalize("NFC", x)
+                    expanded.append(xn)
+                    if o_stress:
+                        expanded.append(apply_stress_mark(xn, o_stress))
+                norm_ambig[idx] = tuple(dict.fromkeys(expanded))
+        elif ambiguous_slots:
+            norm_ambig = {
+                idx: tuple(unicodedata.normalize("NFC", x) for x in opts)
+                for idx, opts in ambiguous_slots.items()
+            }
+        return pred, obs_indexed, norm_ambig
+
+    # Legacy exact token comparison when target_stress_transcribed is unspecified.
     pred = [
         unicodedata.normalize("NFC", t)
         for t in predicted
@@ -305,18 +428,115 @@ def segments_match_target(
         for idx, t in enumerate(observed)
         if not ignore_boundaries or t not in MORPHOLOGICAL_BOUNDARY_TOKENS
     ]
+    norm_ambig = (
+        {
+            idx: tuple(unicodedata.normalize("NFC", x) for x in opts)
+            for idx, opts in ambiguous_slots.items()
+        }
+        if ambiguous_slots
+        else None
+    )
+    return pred, obs_indexed, norm_ambig
+
+
+def segments_match_target(
+    predicted: Sequence[str],
+    observed: Sequence[str],
+    *,
+    ambiguous_slots: Mapping[int, Sequence[str]] | None = None,
+    ignore_boundaries: bool = True,
+    target_stress_transcribed: bool | None = None,
+) -> tuple[bool, bool]:
+    """Check whether ``predicted`` matches ``observed``, honoring ``InputForm.ambiguous_slots``.
+
+    When ``target_stress_transcribed`` is ``False``, strips ``ˈ``/``ˌ`` from both sides
+    so stress-bearing predictions match unmarked fieldwork doculects cleanly.
+    When ``target_stress_transcribed`` is ``True``, normalizes ``ˈ`` to syllable vowel
+    nuclei on both sides so onset-attached (``ˈt a``) and nucleus-attached (``t ˈa``)
+    conventions agree while stressing the wrong syllable is flagged as a mismatch.
+
+    Returns ``(is_match, used_ambiguous_slot)``.
+    """
+    pred, obs_indexed, norm_ambig = _prepare_pair_for_stress_comparison(
+        predicted,
+        observed,
+        target_stress_transcribed=target_stress_transcribed,
+        ambiguous_slots=ambiguous_slots,
+        ignore_boundaries=ignore_boundaries,
+    )
     if len(pred) != len(obs_indexed):
         return False, False
     used_ambig = False
     for p_tok, (orig_idx, o_tok) in zip(pred, obs_indexed, strict=True):
         if p_tok == o_tok:
             continue
-        opts = ambiguous_slots.get(orig_idx) if ambiguous_slots else None
-        if opts and p_tok in {unicodedata.normalize("NFC", x) for x in opts}:
+        opts = norm_ambig.get(orig_idx) if norm_ambig else None
+        if opts and p_tok in opts:
             used_ambig = True
             continue
         return False, False
     return True, used_ambig
+
+
+def stress_aware_feature_ned(
+    predicted: Sequence[str],
+    observed: Sequence[str],
+    *,
+    target_stress_transcribed: bool | None = None,
+    ambiguous_slots_b: Mapping[int, Sequence[str]] | None = None,
+    ignore_boundaries: bool = True,
+) -> float:
+    """Compute fieldwork-asymmetric 28-feature NED in ``[0.0, 1.0]``."""
+    if target_stress_transcribed is False:
+        pred_s = strip_stress_from_segments(predicted)
+        obs_s = strip_stress_from_segments(observed)
+        ambig_s = (
+            {
+                idx: tuple(
+                    c for x in opts if (c := strip_stress_marks(x))
+                )
+                for idx, opts in ambiguous_slots_b.items()
+            }
+            if ambiguous_slots_b and len(obs_s) == len(observed)
+            else None
+        )
+        return sequence_feature_ned(
+            pred_s,
+            obs_s,
+            ignore_boundaries=ignore_boundaries,
+            ambiguous_slots_b=ambig_s,
+        )
+    if target_stress_transcribed is True:
+        pred_n = normalize_stress_to_nucleus(predicted)
+        obs_n = normalize_stress_to_nucleus(observed)
+        ambig_n = None
+        if ambiguous_slots_b and len(obs_n) == len(observed):
+            ambig_n = {}
+            for idx, opts in ambiguous_slots_b.items():
+                _, o_stress = (
+                    strip_stress_from_segment(obs_n[idx])
+                    if 0 <= idx < len(obs_n)
+                    else ("", "")
+                )
+                expanded: list[str] = []
+                for x in opts:
+                    xn = unicodedata.normalize("NFC", x)
+                    expanded.append(xn)
+                    if o_stress:
+                        expanded.append(apply_stress_mark(xn, o_stress))
+                ambig_n[idx] = tuple(dict.fromkeys(expanded))
+        return sequence_feature_ned(
+            pred_n,
+            obs_n,
+            ignore_boundaries=ignore_boundaries,
+            ambiguous_slots_b=ambig_n,
+        )
+    return sequence_feature_ned(
+        predicted,
+        observed,
+        ignore_boundaries=ignore_boundaries,
+        ambiguous_slots_b=ambiguous_slots_b,
+    )
 
 
 def format_taxon_badge(workspace: FamilyWorkspace, node_id: str) -> str:
@@ -359,4 +579,6 @@ __all__ = [
     "resolve_leaf_active_forms",
     "resolve_node_forms",
     "segments_match_target",
+    "stress_aware_feature_ned",
+    "taxon_has_explicit_stress",
 ]
