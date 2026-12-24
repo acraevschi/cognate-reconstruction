@@ -2427,7 +2427,11 @@ def verify_zero_leakage_bundle(
                 if isinstance(segs, str):
                     segs = segs.split()
                 for tok in segs:
-                    observed_tokens.add(unicodedata.normalize("NFC", str(tok)))
+                    norm_tok = unicodedata.normalize("NFC", str(tok))
+                    observed_tokens.add(norm_tok)
+                    stripped_tok = norm_tok.lstrip("ˈˌ")
+                    if stripped_tok:
+                        observed_tokens.add(stripped_tok)
 
             par_csv_exists = (cldf_dir / "paradigms.csv").is_file()
             try:
@@ -2459,7 +2463,11 @@ def verify_zero_leakage_bundle(
                     if isinstance(segs, str):
                         segs = segs.split()
                     for tok in segs:
-                        observed_tokens.add(unicodedata.normalize("NFC", str(tok)))
+                        norm_tok = unicodedata.normalize("NFC", str(tok))
+                        observed_tokens.add(norm_tok)
+                        stripped_tok = norm_tok.lstrip("ˈˌ")
+                        if stripped_tok:
+                            observed_tokens.add(stripped_tok)
             elif par_csv_exists:
                 raw_par_cols = _physical_csv_header("paradigms.csv")
                 bad_par_cols = sorted(
