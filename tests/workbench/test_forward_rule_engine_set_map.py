@@ -480,3 +480,134 @@ def test_registrogenesis_onset_initial_and_medial_execution_and_variants() -> No
             "VOWEL_HARMONY: {o, u} > {ø, y} / _ {e, i, y, ø}",
             operation=ForwardRuleOperation.DELETE,
         )
+
+
+def test_registrogenesis_onset_devoices_all_voiced_obstruents_in_onset_cluster() -> None:
+    """``REGISTROGENESIS_ONSET`` devoices every matched consonant in multi-C onsets with <=1 register edit per syllable."""
+    from cognate_reconstruction.phonology.features import is_tone_token
+    from cognate_reconstruction.phonology.prosody import analyze_prosodic_word
+
+    engine = ForwardRuleEngine()
+    rule = engine.parse(
+        "REGISTROGENESIS_ONSET: {b, d, g, z, ɣ} > {p, t, k, s, x} / _ @onset & REGISTER:=L",
+        rule_id="RG_CLUSTER",
+    )
+    assert rule.operation == ForwardRuleOperation.REGISTROGENESIS_ONSET
+
+    # Full voiced-obstruent onset cluster: BOTH `z` and `g` devoice, with exactly ONE `L` token.
+    fa_zge = FormAnalysis(
+        pieces=(
+            EvidencePiece(unit_id="cog:zge", cognate_set_id="zge", kind="cognate", segment_indices=(0, 1, 2)),
+        ),
+        claim="source",
+    )
+    s_zge = engine.apply_rule(rule, ("z", "g", "eː"), analysis=fa_zge)
+    assert s_zge.applied is True
+    assert s_zge.status == ApplicationStatus.APPLIED
+    assert s_zge.output_segments == ("s", "k", "eː", "L")
+    assert s_zge.output_segments.count("L") == 1
+    assert tuple(t for t in s_zge.output_segments if not is_tone_token(t)) == ("s", "k", "eː")
+    assert analyze_prosodic_word(s_zge.output_segments).syllables[0].register == "L"
+    assert s_zge.remapped_analysis is not None
+    s_zge.remapped_analysis.validate_segments(len(s_zge.output_segments))
+
+    # Stress preserved on onset cluster.
+    assert engine.apply_rule(rule, ("ˈz", "g", "eː")).output_segments == ("ˈs", "k", "eː", "L")
+
+    # Voiceless + voiced obstruent onset cluster (`s b a -> s p a L`): second slot devoices, single `L`.
+    s_sba = engine.apply_rule(rule, ("s", "b", "a"))
+    assert s_sba.applied is True
+    assert s_sba.output_segments == ("s", "p", "a", "L")
+    assert s_sba.output_segments.count("L") == 1
+
+    # Voiced obstruent + sonorant medial (`b l a -> p l a L` and `z g l a -> s k l a L`): sonorant stays voiced.
+    s_bla = engine.apply_rule(rule, ("b", "l", "a"))
+    assert s_bla.applied is True
+    assert s_bla.output_segments == ("p", "l", "a", "L")
+    assert engine.apply_rule(rule, ("z", "g", "l", "a")).output_segments == ("s", "k", "l", "a", "L")
+
+    # Voiceless obstruent + sonorant (`p l a`): unchanged.
+    s_pla = engine.apply_rule(rule, ("p", "l", "a"))
+    assert s_pla.applied is False
+    assert s_pla.status == ApplicationStatus.TARGET_ABSENT
+    assert s_pla.output_segments == ("p", "l", "a")
+
+    # Disyllabic forms:
+    # 1) Unseparated `z g a d b u` syllabifies by MOP as `zgad.bu` (coda `d` stays voiced, onsets `zg` & `b` devoice).
+    s_disyl_vccv = engine.apply_rule(rule, ("z", "g", "a", "d", "b", "u"))
+    assert s_disyl_vccv.applied is True
+    assert s_disyl_vccv.output_segments == ("s", "k", "a", "d", "L", "p", "u", "L")
+
+    # 2) Boundary-separated / compound `z g a - d b u` and `z g a + d b u` place `d b` in syllable-2 onset -> `t p u L`.
+    s_disyl_affix = engine.apply_rule(rule, ("z", "g", "a", "-", "d", "b", "u"))
+    assert s_disyl_affix.applied is True
+    assert s_disyl_affix.output_segments == ("s", "k", "a", "L", "-", "t", "p", "u", "L")
+
+    s_disyl_comp = engine.apply_rule(rule, ("z", "g", "a", "+", "d", "b", "u"))
+    assert s_disyl_comp.applied is True
+    assert s_disyl_comp.output_segments == ("s", "k", "a", "L", "+", "t", "p", "u", "L")
+
+    # 3) Word-medial VCCCV (`z g a r . d b u`) devoices both `z g` and `d b` with one `L` per syllable.
+    s_disyl_med_cc = engine.apply_rule(rule, ("z", "g", "a", "r", "d", "b", "u"))
+    assert s_disyl_med_cc.applied is True
+    assert s_disyl_med_cc.output_segments == ("s", "k", "a", "r", "L", "t", "p", "u", "L")
+
+    # 4) Existing register token is replaced once (never duplicated) on a multi-C onset.
+    assert engine.apply_rule(rule, ("z", "g", "eː", "H")).output_segments == ("s", "k", "eː", "L")
+    assert engine.apply_rule(rule, ("z", "g", "eː", "L")).output_segments == ("s", "k", "eː", "L")
+
+    # Feature-delta `@onset:$VOICED_OBSTRUENT > [-voice] & REGISTER:=L` also devoices the full cluster.
+    rule_feat = engine.parse(
+        "@onset:$VOICED_OBSTRUENT > [-voice] & REGISTER:=L",
+        rule_id="RG_CLUSTER_FEAT",
+    )
+    assert engine.apply_rule(rule_feat, ("z", "g", "eː")).output_segments == ("s", "k", "eː", "L")
+    assert engine.apply_rule(rule_feat, ("s", "b", "a")).output_segments == ("s", "p", "a", "L")
+    assert engine.apply_rule(rule_feat, ("b", "l", "a")).output_segments == ("p", "l", "a", "L")
+    assert engine.apply_rule(rule_feat, ("p", "l", "a")).applied is False
+
+
+def test_continuant_nonsyllabic_feature_predicate_contexts_parse_and_match() -> None:
+    """``[+continuant, -syllabic]`` and ``[+continuant, -syllabic, +voice]`` predicates parse and match cleanly."""
+    engine = ForwardRuleEngine()
+
+    r_cont = engine.parse("s > z / [+continuant, -syllabic] _", rule_id="CONT_LEFT")
+    assert r_cont.operation == ForwardRuleOperation.SUBSTITUTE
+    assert len(r_cont.left_context) == 1
+    assert r_cont.left_context[0].kind == "feature_predicate"
+    assert r_cont.left_context[0].feature_predicates == ("+continuant", "-syllabic")
+
+    r_vcont = engine.parse("s > z / [+continuant, -syllabic, +voice] _", rule_id="VCONT_LEFT")
+    assert len(r_vcont.left_context) == 1
+    assert r_vcont.left_context[0].kind == "feature_predicate"
+    assert r_vcont.left_context[0].feature_predicates == ("+continuant", "-syllabic", "+voice")
+
+    # Space-separated bracket form `[+continuant -syllabic]` parses identically.
+    r_space = engine.parse("s > z / [+continuant -syllabic +voice] _", rule_id="VCONT_SPACE")
+    assert r_space.left_context[0].feature_predicates == ("+continuant", "-syllabic", "+voice")
+
+    # Voiced continuant consonants (voiced fricatives, liquids, glides, incl. stressed) match BOTH.
+    for seg in ("v", "z", "ɣ", "l", "r", "j", "w", "ˈr"):
+        assert engine.apply_rule(r_cont, (seg, "s", "a")).output_segments == (seg, "z", "a")
+        assert engine.apply_rule(r_vcont, (seg, "s", "a")).output_segments == (seg, "z", "a")
+        assert engine.apply_rule(r_space, (seg, "s", "a")).output_segments == (seg, "z", "a")
+
+    # Voiceless continuant consonants match `[+continuant, -syllabic]` ONLY (not `+voice`).
+    for seg in ("f", "s", "x", "h", "ˈf"):
+        assert engine.apply_rule(r_cont, (seg, "s", "a")).output_segments == (seg, "z", "a")
+        assert engine.apply_rule(r_vcont, (seg, "s", "a")).applied is False
+
+    # Stops, nasals, affricates, and vowels match NEITHER.
+    for seg in ("p", "b", "t", "d", "k", "g", "ʔ", "m", "n", "ts", "dʒ", "a", "i", "u"):
+        assert engine.apply_rule(r_cont, (seg, "s", "a")).applied is False
+        assert engine.apply_rule(r_vcont, (seg, "s", "a")).applied is False
+
+    # Right-context form, `-` affix transparency, and `+` compound blocking.
+    r_right = engine.parse("s > z / _ [+continuant, -syllabic, +voice]", rule_id="VCONT_RIGHT")
+    assert engine.apply_rule(r_right, ("a", "s", "r", "a")).output_segments == ("a", "z", "r", "a")
+    assert engine.apply_rule(r_right, ("a", "s", "-", "r", "a")).output_segments == ("a", "z", "-", "r", "a")
+    assert engine.apply_rule(r_right, ("a", "s", "+", "r", "a")).applied is False
+    assert engine.apply_rule(r_right, ("a", "s", "f", "a")).applied is False
+    assert engine.apply_rule(r_right, ("a", "s", "p", "a")).applied is False
+    assert engine.apply_rule(r_right, ("a", "s", "a")).applied is False
+

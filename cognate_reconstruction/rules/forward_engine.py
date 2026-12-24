@@ -176,7 +176,7 @@ def _tokenize_clause(text: str) -> list[str]:
 
 
 def _parse_feature_list(raw: str) -> tuple[str, ...]:
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    parts = [p for p in re.split(r"[\s,]+", raw.strip()) if p]
     if not parts:
         raise ValueError(f"Empty feature specification '[{raw}]'")
     validated: list[str] = []
@@ -190,7 +190,7 @@ def _parse_bracket_specs(
     raw: str,
 ) -> tuple[tuple[str, ...], SyllablePositionAnchor | None]:
     """Parse ``[+feat, -feat, @stressed]`` allowing features and/or a prosodic anchor."""
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    parts = [p for p in re.split(r"[\s,]+", raw.strip()) if p]
     if not parts:
         raise ValueError(f"Empty feature/prosodic specification '[{raw}]'")
     validated_feats: list[str] = []
@@ -1367,25 +1367,34 @@ class ForwardRuleEngine:
         for syl in prosody.syllables:
             if rule.operation == ForwardRuleOperation.TONOGENESIS_CODA:
                 candidate_indices = syl.coda_indices
+                matched_indices: list[int] = []
+                for idx in candidate_indices:
+                    if self._matches_token(
+                        target_matcher, segments[idx], prosody, idx
+                    ) and self._environment_matches(rule, segments, prosody, idx, idx + 1):
+                        matched_indices.append(idx)
+                        break
             else:
                 candidate_indices = syl.onset_indices
-
-            matched_idx: int | None = None
-            for idx in candidate_indices:
-                if self._matches_token(
-                    target_matcher, segments[idx], prosody, idx
-                ) and self._environment_matches(rule, segments, prosody, idx, idx + 1):
-                    matched_idx = idx
-                    break
-            if matched_idx is None:
+                matched_indices = [
+                    idx
+                    for idx in candidate_indices
+                    if self._matches_token(
+                        target_matcher, segments[idx], prosody, idx
+                    )
+                    and self._environment_matches(rule, segments, prosody, idx, idx + 1)
+                ]
+            if not matched_indices:
                 continue
 
-            rep = self._materialize_replacement(rule, (segments[matched_idx],))
-            # Coupled segmental edit (omit vacuous no-op segmental edit).
-            if rep != (segments[matched_idx],):
-                edits.append((matched_idx, matched_idx + 1, rep, "left_piece"))
+            for matched_idx in matched_indices:
+                rep = self._materialize_replacement(rule, (segments[matched_idx],))
+                # Coupled segmental edit (omit vacuous no-op segmental edit).
+                if rep != (segments[matched_idx],):
+                    edits.append((matched_idx, matched_idx + 1, rep, "left_piece"))
 
-            # Coupled tone / register insertion or replacement at syllable end.
+            # Coupled tone / register insertion or replacement at syllable end
+            # (at most ONE tone/register edit per syllable even on multi-C onsets).
             supraseg_val = (
                 rule.coupled_tone_value
                 if rule.operation == ForwardRuleOperation.TONOGENESIS_CODA
