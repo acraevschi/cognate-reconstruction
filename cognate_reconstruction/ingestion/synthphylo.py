@@ -187,6 +187,8 @@ class SynthPhyloProtoForm(_SynthPhyloSidecarModel):
     etymon_id: NonEmptyStr
     gold_evidence_kind: GoldEvidenceKind = GoldEvidenceKind.SYNTHETIC
     validity_by_view: tuple[SynthPhyloViewValidity, ...] = ()
+    stressed_syllable_index: int | None = Field(default=None, ge=0)
+    stressed_vowel_index: int | None = Field(default=None, ge=0)
 
     @field_validator("tokens", mode="after")
     @classmethod
@@ -269,6 +271,7 @@ class SynthPhyloProtoLexicons(_SynthPhyloSidecarModel):
     node_tone_regimes: dict[str, str] = Field(default_factory=dict)
     node_tone_domains: dict[str, str] = Field(default_factory=dict)
     node_stress_systems: dict[str, str] = Field(default_factory=dict)
+    leaf_stress_transcribed: dict[str, bool] = Field(default_factory=dict)
     node_syllable_grammars: dict[str, dict[str, int]] = Field(default_factory=dict)
     blind_leaf_id_map: dict[str, str] = Field(default_factory=dict)
     blind_cognateset_map: dict[str, str] = Field(default_factory=dict)
@@ -2019,6 +2022,50 @@ class SynthPhyloBranchRulesFile(_SynthPhyloSidecarModel):
     rules: tuple[SynthPhyloBranchRule, ...] = ()
 
 
+class SynthPhyloRuleExtensionRecord(_SynthPhyloSidecarModel):
+    """Exact empirical citation-form firing extension for one true branch rule."""
+
+    branch_id: NonEmptyStr
+    rule_id: NonEmptyStr
+    step_order: int = Field(ge=0)
+    operation: NonEmptyStr
+    affected_concept_ids: tuple[NonEmptyStr, ...] = ()
+    extension_triples: tuple[tuple[NonEmptyStr, NonEmptyStr, NonEmptyStr], ...] = ()
+
+    @field_validator("extension_triples", mode="after")
+    @classmethod
+    def _nfc_extension_triples(
+        cls,
+        value: tuple[tuple[str, str, str], ...],
+    ) -> tuple[tuple[str, str, str], ...]:
+        return tuple(
+            (
+                unicodedata.normalize("NFC", cid),
+                unicodedata.normalize("NFC", bef),
+                unicodedata.normalize("NFC", aft),
+            )
+            for cid, bef, aft in value
+        )
+
+
+class SynthPhyloRuleExtensions(_SynthPhyloSidecarModel):
+    """Validated reader for ``truth/rule_extensions.json`` (v1 & v1.1)."""
+
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"]
+    family_id: NonEmptyStr
+    dataset_id: NonEmptyStr | None = None
+    rule_extensions: tuple[SynthPhyloRuleExtensionRecord, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_family_dataset_match(self) -> SynthPhyloRuleExtensions:
+        if self.dataset_id is not None and self.dataset_id != self.family_id:
+            raise ValueError(
+                f"SynthPhyloRuleExtensions dataset_id ({self.dataset_id!r}) must "
+                f"equal family_id ({self.family_id!r})"
+            )
+        return self
+
+
 class SynthPhyloSimulationEvent(_SynthPhyloSidecarModel):
     """Validated reader for one chronological event record in ``truth/events.json``."""
 
@@ -2146,6 +2193,7 @@ class SynthPhyloTruthBundle(_SynthPhyloSidecarModel):
     manifest: SynthPhyloManifest | None = None
     proto_lexicons: SynthPhyloProtoLexicons
     branch_rules: SynthPhyloBranchRulesFile
+    rule_extensions: SynthPhyloRuleExtensions | None = None
     events: SynthPhyloEventsFile
     derivation_traces: SynthPhyloDerivationTracesFile
     paradigms: SynthPhyloParadigmsFile | None = None
@@ -2836,6 +2884,23 @@ def load_synthphylo_truth_bundle(
                 f"Invalid truth/paradigms.json at {paradigms_path}: {exc}"
             ) from exc
 
+    rule_extensions: SynthPhyloRuleExtensions | None = None
+    rule_ext_path = truth_dir / "rule_extensions.json"
+    if rule_ext_path.is_file():
+        try:
+            rule_extensions = SynthPhyloRuleExtensions.model_validate_json(
+                rule_ext_path.read_text(encoding="utf-8")
+            )
+        except Exception as exc:
+            raise CLDFIngestionError(
+                f"Invalid truth/rule_extensions.json at {rule_ext_path}: {exc}"
+            ) from exc
+        if rule_extensions.family_id != family_id:
+            raise CLDFIngestionError(
+                f"truth/rule_extensions.json family_id ({rule_extensions.family_id!r}) != "
+                f"proto_lexicons.family_id ({family_id!r})"
+            )
+
     manifest: SynthPhyloManifest | None = None
     for cand_manifest in (
         truth_dir / "generation_manifest.json",
@@ -2898,6 +2963,7 @@ def load_synthphylo_truth_bundle(
         manifest=manifest,
         proto_lexicons=proto_lexicons,
         branch_rules=branch_rules,
+        rule_extensions=rule_extensions,
         events=events,
         derivation_traces=derivation_traces,
         paradigms=paradigms,
@@ -2937,6 +3003,8 @@ __all__ = [
     "SynthPhyloParadigmsFile",
     "SynthPhyloProtoForm",
     "SynthPhyloProtoLexicons",
+    "SynthPhyloRuleExtensionRecord",
+    "SynthPhyloRuleExtensions",
     "SynthPhyloSimulationEvent",
     "SynthPhyloTruthBundle",
     "SynthPhyloViewValidity",

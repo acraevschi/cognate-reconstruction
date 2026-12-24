@@ -26,7 +26,26 @@ from cognate_reconstruction.evaluation.metrics import (
 )
 from cognate_reconstruction.ingestion.synthphylo import (
     SynthPhyloBranchRule,
+    SynthPhyloRuleExtensionRecord,
+    SynthPhyloSimulationEvent,
     SynthPhyloTruthBundle,
+)
+from cognate_reconstruction.phonology.features import (
+    PRIMARY_STRESS_MARK,
+    apply_stress_mark,
+    is_vowel_segment,
+    segment_matches_features,
+    strip_stress_from_segment,
+    strip_stress_from_segments,
+    strip_stress_marks,
+)
+from cognate_reconstruction.phonology.prosody import (
+    analyze_prosodic_word,
+    normalize_stress_to_nucleus,
+)
+from cognate_reconstruction.rules.forward_engine import (
+    ForwardRuleEngine,
+    is_stress_shift_dsl,
 )
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
@@ -374,7 +393,7 @@ def segment_feature_vector(token: str) -> dict[str, str]:
         ch
         for ch in decomposed
         if unicodedata.category(ch) != "Mn"
-        and ch not in "ːˑʰʱʲʷˠˤʼˀⁿˡᵐᵑᵊ"
+        and ch not in "ːˑʰʱʲʷˠˤʼˀⁿˡᵐᵑᵊˈˌ"
     )
     stripped = unicodedata.normalize("NFC", stripped)
     # Remove tie bars in affricates like t͡ʃ -> tʃ
@@ -451,13 +470,20 @@ def segment_feature_distance(left: str, right: str) -> float:
         return 1.0
     if l_tok in MORPHOLOGICAL_BOUNDARY_TOKENS or r_tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
         return 1.0
-    lv = segment_feature_vector(l_tok)
-    rv = segment_feature_vector(r_tok)
+    l_base, l_stress = strip_stress_from_segment(l_tok)
+    r_base, r_stress = strip_stress_from_segment(r_tok)
+    if l_base == r_base:
+        return 0.05 if l_stress != r_stress else 0.0
+    lv = segment_feature_vector(l_base)
+    rv = segment_feature_vector(r_base)
     diffs = 0.0
     for k in _FEATURE_KEYS:
         if lv[k] != rv[k]:
             diffs += 0.5 if ("0" in (lv[k], rv[k])) else 1.0
-    return min(1.0, diffs / len(_FEATURE_KEYS))
+    dist = diffs / len(_FEATURE_KEYS)
+    if l_stress != r_stress:
+        dist += 0.05
+    return min(1.0, dist)
 
 
 def feature_normalized_edit_distance(
@@ -550,6 +576,7 @@ class InferredBranchRule(WorkbenchModel):
         "registrogenesis_onset",
     ] = "substitute"
     dsl: NonEmptyStr
+    tier: NonEmptyStr = "segmental"
     target_symbols: tuple[NonEmptyStr, ...] = ()
     output_symbols: tuple[NonEmptyStr, ...] = ()
     affected_form_changes: tuple[RuleFormChange, ...] = ()
@@ -609,8 +636,44 @@ def _build_class_catalog(truth: SynthPhyloTruthBundle) -> dict[str, frozenset[st
     return {k: frozenset(v) for k, v in catalog.items()}
 
 
-def _expand_dsl_atom(atom: str, catalog: Mapping[str, frozenset[str]]) -> frozenset[str]:
+def is_stress_bookkeeper_rule(rule: InferredBranchRule) -> bool:
+    """Return True iff ``rule`` is a syllable-tier ``STRESS > ...`` shift rule."""
+    return rule.tier == "syllable" or is_stress_shift_dsl(rule.dsl)
+
+
+def _extract_slot_anchor_and_atom(
+    atom: str,
+) -> tuple[str, str, tuple[str, ...]]:
+    """Split optional ``@anchor:`` prefix and ``[+feat, @anchor]`` suffix from a DSL token."""
     text = atom.strip()
+    anchor = "any"
+    m_pref = re.match(r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?):(.+)$", text)
+    if m_pref:
+        raw_a = m_pref.group(1).strip().lower()
+        anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
+        text = m_pref.group(2).strip()
+    feats: list[str] = []
+    if text.endswith("]") and "[" in text:
+        lb = text.index("[")
+        inner = text[lb + 1 : -1]
+        text = text[:lb].strip()
+        for part in inner.split(","):
+            p = part.strip()
+            if not p:
+                continue
+            if p.startswith("@"):
+                raw_a = p[1:].strip().lower()
+                anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
+            else:
+                feats.append(p)
+    if text == f"{PRIMARY_STRESS_MARK}V":
+        text = "V"
+        anchor = "stressed"
+    return text, anchor, tuple(feats)
+
+
+def _expand_dsl_atom(atom: str, catalog: Mapping[str, frozenset[str]]) -> frozenset[str]:
+    text, _anchor, feats = _extract_slot_anchor_and_atom(atom)
     if not text or text in _GAP_LITERALS:
         return frozenset()
     if text.startswith("{") and text.endswith("}"):
@@ -621,28 +684,44 @@ def _expand_dsl_atom(atom: str, catalog: Mapping[str, frozenset[str]]) -> frozen
             if p.startswith("$"):
                 out.update(catalog.get(p[1:], ()))
             elif p:
-                out.add(unicodedata.normalize("NFC", p))
-        return frozenset(out)
-    if text.startswith("$"):
-        return catalog.get(text[1:], frozenset())
-    if text in ("V", "C") and text in catalog:
-        return catalog[text]
-    return frozenset({unicodedata.normalize("NFC", text)})
+                out.add(strip_stress_marks(p))
+        expanded: frozenset[str] = frozenset(out)
+    elif text.startswith("$"):
+        expanded = catalog.get(text[1:], frozenset())
+    elif text in ("V", "C") and text in catalog:
+        expanded = catalog[text]
+    else:
+        expanded = frozenset({strip_stress_marks(text)})
+    if feats and expanded:
+        try:
+            expanded = frozenset(
+                seg for seg in expanded if segment_matches_features(seg, feats)
+            )
+        except ValueError:
+            pass
+    return expanded
 
 
 def _tokenize_dsl_expr(expr: str) -> list[str]:
-    """Split a DSL side like ``'{p, t} a'`` or ``'$VOWEL _ #'`` preserving braces."""
+    """Split a DSL side like ``'{p, t} a'`` or ``'$VOWEL[@stressed] _ #'`` preserving braces/brackets."""
     tokens: list[str] = []
     buf: list[str] = []
-    depth = 0
+    brace_depth = 0
+    bracket_depth = 0
     for ch in expr.strip():
         if ch == "{":
-            depth += 1
+            brace_depth += 1
             buf.append(ch)
         elif ch == "}":
-            depth = max(0, depth - 1)
+            brace_depth = max(0, brace_depth - 1)
             buf.append(ch)
-        elif ch.isspace() and depth == 0:
+        elif ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            buf.append(ch)
+        elif ch.isspace() and brace_depth == 0 and bracket_depth == 0:
             if buf:
                 tokens.append("".join(buf))
                 buf = []
@@ -665,37 +744,144 @@ def _parse_dsl_parts(
     bool,
 ]:
     """Parse ``LHS > RHS / LEFT _ RIGHT`` into (lhs_slots, rhs_raw, left_ctx, right_ctx, word_init, word_final)."""
+    (
+        lhs_slots,
+        rhs_tokens,
+        left_ctx,
+        right_ctx,
+        word_initial,
+        word_final,
+        _env_anchor,
+        _lhs_anchors,
+        _left_anchors,
+        _right_anchors,
+    ) = _parse_dsl_parts_with_prosody(dsl, catalog)
+    return lhs_slots, rhs_tokens, left_ctx, right_ctx, word_initial, word_final
+
+
+def _parse_dsl_parts_with_prosody(
+    dsl: str,
+    catalog: Mapping[str, frozenset[str]],
+) -> tuple[
+    list[frozenset[str]],
+    list[str],
+    list[frozenset[str]],
+    list[frozenset[str]],
+    bool,
+    bool,
+    str,
+    list[str],
+    list[str],
+    list[str],
+]:
+    """Parse ``LHS > RHS / LEFT _ RIGHT`` preserving ``@stressed``/``@unstressed``/``@onset``/``@coda``."""
     main_part, env_part = (dsl.split("/", 1) + [""])[:2]
     if ">" in main_part:
         lhs_str, rhs_str = main_part.split(">", 1)
     else:
         lhs_str, rhs_str = main_part, ""
-    # Strip auxiliary "& TONE:=..." or "[tier=...]" suffixes if present
-    rhs_clean = rhs_str.split("&", 1)[0].split("[", 1)[0].strip()
-    lhs_clean = re.sub(r"^@[a-z_]+:", "", lhs_str.strip())
+    rhs_clean = re.sub(r"\[\s*tier\s*=\s*[a-zA-Z_]+\s*\]", "", rhs_str.split("&", 1)[0]).strip()
 
-    lhs_tokens = _tokenize_dsl_expr(lhs_clean)
-    lhs_slots = [_expand_dsl_atom(t, catalog) for t in lhs_tokens if t not in _GAP_LITERALS]
+    lhs_tokens = _tokenize_dsl_expr(lhs_str.strip())
+    lhs_slots: list[frozenset[str]] = []
+    lhs_anchors: list[str] = []
+    for t in lhs_tokens:
+        if t in _GAP_LITERALS:
+            continue
+        _stem, anc, _feats = _extract_slot_anchor_and_atom(t)
+        lhs_slots.append(_expand_dsl_atom(t, catalog))
+        lhs_anchors.append(anc)
     rhs_tokens = [t for t in _tokenize_dsl_expr(rhs_clean) if t not in _GAP_LITERALS]
 
     left_ctx: list[frozenset[str]] = []
     right_ctx: list[frozenset[str]] = []
+    left_anchors: list[str] = []
+    right_anchors: list[str] = []
     word_initial = False
     word_final = False
-    env_clean = env_part.split("[", 1)[0].strip()
-    if "_" in env_clean:
-        l_env, r_env = env_clean.split("_", 1)
+    env_anchor = "any"
+    env_clean = re.sub(r"\[\s*tier\s*=\s*[a-zA-Z_]+\s*\]", "", env_part).strip()
+
+    # Locate standalone focus '_' (outside brackets and class names).
+    focus_idx: int | None = None
+    in_bracket = 0
+    for idx, ch in enumerate(env_clean):
+        if ch == "[":
+            in_bracket += 1
+        elif ch == "]":
+            in_bracket = max(0, in_bracket - 1)
+        elif ch == "_" and in_bracket == 0:
+            prev_ch = env_clean[idx - 1] if idx > 0 else " "
+            next_ch = env_clean[idx + 1] if idx + 1 < len(env_clean) else " "
+            if (prev_ch.isalnum() or prev_ch == ":") and (next_ch.isalnum() or next_ch == ":"):
+                if not (
+                    prev_ch in {"V", "C"}
+                    and next_ch in {"V", "C"}
+                    and (idx < 2 or env_clean[idx - 2].isspace())
+                ):
+                    continue
+            focus_idx = idx
+            break
+
+    if focus_idx is not None:
+        l_env = env_clean[:focus_idx]
+        r_env = env_clean[focus_idx + 1 :]
         for tok in _tokenize_dsl_expr(l_env):
             if tok == "#":
                 word_initial = True
-            elif not tok.startswith("@"):
+            elif tok.startswith("@") and ":" not in tok:
+                raw_a = tok[1:].strip().lower()
+                env_anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
+            else:
+                _stem, anc, _feats = _extract_slot_anchor_and_atom(tok)
                 left_ctx.append(_expand_dsl_atom(tok, catalog))
+                left_anchors.append(anc)
         for tok in _tokenize_dsl_expr(r_env):
             if tok == "#":
                 word_final = True
-            elif not tok.startswith("@"):
+            elif tok.startswith("@") and ":" not in tok:
+                raw_a = tok[1:].strip().lower()
+                env_anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
+            else:
+                _stem, anc, _feats = _extract_slot_anchor_and_atom(tok)
                 right_ctx.append(_expand_dsl_atom(tok, catalog))
-    return lhs_slots, rhs_tokens, left_ctx, right_ctx, word_initial, word_final
+                right_anchors.append(anc)
+    return (
+        lhs_slots,
+        rhs_tokens,
+        left_ctx,
+        right_ctx,
+        word_initial,
+        word_final,
+        env_anchor,
+        lhs_anchors,
+        left_anchors,
+        right_anchors,
+    )
+
+
+def _matches_prosodic_anchor(
+    anchor: str,
+    prosody: object,
+    token_index: int,
+) -> bool:
+    if anchor in ("any", "", "word_initial", "word_final", "intervocalic"):
+        return True
+    slot_roles = getattr(prosody, "slot_roles", ())
+    if token_index < 0 or token_index >= len(slot_roles):
+        return False
+    if anchor in {"onset", "medial", "nucleus", "coda"}:
+        return slot_roles[token_index] == anchor
+    syl = prosody.syllable_for_index(token_index)  # type: ignore[attr-defined]
+    if syl is None:
+        return False
+    if anchor == "stressed":
+        return bool(syl.stressed)
+    if anchor == "unstressed":
+        return not bool(syl.stressed)
+    if anchor in {"checked_stop_coda", "sonorant_coda", "open"}:
+        return syl.syllable_type == anchor
+    return True
 
 
 def _matches_predicate(symbol: str, predicate: Mapping[str, str]) -> bool:
@@ -721,9 +907,26 @@ def _apply_dsl_rule_to_tokens(
     split_outputs: tuple[str, str] | None = None,
 ) -> tuple[tuple[str, ...], list[tuple[str, str]]]:
     """Apply one rule cleanly to a token sequence, returning ``(new_tokens, [(before, after), ...])``."""
-    lhs_slots, rhs_tokens, left_ctx, right_ctx, word_init, word_final = _parse_dsl_parts(
-        dsl, catalog
-    )
+    if is_stress_shift_dsl(dsl):
+        if not tokens:
+            return tuple(tokens), []
+        eng = ForwardRuleEngine()
+        parsed_s = eng.parse(dsl)
+        step_s = eng.apply_rule(parsed_s, tokens)
+        return step_s.output_segments, []
+
+    (
+        lhs_slots,
+        rhs_tokens,
+        left_ctx,
+        right_ctx,
+        word_init,
+        word_final,
+        env_anchor,
+        lhs_anchors,
+        left_anchors,
+        right_anchors,
+    ) = _parse_dsl_parts_with_prosody(dsl, catalog)
     if syllable_position == "word_initial":
         word_init = True
     elif syllable_position == "word_final":
@@ -733,33 +936,79 @@ def _apply_dsl_rule_to_tokens(
         if vset:
             left_ctx = [vset]
             right_ctx = [vset]
+            left_anchors = ["any"]
+            right_anchors = ["any"]
+    elif (
+        syllable_position in {"onset", "medial", "nucleus", "coda", "stressed", "unstressed", "open", "checked_stop_coda", "sonorant_coda"}
+        and env_anchor == "any"
+    ):
+        env_anchor = syllable_position
 
-    phon_indices = [
-        idx for idx, tok in enumerate(tokens) if tok not in MORPHOLOGICAL_BOUNDARY_TOKENS
-    ]
+    phon_indices: list[int] = []
+    domain_of_phon: list[int] = []
+    cur_dom = 0
+    for idx, tok in enumerate(tokens):
+        if tok == "+":
+            cur_dom += 1
+        elif tok not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            phon_indices.append(idx)
+            domain_of_phon.append(cur_dom)
     phon_segs = [tokens[i] for i in phon_indices]
     n = len(phon_segs)
     if n == 0:
         return tuple(tokens), []
 
+    needs_prosody = (
+        env_anchor != "any"
+        or any(a != "any" for a in (*lhs_anchors, *left_anchors, *right_anchors))
+    )
+    prosody = analyze_prosodic_word(phon_segs) if needs_prosody else None
+
     def _ctx_ok(pos: int, span: int) -> bool:
-        if word_init and pos != 0:
+        if word_init and pos != len(left_ctx):
             return False
-        if word_final and pos + span != n:
+        if word_final and pos + span + len(right_ctx) != n:
             return False
+        if prosody is not None and env_anchor != "any":
+            if span == 0:
+                r_ok = pos < n and _matches_prosodic_anchor(env_anchor, prosody, pos)
+                l_ok = pos > 0 and _matches_prosodic_anchor(env_anchor, prosody, pos - 1)
+                if not (r_ok or l_ok):
+                    return False
+            elif not any(
+                _matches_prosodic_anchor(env_anchor, prosody, idx)
+                for idx in range(pos, pos + span)
+            ):
+                return False
         if left_ctx:
             if pos < len(left_ctx):
                 return False
             for offset, allowed in enumerate(left_ctx):
-                seg = phon_segs[pos - len(left_ctx) + offset]
-                if allowed and seg not in allowed:
+                c_idx = pos - len(left_ctx) + offset
+                seg_clean = strip_stress_marks(phon_segs[c_idx])
+                if allowed and seg_clean not in allowed:
+                    return False
+                if (
+                    prosody is not None
+                    and offset < len(left_anchors)
+                    and left_anchors[offset] != "any"
+                    and not _matches_prosodic_anchor(left_anchors[offset], prosody, c_idx)
+                ):
                     return False
         if right_ctx:
             if pos + span + len(right_ctx) > n:
                 return False
             for offset, allowed in enumerate(right_ctx):
-                seg = phon_segs[pos + span + offset]
-                if allowed and seg not in allowed:
+                c_idx = pos + span + offset
+                seg_clean = strip_stress_marks(phon_segs[c_idx])
+                if allowed and seg_clean not in allowed:
+                    return False
+                if (
+                    prosody is not None
+                    and offset < len(right_anchors)
+                    and right_anchors[offset] != "any"
+                    and not _matches_prosodic_anchor(right_anchors[offset], prosody, c_idx)
+                ):
                     return False
         return True
 
@@ -773,49 +1022,82 @@ def _apply_dsl_rule_to_tokens(
         for pos in range(n + 1):
             if _ctx_ok(pos, 0):
                 out_segs.append(ins)
-                changes.append(("Ø", ins))
+                changes.append(("Ø", strip_stress_marks(ins)))
             if pos < n:
                 out_segs.append(phon_segs[pos])
         return tuple(out_segs), changes
 
     span = max(1, len(lhs_slots))
     out_segs = []
+    out_domains: list[int] = []
+    deleted_stress_sites: list[tuple[int, int]] = []
     changes = []
     i = 0
     while i < n:
         matched = False
         if i + span <= n and _ctx_ok(i, span):
             if all(
-                (not lhs_slots[k]) or (phon_segs[i + k] in lhs_slots[k])
+                (
+                    (not lhs_slots[k])
+                    or (strip_stress_marks(phon_segs[i + k]) in lhs_slots[k])
+                )
+                and (
+                    prosody is None
+                    or k >= len(lhs_anchors)
+                    or lhs_anchors[k] == "any"
+                    or _matches_prosodic_anchor(lhs_anchors[k], prosody, i + k)
+                )
                 for k in range(span)
             ):
                 matched = True
         if not matched:
             out_segs.append(phon_segs[i])
+            out_domains.append(domain_of_phon[i])
             i += 1
             continue
 
-        before_chunk = " ".join(phon_segs[i : i + span])
+        span_slice = phon_segs[i : i + span]
+        span_dom = domain_of_phon[i]
+        before_chunk = " ".join(strip_stress_marks(s) for s in span_slice)
+        span_stress = PRIMARY_STRESS_MARK if any(PRIMARY_STRESS_MARK in s for s in span_slice) else ""
         if operation == "delete" or not rhs_tokens:
             if len(out_segs) + (n - (i + span)) >= 1:
                 changes.append((before_chunk, "Ø"))
+                if span_stress == PRIMARY_STRESS_MARK:
+                    deleted_stress_sites.append((span_dom, len(out_segs)))
             else:
-                out_segs.extend(phon_segs[i : i + span])
+                out_segs.extend(span_slice)
+                out_domains.extend(domain_of_phon[i : i + span])
             i += span
         elif operation == "metathesis" and span == 2:
             swapped = [phon_segs[i + 1], phon_segs[i]]
             out_segs.extend(swapped)
-            changes.append((before_chunk, " ".join(swapped)))
+            out_domains.extend([span_dom, span_dom])
+            changes.append(
+                (before_chunk, " ".join(strip_stress_marks(s) for s in swapped))
+            )
             i += 2
         elif operation == "split" and split_outputs is not None:
-            out_segs.extend(split_outputs)
-            changes.append((before_chunk, " ".join(split_outputs)))
+            rep_split = list(split_outputs)
+            if span_stress:
+                dock_s = next(
+                    (idx_s for idx_s, s in enumerate(rep_split) if is_vowel_segment(s)),
+                    0,
+                )
+                rep_split[dock_s] = apply_stress_mark(rep_split[dock_s], span_stress)
+            out_segs.extend(rep_split)
+            out_domains.extend([span_dom] * len(rep_split))
+            changes.append(
+                (before_chunk, " ".join(strip_stress_marks(s) for s in rep_split))
+            )
             i += span
-        elif explicit_mapping and phon_segs[i] in explicit_mapping and span == 1:
-            rep = explicit_mapping[phon_segs[i]]
-            out_segs.append(rep)
-            if rep != phon_segs[i]:
-                changes.append((phon_segs[i], rep))
+        elif explicit_mapping and strip_stress_marks(phon_segs[i]) in explicit_mapping and span == 1:
+            base_i, stress_i = strip_stress_from_segment(phon_segs[i])
+            rep = explicit_mapping[base_i]
+            out_segs.append(apply_stress_mark(rep, stress_i))
+            out_domains.append(span_dom)
+            if rep != base_i:
+                changes.append((base_i, strip_stress_marks(rep)))
             i += 1
         else:
             rep_tokens: list[str] = []
@@ -823,10 +1105,12 @@ def _apply_dsl_rule_to_tokens(
                 if r_tok.startswith("$") or r_tok.startswith("{"):
                     expanded = sorted(_expand_dsl_atom(r_tok, catalog))
                     if expanded:
-                        # Choose closest segment in RHS class by 28-feature BIPA distance!
                         best = min(
                             expanded,
-                            key=lambda cand: (segment_feature_distance(phon_segs[i], cand), cand),
+                            key=lambda cand: (
+                                segment_feature_distance(strip_stress_marks(phon_segs[i]), cand),
+                                cand,
+                            ),
                         )
                         rep_tokens.append(best)
                 elif r_tok in ("\\1", "\\2"):
@@ -836,12 +1120,44 @@ def _apply_dsl_rule_to_tokens(
                 else:
                     rep_tokens.append(unicodedata.normalize("NFC", r_tok))
             if not rep_tokens:
-                rep_tokens = list(phon_segs[i : i + span])
+                rep_tokens = list(span_slice)
+            elif span_stress and not any(PRIMARY_STRESS_MARK in t for t in rep_tokens):
+                dock_r = next(
+                    (idx_r for idx_r, s in enumerate(rep_tokens) if is_vowel_segment(s)),
+                    0,
+                )
+                rep_tokens[dock_r] = apply_stress_mark(rep_tokens[dock_r], span_stress)
             out_segs.extend(rep_tokens)
-            after_chunk = " ".join(rep_tokens)
+            out_domains.extend([span_dom] * len(rep_tokens))
+            after_chunk = " ".join(strip_stress_marks(s) for s in rep_tokens)
             if after_chunk != before_chunk:
                 changes.append((before_chunk, after_chunk))
             i += span
+
+    # Re-dock primary stress ˈ onto the nearest surviving vowel in the same `+`-domain
+    # (preferring preceding, else following) when DELETE removes a ˈ-bearing segment.
+    if deleted_stress_sites and out_segs:
+        for dom_id, del_out_pos in deleted_stress_sites:
+            dom_indices = [k for k, d in enumerate(out_domains) if d == dom_id]
+            if not dom_indices:
+                continue
+            if any(PRIMARY_STRESS_MARK in out_segs[k] for k in dom_indices):
+                continue
+            left_vowels = [
+                k for k in dom_indices if k < del_out_pos and is_vowel_segment(out_segs[k])
+            ]
+            right_vowels = [
+                k for k in dom_indices if k >= del_out_pos and is_vowel_segment(out_segs[k])
+            ]
+            dock_idx = (
+                left_vowels[-1]
+                if left_vowels
+                else (right_vowels[0] if right_vowels else None)
+            )
+            if dock_idx is not None:
+                out_segs[dock_idx] = apply_stress_mark(
+                    out_segs[dock_idx], PRIMARY_STRESS_MARK
+                )
 
     return tuple(out_segs), changes
 
@@ -899,15 +1215,17 @@ def _extract_inferred_rule_target_class(
     catalog: Mapping[str, frozenset[str]],
 ) -> frozenset[str]:
     if rule.natural_class_members:
-        return frozenset(unicodedata.normalize("NFC", m) for m in rule.natural_class_members)
+        return frozenset(strip_stress_marks(m) for m in rule.natural_class_members if strip_stress_marks(m))
     if rule.target_symbols:
-        return frozenset(unicodedata.normalize("NFC", m) for m in rule.target_symbols)
+        return frozenset(strip_stress_marks(m) for m in rule.target_symbols if strip_stress_marks(m))
     lhs_slots, _, _, _, _, _ = _parse_dsl_parts(rule.dsl, catalog)
     if lhs_slots:
         return lhs_slots[0]
     if rule.affected_form_changes:
         return frozenset(
-            c.source_segment for c in rule.affected_form_changes if c.source_segment
+            strip_stress_marks(c.source_segment)
+            for c in rule.affected_form_changes
+            if c.source_segment and strip_stress_marks(c.source_segment)
         )
     return frozenset()
 
@@ -1061,13 +1379,26 @@ def evaluate_branch_rules_axis(
     for pf in truth.proto_lexicons.proto_forms:
         true_proto_by_node[pf.node_id][pf.concept_id] = pf.tokens
 
-    # Index true rule events -> affected concepts
+    # Index true rule events -> affected concepts and prosody_shift events by branch
     event_concepts_by_branch_rule: dict[tuple[str, str], set[str]] = defaultdict(set)
+    prosody_events_by_branch: dict[str, list[SynthPhyloSimulationEvent]] = defaultdict(list)
     for ev in truth.events.events:
         if ev.rule_id is not None:
             event_concepts_by_branch_rule[(ev.branch_id, ev.rule_id)].update(
-                ev.affected_concept_ids
+                truth.strip_family_prefix(c) for c in ev.affected_concept_ids
             )
+        if ev.event_kind == "prosody_shift":
+            prosody_events_by_branch[ev.branch_id].append(ev)
+    for b_id in prosody_events_by_branch:
+        prosody_events_by_branch[b_id].sort(
+            key=lambda e: (e.step_order, e.time_from_root_ky, e.event_id)
+        )
+
+    # Index exact ground-truth rule extensions when truth/rule_extensions.json is present
+    rule_ext_by_branch_rule: dict[tuple[str, str], SynthPhyloRuleExtensionRecord] = {}
+    if truth.rule_extensions is not None:
+        for rec in truth.rule_extensions.rule_extensions:
+            rule_ext_by_branch_rule[(rec.branch_id, rec.rule_id)] = rec
 
     # Group true rules by branch_id in chronological order
     true_rules_by_branch: dict[str, list[SynthPhyloBranchRule]] = defaultdict(list)
@@ -1119,13 +1450,63 @@ def evaluate_branch_rules_axis(
             for cid, segs in inferred_node_proto_forms.get(inf_parent, {}).items()
         } or dict(base_true_forms)
 
-        # Compute true rule extensions sequentially along P*
+        # Compute true rule extensions sequentially along P* (preferring exact truth/rule_extensions.json).
+        # If any rule along P* lacks a sidecar record (partial rule_extensions.json), advance
+        # cur_true_forms even on recorded rules so downstream fallback replay never sees stale forms.
+        has_missing_ext = any(
+            (tr.branch_id, tr.rule_id) not in rule_ext_by_branch_rule
+            and not (truth.rule_extensions is not None and tr.affected_form_count == 0)
+            for tr in path_true_rules
+        )
         true_exts: list[frozenset[tuple[str, str, str]]] = []
         true_concepts_list: list[frozenset[str]] = []
         true_alphas: list[tuple[frozenset[str], frozenset[str], frozenset[str]]] = []
         cur_true_forms = dict(base_true_forms)
         for tr in path_true_rules:
-            ext: set[tuple[str, str, str]] = set()
+            ext_rec = rule_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
+            if ext_rec is not None:
+                ext = frozenset(
+                    (
+                        truth.strip_family_prefix(cid),
+                        strip_stress_marks(bef),
+                        strip_stress_marks(aft),
+                    )
+                    for cid, bef, aft in ext_rec.extension_triples
+                )
+                ev_cids = (
+                    {truth.strip_family_prefix(c) for c in ext_rec.affected_concept_ids}
+                    | {cid for cid, _, _ in ext}
+                    | set(event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ()))
+                )
+                if has_missing_ext:
+                    cur_true_forms = {
+                        cid: _apply_dsl_rule_to_tokens(
+                            toks,
+                            tr.dsl_projection,
+                            tr.operation,
+                            catalog,
+                            explicit_mapping=tr.explicit_mapping,
+                            feature_delta=tr.feature_delta,
+                            syllable_position=tr.syllable_position,
+                            insert_symbol=tr.insert_symbol,
+                            split_outputs=tr.split_outputs,
+                        )[0]
+                        for cid, toks in cur_true_forms.items()
+                    }
+                true_exts.append(ext)
+                true_concepts_list.append(frozenset(ev_cids))
+                true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
+                continue
+            if truth.rule_extensions is not None and tr.affected_form_count == 0:
+                ev_cids = set(
+                    event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ())
+                )
+                true_exts.append(frozenset())
+                true_concepts_list.append(frozenset(ev_cids))
+                true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
+                continue
+
+            ext = set()
             ev_cids = set(event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ()))
             next_forms: dict[str, tuple[str, ...]] = {}
             for cid, toks in cur_true_forms.items():
@@ -1142,31 +1523,65 @@ def evaluate_branch_rules_axis(
                 )
                 next_forms[cid] = new_toks
                 for bef, aft in changes:
-                    ext.add((cid, bef, aft))
+                    ext.add((cid, strip_stress_marks(bef), strip_stress_marks(aft)))
                     ev_cids.add(cid)
             cur_true_forms = next_forms
             true_exts.append(frozenset(ext))
             true_concepts_list.append(frozenset(ev_cids))
             true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
 
-        # Compute inferred rule extensions sequentially along (inf_parent -> inf_child)
+        # Compute inferred rule extensions sequentially along (inf_parent -> inf_child),
+        # handling syllable-tier STRESS > ... bookkeepers gracefully without segmental FP penalties.
+        path_prosody_events: list[SynthPhyloSimulationEvent] = []
+        for tb_id in true_path:
+            path_prosody_events.extend(prosody_events_by_branch.get(tb_id, ()))
+        prosody_ev_cursor = 0
+
+        seg_inf_rules: list[InferredBranchRule] = []
         inf_exts: list[frozenset[tuple[str, str, str]]] = []
         inf_concepts_list: list[frozenset[str]] = []
         cur_inf_forms = dict(base_inf_forms)
         for ir in branch_inf_rules:
+            if is_stress_bookkeeper_rule(ir):
+                # Replay stress shift onto cur_inf_forms so downstream @stressed/@unstressed rules see updated stress.
+                if cur_inf_forms and is_stress_shift_dsl(ir.dsl):
+                    next_inf_s: dict[str, tuple[str, ...]] = {}
+                    for cid, toks in cur_inf_forms.items():
+                        new_toks, _ = _apply_dsl_rule_to_tokens(
+                            toks, ir.dsl, ir.operation, catalog
+                        )
+                        next_inf_s[cid] = new_toks
+                    cur_inf_forms = next_inf_s
+                if prosody_ev_cursor < len(path_prosody_events):
+                    pev = path_prosody_events[prosody_ev_cursor]
+                    prosody_ev_cursor += 1
+                    pev_key = f"{pev.branch_id}:{pev.event_id}"
+                    true_rule_time_map[pev_key] = pev.time_from_root_ky
+                    true_rule_time_map.setdefault(pev.event_id, pev.time_from_root_ky)
+                    inferred_to_true_rule_map[ir.rule_id] = pev_key
+                    inferred_to_true_rule_map[f"{inf_parent}->{inf_child}:{ir.rule_id}"] = pev_key
+                continue
+
+            seg_inf_rules.append(ir)
             ext = set()
             cids: set[str] = set()
             if ir.affected_form_changes:
                 for ch in ir.affected_form_changes:
                     cid_clean = truth.strip_family_prefix(ch.concept_id)
-                    cids.add(cid_clean)
                     if ch.source_segment or ch.target_segment:
-                        ext.add((cid_clean, ch.source_segment, ch.target_segment))
+                        src_c = strip_stress_marks(ch.source_segment)
+                        tgt_c = strip_stress_marks(ch.target_segment)
+                        if src_c != tgt_c:
+                            ext.add((cid_clean, src_c, tgt_c))
+                            cids.add(cid_clean)
                     elif ch.before_tokens or ch.after_tokens:
-                        al, ar = levenshtein_align(ch.before_tokens, ch.after_tokens)
+                        b_clean = strip_stress_from_segments(ch.before_tokens)
+                        a_clean = strip_stress_from_segments(ch.after_tokens)
+                        al, ar = levenshtein_align(b_clean, a_clean)
                         for a, b in zip(al, ar, strict=True):
                             if a != b:
                                 ext.add((cid_clean, a or "Ø", b or "Ø"))
+                                cids.add(cid_clean)
             else:
                 next_inf: dict[str, tuple[str, ...]] = {}
                 for cid, toks in cur_inf_forms.items():
@@ -1178,17 +1593,20 @@ def evaluate_branch_rules_axis(
                     )
                     next_inf[cid] = new_toks
                     for bef, aft in changes:
-                        ext.add((cid, bef, aft))
-                        cids.add(cid)
+                        bef_c = strip_stress_marks(bef)
+                        aft_c = strip_stress_marks(aft)
+                        if bef_c != aft_c:
+                            ext.add((cid, bef_c, aft_c))
+                            cids.add(cid)
                 cur_inf_forms = next_inf
             inf_exts.append(frozenset(ext))
             inf_concepts_list.append(frozenset(cids))
 
         # Build threshold-gated similarity matrix & run pure-Python Hungarian matching
         true_idx_to_inf_idx: dict[int, int] = {}
-        if branch_inf_rules and path_true_rules:
+        if seg_inf_rules and path_true_rules:
             sim_matrix: list[list[float]] = []
-            for i_idx, ir in enumerate(branch_inf_rules):
+            for i_idx, ir in enumerate(seg_inf_rules):
                 row_sims: list[float] = []
                 for t_idx, tr in enumerate(path_true_rules):
                     sim = _rule_extension_similarity(
@@ -1208,7 +1626,7 @@ def evaluate_branch_rules_axis(
             for i_idx, t_idx, sim in assignments:
                 if sim < match_threshold:
                     continue
-                ir = branch_inf_rules[i_idx]
+                ir = seg_inf_rules[i_idx]
                 tr = path_true_rules[t_idx]
                 true_idx_to_inf_idx[t_idx] = i_idx
                 matched_true_keys.add((tr.branch_id, tr.rule_id))
@@ -1283,8 +1701,14 @@ def evaluate_branch_rules_axis(
                 tau_values.append(tau)
 
     # Compute overall & per-operation P/R/F1 safely under polytomy path compression
+    # (excluding non-segmental syllable-tier STRESS > ... bookkeepers from segmental FP counts).
     all_true_keys = {(tr.branch_id, tr.rule_id) for tr in truth.branch_rules.rules}
-    all_inf_keys = {(ir.parent_id, ir.child_id, ir.rule_id) for ir in inferred_rules}
+    segmental_inferred_rules = [
+        ir for ir in inferred_rules if not is_stress_bookkeeper_rule(ir)
+    ]
+    all_inf_keys = {
+        (ir.parent_id, ir.child_id, ir.rule_id) for ir in segmental_inferred_rules
+    }
 
     def _safe_set_prf(
         n_matched_inf: int,
@@ -1325,7 +1749,7 @@ def evaluate_branch_rules_axis(
     for tr in truth.branch_rules.rules:
         true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
     inf_by_op: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
-    for ir in inferred_rules:
+    for ir in segmental_inferred_rules:
         inf_by_op[ir.operation].add((ir.parent_id, ir.child_id, ir.rule_id))
 
     per_operation: dict[str, PrecisionRecallF1] = {
@@ -1355,26 +1779,46 @@ def evaluate_branch_rules_axis(
     if forward_leaf_predictions:
         # Index true leaf forms by (raw_leaf_id, concept_id)
         true_leaf_by_pair: dict[tuple[str, str], list[tuple[str, ...]]] = defaultdict(list)
+        observed_stressed_leaves: set[str] = set()
         for row in truth.cldf_truth.forms_loans:
             if not row.is_loan and row.segments:
                 true_leaf_by_pair[(row.raw_language_id, row.parameter_id)].append(row.segments)
+                if any(PRIMARY_STRESS_MARK in tok for tok in row.segments):
+                    observed_stressed_leaves.add(row.raw_language_id)
+
+        stress_flags = truth.proto_lexicons.leaf_stress_transcribed
+
+        def _is_leaf_stress_transcribed(raw_lid: str, solver_lid: str) -> bool:
+            if raw_lid in stress_flags:
+                return bool(stress_flags[raw_lid])
+            stripped_solver = truth.strip_family_prefix(solver_lid)
+            if stripped_solver in stress_flags:
+                return bool(stress_flags[stripped_solver])
+            return raw_lid in observed_stressed_leaves
 
         for solver_leaf, concept_map in sorted(forward_leaf_predictions.items()):
             raw_leaf = truth.remap_blind_leaf_id(solver_leaf)
+            leaf_stressed = _is_leaf_stress_transcribed(raw_leaf, solver_leaf)
             for concept_id, pred_segs in sorted(concept_map.items()):
                 gold_alts = true_leaf_by_pair.get((raw_leaf, truth.strip_family_prefix(concept_id)))
                 if not gold_alts:
                     continue
                 pred_tuple = tuple(unicodedata.normalize("NFC", s) for s in pred_segs)
+                if leaf_stressed:
+                    pred_cmp = normalize_stress_to_nucleus(pred_tuple)
+                    gold_alts_cmp = [normalize_stress_to_nucleus(g) for g in gold_alts]
+                else:
+                    pred_cmp = strip_stress_from_segments(pred_tuple)
+                    gold_alts_cmp = [strip_stress_from_segments(g) for g in gold_alts]
                 best_gold = min(
-                    gold_alts,
-                    key=lambda g: (normalized_edit_distance(pred_tuple, g), g),
+                    gold_alts_cmp,
+                    key=lambda g: (normalized_edit_distance(pred_cmp, g), g),
                 )
                 fwd_total += 1
-                if pred_tuple == best_gold:
+                if pred_cmp == best_gold:
                     fwd_exact_hits += 1
-                fwd_token_neds.append(normalized_edit_distance(pred_tuple, best_gold))
-                fwd_feat_neds.append(feature_normalized_edit_distance(pred_tuple, best_gold))
+                fwd_token_neds.append(normalized_edit_distance(pred_cmp, best_gold))
+                fwd_feat_neds.append(feature_normalized_edit_distance(pred_cmp, best_gold))
 
     return RuleChronologyEvaluation(
         rule_extension_overall=overall_prf,
@@ -1405,6 +1849,7 @@ __all__ = [
     "evaluate_branch_rules_axis",
     "feature_normalized_edit_distance",
     "hungarian_max_weight_matching",
+    "is_stress_bookkeeper_rule",
     "kendall_tau_b",
     "segment_feature_distance",
     "segment_feature_vector",

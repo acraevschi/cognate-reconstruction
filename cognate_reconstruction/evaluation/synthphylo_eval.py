@@ -1,4 +1,4 @@
-"""Polytomy-aware, branch-length-free SynthPhylo evaluation suite (`synthphylo-eval-v2`).
+"""Polytomy-aware, branch-length-free SynthPhylo evaluation suite (`synthphylo-eval-v2.1`).
 
 Consumes ONLY held-out ``truth/`` sidecars (:func:`load_synthphylo_truth_bundle`) and
 never imports ``conlang_cognate_generation`` or ``scipy``. Remaps opaque shuffled solver
@@ -37,6 +37,12 @@ from cognate_reconstruction.evaluation.synthphylo_rules import (
     evaluate_branch_rules_axis,
     feature_normalized_edit_distance,
     hungarian_max_weight_matching,
+    is_stress_bookkeeper_rule,
+)
+from cognate_reconstruction.phonology.features import strip_stress_from_segments
+from cognate_reconstruction.phonology.prosody import (
+    explicit_stressed_syllable_indices,
+    explicit_stressed_vowel_indices,
 )
 
 if TYPE_CHECKING:
@@ -55,7 +61,7 @@ from cognate_reconstruction.schemas.common import (
 from cognate_reconstruction.schemas.historical import TargetValidity
 from cognate_reconstruction.tree import TreeNode, assign_node_ids, parse_newick
 
-SYNTHPHYLO_EVAL_SCHEMA_VERSION: Literal["synthphylo-eval-v2"] = "synthphylo-eval-v2"
+SYNTHPHYLO_EVAL_SCHEMA_VERSION: Literal["synthphylo-eval-v2.1"] = "synthphylo-eval-v2.1"
 SYNTHPHYLO_SUBMISSION_SCHEMA_VERSION: Literal["synthphylo-submission-v1"] = (
     "synthphylo-submission-v1"
 )
@@ -256,6 +262,7 @@ class ProtoReconstructionEvaluation(WorkbenchModel):
     delta_ned_vs_loo_ctmc: float | None = None
     delta_exact_vs_sankoff: float | None = None
     delta_exact_vs_loo_ctmc: float | None = None
+    lexical_stress_exact_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
     item_scores: dict[NonEmptyStr, ProtoItemScore] = Field(default_factory=dict)
 
 
@@ -276,7 +283,7 @@ class MacroPromotionEvaluation(WorkbenchModel):
 class PairedParadigmAblationReport(WorkbenchModel):
     """Axis 6 (Part A): Paired ``(include_paradigms=True) - (include_paradigms=False)`` delta."""
 
-    schema_version: Literal["synthphylo-eval-v2"] = SYNTHPHYLO_EVAL_SCHEMA_VERSION
+    schema_version: Literal["synthphylo-eval-v2.1"] = SYNTHPHYLO_EVAL_SCHEMA_VERSION
     dataset_id: NonEmptyStr
     resolvable_item_count: int = Field(ge=0)
     control_item_count: int = Field(ge=0)
@@ -288,9 +295,9 @@ class PairedParadigmAblationReport(WorkbenchModel):
 
 
 class SynthPhyloEvalReport(WorkbenchModel):
-    """Complete 6-axis ``synthphylo-eval-v2`` evaluation report."""
+    """Complete 6-axis ``synthphylo-eval-v2.1`` evaluation report."""
 
-    schema_version: Literal["synthphylo-eval-v2"] = SYNTHPHYLO_EVAL_SCHEMA_VERSION
+    schema_version: Literal["synthphylo-eval-v2.1"] = SYNTHPHYLO_EVAL_SCHEMA_VERSION
     dataset_id: NonEmptyStr
     family_id: NonEmptyStr
     regime: NonEmptyStr
@@ -1044,10 +1051,26 @@ def _evaluate_branch_rules_with_chains(
         inferred_to_true_rule_map[bare_id] = t_str
     for qual_key, (_, t_str) in best_qual_map.items():
         inferred_to_true_rule_map[qual_key] = t_str
+    # Preserve any prosody_shift mappings for syllable-tier STRESS > ... rules from raw_eval
+    for (composed_branch_str, synth_rid), orig_ir in synth_to_orig.items():
+        if not is_stress_bookkeeper_rule(orig_ir):
+            continue
+        mapped_t = raw_eval.inferred_to_true_rule_map.get(
+            f"{composed_branch_str}:{synth_rid}"
+        ) or raw_eval.inferred_to_true_rule_map.get(synth_rid)
+        if mapped_t is not None:
+            orig_branch_str = f"{orig_ir.parent_id}->{orig_ir.child_id}"
+            inferred_to_true_rule_map.setdefault(orig_ir.rule_id, mapped_t)
+            inferred_to_true_rule_map.setdefault(
+                f"{orig_branch_str}:{orig_ir.rule_id}", mapped_t
+            )
 
     all_true_keys = {(tr.branch_id, tr.rule_id) for tr in truth.branch_rules.rules}
+    seg_orig_inferred = [
+        ir for ir in inferred_rules if not is_stress_bookkeeper_rule(ir)
+    ]
     all_orig_inf_keys = {
-        (ir.parent_id, ir.child_id, ir.rule_id) for ir in inferred_rules
+        (ir.parent_id, ir.child_id, ir.rule_id) for ir in seg_orig_inferred
     }
     overall_prf = _safe_set_prf(
         len(matched_orig_inf_keys),
@@ -1060,7 +1083,7 @@ def _evaluate_branch_rules_with_chains(
     for tr in truth.branch_rules.rules:
         true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
     inf_by_op: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
-    for ir in inferred_rules:
+    for ir in seg_orig_inferred:
         inf_by_op[ir.operation].add((ir.parent_id, ir.child_id, ir.rule_id))
 
     per_operation: dict[str, PrecisionRecallF1] = {
@@ -1725,6 +1748,11 @@ def _aggregate_proto_slice(
 
     for item_key, pred_toks, gold_alts in items:
         keys.append(item_key)
+        seg_gold_alts = tuple(
+            cleaned
+            for a in gold_alts
+            if (cleaned := strip_stress_from_segments(a))
+        ) or gold_alts
         if pred_toks is None:
             raw_exacts.append(0.0)
             raw_token_neds.append(1.0)
@@ -1733,23 +1761,29 @@ def _aggregate_proto_slice(
             strip_token_neds.append(1.0)
             strip_feat_neds.append(1.0)
             raw_inf_map[item_key] = None
-            raw_ref_map[item_key] = gold_alts[0]
+            raw_ref_map[item_key] = seg_gold_alts[0]
             strip_inf_map[item_key] = None
-            strip_ref_map[item_key] = strip_suprasegmental_tokens(gold_alts[0])
+            strip_ref_map[item_key] = strip_suprasegmental_tokens(seg_gold_alts[0])
             continue
 
+        seg_pred_toks = strip_stress_from_segments(pred_toks)
         evaluated_count += 1
-        cmp = compare_to_nearest(pred_toks, gold_alts)
+        cmp = compare_to_nearest(seg_pred_toks, seg_gold_alts)
         raw_exacts.append(1.0 if cmp.exact else 0.0)
         raw_token_neds.append(cmp.normalized_edit_distance)
-        raw_feat_neds.append(feature_normalized_edit_distance(pred_toks, cmp.nearest_target))
-        raw_inf_map[item_key] = pred_toks
+        raw_feat_neds.append(
+            feature_normalized_edit_distance(seg_pred_toks, cmp.nearest_target)
+        )
+        raw_inf_map[item_key] = seg_pred_toks
         raw_ref_map[item_key] = cmp.nearest_target
 
-        pred_strip = strip_suprasegmental_tokens(pred_toks, strip_boundaries=True)
+        pred_strip = strip_suprasegmental_tokens(seg_pred_toks, strip_boundaries=True)
         gold_strip_alts = tuple(
             s
-            for s in (strip_suprasegmental_tokens(a, strip_boundaries=True) for a in gold_alts)
+            for s in (
+                strip_suprasegmental_tokens(a, strip_boundaries=True)
+                for a in seg_gold_alts
+            )
             if s
         ) or (cmp.nearest_target,)
         if pred_strip:
@@ -1831,19 +1865,59 @@ def _evaluate_proto_reconstruction_axis(
     ctmc_ned_deltas: list[float] = []
     sankoff_exact_deltas: list[float] = []
     ctmc_exact_deltas: list[float] = []
+    lexical_stress_hits: list[float] = []
+    node_stress_systems = truth.proto_lexicons.node_stress_systems
 
     for pf in truth.proto_lexicons.proto_forms:
         item_key = f"{pf.node_id}:{pf.concept_id}"
         validity, gold_alts = _select_proto_alternatives(pf, regime, view)
+        seg_gold_alts = tuple(
+            cleaned
+            for a in gold_alts
+            if (cleaned := strip_stress_from_segments(a))
+        ) or gold_alts
         if pf.node_id not in matched_true_nodes:
-            missed_entry = (item_key, None, gold_alts)
+            missed_entry = (item_key, None, seg_gold_alts)
             full_tree_all_items.append(missed_entry)
             if validity is TargetValidity.VALIDATED:
                 full_tree_validated_items.append(missed_entry)
             continue
         pred_map = true_to_inf_forms.get(pf.node_id, {})
-        pred_toks = pred_map.get(pf.concept_id)
-        entry = (item_key, pred_toks, gold_alts)
+        raw_pred_toks = pred_map.get(pf.concept_id)
+        pred_toks = (
+            strip_stress_from_segments(raw_pred_toks)
+            if raw_pred_toks is not None
+            else None
+        )
+        entry = (item_key, pred_toks, seg_gold_alts)
+
+        if (
+            raw_pred_toks is not None
+            and node_stress_systems.get(pf.node_id) == "lexical"
+            and (
+                pf.stressed_vowel_index is not None
+                or pf.stressed_syllable_index is not None
+            )
+        ):
+            expected_idx = (
+                pf.stressed_vowel_index
+                if pf.stressed_vowel_index is not None
+                else pf.stressed_syllable_index
+            )
+            assert expected_idx is not None
+            # Compare by 0-based vowel-token ordinal so hiatus VV spans (e.g. `l aː ˈi`)
+            # are invariant to diphthong vs. hiatus syllable merging across repositories.
+            stressed_ordinals = explicit_stressed_vowel_indices(raw_pred_toks)
+            if not stressed_ordinals and any("ˈ" in tok for tok in raw_pred_toks):
+                stressed_ordinals = explicit_stressed_syllable_indices(raw_pred_toks)
+            lexical_stress_hits.append(
+                1.0
+                if (
+                    len(stressed_ordinals) == 1
+                    and stressed_ordinals[0] == expected_idx
+                )
+                else 0.0
+            )
 
         all_items.append(entry)
         full_tree_all_items.append(entry)
@@ -1853,13 +1927,13 @@ def _evaluate_proto_reconstruction_axis(
         by_validity_items[validity.value].append(entry)
 
         if pred_toks is not None:
-            cmp = compare_to_nearest(pred_toks, gold_alts)
+            cmp = compare_to_nearest(pred_toks, seg_gold_alts)
             obs_exact = 1.0 if cmp.exact else 0.0
             obs_ned = cmp.normalized_edit_distance
             obs_fned = feature_normalized_edit_distance(pred_toks, cmp.nearest_target)
             pred_s = strip_suprasegmental_tokens(pred_toks, strip_boundaries=True)
             gold_s = tuple(
-                s for s in (strip_suprasegmental_tokens(a, strip_boundaries=True) for a in gold_alts) if s
+                s for s in (strip_suprasegmental_tokens(a, strip_boundaries=True) for a in seg_gold_alts) if s
             )
             strip_exact = bool(pred_s and gold_s and compare_to_nearest(pred_s, gold_s).exact)
         else:
@@ -1954,6 +2028,9 @@ def _evaluate_proto_reconstruction_axis(
         delta_exact_vs_loo_ctmc=(
             statistics.fmean(ctmc_exact_deltas) if ctmc_exact_deltas else None
         ),
+        lexical_stress_exact_accuracy=(
+            statistics.fmean(lexical_stress_hits) if lexical_stress_hits else None
+        ),
         item_scores=item_scores,
     )
 
@@ -1997,8 +2074,17 @@ def _evaluate_macro_promotion_axis(
         if pf is None:
             continue
         _, gold_alts = _select_proto_alternatives(pf, regime, view)
-        bef_cmp = compare_to_nearest(rev.before_segments, gold_alts)
-        aft_cmp = compare_to_nearest(rev.after_segments, gold_alts)
+        seg_gold_alts = tuple(
+            cleaned
+            for a in gold_alts
+            if (cleaned := strip_stress_from_segments(a))
+        ) or gold_alts
+        bef_cmp = compare_to_nearest(
+            strip_stress_from_segments(rev.before_segments), seg_gold_alts
+        )
+        aft_cmp = compare_to_nearest(
+            strip_stress_from_segments(rev.after_segments), seg_gold_alts
+        )
         neds_before.append(bef_cmp.normalized_edit_distance)
         neds_after.append(aft_cmp.normalized_edit_distance)
         exacts_before.append(1.0 if bef_cmp.exact else 0.0)
@@ -2411,6 +2497,7 @@ def workspace_to_synthphylo_submission(
                     step_order=step_order,
                     operation=rule.operation,
                     dsl=rule.dsl,
+                    tier=rule.tier,
                     target_symbols=tuple(dict.fromkeys(target_syms)),
                     output_symbols=tuple(dict.fromkeys(output_syms)),
                     affected_form_changes=tuple(changes),

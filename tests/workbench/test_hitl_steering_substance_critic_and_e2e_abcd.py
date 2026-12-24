@@ -2591,7 +2591,7 @@ def test_e2e_blind_synthphylo_bundle_to_synthphylo_eval_v2(tmp_path: Path) -> No
             check=True,
         )
         cli_out = json.loads(proc.stdout)
-        assert cli_out["report"]["schema_version"] == "synthphylo-eval-v2"
+        assert cli_out["report"]["schema_version"] == "synthphylo-eval-v2.1"
         assert cli_out["report"]["phylogeny"]["root_exact"] is True
         assert cli_out["report"]["phylogeny"]["rooted_splits"]["f1"] == pytest.approx(1.0)
 

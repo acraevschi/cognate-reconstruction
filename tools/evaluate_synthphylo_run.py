@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI evaluator (`synthphylo-eval-v2`) scoring blind/steered/hierarchical runs against held-out truth/."""
+"""CLI evaluator (`synthphylo-eval-v2.1`) scoring blind/steered/hierarchical runs against held-out truth/."""
 
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="evaluate_synthphylo_run",
         description=(
             "Polytomy-aware, branch-length-free SynthPhylo evaluation suite "
-            "(synthphylo-eval-v2) reading strictly held-out truth/ sidecars."
+            "(synthphylo-eval-v2.1) reading strictly held-out truth/ sidecars."
         ),
     )
     parser.add_argument(
@@ -190,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
         c = report.cognacy_morphology_orthography
         pr = report.proto_reconstruction
         summary_lines = [
-            f"[synthphylo-eval-v2] {report.family_id} (regime={report.regime}, view={report.view})",
+            f"[{report.schema_version}] {report.family_id} (regime={report.regime}, view={report.view})",
         ]
         if pr.full_tree_validated_target is not None:
             ft_vt = pr.full_tree_validated_target
@@ -213,7 +213,12 @@ def main(argv: list[str] | None = None) -> int:
                 f"MorphF1={c.morpheme_boundary_overall.f1:.3f}, FalseEmendRate={c.orthography_false_emendation_rate:.4f}",
                 f"  Axis 5 Proto: RawExact={pr.overall.raw_exact_rate:.3f}, "
                 f"RawNED={pr.overall.raw_mean_token_ned:.3f}, "
-                f"RelabelBCubed={pr.overall.raw_relabel_invariant_corpus_bcubed_f1:.3f}",
+                f"RelabelBCubed={pr.overall.raw_relabel_invariant_corpus_bcubed_f1:.3f}"
+                + (
+                    f", LexicalStressExact={pr.lexical_stress_exact_accuracy:.3f}"
+                    if pr.lexical_stress_exact_accuracy is not None
+                    else ""
+                ),
             ]
         )
         if report.macro_promotion is not None:

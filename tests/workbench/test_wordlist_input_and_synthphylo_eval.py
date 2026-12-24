@@ -1740,7 +1740,7 @@ def test_synthphylo_eval_v2_polytomy_rf_chronology_and_loans(tmp_path: Path) -> 
         check=True,
     )
     cli_out = json.loads(proc.stdout)
-    assert cli_out["report"]["schema_version"] == "synthphylo-eval-v2"
+    assert cli_out["report"]["schema_version"] == SYNTHPHYLO_EVAL_SCHEMA_VERSION
     assert cli_out["paired_paradigm_ablation"]["delta_resolvable_top1_exact"] == pytest.approx(1.0)
     # 5. Regression checks for Axis 2 cross-op precision, sub-threshold Hungarian edge stealing,
     #    family-prefixed RuleFormChange.concept_id, and Axis 3 by_stratum FP non-double-counting
