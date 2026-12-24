@@ -63,10 +63,11 @@ class ForwardTokenMatcher(WorkbenchModel):
 
 
 class ForwardReplacementAtom(WorkbenchModel):
-    """One replacement atom in a forward rule RHS (literal, feature delta, back-ref, or zero)."""
+    """One replacement atom in a forward rule RHS (literal, set_map, feature delta, back-ref, or zero)."""
 
-    kind: Literal["literal", "feature_delta", "backref", "backref_delta", "zero"]
+    kind: Literal["literal", "set_map", "feature_delta", "backref", "backref_delta", "zero"]
     literal: NonEmptyStr | None = None
+    set_map: tuple[tuple[NonEmptyStr, NonEmptyStr], ...] = ()
     feature_deltas: tuple[NonEmptyStr, ...] = ()
     backref_index: int | None = Field(default=None, ge=1)
 

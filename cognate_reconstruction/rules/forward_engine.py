@@ -2,7 +2,7 @@
 
 Executes all 10 ``ForwardRuleOperation``s deterministically in parent-to-child
 order with lossless ``FormAnalysis`` index remapping:
-1. ``SUBSTITUTE`` (literal, ``[±feature]`` delta, ``$CLASS_ID``, ``{a, b}``)
+1. ``SUBSTITUTE`` (literal, positional braced ``{a, b} > {c, d}`` ``set_map``, ``[±feature]`` delta, ``$CLASS_ID``, ``{a, b}``)
 2. ``DELETE`` (``WOULD_EMPTY_FORM`` non-empty stem guard)
 3. ``EPENTHESIS`` (zero-width ``MatchLocation``, requires context/``#``/``@pos``)
 4. ``COALESCE`` (2+ -> 1 fusion with ``fused:<u1>+<u2>`` remap)
@@ -61,6 +61,7 @@ from cognate_reconstruction.schemas.rules import (
 )
 
 _GAP_TOKENS = frozenset({"Ø", "∅", "0", "NONE", "null"})
+_FORBIDDEN_REPLACEMENT_LITERAL_CHARS = frozenset({"{", "}", ",", "$"})
 _TIER_DIRECTIVE_RE = re.compile(r"\[\s*tier\s*=\s*([a-zA-Z_]+)\s*\]")
 _COUPLED_TONE_RE = re.compile(r"&\s*TONE\s*:=\s*(\S+)", re.IGNORECASE)
 _COUPLED_REG_RE = re.compile(r"&\s*REGISTER\s*:=\s*([HLhl])", re.IGNORECASE)
@@ -140,13 +141,21 @@ def _tokenize_clause(text: str) -> list[str]:
             brace_depth += 1
             buf.append(ch)
         elif ch == "}":
-            brace_depth = max(0, brace_depth - 1)
+            if brace_depth == 0:
+                raise ValueError(
+                    f"Unbalanced braces or brackets in forward rule clause: {text!r}"
+                )
+            brace_depth -= 1
             buf.append(ch)
         elif ch == "[":
             bracket_depth += 1
             buf.append(ch)
         elif ch == "]":
-            bracket_depth = max(0, bracket_depth - 1)
+            if bracket_depth == 0:
+                raise ValueError(
+                    f"Unbalanced braces or brackets in forward rule clause: {text!r}"
+                )
+            bracket_depth -= 1
             buf.append(ch)
         elif ch.isspace() and brace_depth == 0 and bracket_depth == 0:
             if buf:
@@ -209,6 +218,48 @@ def _merge_prosodic_slots(
     return bracket_slot
 
 
+def _parse_braced_items(
+    raw_tok: str,
+    tok: str,
+    *,
+    allow_duplicates: bool,
+    role: str,
+) -> tuple[str, ...]:
+    """Parse ``{a, b, c}`` preserving exact positional order."""
+    inner = tok[1:-1]
+    if not inner.strip():
+        raise ValueError(f"Empty braced {role} {raw_tok!r} in forward rule")
+    items: list[str] = []
+    for raw_item in inner.split(","):
+        item = unicodedata.normalize("NFC", raw_item.strip())
+        if not item:
+            raise ValueError(
+                f"Malformed braced {role} {raw_tok!r} with empty element in forward rule"
+            )
+        if any(ch in _FORBIDDEN_REPLACEMENT_LITERAL_CHARS for ch in item):
+            raise ValueError(
+                f"Unparsed DSL syntax character in item {item!r} inside braced {role} {raw_tok!r}"
+            )
+        if item in _GAP_TOKENS:
+            raise ValueError(
+                f"Gap token {item!r} is not allowed inside braced {role} {raw_tok!r}"
+            )
+        items.append(item)
+    if not allow_duplicates:
+        seen: set[str] = set()
+        dups: list[str] = []
+        for item in items:
+            if item in seen:
+                dups.append(item)
+            else:
+                seen.add(item)
+        if dups:
+            raise ValueError(
+                f"Duplicate item(s) {dups!r} in braced {role} {raw_tok!r} in forward rule"
+            )
+    return tuple(items)
+
+
 def _parse_token_matcher(
     raw_tok: str,
     *,
@@ -264,18 +315,11 @@ def _parse_token_matcher(
             prosodic_slot=prosodic_slot,
         )
 
-    # Disjunction {a, b, c}
+    # Disjunction {a, b, c} (no duplicate LHS items allowed; preserves exact positional order)
     if tok.startswith("{") and tok.endswith("}"):
-        inner = tok[1:-1]
-        members = tuple(
-            dict.fromkeys(
-                unicodedata.normalize("NFC", item.strip())
-                for item in inner.split(",")
-                if item.strip()
-            )
+        members = _parse_braced_items(
+            raw_tok, tok, allow_duplicates=False, role="disjunction"
         )
-        if not members:
-            raise ValueError(f"Empty disjunction {raw_tok!r} in forward rule")
         return ForwardTokenMatcher(
             kind="disjunction",
             literals=members,
@@ -306,7 +350,11 @@ def _parse_token_matcher(
     )
 
 
-def _parse_replacement_atom(raw_tok: str) -> ForwardReplacementAtom:
+def _parse_replacement_atom(
+    raw_tok: str,
+    *,
+    lhs_matcher: ForwardTokenMatcher | None = None,
+) -> ForwardReplacementAtom:
     tok = unicodedata.normalize("NFC", raw_tok.strip())
     if not tok:
         raise ValueError("Empty replacement atom in forward rule")
@@ -330,6 +378,30 @@ def _parse_replacement_atom(raw_tok: str) -> ForwardReplacementAtom:
         return ForwardReplacementAtom(
             kind="feature_delta",
             feature_deltas=_parse_feature_list(m_f.group(1)),
+        )
+    if tok.startswith("{") and tok.endswith("}"):
+        rhs_items = _parse_braced_items(
+            raw_tok, tok, allow_duplicates=True, role="replacement"
+        )
+        if lhs_matcher is None or lhs_matcher.kind != "disjunction":
+            raise ValueError(
+                f"Braced replacement {raw_tok!r} requires a paired explicit braced LHS target list "
+                f"of equal length ({len(rhs_items)})"
+            )
+        if len(lhs_matcher.literals) != len(rhs_items):
+            raise ValueError(
+                f"Braced set_map length mismatch: LHS has {len(lhs_matcher.literals)} item(s) "
+                f"{list(lhs_matcher.literals)!r}, RHS {raw_tok!r} has {len(rhs_items)} item(s) "
+                f"{list(rhs_items)!r}"
+            )
+        return ForwardReplacementAtom(
+            kind="set_map",
+            set_map=tuple(zip(lhs_matcher.literals, rhs_items, strict=True)),
+        )
+    bad_chars = sorted(ch for ch in _FORBIDDEN_REPLACEMENT_LITERAL_CHARS if ch in tok)
+    if bad_chars:
+        raise ValueError(
+            f"Unparsed DSL syntax character(s) {bad_chars!r} in replacement literal {raw_tok!r}"
         )
     return ForwardReplacementAtom(kind="literal", literal=tok)
 
@@ -360,6 +432,11 @@ def _parse_environment_clause(
 
     if not cleaned or cleaned == "_":
         return (), (), False, False, "any", "either", tier_override
+
+    # Standalone prosodic anchor environment without explicit `_`, e.g. `/ @stressed` or `/ @coda`.
+    if _PROSODIC_STANDALONE_RE.match(cleaned):
+        anchor = _normalize_prosodic_anchor(cleaned[1:])
+        return (), (), False, False, anchor, "either", tier_override
 
     # Normalize compact `#_` or `_#` or `V_V` into space-separated `_`.
     if "_" not in cleaned:
@@ -562,7 +639,14 @@ def parse_forward_rule(
         _parse_token_matcher(tok, phoneme_classes=phoneme_classes)
         for tok in lhs_tokens
     )
-    replacements = tuple(_parse_replacement_atom(tok) for tok in rhs_tokens)
+    pairable_lhs = len(targets) == len(rhs_tokens)
+    replacements = tuple(
+        _parse_replacement_atom(
+            tok,
+            lhs_matcher=targets[idx] if pairable_lhs else None,
+        )
+        for idx, tok in enumerate(rhs_tokens)
+    )
 
     (
         left_ctx,
@@ -648,6 +732,15 @@ def parse_forward_rule(
     if resolved_op == ForwardRuleOperation.REGISTROGENESIS_ONSET and coupled_register is None:
         raise ValueError(
             f"REGISTROGENESIS_ONSET rule {dsl!r} requires coupled '& REGISTER:=H|L'"
+        )
+    if any(r.kind == "set_map" for r in replacements) and resolved_op not in {
+        ForwardRuleOperation.SUBSTITUTE,
+        ForwardRuleOperation.VOWEL_HARMONY,
+        ForwardRuleOperation.TONOGENESIS_CODA,
+        ForwardRuleOperation.REGISTROGENESIS_ONSET,
+    }:
+        raise ValueError(
+            f"Braced set_map replacement in {dsl!r} is not supported for operation {resolved_op.value!r}"
         )
 
     return ParsedForwardRule(
@@ -934,6 +1027,24 @@ class ForwardRuleEngine:
             return SECONDARY_STRESS_MARK
         return ""
 
+    @staticmethod
+    def _resolve_set_map_target(
+        atom: ForwardReplacementAtom,
+        src_tok: str,
+    ) -> tuple[str, bool]:
+        """Resolve ``src_tok`` against positional ``atom.set_map`` -> ``(target, matched_explicit_stress)``."""
+        for lhs_key, rhs_val in atom.set_map:
+            if lhs_key == src_tok:
+                return rhs_val, has_stress_mark(lhs_key)
+        src_base, _ = strip_stress_from_segment(src_tok)
+        for lhs_key, rhs_val in atom.set_map:
+            lhs_base, lhs_stress = strip_stress_from_segment(lhs_key)
+            if not lhs_stress and lhs_base == src_base:
+                return rhs_val, False
+        raise ValueError(
+            f"Matched segment {src_tok!r} not found in braced set_map {atom.set_map!r}"
+        )
+
     def _materialize_replacement(
         self,
         rule: ParsedForwardRule,
@@ -964,6 +1075,26 @@ class ForwardRuleEngine:
                     ):
                         lit_out = apply_stress_mark(lit_out, src_stress)
                 out.append(lit_out)
+            elif atom.kind == "set_map":
+                if non_zero_pos >= len(matched_tokens):
+                    raise ValueError(
+                        f"Braced set_map position {non_zero_pos} out of range for {len(matched_tokens)} matched token(s)"
+                    )
+                src_tok = matched_tokens[non_zero_pos]
+                mapped_out, matched_explicit_stress = self._resolve_set_map_target(
+                    atom, src_tok
+                )
+                if (
+                    not matched_explicit_stress
+                    and one_to_one
+                    and not has_stress_mark(mapped_out)
+                ):
+                    _, src_stress = strip_stress_from_segment(src_tok)
+                    if src_stress and (
+                        is_vowel_segment(src_tok) == is_vowel_segment(mapped_out)
+                    ):
+                        mapped_out = apply_stress_mark(mapped_out, src_stress)
+                out.append(mapped_out)
             elif atom.kind == "feature_delta":
                 src = matched_tokens[min(idx, len(matched_tokens) - 1)]
                 res = apply_feature_delta(
