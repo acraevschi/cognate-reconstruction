@@ -65,6 +65,11 @@ _FORBIDDEN_REPLACEMENT_LITERAL_CHARS = frozenset({"{", "}", ",", "$"})
 _TIER_DIRECTIVE_RE = re.compile(r"\[\s*tier\s*=\s*([a-zA-Z_]+)\s*\]")
 _COUPLED_TONE_RE = re.compile(r"&\s*TONE\s*:=\s*(\S+)", re.IGNORECASE)
 _COUPLED_REG_RE = re.compile(r"&\s*REGISTER\s*:=\s*([HLhl])", re.IGNORECASE)
+_OP_PREFIX_RE = re.compile(
+    r"^\s*(SUBSTITUTE|DELETE|EPENTHESIS|COALESCE|SPLIT|METATHESIS|"
+    r"COMPENSATORY_LENGTHENING|VOWEL_HARMONY|TONOGENESIS_CODA|REGISTROGENESIS_ONSET)\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
 _PROSODIC_PREFIX_RE = re.compile(r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?):(.+)$")
 _PROSODIC_STANDALONE_RE = re.compile(r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?)$")
 _CLASS_WITH_FEATS_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]$")
@@ -557,10 +562,17 @@ def parse_forward_rule(
 ) -> ParsedForwardRule:
     """Parse any of the 10 forward sound-change DSL syntaxes into ``ParsedForwardRule``."""
     raw = unicodedata.normalize("NFC", dsl.strip())
-    if ">" not in raw:
+    prefix_op: ForwardRuleOperation | None = None
+    body = raw
+    m_op_prefix = _OP_PREFIX_RE.match(raw)
+    if m_op_prefix:
+        prefix_op = ForwardRuleOperation(m_op_prefix.group(1).strip().lower())
+        body = m_op_prefix.group(2).strip()
+
+    if ">" not in body:
         raise ValueError(f"Forward rule DSL must contain '>': {dsl!r}")
 
-    lhs_raw, rhs_and_env = raw.split(">", 1)
+    lhs_raw, rhs_and_env = body.split(">", 1)
     lhs_raw = lhs_raw.strip()
     if not lhs_raw:
         raise ValueError(f"Forward rule DSL has empty target before '>': {dsl!r}")
@@ -581,6 +593,11 @@ def parse_forward_rule(
         if env_stress_clean not in ("", "_"):
             raise ValueError(
                 f"STRESS shift rule {dsl!r} does not accept segmental environment {env_stress_clean!r}"
+            )
+        if prefix_op is not None and prefix_op != ForwardRuleOperation.SUBSTITUTE:
+            raise ValueError(
+                f"STRESS shift rule {dsl!r} must use operation='substitute' on ProsodicTier.SYLLABLE, "
+                f"got prefix '{prefix_op.value.upper()}:'"
             )
         if operation is not None:
             requested_op = (
@@ -667,12 +684,31 @@ def parse_forward_rule(
     inferred_op = _infer_operation(
         targets, replacements, resolved_tier, coupled_tone, coupled_register
     )
+    requested_op: ForwardRuleOperation | None = None
     if operation is not None:
         requested_op = (
             operation
             if isinstance(operation, ForwardRuleOperation)
             else ForwardRuleOperation(str(operation).lower())
         )
+        if prefix_op is not None:
+            if (
+                requested_op != ForwardRuleOperation.SUBSTITUTE
+                and requested_op != prefix_op
+            ):
+                raise ValueError(
+                    f"Conflicting explicit operation {requested_op.value!r} and DSL prefix "
+                    f"'{prefix_op.value.upper()}:' in {dsl!r}"
+                )
+            if (
+                requested_op == ForwardRuleOperation.SUBSTITUTE
+                and prefix_op != ForwardRuleOperation.SUBSTITUTE
+            ):
+                requested_op = prefix_op
+    elif prefix_op is not None:
+        requested_op = prefix_op
+
+    if requested_op is not None:
         # Never allow schema default "substitute" to silently disable unambiguous structural DSL ops.
         if (
             requested_op == ForwardRuleOperation.SUBSTITUTE
@@ -681,7 +717,7 @@ def parse_forward_rule(
             resolved_op = inferred_op
         else:
             resolved_op = requested_op
-        # Upgrade tier automatically if VOWEL_HARMONY specified explicitly.
+        # Upgrade tier automatically if VOWEL_HARMONY specified explicitly (via arg or DSL prefix).
         if resolved_op == ForwardRuleOperation.VOWEL_HARMONY and resolved_tier == ProsodicTier.SEGMENTAL:
             resolved_tier = ProsodicTier.VOWEL
     else:
@@ -1176,7 +1212,7 @@ class ForwardRuleEngine:
         analysis: FormAnalysis | None,
         form_id: str,
     ) -> ForwardFormStep:
-        """Execute non-local ``[tier=vowel]`` harmony skipping all intervening consonants."""
+        """Execute non-local ``[tier=vowel]`` harmony skipping consonants and transparent neutral vowels."""
         progressive = bool(rule.left_context) or not bool(rule.right_context)
         trigger_matcher = (
             rule.left_context[-1]
@@ -1184,9 +1220,34 @@ class ForwardRuleEngine:
             else (rule.right_context[0] if rule.right_context else None)
         )
         target_matcher = rule.targets[0]
+        non_identity_rhs_bases: frozenset[str] = frozenset(
+            strip_stress_marks(rhs_val)
+            for atom in rule.replacements
+            if atom.kind == "set_map"
+            for lhs_key, rhs_val in atom.set_map
+            if strip_stress_marks(lhs_key) != strip_stress_marks(rhs_val)
+        )
 
         out = list(segments)
         locations: list[MatchLocation] = []
+
+        def _is_active_harmony_target(tok: str) -> bool:
+            if not self._matches_token(target_matcher, tok, None, None):
+                return False
+            cand_rep = self._materialize_replacement(rule, (tok,))
+            return len(cand_rep) == 1 and cand_rep[0] != tok
+
+        def _is_neutral_harmony_vowel(scan_idx: int) -> bool:
+            cur_tok = out[scan_idx]
+            orig_tok = segments[scan_idx]
+            if cur_tok != orig_tok:
+                return False
+            if _is_active_harmony_target(cur_tok):
+                return False
+            if non_identity_rhs_bases and strip_stress_marks(cur_tok) in non_identity_rhs_bases:
+                return False
+            return True
+
         # Split into `+`-delimited domains when respecting compound boundaries.
         domains: list[tuple[int, int]] = []
         start = 0
@@ -1204,42 +1265,58 @@ class ForwardRuleEngine:
                 continue
             if progressive:
                 for pos in range(1, len(vowel_indices)):
-                    prev_idx = vowel_indices[pos - 1]
                     curr_idx = vowel_indices[pos]
-                    if trigger_matcher is not None and not self._matches_token(
-                        trigger_matcher, out[prev_idx], prosody, prev_idx
-                    ):
+                    if not self._matches_token(target_matcher, out[curr_idx], prosody, curr_idx):
                         continue
-                    if self._matches_token(target_matcher, out[curr_idx], prosody, curr_idx):
-                        rep = self._materialize_replacement(rule, (out[curr_idx],))
-                        if len(rep) == 1 and rep[0] != out[curr_idx]:
-                            out[curr_idx] = rep[0]
-                            locations.append(
-                                MatchLocation(
-                                    start_token=curr_idx,
-                                    end_token=curr_idx + 1,
-                                    replacement_length=1,
-                                )
-                            )
+                    rep = self._materialize_replacement(rule, (out[curr_idx],))
+                    if len(rep) != 1 or rep[0] == out[curr_idx]:
+                        continue
+                    if trigger_matcher is not None:
+                        triggered = False
+                        for scan_pos in range(pos - 1, -1, -1):
+                            prev_idx = vowel_indices[scan_pos]
+                            if self._matches_token(trigger_matcher, out[prev_idx], prosody, prev_idx):
+                                triggered = True
+                                break
+                            if not _is_neutral_harmony_vowel(prev_idx):
+                                break
+                        if not triggered:
+                            continue
+                    out[curr_idx] = rep[0]
+                    locations.append(
+                        MatchLocation(
+                            start_token=curr_idx,
+                            end_token=curr_idx + 1,
+                            replacement_length=1,
+                        )
+                    )
             else:
                 for pos in range(len(vowel_indices) - 2, -1, -1):
-                    next_idx = vowel_indices[pos + 1]
                     curr_idx = vowel_indices[pos]
-                    if trigger_matcher is not None and not self._matches_token(
-                        trigger_matcher, out[next_idx], prosody, next_idx
-                    ):
+                    if not self._matches_token(target_matcher, out[curr_idx], prosody, curr_idx):
                         continue
-                    if self._matches_token(target_matcher, out[curr_idx], prosody, curr_idx):
-                        rep = self._materialize_replacement(rule, (out[curr_idx],))
-                        if len(rep) == 1 and rep[0] != out[curr_idx]:
-                            out[curr_idx] = rep[0]
-                            locations.append(
-                                MatchLocation(
-                                    start_token=curr_idx,
-                                    end_token=curr_idx + 1,
-                                    replacement_length=1,
-                                )
-                            )
+                    rep = self._materialize_replacement(rule, (out[curr_idx],))
+                    if len(rep) != 1 or rep[0] == out[curr_idx]:
+                        continue
+                    if trigger_matcher is not None:
+                        triggered = False
+                        for scan_pos in range(pos + 1, len(vowel_indices)):
+                            next_idx = vowel_indices[scan_pos]
+                            if self._matches_token(trigger_matcher, out[next_idx], prosody, next_idx):
+                                triggered = True
+                                break
+                            if not _is_neutral_harmony_vowel(next_idx):
+                                break
+                        if not triggered:
+                            continue
+                    out[curr_idx] = rep[0]
+                    locations.append(
+                        MatchLocation(
+                            start_token=curr_idx,
+                            end_token=curr_idx + 1,
+                            replacement_length=1,
+                        )
+                    )
 
         locations.sort(key=lambda loc: loc.start_token)
         out_tuple = tuple(out)
@@ -1295,15 +1372,18 @@ class ForwardRuleEngine:
 
             matched_idx: int | None = None
             for idx in candidate_indices:
-                if self._matches_token(target_matcher, segments[idx], prosody, idx):
+                if self._matches_token(
+                    target_matcher, segments[idx], prosody, idx
+                ) and self._environment_matches(rule, segments, prosody, idx, idx + 1):
                     matched_idx = idx
                     break
             if matched_idx is None:
                 continue
 
             rep = self._materialize_replacement(rule, (segments[matched_idx],))
-            # Coupled segmental edit.
-            edits.append((matched_idx, matched_idx + 1, rep, "left_piece"))
+            # Coupled segmental edit (omit vacuous no-op segmental edit).
+            if rep != (segments[matched_idx],):
+                edits.append((matched_idx, matched_idx + 1, rep, "left_piece"))
 
             # Coupled tone / register insertion or replacement at syllable end.
             supraseg_val = (
@@ -1315,7 +1395,8 @@ class ForwardRuleEngine:
                 if syl.tone_indices:
                     t_start = syl.tone_indices[0]
                     t_end = syl.tone_indices[-1] + 1
-                    edits.append((t_start, t_end, (supraseg_val,), "left_piece"))
+                    if segments[t_start:t_end] != (supraseg_val,):
+                        edits.append((t_start, t_end, (supraseg_val,), "left_piece"))
                 else:
                     # Insert right after last index of this syllable.
                     insert_pos = max(syl.all_indices) + 1

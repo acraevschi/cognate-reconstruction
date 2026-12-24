@@ -249,3 +249,234 @@ def test_existing_single_literal_feature_delta_and_multitoken_rules_unaffected()
         engine.parse("$LIQUID $VOWEL > \\2 \\1 / _ @coda"),
         ("k", "r", "a", "t"),
     ).output_segments == ("k", "a", "r", "t")
+
+
+def test_vowel_harmony_regressive_across_transparent_neutral_vowels() -> None:
+    """Regressive ``VOWEL_HARMONY`` skips transparent neutral vowels while opaque harmonic vowels block."""
+    engine = ForwardRuleEngine()
+
+    # Supports `VOWEL_HARMONY:` prefix (with default/omitted/explicit operation) and `[tier=vowel]` form.
+    rule = engine.parse("VOWEL_HARMONY: {o, u} > {ø, y} / _ {e, i, y, ø}", rule_id="VH_REG")
+    assert rule.operation == ForwardRuleOperation.VOWEL_HARMONY
+    assert rule.tier == ProsodicTier.VOWEL
+    assert rule.left_context == ()
+    assert len(rule.right_context) == 1
+    assert rule.right_context[0].literals == ("e", "i", "y", "ø")
+
+    # Schema-default operation="substitute" must not swallow the VOWEL_HARMONY: prefix.
+    rule_from_default = engine.parse(
+        "VOWEL_HARMONY: {o, u} > {ø, y} / _ {e, i, y, ø}",
+        operation="substitute",
+        rule_id="VH_REG_DEF",
+    )
+    assert rule_from_default.operation == ForwardRuleOperation.VOWEL_HARMONY
+    assert rule_from_default.tier == ProsodicTier.VOWEL
+
+    # Transparent `/a/` skipped between `o`/`u` and front trigger `i`:
+    analysis = FormAnalysis(
+        pieces=(
+            EvidencePiece(
+                unit_id="cog:stem",
+                cognate_set_id="stem",
+                kind="cognate",
+                segment_indices=(0, 1, 2, 3, 4),
+            ),
+            EvidencePiece(
+                unit_id="cog:suf",
+                cognate_set_id="suf",
+                kind="cognate",
+                segment_indices=(5, 6),
+            ),
+        ),
+        claim="source",
+    )
+    step_moramri = engine.apply_rule(
+        rule, ("m", "o", "r", "a", "m", "r", "i"), analysis=analysis
+    )
+    assert step_moramri.applied is True
+    assert step_moramri.status == ApplicationStatus.APPLIED
+    assert step_moramri.output_segments == ("m", "ø", "r", "a", "m", "r", "i")
+    assert [(loc.start_token, loc.end_token, loc.replacement_length) for loc in step_moramri.locations] == [
+        (1, 2, 1),
+    ]
+    assert step_moramri.remapped_analysis is not None
+    step_moramri.remapped_analysis.validate_segments(7)
+
+    assert engine.apply_rule(rule, ("u", "a", "i")).output_segments == ("y", "a", "i")
+    assert engine.apply_rule(rule, ("u", "a", "a", "i")).output_segments == ("y", "a", "a", "i")
+    assert engine.apply_rule(rule, ("m", "ˈo", "r", "a", "m", "r", "ˈi")).output_segments == (
+        "m", "ˈø", "r", "a", "m", "r", "ˈi"
+    )
+
+    # Cascading harmony: `o -> ø` becomes a front trigger in `{e, i, y, ø}`, fronting `u -> y`.
+    assert engine.apply_rule(rule, ("u", "o", "i")).output_segments == ("y", "ø", "i")
+    assert engine.apply_rule(rule, ("u", "a", "o", "a", "i")).output_segments == (
+        "y", "a", "ø", "a", "i"
+    )
+
+    # Opaque harmonic blocking when intervening alternating vowel does NOT become a trigger:
+    non_cascading = engine.parse("VOWEL_HARMONY: {o, u} > {ø, y} / _ {e, i}", rule_id="VH_NONCASC")
+    assert engine.apply_rule(non_cascading, ("u", "a", "i")).output_segments == ("y", "a", "i")
+    assert engine.apply_rule(non_cascading, ("u", "o", "i")).output_segments == ("u", "ø", "i")
+    assert engine.apply_rule(non_cascading, ("u", "o", "a", "i")).output_segments == (
+        "u", "ø", "a", "i"
+    )
+
+    # Prosodically blocked harmonic vowel `ˈo` remains opaque (blocks `u`), while stressed neutral `ˈa` stays transparent.
+    unstressed_vh = engine.parse(
+        "VOWEL_HARMONY: @unstressed:{o, u} > {ø, y} / _ {e, i, y, ø}",
+        rule_id="VH_UNSTR",
+    )
+    assert engine.apply_rule(unstressed_vh, ("u", "ˈo", "i")).output_segments == ("u", "ˈo", "i")
+    assert engine.apply_rule(unstressed_vh, ("u", "ˈa", "i")).output_segments == ("y", "ˈa", "i")
+
+    # Identity pair (`a > a`) in `set_map` is also treated as neutral/transparent without vacuous edits.
+    id_vh = engine.parse("VOWEL_HARMONY: {a, o, u} > {a, ø, y} / _ {e, i, y, ø}", rule_id="VH_ID")
+    step_id = engine.apply_rule(id_vh, ("m", "o", "r", "a", "m", "r", "i"))
+    assert step_id.output_segments == ("m", "ø", "r", "a", "m", "r", "i")
+    assert [(loc.start_token, loc.end_token) for loc in step_id.locations] == [(1, 2)]
+
+    # Transparent across `-`, blocked across `+` compound boundary, and no-op without front trigger.
+    assert engine.apply_rule(rule, ("m", "o", "r", "a", "-", "m", "r", "i")).output_segments == (
+        "m", "ø", "r", "a", "-", "m", "r", "i"
+    )
+    assert engine.apply_rule(rule, ("m", "o", "r", "a", "+", "m", "r", "i")).applied is False
+    assert engine.apply_rule(rule, ("m", "o", "r", "a", "m", "r", "a")).applied is False
+    assert engine.apply_rule(rule, ("p", "i", "h", "a", "m", "o", "r")).applied is False
+
+
+def test_vowel_harmony_progressive_across_transparent_neutral_vowels() -> None:
+    """Progressive ``VOWEL_HARMONY`` skips transparent neutral vowels while opaque harmonic vowels block."""
+    engine = ForwardRuleEngine()
+
+    rule = engine.parse("VOWEL_HARMONY: {o, u} > {ø, y} / {e, i, y, ø} _", rule_id="VH_PROG")
+    assert rule.operation == ForwardRuleOperation.VOWEL_HARMONY
+    assert rule.tier == ProsodicTier.VOWEL
+    assert len(rule.left_context) == 1
+    assert rule.right_context == ()
+
+    # Transparent `/a/` skipped between front trigger `i` and target `o`/`u`:
+    step_pihamor = engine.apply_rule(rule, ("p", "i", "h", "a", "m", "o", "r"))
+    assert step_pihamor.applied is True
+    assert step_pihamor.output_segments == ("p", "i", "h", "a", "m", "ø", "r")
+    assert [(loc.start_token, loc.end_token) for loc in step_pihamor.locations] == [(5, 6)]
+
+    assert engine.apply_rule(rule, ("i", "a", "u")).output_segments == ("i", "a", "y")
+    assert engine.apply_rule(rule, ("i", "a", "a", "u")).output_segments == ("i", "a", "a", "y")
+    assert engine.apply_rule(rule, ("i", "o", "u")).output_segments == ("i", "ø", "y")
+
+    # Non-cascading progressive trigger `{e, i}`: `o -> ø` blocks `u`.
+    non_casc = engine.parse("VOWEL_HARMONY: {o, u} > {ø, y} / {e, i} _", rule_id="VH_PROG_NC")
+    assert engine.apply_rule(non_casc, ("i", "a", "u")).output_segments == ("i", "a", "y")
+    assert engine.apply_rule(non_casc, ("i", "o", "u")).output_segments == ("i", "ø", "u")
+
+    # Backing harmony across transparent neutral `/i/` and `/a/`, and rounding harmony across `/a/`.
+    back_vh = engine.parse("VOWEL_HARMONY: {y, ø} > {u, o} / {o, u} _", rule_id="VH_BACK")
+    assert engine.apply_rule(back_vh, ("u", "i", "y")).output_segments == ("u", "i", "u")
+    assert engine.apply_rule(back_vh, ("u", "a", "y")).output_segments == ("u", "a", "u")
+    assert engine.apply_rule(back_vh, ("i", "a", "y")).applied is False
+
+    round_vh = engine.parse("VOWEL_HARMONY: {i, ɯ} > {y, u} / {o, u, y, ø} _", rule_id="VH_ROUND")
+    assert engine.apply_rule(round_vh, ("o", "a", "i")).output_segments == ("o", "a", "y")
+    assert engine.apply_rule(round_vh, ("o", "a", "ɯ")).output_segments == ("o", "a", "u")
+
+    # No-op when no preceding trigger exists (neutral `/a/` alone does not trigger).
+    assert engine.apply_rule(rule, ("a", "o", "u")).applied is False
+    assert engine.apply_rule(rule, ("m", "o", "r", "a", "m", "r", "i")).applied is False
+
+
+def test_registrogenesis_onset_initial_and_medial_execution_and_variants() -> None:
+    """``REGISTROGENESIS_ONSET`` executes cleanly on both word-initial and word-medial ``@onset`` slots."""
+    from cognate_reconstruction.phonology.features import is_tone_token
+    from cognate_reconstruction.phonology.prosody import analyze_prosodic_word
+
+    engine = ForwardRuleEngine()
+
+    rule = engine.parse(
+        "REGISTROGENESIS_ONSET: {b, d, g, ʐ} > {p, t, k, ʂ} / _ @onset & REGISTER:=L",
+        rule_id="RG_ONSET",
+    )
+    assert rule.operation == ForwardRuleOperation.REGISTROGENESIS_ONSET
+    assert rule.environment_prosodic_anchor == "onset"
+    assert rule.coupled_register_value == "L"
+    assert rule.word_initial is False
+
+    # Word-initial onset: `b a -> p a L`
+    s_init = engine.apply_rule(rule, ("b", "a"))
+    assert s_init.applied is True
+    assert s_init.output_segments == ("p", "a", "L")
+    assert tuple(t for t in s_init.output_segments if not is_tone_token(t)) == ("p", "a")
+    assert analyze_prosodic_word(s_init.output_segments).syllables[0].register == "L"
+
+    # Word-medial intervocalic onset: `n æ b u -> n æ p u L`
+    s_med = engine.apply_rule(rule, ("n", "æ", "b", "u"))
+    assert s_med.applied is True
+    assert s_med.output_segments == ("n", "æ", "p", "u", "L")
+    assert tuple(t for t in s_med.output_segments if not is_tone_token(t)) == ("n", "æ", "p", "u")
+    assert analyze_prosodic_word(s_med.output_segments).syllables[1].register == "L"
+
+    # Word-medial VCCV cluster (`ab.da`): coda `b` stays voiced, onset `d` devoices -> `a b t a L`!
+    s_vccv = engine.apply_rule(rule, ("a", "b", "d", "a"))
+    assert s_vccv.applied is True
+    assert s_vccv.output_segments == ("a", "b", "t", "a", "L")
+    assert tuple(t for t in s_vccv.output_segments if not is_tone_token(t)) == ("a", "b", "t", "a")
+
+    # Coda-only voiced obstruent (`ab.sa`) is NOT an onset -> unaffected.
+    assert engine.apply_rule(rule, ("a", "b", "s", "a")).applied is False
+
+    # Multiple voiced onsets incl. retroflex `ʐ`, with lossless FormAnalysis remap.
+    fa = FormAnalysis(
+        pieces=(
+            EvidencePiece(unit_id="cog:r", cognate_set_id="r", kind="cognate", segment_indices=(0, 1, 2, 3)),
+        ),
+        claim="source",
+    )
+    s_multi = engine.apply_rule(rule, ("b", "a", "ʐ", "u"), analysis=fa)
+    assert s_multi.output_segments == ("p", "a", "L", "ʂ", "u", "L")
+    assert tuple(t for t in s_multi.output_segments if not is_tone_token(t)) == ("p", "a", "ʂ", "u")
+    assert s_multi.remapped_analysis is not None
+    s_multi.remapped_analysis.validate_segments(len(s_multi.output_segments))
+
+    # Stressed onset preserves ˈ cleanly on both initial and medial syllables.
+    assert engine.apply_rule(rule, ("ˈb", "a")).output_segments == ("ˈp", "a", "L")
+    assert engine.apply_rule(rule, ("n", "æ", "ˈb", "u")).output_segments == ("n", "æ", "ˈp", "u", "L")
+
+    # Aspirated variant `{b, d, g} > {pʰ, tʰ, kʰ} / _ @onset & REGISTER:=L`.
+    rule_asp = engine.parse(
+        "REGISTROGENESIS_ONSET: {b, d, g} > {pʰ, tʰ, kʰ} / _ @onset & REGISTER:=L",
+        rule_id="RG_ASP",
+    )
+    assert rule_asp.operation == ForwardRuleOperation.REGISTROGENESIS_ONSET
+    assert engine.apply_rule(rule_asp, ("b", "a")).output_segments == ("pʰ", "a", "L")
+    assert engine.apply_rule(rule_asp, ("n", "æ", "g", "u")).output_segments == ("n", "æ", "kʰ", "u", "L")
+    assert engine.apply_rule(rule_asp, ("a", "b", "d", "a")).output_segments == ("a", "b", "tʰ", "a", "L")
+
+    # Standalone `/ @onset & REGISTER:=L` (both with and without operation prefix).
+    for dsl_variant in (
+        "REGISTROGENESIS_ONSET: {b, d, g, ʐ} > {p, t, k, ʂ} / @onset & REGISTER:=L",
+        "{b, d, g, ʐ} > {p, t, k, ʂ} / @onset & REGISTER:=L",
+        "{b, d, g, ʐ} > {p, t, k, ʂ} / _ @onset & REGISTER:=L",
+    ):
+        r_var = engine.parse(dsl_variant, rule_id="RG_VAR")
+        assert r_var.operation == ForwardRuleOperation.REGISTROGENESIS_ONSET
+        assert r_var.environment_prosodic_anchor == "onset"
+        assert engine.apply_rule(r_var, ("b", "a")).output_segments == ("p", "a", "L")
+        assert engine.apply_rule(r_var, ("n", "æ", "b", "u")).output_segments == ("n", "æ", "p", "u", "L")
+        assert engine.apply_rule(r_var, ("a", "b", "d", "a")).output_segments == ("a", "b", "t", "a", "L")
+
+    # Explicit `# _` restricts to word-initial onset (unlike `/ _ @onset`).
+    r_init_only = engine.parse(
+        "REGISTROGENESIS_ONSET: {b, d, g} > {p, t, k} / # _ & REGISTER:=L",
+        rule_id="RG_INIT_ONLY",
+    )
+    assert engine.apply_rule(r_init_only, ("b", "a")).output_segments == ("p", "a", "L")
+    assert engine.apply_rule(r_init_only, ("n", "æ", "b", "u")).applied is False
+
+    # Fail-loud parser guards on conflicting operation prefix or missing `& REGISTER:=H|L`.
+    with pytest.raises(ValueError):
+        engine.parse("REGISTROGENESIS_ONSET: {b, d, g} > {p, t, k} / _ @onset")
+    with pytest.raises(ValueError):
+        engine.parse(
+            "VOWEL_HARMONY: {o, u} > {ø, y} / _ {e, i, y, ø}",
+            operation=ForwardRuleOperation.DELETE,
+        )
