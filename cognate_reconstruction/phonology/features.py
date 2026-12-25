@@ -10,6 +10,7 @@ imports).
 from __future__ import annotations
 
 import functools
+import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -135,6 +136,9 @@ _STRESS_MARKS = frozenset({"ˈ", "ˌ"})
 STRESS_MARKS = _STRESS_MARKS
 PRIMARY_STRESS_MARK = "ˈ"
 SECONDARY_STRESS_MARK = "ˌ"
+_DSL_STRESS_SPACE_RE = re.compile(
+    r"([ˈˌ])[ \t]+(?=[^\s>/_#|&,}\]$@{\[\(\):=\\+\-Ø∅˥˦˧˨˩⁰¹²³⁴⁵⁶⁷⁸⁹ˈˌ])"
+)
 _HIGH_TONE_MARKERS = frozenset({"˥", "˦", "⁵", "⁴", "5", "4", "\u0301", "\u030b", "H"})
 _LOW_TONE_MARKERS = frozenset({"˨", "˩", "²", "¹", "2", "1", "\u0300", "\u030f", "L"})
 
@@ -690,6 +694,104 @@ def has_primary_stress(token: str) -> bool:
     return PRIMARY_STRESS_MARK in token
 
 
+def expand_stress_for_display(segments: Sequence[str]) -> tuple[str, ...]:
+    """Split leading IPA stress marks (``ˈ``, ``ˌ``) onto separate tokens for space-joined display.
+
+    For space-separated text grids and prose previews, turns attached ``"ˈu"`` into
+    ``("ˈ", "u")`` and ``"ˌaː"`` into ``("ˌ", "aː")`` while leaving tokens without
+    leading stress and bare ``"ˈ"``/``"ˌ"`` tokens unchanged.
+    """
+    out: list[str] = []
+    for raw_tok in segments:
+        tok = unicodedata.normalize("NFC", raw_tok)
+        if len(tok) > 1 and tok[0] in _STRESS_MARKS:
+            rest = tok[1:].lstrip()
+            if rest:
+                out.append(tok[0])
+                out.append(rest)
+            else:
+                out.append(tok[0])
+        else:
+            out.append(tok)
+    return tuple(out)
+
+
+def reattach_standalone_stress_tokens(segments: Sequence[str]) -> tuple[str, ...]:
+    """Re-attach spaced or standalone IPA stress tokens onto the following segment.
+
+    - NFC-normalizes every token.
+    - Collapses internal horizontal whitespace immediately after leading ``ˈ``/``ˌ``
+      inside a single string token (e.g. ``"ˈ u"`` -> ``"ˈu"``, ``"ˌ  aː"`` -> ``"ˌaː"``).
+    - Merges any standalone ``"ˈ"`` or ``"ˌ"`` token onto the immediately following
+      non-boundary (``not in {"+", "-"}``), non-tone segmental token.
+    - If multiple stress marks stack (e.g. ``("ˌ", "ˈ", "a")`` or ``("ˈ", "ˈa")``),
+      keeps the last cleanly without duplicating ``ˈˈ``.
+    - Never merges onto standalone tone tokens (e.g. ``"⁵⁵"``), boundaries, or ``"*"``.
+    """
+    out: list[str] = []
+    pending_stress = ""
+    for raw_tok in segments:
+        tok = unicodedata.normalize("NFC", raw_tok)
+        stripped_ws = tok.strip(" \t")
+        if stripped_ws and all(ch in _STRESS_MARKS for ch in stripped_ws):
+            pending_stress = stripped_ws[-1]
+            continue
+
+        tok_l = tok.lstrip(" \t")
+        if tok_l and tok_l[0] in _STRESS_MARKS:
+            idx = 0
+            last_mark = ""
+            while idx < len(tok_l) and tok_l[idx] in _STRESS_MARKS:
+                last_mark = tok_l[idx]
+                idx += 1
+            rest = tok_l[idx:].strip(" \t")
+            if (
+                rest
+                and rest not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                and not is_tone_token(rest)
+                and rest != "*"
+            ):
+                tok = f"{last_mark}{rest}"
+            elif not rest:
+                pending_stress = last_mark
+                continue
+
+        if pending_stress:
+            if (
+                tok in MORPHOLOGICAL_BOUNDARY_TOKENS
+                or is_tone_token(tok)
+                or tok == "*"
+            ):
+                out.append(pending_stress)
+                pending_stress = ""
+                out.append(tok)
+            else:
+                if tok and tok[0] in _STRESS_MARKS:
+                    out.append(tok)
+                else:
+                    out.append(apply_stress_mark(tok, pending_stress))
+                pending_stress = ""
+        else:
+            out.append(tok)
+
+    if pending_stress:
+        out.append(pending_stress)
+    return tuple(out)
+
+
+def normalize_stress_spacing_in_dsl(dsl: str) -> str:
+    """Collapse horizontal whitespace after ``ˈ``/``ˌ`` before segment/shorthand tokens in rule DSL.
+
+    Converts e.g. ``"ˈ a > ˈ o"`` -> ``"ˈa > ˈo"``, ``"{ˈ a, ˈ e}"`` -> ``"{ˈa, ˈe}"``,
+    and ``"a > ə / ˈ V _"`` -> ``"a > ə / ˈV _"``, without touching rule operators,
+    boundaries, tone symbols, or newlines.
+    """
+    if PRIMARY_STRESS_MARK not in dsl and SECONDARY_STRESS_MARK not in dsl:
+        return dsl
+    nfc = unicodedata.normalize("NFC", dsl)
+    return _DSL_STRESS_SPACE_RE.sub(r"\1", nfc)
+
+
 def strip_tone_from_segment(token: str) -> tuple[str, str | None]:
     """Return ``(segment_without_tone, extracted_tone)`` for ``token``."""
     parsed = parse_bipa_segment(token)
@@ -1135,6 +1237,7 @@ __all__ = [
     "TernaryValue",
     "apply_feature_delta",
     "apply_stress_mark",
+    "expand_stress_for_display",
     "feature_distance",
     "has_primary_stress",
     "has_stress_mark",
@@ -1142,8 +1245,10 @@ __all__ = [
     "is_tone_token",
     "is_vowel_segment",
     "normalize_feature_name",
+    "normalize_stress_spacing_in_dsl",
     "parse_bipa_segment",
     "parse_feature_spec",
+    "reattach_standalone_stress_tokens",
     "resolve_builtin_class",
     "resolve_segments_from_features",
     "segment_features",

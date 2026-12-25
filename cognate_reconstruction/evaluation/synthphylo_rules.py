@@ -41,6 +41,7 @@ from cognate_reconstruction.phonology.features import (
     has_stress_mark,
     is_tone_token,
     is_vowel_segment,
+    normalize_stress_spacing_in_dsl,
     segment_matches_features,
     strip_stress_from_segment,
     strip_stress_from_segments,
@@ -733,6 +734,7 @@ def _expand_dsl_atom(atom: str, catalog: Mapping[str, frozenset[str]]) -> frozen
 
 def _tokenize_dsl_expr(expr: str) -> list[str]:
     """Split a DSL side like ``'{p, t} a'`` or ``'$VOWEL[@stressed] _ #'`` preserving braces/brackets."""
+    expr = normalize_stress_spacing_in_dsl(expr)
     tokens: list[str] = []
     buf: list[str] = []
     brace_depth = 0
@@ -1554,6 +1556,25 @@ def _extract_step_changes(
         out_cursor += rep_len
         if not bef_clean and not aft_clean:
             continue
+        # Trim unchanged common prefix/suffix tokens when stress transfer widens
+        # MatchLocation (e.g. `ˈu a -> w ˈa` => `('u', 'w')`), while preserving
+        # SPLIT (`a -> a j`) / COALESCE (`a a -> a`) spans and DELETE/EPENTHESIS (`Ø`).
+        min_bef = 0 if parsed_rule.operation == ForwardRuleOperation.EPENTHESIS else 1
+        min_aft = 0 if parsed_rule.operation == ForwardRuleOperation.DELETE else 1
+        while (
+            len(bef_clean) > min_bef
+            and len(aft_clean) > min_aft
+            and bef_clean[0] == aft_clean[0]
+        ):
+            bef_clean.pop(0)
+            aft_clean.pop(0)
+        while (
+            len(bef_clean) > min_bef
+            and len(aft_clean) > min_aft
+            and bef_clean[-1] == aft_clean[-1]
+        ):
+            bef_clean.pop()
+            aft_clean.pop()
         bef_str = " ".join(bef_clean) if bef_clean else "Ø"
         aft_str = " ".join(aft_clean) if aft_clean else "Ø"
         if bef_str != aft_str:

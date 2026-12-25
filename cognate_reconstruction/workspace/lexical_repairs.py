@@ -24,6 +24,7 @@ from cognate_reconstruction.alignment.short_ids import WorkspaceIdAllocator
 from cognate_reconstruction.morphology.reduplication import detect_reduplication
 from cognate_reconstruction.phonology.features import (
     parse_bipa_segment,
+    reattach_standalone_stress_tokens,
     sequence_feature_ned,
 )
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
@@ -191,11 +192,11 @@ def match_morpheme_pattern(
 
     Works uniformly on raw or previously segmented forms (operates over phonetic tokens).
     """
-    phon = _strip_boundaries(segments)
+    phon = _strip_boundaries(reattach_standalone_stress_tokens(segments))
     if not phon:
         return MorphemePatternMatch(False, phon, tuple(segments))
 
-    aff = tuple(_norm_tok(t) for t in affix_segments)
+    aff = reattach_standalone_stress_tokens(affix_segments)
     k = len(aff)
     n = len(phon)
 
@@ -761,7 +762,7 @@ def apply_morpheme_pattern(
             remediation="Use inspect_clade_witnesses / revise_promoted_proto_form for llm_reconstructed taxa.",
         )
 
-    norm_affix = tuple(_norm_tok(t) for t in affix_segments)
+    norm_affix = reattach_standalone_stress_tokens(affix_segments)
     validate_morpheme_pattern_spec(pattern_kind, norm_affix)
 
     from cognate_reconstruction.agent.error_codes import ToolInputError
@@ -1243,9 +1244,9 @@ def emend_form_orthography(
         )
 
     # Stale-read & no-op guard: original_segments must match raw InputForm.segments verbatim!
-    raw_segs = tuple(_norm_tok(t) for t in form.segments)
-    orig_segs = tuple(_norm_tok(t) for t in original_segments)
-    new_segs = tuple(_norm_tok(t) for t in emended_segments)
+    raw_segs = reattach_standalone_stress_tokens(form.segments)
+    orig_segs = reattach_standalone_stress_tokens(original_segments)
+    new_segs = reattach_standalone_stress_tokens(emended_segments)
 
     if orig_segs != raw_segs:
         _raise_tool_error(

@@ -23,7 +23,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from cognate_reconstruction.agent.error_codes import ToolInputError
 from cognate_reconstruction.agent.tools.rebind import (
@@ -73,6 +73,7 @@ from cognate_reconstruction.phonology.conservatism import (
 )
 from cognate_reconstruction.phonology.features import (
     feature_distance,
+    reattach_standalone_stress_tokens,
     sequence_feature_ned,
 )
 from cognate_reconstruction.rules.forward_engine import (
@@ -98,7 +99,10 @@ from cognate_reconstruction.schemas.common import (
     order_json_schema_properties,
 )
 from cognate_reconstruction.schemas.evidence import UNITS_V3_CONTRACT_VERSION
-from cognate_reconstruction.schemas.inventory import AssemblyDetail
+from cognate_reconstruction.schemas.inventory import (
+    AssemblyDetail,
+    validate_live_proto_segment,
+)
 from cognate_reconstruction.schemas.lexicon import (
     FormProvenance,
     LanguageLexicon,
@@ -1835,6 +1839,11 @@ class WorkspaceSharedClaimSpec(WorkbenchModel):
     confidence: float = Field(default=0.9, gt=0.0, le=1.0)
     conditioning: NonEmptyStr | None = None
 
+    @field_validator("proto_segment", mode="before")
+    @classmethod
+    def _validate_proto_segment(cls, value: object, info: ValidationInfo) -> object:
+        return validate_live_proto_segment(value, info)
+
 
 class WorkspaceTestProtoAssemblyArgs(WorkbenchModel):
     """Node-scoped proto-assembly preview storing compact ``h*`` (no top-level rationale).
@@ -1867,6 +1876,16 @@ class WorkspaceTestProtoAssemblyArgs(WorkbenchModel):
         ),
     )
     aligner_kind: Literal["feature_msa", "syllable_tier"] = "feature_msa"
+
+    @field_validator("concept_overrides", mode="after")
+    @classmethod
+    def _normalize_concept_overrides(
+        cls, value: dict[str, tuple[str, ...]]
+    ) -> dict[str, tuple[str, ...]]:
+        return {
+            cid: reattach_standalone_stress_tokens(segs)
+            for cid, segs in value.items()
+        }
 
 
 class AssembledConceptPreview(WorkbenchModel):
@@ -3333,7 +3352,7 @@ def _assemble_node_proto_candidates(
             continue
 
         if cid in concept_overrides:
-            override_segs = tuple(unicodedata.normalize("NFC", t) for t in concept_overrides[cid])
+            override_segs = reattach_standalone_stress_tokens(concept_overrides[cid])
             proto_by_concept[cid] = override_segs
             beam_by_concept[cid] = [(override_segs, 1.0)]
             unaccounted_by_concept[cid] = 0
@@ -3600,7 +3619,7 @@ def _assemble_node_proto_candidates(
     for cid, raw_override in sorted(concept_overrides.items()):
         if cid in proto_by_concept:
             continue
-        override_segs = tuple(unicodedata.normalize("NFC", t) for t in raw_override)
+        override_segs = reattach_standalone_stress_tokens(raw_override)
         proto_by_concept[cid] = override_segs
         beam_by_concept[cid] = [(override_segs, 1.0)]
         unaccounted_by_concept[cid] = 0
@@ -3878,7 +3897,7 @@ def workspace_test_proto_assembly(
             claims_map.pop(pid, None)
             pruned_pattern_ids.append(pid)
     for cid, segs in args.concept_overrides.items():
-        concept_overrides[cid] = tuple(segs)
+        concept_overrides[cid] = reattach_standalone_stress_tokens(segs)
     if args.residue_policy is not None:
         res_policy = args.residue_policy
     if args.residue_witness_child_id is not None:
@@ -4487,8 +4506,12 @@ def workspace_segment_morphemes(
             )
         em = workspace.current_snapshot.orthography_emendations.get(resolved_fid)
         base_raw_segs = em.emended_segments if em is not None else orig.segments
-        orig_phon = tuple(t for t in base_raw_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
-        new_segs = tuple(unicodedata.normalize("NFC", t) for t in item.segments)
+        orig_phon = tuple(
+            t
+            for t in reattach_standalone_stress_tokens(base_raw_segs)
+            if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        )
+        new_segs = reattach_standalone_stress_tokens(item.segments)
         new_phon = tuple(t for t in new_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
         if orig_phon != new_phon:
             raise ToolInputError(

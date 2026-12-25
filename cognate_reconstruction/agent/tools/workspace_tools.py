@@ -24,6 +24,11 @@ from cognate_reconstruction.evaluation.substance_critic import (
     evaluate_real_run_substance_v2,
 )
 from cognate_reconstruction.forward.synthesizer import resolve_leaf_active_forms
+from cognate_reconstruction.phonology.features import (
+    STRESS_MARKS,
+    expand_stress_for_display,
+    reattach_standalone_stress_tokens,
+)
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     MinLen10Str,
@@ -194,12 +199,15 @@ def format_forms_grid_row(
         )
         if all_canonical:
             rendered_forms = " / ".join(
-                f"{' '.join(segs)}{suffix}" for _fid, segs, suffix in cell_forms
+                f"{' '.join(expand_stress_for_display(segs))}{suffix}"
+                for _fid, segs, suffix in cell_forms
             )
             cell_parts.append(f"{taxon_id} = {rendered_forms}")
         else:
             for fid, segs, suffix in cell_forms:
-                cell_parts.append(f"{taxon_id}[{fid}] = {' '.join(segs)}{suffix}")
+                cell_parts.append(
+                    f"{taxon_id}[{fid}] = {' '.join(expand_stress_for_display(segs))}{suffix}"
+                )
     if not cell_parts:
         return None
     return f"{concept_id}: {' | '.join(cell_parts)}"
@@ -426,10 +434,10 @@ def read_lexicon_slice(
     else:
         target_concepts = wl.concept_ids
 
-    starts_with_norm = tuple(unicodedata.normalize("NFC", s) for s in arguments.starts_with)
-    ends_with_norm = tuple(unicodedata.normalize("NFC", s) for s in arguments.ends_with)
+    starts_with_norm = reattach_standalone_stress_tokens(arguments.starts_with)
+    ends_with_norm = reattach_standalone_stress_tokens(arguments.ends_with)
     contains_norm = (
-        unicodedata.normalize("NFC", arguments.contains_segment)
+        reattach_standalone_stress_tokens((arguments.contains_segment,))[0]
         if arguments.contains_segment is not None
         else None
     )
@@ -472,6 +480,9 @@ def read_lexicon_slice(
         if contains_norm is not None:
             if contains_norm in MORPHOLOGICAL_BOUNDARY_TOKENS:
                 if contains_norm not in segs:
+                    return False
+            elif contains_norm in STRESS_MARKS:
+                if not any(contains_norm in tok for tok in phon):
                     return False
             elif contains_norm not in phon:
                 return False

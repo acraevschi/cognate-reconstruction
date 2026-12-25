@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from cognate_reconstruction.phonology.features import (
     PRIMARY_STRESS_MARK,
     apply_stress_mark,
+    expand_stress_for_display,
     sequence_feature_ned,
     strip_stress_from_segment,
     strip_stress_from_segments,
@@ -564,7 +565,7 @@ def render_form_with_ambiguous_slots(form: InputForm | ResolvedNodeForm) -> str:
         if opts:
             parts.append(f"*{seg.upper()}[{'|'.join(opts)}]")
         else:
-            parts.append(seg)
+            parts.extend(expand_stress_for_display((seg,)))
     rendered = " ".join(parts)
     if form.witness_role == "relic_archaism":
         n = form.witness_support_count or 1

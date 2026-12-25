@@ -8,6 +8,7 @@ from cognate_reconstruction.agent.schemas import (
     SegmentMorphemesResult,
 )
 from cognate_reconstruction.agent.tools.errors import ToolInputError
+from cognate_reconstruction.phonology.features import reattach_standalone_stress_tokens
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS, WorkbenchModel
 from cognate_reconstruction.schemas.lexicon import LexicalForm
 from cognate_reconstruction.schemas.evidence import EvidencePiece, FormAnalysis, PieceSource
@@ -164,19 +165,21 @@ def segment_morphemes(
                 f"unknown form {segmentation.form_id!r}",
                 code="unknown-form",
             ) from error
+        norm_segments = reattach_standalone_stress_tokens(segmentation.segments)
         phonetic = tuple(
             segment
-            for segment in segmentation.segments
+            for segment in norm_segments
             if segment not in MORPHOLOGICAL_BOUNDARY_TOKENS
         )
-        if phonetic != original.phonetic_segments:
+        orig_phonetic = reattach_standalone_stress_tokens(original.phonetic_segments)
+        if phonetic != orig_phonetic:
             raise ToolInputError(
                 f"segmentation for {segmentation.form_id!r} changes phonetic tokens",
                 code="overlay-invalid-edit",
             )
         updated = original.model_dump(mode="python")
-        updated["segments"] = segmentation.segments
-        updated["analysis"] = remap_analysis(original, segmentation.segments)
+        updated["segments"] = norm_segments
+        updated["analysis"] = remap_analysis(original, norm_segments)
         if segmentation.analysis_claim is not None:
             sources = tuple(source for analysis in source_analyses(original)
                 for piece in analysis.pieces for source in piece.sources)
@@ -189,8 +192,8 @@ def segment_morphemes(
                     if (
                         claim.segment_indices
                         and all(
-                            0 <= idx < len(segmentation.segments)
-                            and segmentation.segments[idx] in MORPHOLOGICAL_BOUNDARY_TOKENS
+                            0 <= idx < len(norm_segments)
+                            and norm_segments[idx] in MORPHOLOGICAL_BOUNDARY_TOKENS
                             for idx in claim.segment_indices
                         )
                     )
@@ -199,14 +202,14 @@ def segment_morphemes(
                 segment_indices=claim.segment_indices, sources=sources,
             ) for claim in segmentation.analysis_claim))
             try:
-                analysis.validate_segments(len(segmentation.segments))
+                analysis.validate_segments(len(norm_segments))
             except ValueError as error:
                 raise ToolInputError(str(error), code="overlay-invalid-edit",
                     remediation="Cover each segment once in surface order; keep unknown pieces explicit.") from error
             updated["analysis"] = analysis
         updated["cognate_memberships"] = _remap_memberships(
             original,
-            segmentation.segments,
+            norm_segments,
         )
         edited.append(LexicalForm.model_validate(updated))
     forms = tuple(edited)

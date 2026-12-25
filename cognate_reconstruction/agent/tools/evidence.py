@@ -22,6 +22,7 @@ from cognate_reconstruction.agent.schemas import (
 )
 from cognate_reconstruction.agent.tools.errors import ToolInputError
 from cognate_reconstruction.alignment.units import matches_cognate_set_filter
+from cognate_reconstruction.phonology.features import reattach_standalone_stress_tokens
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     WorkbenchModel,
@@ -326,8 +327,9 @@ def search_forms(
                 "(whole form) instead."
             ),
         )
+    norm_segment_pattern = reattach_standalone_stress_tokens(arguments.segment_pattern)
     effective_include_boundaries = _resolve_include_boundaries(
-        arguments.segment_pattern, arguments.include_boundaries
+        norm_segment_pattern, arguments.include_boundaries
     )
     effective_scope = _resolve_search_scope(
         context, arguments.scope, arguments.node_ids
@@ -362,7 +364,7 @@ def search_forms(
             )
             if not _segments_match(
                 sequence,
-                arguments.segment_pattern,
+                norm_segment_pattern,
                 arguments.position,
                 token_match=arguments.token_match,
             ):

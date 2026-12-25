@@ -172,6 +172,17 @@ def validate_live_proto_segment(
             "morpheme boundary tokens '+' and '-' are structural separators, "
             "not proto-phonemes; do not commit them as proto_segment"
         )
+    from cognate_reconstruction.phonology.features import (
+        STRESS_MARKS,
+        reattach_standalone_stress_tokens,
+    )
+
+    stripped = reattach_standalone_stress_tokens((stripped,))[0]
+    if all(ch in STRESS_MARKS for ch in stripped):
+        raise ValueError(
+            f"bare stress mark {stripped!r} is not a standalone proto_segment; "
+            "attach it to its vowel/segment (e.g. 'ˈu' or 'ˌa')"
+        )
     return stripped
 
 

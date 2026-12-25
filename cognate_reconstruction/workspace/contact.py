@@ -31,7 +31,10 @@ from cognate_reconstruction.phonology.conservatism import (
     compute_marginal_segment_profiles,
 )
 from cognate_reconstruction.evaluation.metrics import normalized_edit_distance
-from cognate_reconstruction.phonology.features import sequence_feature_ned
+from cognate_reconstruction.phonology.features import (
+    reattach_standalone_stress_tokens,
+    sequence_feature_ned,
+)
 from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.contact import (
@@ -897,7 +900,7 @@ def link_semantic_shift(
             )
 
     norm_proto: tuple[str, ...] | None = (
-        tuple(unicodedata.normalize("NFC", t) for t in proposed_root_proto_form)
+        reattach_standalone_stress_tokens(proposed_root_proto_form)
         if proposed_root_proto_form is not None
         else None
     )

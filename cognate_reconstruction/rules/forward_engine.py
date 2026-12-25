@@ -31,6 +31,7 @@ from cognate_reconstruction.phonology.features import (
     has_stress_mark,
     is_tone_token,
     is_vowel_segment,
+    normalize_stress_spacing_in_dsl,
     parse_bipa_segment,
     parse_feature_spec,
     segment_matches_builtin_class,
@@ -422,6 +423,7 @@ def _normalize_prosodic_anchor(raw: str) -> SyllablePositionAnchor:
 
 def _tokenize_clause(text: str) -> list[str]:
     """Split a DSL clause into tokens while keeping ``{...}`` and ``[...]`` intact."""
+    text = normalize_stress_spacing_in_dsl(text)
     tokens: list[str] = []
     buf: list[str] = []
     brace_depth = 0
@@ -527,7 +529,7 @@ def _parse_braced_items(
     role: str,
 ) -> tuple[str, ...]:
     """Parse ``{a, b, c}`` preserving exact positional order."""
-    inner = tok[1:-1]
+    inner = normalize_stress_spacing_in_dsl(tok[1:-1])
     if not inner.strip():
         raise ValueError(f"Empty braced {role} {raw_tok!r} in forward rule")
     items: list[str] = []
@@ -940,7 +942,7 @@ def parse_forward_rule(
     notes: str = "",
 ) -> ParsedForwardRule:
     """Parse any of the 10 forward sound-change DSL syntaxes into ``ParsedForwardRule``."""
-    raw = unicodedata.normalize("NFC", dsl.strip())
+    raw = normalize_stress_spacing_in_dsl(unicodedata.normalize("NFC", dsl.strip()))
     prefix_op: ForwardRuleOperation | None = None
     body = raw
     m_op_prefix = _OP_PREFIX_RE.match(raw)

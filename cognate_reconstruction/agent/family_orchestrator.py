@@ -81,6 +81,7 @@ from cognate_reconstruction.hitl.intervention import (
     AskLinguistResponder,
     InterventionQueue,
 )
+from cognate_reconstruction.phonology.features import strip_stress_from_segments
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     NonEmptyStr,
@@ -216,7 +217,7 @@ def _build_lexicon_profile_section(wl: Any) -> str:
         tid = form.taxon_id
         forms_by_taxon[tid].append(form)
         cell_counts_by_taxon[tid][form.concept_id] += 1
-        phon = form.phonetic_segments
+        phon = strip_stress_from_segments(form.phonetic_segments)
         if not phon:
             continue
         phon_form_counts[tid] += 1
@@ -235,7 +236,7 @@ def _build_lexicon_profile_section(wl: Any) -> str:
 
         seg_counts: Counter[str] = Counter()
         for form in t_forms:
-            seg_counts.update(form.phonetic_segments)
+            seg_counts.update(strip_stress_from_segments(form.phonetic_segments))
         rare_segs = sorted(
             ((cnt, seg) for seg, cnt in seg_counts.items() if cnt <= 2),
             key=lambda item: (item[0], item[1]),
@@ -376,7 +377,7 @@ def build_initial_family_user_message(
 
     grid_header_lines = [
         "[FORMS_GRID]",
-        "# Format: <concept_id>: <taxon_id> = <space-separated segments> | ... (multiple forms in one cell separated by ' / ')",
+        "# Format: <concept_id>: <taxon_id> = <space-separated segments> | ... (multiple forms in one cell separated by ' / ') (stress marks ˈ and ˌ precede their vowel with a space in this grid, e.g. 'ˈ u'; JSON slot arrays use single-slot 'ˈu', and tools accept either form)",
         "# form_id rule: F_<taxon_id>_<concept_id>_<k:02d> (1-based index k in cell, e.g. F_L01_CONCEPT_044_01; tools also accept '<taxon_id>:<concept_id>' or '<taxon_id>:<concept_id>#<k>').",
     ]
     full_grid_text = "\n".join(

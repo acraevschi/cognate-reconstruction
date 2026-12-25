@@ -23,6 +23,7 @@ from cognate_reconstruction.agent.schemas import (
     MAX_REPORTED_ATTESTING_NODES,
     ContrastReductionReport,
 )
+from cognate_reconstruction.phonology.features import expand_stress_for_display
 from cognate_reconstruction.rules.contrast import (
     ContrastReduction,
     cascade_contrast_reductions,
@@ -46,7 +47,7 @@ def _attests(lexicon: LanguageLexicon, segments: tuple[str, ...]) -> bool:
 
 
 def _render(segments: Sequence[str]) -> str:
-    return " ".join(segments) if segments else "Ø"
+    return " ".join(expand_stress_for_display(segments)) if segments else "Ø"
 
 
 def _note(

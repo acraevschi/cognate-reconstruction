@@ -18,7 +18,7 @@ import statistics
 from typing import TYPE_CHECKING, Literal
 import unicodedata
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from cognate_reconstruction.evaluation.diagnostics import strip_suprasegmental_tokens
 from cognate_reconstruction.evaluation.forward import compute_corpus_contrast_equivalence
@@ -39,7 +39,11 @@ from cognate_reconstruction.evaluation.synthphylo_rules import (
     hungarian_max_weight_matching,
     is_stress_bookkeeper_rule,
 )
-from cognate_reconstruction.phonology.features import strip_stress_from_segments
+from cognate_reconstruction.phonology.features import (
+    reattach_standalone_stress_tokens,
+    strip_stress_from_segments,
+    strip_stress_marks,
+)
 from cognate_reconstruction.phonology.prosody import (
     explicit_stressed_syllable_indices,
     explicit_stressed_vowel_indices,
@@ -114,6 +118,11 @@ class InferredOrthographyEmendation(WorkbenchModel):
     original_segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
     emended_segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
 
+    @field_validator("original_segments", "emended_segments", mode="after")
+    @classmethod
+    def _normalize_stress_tokens(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return reattach_standalone_stress_tokens(value)
+
 
 class InferredPromotedProtoRevision(WorkbenchModel):
     """One Stage-3 deep-time revision of a Stage-2 promoted clade proto-form (Axis 6)."""
@@ -123,6 +132,11 @@ class InferredPromotedProtoRevision(WorkbenchModel):
     member_leaf_ids: tuple[NonEmptyStr, ...] = Field(min_length=2)
     before_segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
     after_segments: tuple[NonEmptyStr, ...] = Field(min_length=1)
+
+    @field_validator("before_segments", "after_segments", mode="after")
+    @classmethod
+    def _normalize_stress_tokens(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return reattach_standalone_stress_tokens(value)
 
 
 class SynthPhyloRunSubmission(WorkbenchModel):
@@ -158,6 +172,32 @@ class SynthPhyloRunSubmission(WorkbenchModel):
     orthography_emendations: tuple[InferredOrthographyEmendation, ...] = ()
     promoted_proto_revisions: tuple[InferredPromotedProtoRevision, ...] = ()
     include_paradigms: bool = False
+
+    @field_validator("node_proto_forms", "forward_leaf_predictions", mode="after")
+    @classmethod
+    def _normalize_nested_segment_maps(
+        cls, value: dict[str, dict[str, tuple[str, ...]]]
+    ) -> dict[str, dict[str, tuple[str, ...]]]:
+        return {
+            nid: {
+                cid: reattach_standalone_stress_tokens(segs)
+                for cid, segs in fmap.items()
+            }
+            for nid, fmap in value.items()
+        }
+
+    @field_validator("node_proto_candidates", mode="after")
+    @classmethod
+    def _normalize_candidate_maps(
+        cls, value: dict[str, dict[str, tuple[tuple[str, ...], ...]]]
+    ) -> dict[str, dict[str, tuple[tuple[str, ...], ...]]]:
+        return {
+            nid: {
+                cid: tuple(reattach_standalone_stress_tokens(c) for c in cands)
+                for cid, cands in cmap.items()
+            }
+            for nid, cmap in value.items()
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -2397,16 +2437,32 @@ def _infer_rule_change_segments(
             a_slice = after_tokens[out_cursor : out_cursor + rep_len]
             in_cursor = end
             out_cursor += rep_len
-            b_seg = tuple(
+            b_seg = list(
                 t
                 for t in b_slice
                 if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
             )
-            a_seg = tuple(
+            a_seg = list(
                 t
                 for t in a_slice
                 if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
             )
+            min_b = 0 if step_op == ForwardRuleOperation.EPENTHESIS else 1
+            min_a = 0 if step_op == ForwardRuleOperation.DELETE else 1
+            while (
+                len(b_seg) > min_b
+                and len(a_seg) > min_a
+                and strip_stress_marks(b_seg[0]) == strip_stress_marks(a_seg[0])
+            ):
+                b_seg.pop(0)
+                a_seg.pop(0)
+            while (
+                len(b_seg) > min_b
+                and len(a_seg) > min_a
+                and strip_stress_marks(b_seg[-1]) == strip_stress_marks(a_seg[-1])
+            ):
+                b_seg.pop()
+                a_seg.pop()
             if b_seg != a_seg and (b_seg or a_seg):
                 src = " ".join(b_seg) if b_seg else "Ø"
                 tgt = " ".join(a_seg) if a_seg else "Ø"
@@ -2482,12 +2538,16 @@ def workspace_to_synthphylo_submission(
     inferred_newick = workspace_to_newick(workspace)
 
     all_tokens = sorted(
-        {tok for f in workspace.wordlist_input.forms for tok in f.segments}
+        {
+            tok
+            for f in workspace.wordlist_input.forms
+            for tok in reattach_standalone_stress_tokens(f.segments)
+        }
         | {
             tok
             for lp in snap.node_proto_lexicons.values()
             for segs in lp.proto_forms_by_concept.values()
-            for tok in segs
+            for tok in reattach_standalone_stress_tokens(segs)
         }
     )
     phoneme_classes: dict[str, tuple[str, ...]] = (
@@ -2523,7 +2583,7 @@ def workspace_to_synthphylo_submission(
         parent_lex = snap.node_proto_lexicons.get(parent_id)
         cur_forms: dict[str, tuple[str, ...]] = (
             {
-                cid: tuple(segs)
+                cid: reattach_standalone_stress_tokens(segs)
                 for cid, segs in sorted(parent_lex.proto_forms_by_concept.items())
                 if segs
             }
@@ -2640,11 +2700,13 @@ def workspace_to_synthphylo_submission(
         for cid, segs in sorted(lex.proto_forms_by_concept.items()):
             if not segs:
                 continue
-            t_segs = tuple(segs)
+            t_segs = reattach_standalone_stress_tokens(segs)
             forms_map[cid] = t_segs
             raw_beam = lex.beam_candidates_by_concept.get(cid, ())
             beam_seqs = tuple(
-                dict.fromkeys(tuple(s) for s, _prob in raw_beam if s)
+                dict.fromkeys(
+                    reattach_standalone_stress_tokens(s) for s, _prob in raw_beam if s
+                )
             )
             cands_map[cid] = beam_seqs if beam_seqs else (t_segs,)
         if forms_map:
@@ -2670,7 +2732,7 @@ def workspace_to_synthphylo_submission(
             for cid, root_segs in sorted(root_lex.proto_forms_by_concept.items()):
                 if not root_segs:
                     continue
-                cur_segs = tuple(root_segs)
+                cur_segs = reattach_standalone_stress_tokens(root_segs)
                 cur_node_id = "Root"
                 for ek in path_edges:
                     e_rules = compiled_by_edge.get(ek, ())

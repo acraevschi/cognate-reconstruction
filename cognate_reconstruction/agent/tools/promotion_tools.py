@@ -33,6 +33,10 @@ from cognate_reconstruction.forward.synthesizer import (
     render_form_with_ambiguous_slots,
     resolve_leaf_active_forms,
 )
+from cognate_reconstruction.phonology.features import (
+    expand_stress_for_display,
+    reattach_standalone_stress_tokens,
+)
 from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine, ParsedForwardRule
 from cognate_reconstruction.schemas.common import (
     MinLen16Str,
@@ -69,7 +73,7 @@ def _resolve_workspace(context: Any) -> FamilyWorkspace:
 
 
 def _norm_segments(segments: Sequence[str]) -> tuple[str, ...]:
-    return tuple(unicodedata.normalize("NFC", s) for s in segments)
+    return reattach_standalone_stress_tokens(segments)
 
 
 def _render_candidate_segments(
@@ -319,7 +323,7 @@ def inspect_clade_witnesses(
     elif active_pr is not None:
         active_segs = active_pr.revised_segments
         active_amb = {}
-        active_rendered = " ".join(active_segs)
+        active_rendered = " ".join(expand_stress_for_display(active_segs))
     else:
         active_segs = ()
         active_amb = {}
@@ -706,7 +710,8 @@ def revise_promoted_proto_form(
         _apply,
         summary=(
             f"Revised promoted proto-form {args.taxon_id}:{args.concept_id} "
-            f"{' '.join(original_segments)} -> {' '.join(final_segments)}"
+            f"{' '.join(expand_stress_for_display(original_segments))} -> "
+            f"{' '.join(expand_stress_for_display(final_segments))}"
         ),
     )
     rebind_summary = rebind_affected_units_v3_maps(workspace, pre_maps)
@@ -726,7 +731,8 @@ def revise_promoted_proto_form(
         board_delta=commit.board_delta,
         summary=(
             f"Committed {rev_id} on {args.taxon_id}:{args.concept_id} "
-            f"({' '.join(original_segments)} -> {' '.join(final_segments)})"
+            f"({' '.join(expand_stress_for_display(original_segments))} -> "
+            f"{' '.join(expand_stress_for_display(final_segments))})"
             + (
                 f"; cleared ambiguous_slots={cleared_amb}"
                 if cleared_amb

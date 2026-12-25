@@ -98,15 +98,25 @@ class InputForm(WorkbenchModel):
     @field_validator("segments", mode="after")
     @classmethod
     def _normalize_segments_nfc(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(unicodedata.normalize("NFC", segment) for segment in value)
+        from cognate_reconstruction.phonology.features import (
+            reattach_standalone_stress_tokens,
+        )
+
+        return reattach_standalone_stress_tokens(value)
 
     @field_validator("ambiguous_slots", mode="after")
     @classmethod
     def _normalize_ambiguous_slots_nfc(
         cls, value: dict[int, tuple[str, ...]]
     ) -> dict[int, tuple[str, ...]]:
+        from cognate_reconstruction.phonology.features import (
+            reattach_standalone_stress_tokens,
+        )
+
         return {
-            int(slot_idx): tuple(unicodedata.normalize("NFC", opt) for opt in options)
+            int(slot_idx): tuple(
+                reattach_standalone_stress_tokens((opt,))[0] for opt in options
+            )
             for slot_idx, options in value.items()
         }
 
@@ -201,7 +211,11 @@ class ParadigmCellForm(WorkbenchModel):
     @field_validator("segments", mode="after")
     @classmethod
     def _normalize_segments_nfc(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(unicodedata.normalize("NFC", segment) for segment in value)
+        from cognate_reconstruction.phonology.features import (
+            reattach_standalone_stress_tokens,
+        )
+
+        return reattach_standalone_stress_tokens(value)
 
     @field_serializer("morphological_boundary_tokens", when_used="json")
     def serialize_boundary_tokens(self, value: frozenset[str]) -> list[str]:

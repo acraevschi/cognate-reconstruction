@@ -34,6 +34,7 @@ from cognate_reconstruction.phonology.features import (
     is_tone_token,
     is_vowel_segment,
     parse_bipa_segment,
+    reattach_standalone_stress_tokens,
     strip_stress_marks,
 )
 from cognate_reconstruction.schemas.alignment import (
@@ -663,7 +664,7 @@ def explicit_stressed_syllable_indices(
     Syllabifies transparently across affix ``-`` while splitting at compound ``+``.
     Returns ``()`` when no token contains ``ˈ`` (never defaults to syllable 0).
     """
-    segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+    segs = reattach_standalone_stress_tokens(segments)
     if not segs or not any(PRIMARY_STRESS_MARK in tok for tok in segs):
         return ()
 
@@ -709,7 +710,7 @@ def explicit_stressed_vowel_indices(
     ``("l", "aː", "ˈi")`` -> ``(1,)``; ``("ˈl", "aː", "i")`` -> ``(0,)``).
     Returns ``()`` when no token carries ``ˈ`` (never defaults to 0).
     """
-    segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+    segs = reattach_standalone_stress_tokens(segments)
     if not segs or not any(PRIMARY_STRESS_MARK in tok for tok in segs):
         return ()
     norm = normalize_stress_to_nucleus(segs, boundary_tokens=boundary_tokens)
@@ -740,7 +741,7 @@ def normalize_stress_to_nucleus(
       onto the syllable's primary vowel nucleus.
     - Strips ``ˌ`` and never invents ``ˈ`` on unmarked forms.
     """
-    segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+    segs = reattach_standalone_stress_tokens(segments)
     if not segs:
         return ()
     if not any(ch in STRESS_MARKS for tok in segs for ch in tok):

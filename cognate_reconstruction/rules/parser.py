@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 
+from cognate_reconstruction.phonology.features import normalize_stress_spacing_in_dsl
 from cognate_reconstruction.schemas.rules import (
     ContextExpression,
     ParsedSoundRule,
@@ -249,6 +250,7 @@ def parse_environment(
     """Parse a conditioning environment DSL string into a canonical ``RuleEnvironment``."""
     if not isinstance(raw_environment, str):
         raise ValueError("conditioning environment must be a string")
+    raw_environment = normalize_stress_spacing_in_dsl(raw_environment)
     if "!" in raw_environment:
         raise ValueError(_NEGATION_ERROR)
     if ">" in raw_environment or "/" in raw_environment:
@@ -310,6 +312,7 @@ def parse_rule(
     phoneme_class_mode: str = "off",
 ) -> ParsedSoundRule:
     """Parse ``target > replacement / environment`` into a literal AST."""
+    source = normalize_stress_spacing_in_dsl(source)
     if "!" in source:
         raise ValueError(_NEGATION_ERROR)
     if source.count(">") != 1:
