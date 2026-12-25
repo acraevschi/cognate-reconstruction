@@ -1146,17 +1146,82 @@ def _resolve_node_tone_constraint_config(
     return None
 
 
+_CHECKED_TONE_CFG_KEYS: frozenset[str] = frozenset(
+    {
+        "checked_tone_categories",
+        "checked_opening_map",
+        "checked_opening_chao_map",
+        "checked_chao_tones",
+    }
+)
+
+
+def _normalize_str_list_field(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    return [str(s).strip() for s in parsed if str(s).strip()]
+            except ValueError:
+                pass
+        return [s.strip() for s in stripped.split(",") if s.strip()]
+    if isinstance(raw, Iterable) and not isinstance(raw, (bytes, bytearray, Mapping)):
+        return [str(s).strip() for s in raw if str(s).strip()]
+    return []
+
+
+def _normalize_str_map_field(raw: Any) -> dict[str, str] | None:
+    if isinstance(raw, Mapping):
+        return {str(k): str(v) for k, v in raw.items() if k and v}
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return {}
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return None
+        if isinstance(parsed, Mapping):
+            return {str(k): str(v) for k, v in parsed.items() if k and v}
+    return None
+
+
 def _merge_tone_constraint_event_details(
     active_cfg: dict[str, Any] | None,
     ev: SynthPhyloSimulationEvent,
 ) -> dict[str, Any] | None:
-    """Apply chronological ``tonogenesis``/``tone_drift``/``tone_loss``/``prosody_shift`` event details."""
+    """Apply chronological ``tonogenesis``/``tone_drift``/``tone_loss``/``prosody_shift`` event details.
+
+    Uses strict replace-not-union semantics on checked-tone fields
+    (``checked_tone_categories``, ``checked_opening_map``, ``checked_opening_chao_map``,
+    ``checked_chao_tones``) so stale pre-drift/pre-split entries never survive into
+    later steps or shadow canonical fields via leftover ``*_json`` keys.
+    """
     details = ev.details or {}
     if ev.event_kind == "tone_loss" or str(details.get("tone_regime", "")).strip().lower() == "atonal":
         return None
 
     updated: dict[str, Any] = dict(active_cfg) if active_cfg is not None else {}
     touched = False
+    explicit_checked_replaced: set[str] = set()
+
+    def _apply_cfg_snapshot(snap: Mapping[str, Any]) -> None:
+        nonlocal touched
+        for k, v in snap.items():
+            if k in _CHECKED_TONE_CFG_KEYS:
+                if k in ("checked_opening_map", "checked_opening_chao_map"):
+                    norm_m = _normalize_str_map_field(v)
+                    updated[k] = norm_m if norm_m is not None else {}
+                else:
+                    updated[k] = _normalize_str_list_field(v) if v is not None else []
+                explicit_checked_replaced.add(k)
+            else:
+                updated[k] = v
+        touched = True
 
     raw_cfg_json = details.get("tone_constraint_config_json")
     if isinstance(raw_cfg_json, str) and raw_cfg_json.strip():
@@ -1165,12 +1230,10 @@ def _merge_tone_constraint_event_details(
         except ValueError:
             parsed_cfg = None
         if isinstance(parsed_cfg, Mapping):
-            updated.update(parsed_cfg)
-            touched = True
+            _apply_cfg_snapshot(parsed_cfg)
     raw_cfg_dict = details.get("tone_constraint_config")
     if isinstance(raw_cfg_dict, Mapping):
-        updated.update(raw_cfg_dict)
-        touched = True
+        _apply_cfg_snapshot(raw_cfg_dict)
 
     for key in (
         "float_dock_direction",
@@ -1179,19 +1242,124 @@ def _merge_tone_constraint_event_details(
         "sandhi_regime",
         "allow_contour_on_checked",
         "minor_presyllable_neutral",
-        "checked_tone_categories",
-        "checked_tone_categories_json",
-        "checked_opening_map",
-        "checked_opening_map_json",
-        "checked_opening_chao_map",
-        "checked_opening_chao_map_json",
-        "checked_chao_tones",
         "tone_domain",
         "tone_regime",
     ):
         if key in details and details[key] is not None:
             updated[key] = details[key]
             touched = True
+
+    # Replace-not-union updates for checked-tone fields and their *_json shadow keys.
+    if "checked_tone_categories" in details and details["checked_tone_categories"] is not None:
+        updated["checked_tone_categories"] = _normalize_str_list_field(
+            details["checked_tone_categories"]
+        )
+        explicit_checked_replaced.add("checked_tone_categories")
+        touched = True
+    elif (
+        "checked_tone_categories_json" in details
+        and details["checked_tone_categories_json"] is not None
+    ):
+        updated["checked_tone_categories"] = _normalize_str_list_field(
+            details["checked_tone_categories_json"]
+        )
+        explicit_checked_replaced.add("checked_tone_categories")
+        touched = True
+
+    if "checked_opening_map" in details and details["checked_opening_map"] is not None:
+        norm_om = _normalize_str_map_field(details["checked_opening_map"])
+        if norm_om is not None:
+            updated["checked_opening_map"] = norm_om
+            explicit_checked_replaced.add("checked_opening_map")
+            touched = True
+    elif (
+        "checked_opening_map_json" in details
+        and details["checked_opening_map_json"] is not None
+    ):
+        norm_om = _normalize_str_map_field(details["checked_opening_map_json"])
+        if norm_om is not None:
+            updated["checked_opening_map"] = norm_om
+            explicit_checked_replaced.add("checked_opening_map")
+            touched = True
+
+    if (
+        "checked_opening_chao_map" in details
+        and details["checked_opening_chao_map"] is not None
+    ):
+        norm_ocm = _normalize_str_map_field(details["checked_opening_chao_map"])
+        if norm_ocm is not None:
+            updated["checked_opening_chao_map"] = norm_ocm
+            explicit_checked_replaced.add("checked_opening_chao_map")
+            touched = True
+    elif (
+        "checked_opening_chao_map_json" in details
+        and details["checked_opening_chao_map_json"] is not None
+    ):
+        norm_ocm = _normalize_str_map_field(details["checked_opening_chao_map_json"])
+        if norm_ocm is not None:
+            updated["checked_opening_chao_map"] = norm_ocm
+            explicit_checked_replaced.add("checked_opening_chao_map")
+            touched = True
+
+    if "checked_chao_tones" in details and details["checked_chao_tones"] is not None:
+        updated["checked_chao_tones"] = _normalize_str_list_field(
+            details["checked_chao_tones"]
+        )
+        explicit_checked_replaced.add("checked_chao_tones")
+        touched = True
+
+    # Drop stale *_json shadow keys whenever canonical checked keys were updated.
+    for shadow_key, canon_key in (
+        ("checked_tone_categories_json", "checked_tone_categories"),
+        ("checked_opening_map_json", "checked_opening_map"),
+        ("checked_opening_chao_map_json", "checked_opening_chao_map"),
+    ):
+        if canon_key in explicit_checked_replaced or canon_key in updated:
+            updated.pop(shadow_key, None)
+
+    # If tone_map_json or category-level checked fields changed without explicit new
+    # Chao-level checked fields, replace stale Chao values by re-deriving (never union).
+    ev_tone_map = _normalize_str_map_field(details.get("tone_map_json"))
+    if ev_tone_map is None and isinstance(details.get("tone_map"), Mapping):
+        ev_tone_map = _normalize_str_map_field(details.get("tone_map"))
+    if ev_tone_map is not None or (
+        explicit_checked_replaced & {"checked_tone_categories", "checked_opening_map"}
+    ):
+        if "checked_chao_tones" not in explicit_checked_replaced:
+            if ev_tone_map is not None:
+                cur_cc = updated.get("checked_tone_categories")
+                if cur_cc is not None:
+                    cc_list = _normalize_str_list_field(cur_cc)
+                else:
+                    cc_list = [
+                        c
+                        for c in ev_tone_map
+                        if c == "D" or (c.startswith("D") and len(c) >= 2 and c[1:].isdigit())
+                    ]
+                new_cch: list[str] = []
+                for c in cc_list:
+                    ch = ev_tone_map.get(c)
+                    if ch and ch not in new_cch:
+                        new_cch.append(ch)
+                updated["checked_chao_tones"] = new_cch
+                touched = True
+            elif "checked_chao_tones" in updated:
+                updated["checked_chao_tones"] = []
+                touched = True
+
+        if "checked_opening_chao_map" not in explicit_checked_replaced:
+            if ev_tone_map is not None:
+                cur_om = updated.get("checked_opening_map")
+                new_ocm: dict[str, str] = {}
+                if isinstance(cur_om, Mapping):
+                    for src_c, dst_c in cur_om.items():
+                        if src_c in ev_tone_map and dst_c in ev_tone_map:
+                            new_ocm[ev_tone_map[src_c]] = ev_tone_map[dst_c]
+                updated["checked_opening_chao_map"] = new_ocm
+                touched = True
+            elif "checked_opening_chao_map" in updated:
+                updated["checked_opening_chao_map"] = {}
+                touched = True
 
     if not touched:
         return active_cfg

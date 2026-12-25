@@ -16,6 +16,7 @@ order with lossless ``FormAnalysis`` index remapping:
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
@@ -47,6 +48,7 @@ from cognate_reconstruction.phonology.tonal import (
     ToneConstraintConfig,
     ToneLevel,
     _group_syllables_by_domain,
+    _is_checked_tone_category_name,
     _is_reduced_minor_presyllable,
     build_anchored_match_locations,
     chao_to_targets,
@@ -2025,12 +2027,17 @@ class ForwardRuleEngine:
     def _evolve_tone_inventory_for_register_split(
         parent_tone_map: Mapping[str, str],
         rule: ParsedForwardRule,
+        *,
+        checked_tone_categories: Sequence[str] | None = None,
     ) -> dict[str, str]:
-        """Compute post-split Chao inventory for ``REGISTROGENESIS_ONSET`` with split maps.
+        """Compute post-split tone inventory for ``REGISTROGENESIS_ONSET`` with split maps.
 
-        Guarantees ``set(evolved.values()) == (parent_tones - unqualified_lhs_chao) | all_rhs_chao``
-        while preserving category names on unsplit categories (such as ``'D'``) and already
-        post-split inventories.
+        Preserves category keys structurally matching SynthPhylo's ``_resolve_target``
+        (``{cat}1`` / ``{cat}2`` when ``split_h != split_l``, keeping ``cat: h`` when
+        unsplit, checking ``<chao>@checked`` first for checked categories, and falling
+        back to Chao-keyed evolution for raw Chao keys or already-split ``1``/``2``
+        categories when they split further). Guarantees ``set(evolved.values())`` retains
+        all split outputs and unsplit parent tones.
         """
         if not (rule.tone_split_high or rule.tone_split_low):
             return dict(parent_tone_map)
@@ -2053,14 +2060,103 @@ class ForwardRuleEngine:
         if seen_rhs <= parent_vals and not (dropped_lhs_chao & parent_vals):
             return dict(parent_tone_map)
 
+        explicit_checked_cats: set[str] = (
+            {str(c).strip() for c in checked_tone_categories if str(c).strip()}
+            if checked_tone_categories
+            else set()
+        )
+
+        def _lookup_split_val(
+            smap: Mapping[str, str],
+            old_chao: str,
+            *,
+            is_chk: bool,
+        ) -> tuple[bool, str | None]:
+            if is_chk and f"{old_chao}@checked" in smap:
+                raw = smap[f"{old_chao}@checked"]
+            elif (not is_chk) and f"{old_chao}@smooth" in smap:
+                raw = smap[f"{old_chao}@smooth"]
+            elif old_chao in smap:
+                raw = smap[old_chao]
+            else:
+                return False, old_chao
+            if raw in _GAP_TOKENS or not is_chao_tone_token(raw):
+                return True, None
+            return True, raw
+
         evolved: dict[str, str] = {}
+        parent_had_checked = False
         for cat, chao in parent_tone_map.items():
             if not is_chao_tone_token(chao):
                 continue
-            if chao not in unqualified_lhs_chao or (
-                split_h.get(chao, chao) == chao and split_l.get(chao, chao) == chao
-            ):
+            is_chk = (cat in explicit_checked_cats) or _is_checked_tone_category_name(cat)
+            if is_chk:
+                parent_had_checked = True
+
+            # Plain Chao-keyed maps (e.g. from Chao sequences) stay on the Chao-keyed path.
+            if is_chao_tone_token(cat):
+                if chao not in unqualified_lhs_chao or (
+                    split_h.get(chao, chao) == chao and split_l.get(chao, chao) == chao
+                ):
+                    evolved[cat] = chao
+                continue
+
+            found_h, h_val = _lookup_split_val(split_h, chao, is_chk=is_chk)
+            found_l, l_val = _lookup_split_val(split_l, chao, is_chk=is_chk)
+
+            if not found_h and not found_l:
                 evolved[cat] = chao
+                continue
+
+            already_split_key = len(cat) >= 2 and cat[-1] in ("1", "2")
+            if already_split_key:
+                # Preserve unchanged / uniformly shifted already-split keys; fall back to
+                # the Chao-keyed path below if an already-split key splits further.
+                if h_val is not None and h_val == l_val:
+                    evolved.setdefault(cat, h_val)
+                continue
+
+            if h_val is not None and l_val is not None:
+                if h_val != l_val:
+                    evolved[f"{cat}1"] = h_val
+                    evolved[f"{cat}2"] = l_val
+                else:
+                    evolved[cat] = h_val
+            elif h_val is not None:
+                evolved[cat] = h_val
+            elif l_val is not None:
+                evolved[cat] = l_val
+
+        # If a category-keyed parent lacked checked categories (e.g. SIMPLE -> COMPLEX
+        # split introducing checked tones via Ø@checked), emit D1/D2 (or D) structurally.
+        parent_has_cat_keys = any(not is_chao_tone_token(k) for k in parent_tone_map)
+        if (
+            parent_has_cat_keys
+            and not parent_had_checked
+            and ("Ø@checked" in split_h or "Ø@checked" in split_l)
+        ):
+            raw_dh = split_h.get("Ø@checked")
+            raw_dl = split_l.get("Ø@checked")
+            dh = (
+                raw_dh
+                if (raw_dh and raw_dh not in _GAP_TOKENS and is_chao_tone_token(raw_dh))
+                else None
+            )
+            dl = (
+                raw_dl
+                if (raw_dl and raw_dl not in _GAP_TOKENS and is_chao_tone_token(raw_dl))
+                else None
+            )
+            if dh and dl:
+                if dh != dl:
+                    evolved.setdefault("D1", dh)
+                    evolved.setdefault("D2", dl)
+                else:
+                    evolved.setdefault("D", dh)
+            elif dh:
+                evolved.setdefault("D", dh)
+            elif dl:
+                evolved.setdefault("D", dl)
 
         existing_vals = set(evolved.values())
         for rhs_chao in all_rhs_chao:
@@ -2068,6 +2164,234 @@ class ForwardRuleEngine:
                 evolved[rhs_chao] = rhs_chao
                 existing_vals.add(rhs_chao)
         return evolved
+
+    @staticmethod
+    def _evolve_tone_constraint_config_for_register_split(
+        cfg: ToneConstraintConfig | None,
+        parent_tone_map: Mapping[str, str],
+        evolved_tone_map: Mapping[str, str],
+        rule: ParsedForwardRule,
+    ) -> ToneConstraintConfig | None:
+        """Derive a fresh post-split ``ToneConstraintConfig`` via ``dataclasses.replace``.
+
+        Replaces stale pre-split checked-tone fields rather than mutating ``cfg`` in
+        place or taking a union with pre-split Chao values that could collide with newly
+        created smooth tones.
+        """
+        if cfg is None or not (rule.tone_split_high or rule.tone_split_low):
+            return cfg
+        if cfg.tone_regime == "atonal" or cfg.tone_domain == "none":
+            return cfg
+
+        # If cfg already references strictly post-split checked categories absent from
+        # parent_tone_map, preserve it untouched (idempotent on already post-split cfg).
+        if cfg.checked_tone_categories and all(
+            c in evolved_tone_map and c not in parent_tone_map
+            for c in cfg.checked_tone_categories
+        ):
+            return cfg
+
+        split_h = dict(rule.tone_split_high)
+        split_l = dict(rule.tone_split_low)
+
+        if dict(evolved_tone_map) == dict(parent_tone_map):
+            cfg_cats = cfg.checked_tone_categories or ()
+            has_stale_cat = any(
+                c not in evolved_tone_map
+                and (f"{c}1" in evolved_tone_map or f"{c}2" in evolved_tone_map)
+                for c in cfg_cats
+            )
+            parent_is_chao_keyed = bool(parent_tone_map) and all(
+                is_chao_tone_token(k) for k in parent_tone_map
+            )
+            has_stale_chao = False
+            if parent_is_chao_keyed:
+                cur_chk_set = set(cfg.checked_chao_tones)
+                for old_ch in cfg.checked_chao_tones:
+                    h_ch = ForwardRuleEngine._resolve_tone_split_target(
+                        split_h, old_ch, is_checked=True
+                    )
+                    l_ch = ForwardRuleEngine._resolve_tone_split_target(
+                        split_l, old_ch, is_checked=True
+                    )
+                    targets = {t for t in (h_ch, l_ch) if t and is_chao_tone_token(t)}
+                    if targets and not (targets <= cur_chk_set):
+                        has_stale_chao = True
+                        break
+                if not has_stale_chao and cfg.checked_opening_chao_map:
+                    for old_src, old_dst in cfg.checked_opening_chao_map.items():
+                        h_src = ForwardRuleEngine._resolve_tone_split_target(
+                            split_h, old_src, is_checked=True
+                        )
+                        h_dst = ForwardRuleEngine._resolve_tone_split_target(
+                            split_h, old_dst, is_checked=False
+                        )
+                        l_src = ForwardRuleEngine._resolve_tone_split_target(
+                            split_l, old_src, is_checked=True
+                        )
+                        l_dst = ForwardRuleEngine._resolve_tone_split_target(
+                            split_l, old_dst, is_checked=False
+                        )
+                        if (
+                            (
+                                h_src
+                                and h_dst
+                                and cfg.checked_opening_chao_map.get(h_src) != h_dst
+                            )
+                            or (
+                                l_src
+                                and l_dst
+                                and cfg.checked_opening_chao_map.get(l_src) != l_dst
+                            )
+                        ):
+                            has_stale_chao = True
+                            break
+            if not has_stale_cat and not has_stale_chao:
+                return cfg
+
+        # 1. Replace checked_tone_categories (D -> D1, D2 when split; keep D if unsplit).
+        new_checked_cats: tuple[str, ...] | None
+        if cfg.checked_tone_categories is None:
+            new_checked_cats = None
+        elif cfg.checked_tone_categories:
+            evolved_cats: list[str] = []
+            seen_c: set[str] = set()
+            for cat in cfg.checked_tone_categories:
+                split_found = [
+                    c for c in (f"{cat}1", f"{cat}2") if c in evolved_tone_map
+                ]
+                if split_found:
+                    for c in split_found:
+                        if c not in seen_c:
+                            evolved_cats.append(c)
+                            seen_c.add(c)
+                elif cat in evolved_tone_map:
+                    if cat not in seen_c:
+                        evolved_cats.append(cat)
+                        seen_c.add(cat)
+                elif cat not in parent_tone_map:
+                    if cat not in seen_c:
+                        evolved_cats.append(cat)
+                        seen_c.add(cat)
+            new_checked_cats = tuple(evolved_cats)
+        else:
+            parent_had_chk = any(
+                _is_checked_tone_category_name(c) for c in parent_tone_map
+            )
+            newly_added_chk = tuple(
+                c
+                for c in evolved_tone_map
+                if _is_checked_tone_category_name(c) and c not in parent_tone_map
+            )
+            new_checked_cats = (
+                newly_added_chk if (not parent_had_chk and newly_added_chk) else ()
+            )
+
+        eff_checked_set: set[str] = (
+            set(new_checked_cats)
+            if new_checked_cats is not None
+            else {c for c in evolved_tone_map if _is_checked_tone_category_name(c)}
+        )
+
+        # 2. Replace checked_opening_map ({D: A} -> {D1: A1, D2: A2} when split;
+        #    {D: A} -> {D: A1} if D stays unsplit while A splits).
+        new_opening_map: dict[str, str] = {}
+        evolved_has_cat_keys = any(not is_chao_tone_token(k) for k in evolved_tone_map)
+        for src_cat, dst_cat in cfg.checked_opening_map.items():
+            src_splits = [
+                reg for reg in ("1", "2") if f"{src_cat}{reg}" in evolved_tone_map
+            ]
+            if src_splits:
+                for reg in src_splits:
+                    new_src = f"{src_cat}{reg}"
+                    new_dst: str | None = None
+                    for cand_dst in (
+                        f"{dst_cat}{reg}",
+                        dst_cat,
+                        f"{dst_cat}1",
+                        f"{dst_cat}2",
+                    ):
+                        if (
+                            cand_dst in evolved_tone_map
+                            and cand_dst not in eff_checked_set
+                        ):
+                            new_dst = cand_dst
+                            break
+                    if new_dst is not None:
+                        new_opening_map[new_src] = new_dst
+            elif src_cat in evolved_tone_map:
+                new_dst_u: str | None = None
+                for cand_dst in (dst_cat, f"{dst_cat}1", f"{dst_cat}2"):
+                    if cand_dst in evolved_tone_map and cand_dst not in eff_checked_set:
+                        new_dst_u = cand_dst
+                        break
+                if new_dst_u is not None:
+                    new_opening_map[src_cat] = new_dst_u
+            elif not evolved_has_cat_keys and src_cat not in parent_tone_map:
+                new_opening_map[src_cat] = dst_cat
+
+        # 3. Replace checked_chao_tones (never union with stale pre-split Chao tones).
+        new_checked_chao_list: list[str] = []
+        seen_chk_chao: set[str] = set()
+        for cat, chao in evolved_tone_map.items():
+            if (
+                cat in eff_checked_set
+                and is_chao_tone_token(chao)
+                and chao not in seen_chk_chao
+            ):
+                new_checked_chao_list.append(chao)
+                seen_chk_chao.add(chao)
+        if not new_checked_chao_list and cfg.checked_chao_tones and not evolved_has_cat_keys:
+            for old_ch in cfg.checked_chao_tones:
+                for smap in (split_h, split_l):
+                    mapped = ForwardRuleEngine._resolve_tone_split_target(
+                        smap, old_ch, is_checked=True
+                    )
+                    if (
+                        mapped
+                        and is_chao_tone_token(mapped)
+                        and mapped not in seen_chk_chao
+                    ):
+                        new_checked_chao_list.append(mapped)
+                        seen_chk_chao.add(mapped)
+        new_checked_chao = tuple(new_checked_chao_list)
+
+        # 4. Replace checked_opening_chao_map (never union with stale pre-split mappings).
+        new_opening_chao: dict[str, str] = {}
+        for src_cat, dst_cat in new_opening_map.items():
+            if src_cat in evolved_tone_map and dst_cat in evolved_tone_map:
+                src_ch = evolved_tone_map[src_cat]
+                dst_ch = evolved_tone_map[dst_cat]
+                if is_chao_tone_token(src_ch) and is_chao_tone_token(dst_ch):
+                    new_opening_chao[src_ch] = dst_ch
+        if (
+            not new_opening_chao
+            and cfg.checked_opening_chao_map
+            and (not evolved_has_cat_keys or not cfg.checked_opening_map)
+        ):
+            for old_src_ch, old_dst_ch in cfg.checked_opening_chao_map.items():
+                for smap in (split_h, split_l):
+                    m_src = ForwardRuleEngine._resolve_tone_split_target(
+                        smap, old_src_ch, is_checked=True
+                    )
+                    m_dst = ForwardRuleEngine._resolve_tone_split_target(
+                        smap, old_dst_ch, is_checked=False
+                    )
+                    if (
+                        m_src
+                        and m_dst
+                        and is_chao_tone_token(m_src)
+                        and is_chao_tone_token(m_dst)
+                    ):
+                        new_opening_chao[m_src] = m_dst
+
+        return dataclasses.replace(
+            cfg,
+            checked_tone_categories=new_checked_cats,
+            checked_opening_map=new_opening_map,
+            checked_chao_tones=new_checked_chao,
+            checked_opening_chao_map=new_opening_chao,
+        )
 
     @staticmethod
     def _resolve_tone_split_target(
@@ -2140,7 +2464,7 @@ class ForwardRuleEngine:
                 bare_prosody,
             ) = extract_nucleus_docked_tones(segments, prosody)
 
-            active_tone_map = self._resolve_active_tone_map(
+            parent_tone_map = self._resolve_active_tone_map(
                 tone_inventory=tone_inventory,
                 fallback_streams=(
                     segments,
@@ -2149,9 +2473,21 @@ class ForwardRuleEngine:
                     tuple(v for _, v in rule.tone_split_low if is_chao_tone_token(v)),
                 ),
             )
+            active_tone_map = parent_tone_map
+            eff_cfg = cfg
             if use_autoseg_reg:
                 active_tone_map = self._evolve_tone_inventory_for_register_split(
-                    active_tone_map, rule
+                    parent_tone_map,
+                    rule,
+                    checked_tone_categories=(
+                        cfg.checked_tone_categories if cfg is not None else None
+                    ),
+                )
+                eff_cfg = self._evolve_tone_constraint_config_for_register_split(
+                    cfg,
+                    parent_tone_map,
+                    active_tone_map,
+                    rule,
                 )
             stress_is_pos = bool(
                 active_stress_policy
@@ -2166,12 +2502,12 @@ class ForwardRuleEngine:
                 stress_is_positional=stress_is_pos,
             )
             equipollent = (
-                is_equipollent_syllable_tone_system(cfg.tone_domain, active_tone_map)
-                if cfg is not None
+                is_equipollent_syllable_tone_system(eff_cfg.tone_domain, active_tone_map)
+                if eff_cfg is not None
                 else False
             )
             minor_nuc_indices: set[int] = set()
-            if cfg is not None and cfg.minor_presyllable_neutral and not equipollent:
+            if eff_cfg is not None and eff_cfg.minor_presyllable_neutral and not equipollent:
                 for dom_syls, dom_has_stress in _group_syllables_by_domain(
                     bare_segs, bare_prosody, eff_grammar
                 ):
@@ -2365,7 +2701,7 @@ class ForwardRuleEngine:
                     was_chk_out[new_b] = was_checked.get(old_b, False)
                     tones_out[new_b] = (None, chao_val)
 
-            if cfg is not None:
+            if eff_cfg is not None:
                 aff_roles_out = identify_affix_token_roles(
                     bare_out,
                     docked_tone_by_idx=tones_out,
@@ -2377,7 +2713,7 @@ class ForwardRuleEngine:
                     tones_out,
                     was_checked_by_nuc=was_chk_out,
                     tone_map=active_tone_map,
-                    config=cfg,
+                    config=eff_cfg,
                     syllable_grammar=eff_grammar,
                     affix_roles=aff_roles_out,
                     stress_is_positional=stress_is_pos,
@@ -2931,12 +3267,18 @@ class ForwardRuleEngine:
                 span_end, matched_tokens = found
                 # Mirror SynthPhylo `coal_is_v`: never coalesce across an intervening
                 # input tone boundary when the output is non-syllabic (e.g. C + C -> C).
+                # Consonant-only METATHESIS swaps coda/onset slots across a syllable-final
+                # tone without moving any vowel nucleus, so nucleus-docked tones stay intact.
                 has_internal_tone = any(
                     k in had_tone_after_bare for k in range(idx, span_end - 1)
                 )
+                is_consonant_metathesis = (
+                    rule.operation == ForwardRuleOperation.METATHESIS
+                    and not any(is_vowel_segment(t) for t in matched_tokens)
+                )
                 rep: tuple[str, ...] | None = None
                 output_is_syllabic = False
-                if has_internal_tone:
+                if has_internal_tone and not is_consonant_metathesis:
                     if not (
                         is_coalesce_or_cl
                         and len(rule.targets) >= 2
@@ -4012,8 +4354,21 @@ class ForwardRuleEngine:
                 rule.operation == ForwardRuleOperation.REGISTROGENESIS_ONSET
                 and (rule.tone_split_high or rule.tone_split_low)
             ):
+                prev_tone_inv = cur_tone_inv
                 cur_tone_inv = self._evolve_tone_inventory_for_register_split(
-                    cur_tone_inv, rule
+                    prev_tone_inv,
+                    rule,
+                    checked_tone_categories=(
+                        eff_tone_cfg.checked_tone_categories
+                        if eff_tone_cfg is not None
+                        else None
+                    ),
+                )
+                eff_tone_cfg = self._evolve_tone_constraint_config_for_register_split(
+                    eff_tone_cfg,
+                    prev_tone_inv,
+                    cur_tone_inv,
+                    rule,
                 )
             elif not explicit_tone_inv and step.applied:
                 for tok in cur_segs:
