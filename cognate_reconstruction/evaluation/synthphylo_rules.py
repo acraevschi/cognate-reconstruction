@@ -14,7 +14,7 @@ import logging
 import math
 import re
 import statistics
-from typing import Literal
+from typing import Any, Literal
 import unicodedata
 
 from pydantic import Field
@@ -35,6 +35,7 @@ from cognate_reconstruction.ingestion.synthphylo import (
 from cognate_reconstruction.phonology.features import (
     BUILTIN_BIPA_NATURAL_CLASSES,
     PRIMARY_STRESS_MARK,
+    has_stress_mark,
     is_tone_token,
     segment_matches_features,
     strip_stress_from_segment,
@@ -634,6 +635,7 @@ class RuleChronologyEvaluation(WorkbenchModel):
     inferred_to_true_rule_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     true_rule_time_map: dict[NonEmptyStr, float] = Field(default_factory=dict)
     unparseable_rule_errors: dict[NonEmptyStr, str] = Field(default_factory=dict)
+    n_truth_rules_unobservable_in_scope: int = Field(default=0, ge=0)
 
 
 # ---------------------------------------------------------------------------
@@ -1026,12 +1028,252 @@ def _resolve_branch_tone_inventory(
     return None
 
 
+_DETERMINISTIC_STRESS_POLICIES: frozenset[str] = frozenset(
+    {"initial", "penultimate", "final", "weight_sensitive"}
+)
+_SYLLABLE_GRAMMAR_DETAIL_KEYS: frozenset[str] = frozenset(
+    {
+        "max_onset",
+        "max_coda",
+        "allow_medial_glide",
+        "medial_glide_only",
+        "sonority_sequencing",
+        "allow_s_appendix",
+        "allow_initial_geminates",
+        "allow_medial_liquid",
+        "compound_boundary_opaque",
+        "affix_boundary_transparent",
+    }
+)
+
+
+def _normalize_deterministic_stress_policy(raw: str | None) -> str | None:
+    """Return canonical deterministic stress policy or ``None`` for ``lexical``/``none``/missing."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned in _DETERMINISTIC_STRESS_POLICIES:
+        return cleaned
+    return None
+
+
+def _resolve_node_stress_policy(
+    truth: SynthPhyloTruthBundle,
+    node_id: str | None,
+) -> str | None:
+    """Resolve active deterministic stress policy for ``node_id`` from ``truth.proto_lexicons``."""
+    if not node_id:
+        return None
+    stress_map = truth.proto_lexicons.node_stress_systems
+    if not stress_map:
+        return None
+    raw = stress_map.get(node_id)
+    if raw is None:
+        raw = stress_map.get(truth.strip_family_prefix(node_id))
+    return _normalize_deterministic_stress_policy(raw)
+
+
+def _apply_prosody_event_to_state(
+    ev: SynthPhyloSimulationEvent,
+    cur_grammar: SyllableGrammar,
+    cur_stress_policy: str | None,
+) -> tuple[SyllableGrammar, str | None, str | None]:
+    """Update ``(cur_grammar, cur_stress_policy)`` from one ``prosody_shift``/``tone_loss`` event.
+
+    Returns ``(new_grammar, new_deterministic_stress_policy, raw_new_stress_if_changed)``.
+    """
+    details = ev.details or {}
+    gram_updates = {
+        k: v
+        for k, v in details.items()
+        if k in _SYLLABLE_GRAMMAR_DETAIL_KEYS and v is not None
+    }
+    new_grammar = cur_grammar.with_overrides(gram_updates) if gram_updates else cur_grammar
+    raw_stress = (
+        details.get("reanalyzed_stress_system")
+        or details.get("to_stress")
+        or details.get("stress_system")
+    )
+    if isinstance(raw_stress, str) and raw_stress.strip():
+        raw_clean = raw_stress.strip().lower()
+        return new_grammar, _normalize_deterministic_stress_policy(raw_clean), raw_clean
+    return new_grammar, cur_stress_policy, None
+
+
+def _resolve_node_tone_constraint_config(
+    truth: SynthPhyloTruthBundle,
+    node_id: str | None,
+) -> dict[str, Any] | None:
+    """Resolve ``tone_constraint_config`` dict for ``node_id`` from ``truth.proto_lexicons``."""
+    if not node_id:
+        return None
+    stripped = truth.strip_family_prefix(node_id)
+    cfg_map = truth.proto_lexicons.node_tone_constraint_configs
+    raw_cfg = cfg_map.get(node_id)
+    if raw_cfg is None:
+        raw_cfg = cfg_map.get(stripped)
+
+    reg_map = truth.proto_lexicons.node_tone_regimes
+    dom_map = truth.proto_lexicons.node_tone_domains
+    raw_reg = reg_map.get(node_id) if reg_map else None
+    if raw_reg is None and reg_map:
+        raw_reg = reg_map.get(stripped)
+    raw_dom = dom_map.get(node_id) if dom_map else None
+    if raw_dom is None and dom_map:
+        raw_dom = dom_map.get(stripped)
+
+    if isinstance(raw_cfg, Mapping) and raw_cfg:
+        out = dict(raw_cfg)
+        if raw_reg and "tone_regime" not in out:
+            out["tone_regime"] = raw_reg
+        if raw_dom and "tone_domain" not in out:
+            out["tone_domain"] = raw_dom
+        if str(out.get("tone_regime", "")).strip().lower() == "atonal":
+            return None
+        return out
+
+    # Legacy bundles without node_tone_constraint_configs: construct base config for tonal nodes.
+    if isinstance(raw_reg, str) and raw_reg.strip().lower() in ("simple", "complex"):
+        out_legacy: dict[str, Any] = {"tone_regime": raw_reg.strip().lower()}
+        if isinstance(raw_dom, str) and raw_dom.strip():
+            out_legacy["tone_domain"] = raw_dom.strip().lower()
+        return out_legacy
+    return None
+
+
+def _merge_tone_constraint_event_details(
+    active_cfg: dict[str, Any] | None,
+    ev: SynthPhyloSimulationEvent,
+) -> dict[str, Any] | None:
+    """Apply chronological ``tonogenesis``/``tone_drift``/``tone_loss``/``prosody_shift`` event details."""
+    details = ev.details or {}
+    if ev.event_kind == "tone_loss" or str(details.get("tone_regime", "")).strip().lower() == "atonal":
+        return None
+
+    updated: dict[str, Any] = dict(active_cfg) if active_cfg is not None else {}
+    touched = False
+
+    raw_cfg_json = details.get("tone_constraint_config_json")
+    if isinstance(raw_cfg_json, str) and raw_cfg_json.strip():
+        try:
+            parsed_cfg = json.loads(raw_cfg_json)
+        except ValueError:
+            parsed_cfg = None
+        if isinstance(parsed_cfg, Mapping):
+            updated.update(parsed_cfg)
+            touched = True
+    raw_cfg_dict = details.get("tone_constraint_config")
+    if isinstance(raw_cfg_dict, Mapping):
+        updated.update(raw_cfg_dict)
+        touched = True
+
+    for key in (
+        "float_dock_direction",
+        "max_targets_per_tbu",
+        "affix_tone_policy",
+        "sandhi_regime",
+        "allow_contour_on_checked",
+        "minor_presyllable_neutral",
+        "checked_tone_categories",
+        "checked_tone_categories_json",
+        "checked_opening_map",
+        "checked_opening_map_json",
+        "checked_opening_chao_map",
+        "checked_opening_chao_map_json",
+        "checked_chao_tones",
+        "tone_domain",
+        "tone_regime",
+    ):
+        if key in details and details[key] is not None:
+            updated[key] = details[key]
+            touched = True
+
+    if not touched:
+        return active_cfg
+    if str(updated.get("tone_regime", "")).strip().lower() == "atonal":
+        return None
+    return updated
+
+
+def _resolve_branch_tone_constraint_config(
+    truth: SynthPhyloTruthBundle,
+    branch_id: str | None,
+    *,
+    step_order: int | None = None,
+    fallback_node_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve active ``tone_constraint_config`` for a branch (replaying chronological events by ``step_order``)."""
+    parent_raw: str | None = None
+    child_raw: str | None = None
+    if branch_id and "->" in branch_id:
+        p_str, c_str = branch_id.split("->", 1)
+        parent_raw = p_str.strip()
+        child_raw = c_str.strip()
+
+    if branch_id is not None:
+        active_cfg = _resolve_node_tone_constraint_config(truth, parent_raw)
+        tonal_events = [
+            ev
+            for ev in truth.events.events
+            if ev.branch_id == branch_id
+            and ev.event_kind in ("tonogenesis", "tone_drift", "tone_loss", "prosody_shift")
+            and (step_order is None or ev.step_order <= step_order)
+        ]
+        tonal_events.sort(
+            key=lambda e: (e.step_order, e.time_from_root_ky, e.event_id)
+        )
+        for ev in tonal_events:
+            active_cfg = _merge_tone_constraint_event_details(active_cfg, ev)
+        if active_cfg is not None:
+            return active_cfg
+        if step_order is not None:
+            parent_stripped = (
+                truth.strip_family_prefix(parent_raw) if parent_raw else None
+            )
+            parent_known = bool(
+                parent_raw
+                and (
+                    parent_raw in truth.proto_lexicons.node_tone_constraint_configs
+                    or (
+                        parent_stripped
+                        and parent_stripped
+                        in truth.proto_lexicons.node_tone_constraint_configs
+                    )
+                    or parent_raw in truth.proto_lexicons.node_tone_regimes
+                    or (
+                        parent_stripped
+                        and parent_stripped in truth.proto_lexicons.node_tone_regimes
+                    )
+                )
+            )
+            if parent_known or tonal_events:
+                return None
+
+    for cand_node in (child_raw, parent_raw, fallback_node_id):
+        resolved = _resolve_node_tone_constraint_config(truth, cand_node)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _is_truth_rule_unobservable_in_scope(
+    ext_rec: SynthPhyloRuleExtensionRecord | None,
+) -> bool:
+    """Return True iff ``ext_rec`` has citation scope recorded and 0 primary citation hits."""
+    return (
+        ext_rec is not None
+        and ext_rec.citation_extension_triples is not None
+        and len(ext_rec.citation_extension_triples) == 0
+    )
+
+
 def _build_forward_engine_for_catalog(
     catalog: Mapping[str, frozenset[str]],
     *,
     candidate_inventory: Iterable[str] | None = None,
     syllable_grammar: SyllableGrammar | None = None,
     tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+    tone_constraint_config: Mapping[str, Any] | None = None,
 ) -> ForwardRuleEngine:
     """Build a ``ForwardRuleEngine`` threading custom/bundle ``$CLASS`` definitions from ``catalog``.
 
@@ -1055,6 +1297,7 @@ def _build_forward_engine_for_catalog(
         candidate_inventory=candidate_inventory,
         syllable_grammar=syllable_grammar,
         tone_inventory=tone_inventory,
+        tone_constraint_config=tone_constraint_config,
     )
 
 
@@ -1110,17 +1353,8 @@ def _extract_step_changes(
 
     in_segs = step.input_segments
     out_segs = step.output_segments
-    targets_explicit_tone = any(
-        m.kind in ("literal", "disjunction")
-        and any(is_tone_token(lit) for lit in m.literals)
-        for m in parsed_rule.targets
-    )
-    skip_tones = (not targets_explicit_tone) and parsed_rule.operation in {
-        ForwardRuleOperation.TONOGENESIS_CODA,
-        ForwardRuleOperation.REGISTROGENESIS_ONSET,
-        ForwardRuleOperation.COALESCE,
-        ForwardRuleOperation.COMPENSATORY_LENGTHENING,
-    }
+    targets_explicit_tone = ForwardRuleEngine._rule_targets_explicit_tone(parsed_rule)
+    skip_tones = not targets_explicit_tone
     in_cursor = 0
     out_cursor = 0
     changes: list[tuple[str, str]] = []
@@ -1172,6 +1406,8 @@ def _apply_dsl_rule_to_tokens(
     raise_on_parse_error: bool = False,
     syllable_grammar: SyllableGrammar | None = None,
     tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+    tone_constraint_config: Mapping[str, Any] | None = None,
+    active_stress_policy: str | None = None,
 ) -> tuple[tuple[str, ...], list[tuple[str, str]]]:
     """Apply one DSL rule via ``ForwardRuleEngine``, returning ``(new_tokens, [(before, after), ...])``.
 
@@ -1190,6 +1426,7 @@ def _apply_dsl_rule_to_tokens(
             candidate_inventory=candidate_inventory,
             syllable_grammar=syllable_grammar,
             tone_inventory=tone_inventory,
+            tone_constraint_config=tone_constraint_config,
         )
     )
     if parsed_rule is not None:
@@ -1211,12 +1448,34 @@ def _apply_dsl_rule_to_tokens(
             raise ValueError(err_msg)
         return tuple(tokens), []
 
+    norm_stress = _normalize_deterministic_stress_policy(active_stress_policy)
+    work_tokens = tuple(tokens)
+    init_applied = False
+    if (
+        norm_stress is not None
+        and not is_stress_shift_rule(parsed)
+        and not is_syllable_grammar_rule(parsed)
+        and not any(has_stress_mark(tok) for tok in work_tokens)
+    ):
+        eff_gram = eng._resolve_rule_grammar(parsed, syllable_grammar)
+        work_tokens = eng._apply_stress_policy_to_segments(
+            work_tokens,
+            norm_stress,
+            respect_compound_boundary=parsed.respect_compound_boundary,
+            syllable_grammar=eff_gram,
+        )
+        init_applied = True
+
     step = eng.apply_rule(
         parsed,
-        tokens,
+        work_tokens,
         syllable_grammar=syllable_grammar,
         tone_inventory=tone_inventory,
+        tone_constraint_config=tone_constraint_config,
+        active_stress_policy=norm_stress,
     )
+    if not step.applied and init_applied:
+        return tuple(tokens), []
     changes = _extract_step_changes(step, parsed)
     return step.output_segments, changes
 
@@ -1458,9 +1717,10 @@ def evaluate_branch_rules_axis(
     for pf in truth.proto_lexicons.proto_forms:
         true_proto_by_node[pf.node_id][pf.concept_id] = pf.tokens
 
-    # Index true rule events -> affected concepts and prosody_shift events by branch
+    # Index true rule events -> affected concepts and prosody_shift / tone_loss events by branch
     event_concepts_by_branch_rule: dict[tuple[str, str], set[str]] = defaultdict(set)
     prosody_events_by_branch: dict[str, list[SynthPhyloSimulationEvent]] = defaultdict(list)
+    truth_prosody_timeline_by_branch: dict[str, list[SynthPhyloSimulationEvent]] = defaultdict(list)
     for ev in truth.events.events:
         if ev.rule_id is not None:
             event_concepts_by_branch_rule[(ev.branch_id, ev.rule_id)].update(
@@ -1468,8 +1728,15 @@ def evaluate_branch_rules_axis(
             )
         if ev.event_kind == "prosody_shift":
             prosody_events_by_branch[ev.branch_id].append(ev)
+            truth_prosody_timeline_by_branch[ev.branch_id].append(ev)
+        elif ev.event_kind == "tone_loss":
+            truth_prosody_timeline_by_branch[ev.branch_id].append(ev)
     for b_id in prosody_events_by_branch:
         prosody_events_by_branch[b_id].sort(
+            key=lambda e: (e.step_order, e.time_from_root_ky, e.event_id)
+        )
+    for b_id in truth_prosody_timeline_by_branch:
+        truth_prosody_timeline_by_branch[b_id].sort(
             key=lambda e: (e.step_order, e.time_from_root_ky, e.event_id)
         )
 
@@ -1478,6 +1745,14 @@ def evaluate_branch_rules_axis(
     if truth.rule_extensions is not None:
         for rec in truth.rule_extensions.rule_extensions:
             rule_ext_by_branch_rule[(rec.branch_id, rec.rule_id)] = rec
+
+    unobservable_true_keys: set[tuple[str, str]] = {
+        (tr.branch_id, tr.rule_id)
+        for tr in truth.branch_rules.rules
+        if _is_truth_rule_unobservable_in_scope(
+            rule_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
+        )
+    }
 
     # Group true rules by branch_id in chronological order
     true_rules_by_branch: dict[str, list[SynthPhyloBranchRule]] = defaultdict(list)
@@ -1523,6 +1798,11 @@ def evaluate_branch_rules_axis(
             fallback_node_id=true_parent,
             node_tone_inventories=node_tone_inventories,
         )
+        branch_default_tone_cfg = _resolve_branch_tone_constraint_config(
+            truth,
+            true_path[-1] if true_path else None,
+            fallback_node_id=true_parent,
+        )
 
         # Concatenate true rules along the compressed path P*(u* ~> v*)
         path_true_rules: list[SynthPhyloBranchRule] = []
@@ -1552,10 +1832,114 @@ def evaluate_branch_rules_axis(
         true_concepts_list: list[frozenset[str]] = []
         true_alphas: list[tuple[frozenset[str], frozenset[str], frozenset[str]]] = []
         cur_true_forms = dict(base_true_forms)
+        cur_true_branch_id: str | None = None
+        cur_true_grammar: SyllableGrammar = (
+            branch_default_grammar
+            if branch_default_grammar is not None
+            else DEFAULT_SYLLABLE_GRAMMAR
+        )
+        cur_true_stress_policy: str | None = _resolve_node_stress_policy(truth, true_parent)
+        cur_true_prosody_cursor = 0
+        if (
+            has_missing_ext
+            and cur_true_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+            and cur_true_forms
+        ):
+            cur_true_forms = {
+                cid: (
+                    fwd_engine._apply_stress_policy_to_segments(
+                        toks,
+                        cur_true_stress_policy,
+                        syllable_grammar=cur_true_grammar,
+                    )
+                    if toks and not any(has_stress_mark(t) for t in toks)
+                    else toks
+                )
+                for cid, toks in cur_true_forms.items()
+            }
+
         for tr in path_true_rules:
-            tr_grammar = _resolve_branch_syllable_grammar(
-                truth, tr.branch_id, fallback_node_id=true_parent
-            ) or branch_default_grammar
+            if tr.branch_id != cur_true_branch_id:
+                cur_true_branch_id = tr.branch_id
+                tb_parent = (
+                    tr.branch_id.split("->", 1)[0].strip()
+                    if "->" in tr.branch_id
+                    else true_parent
+                )
+                cur_true_grammar = (
+                    _resolve_branch_syllable_grammar(
+                        truth, tr.branch_id, fallback_node_id=tb_parent or true_parent
+                    )
+                    or branch_default_grammar
+                    or DEFAULT_SYLLABLE_GRAMMAR
+                )
+                cur_true_stress_policy = _resolve_node_stress_policy(
+                    truth, tb_parent or true_parent
+                )
+                cur_true_prosody_cursor = 0
+                if (
+                    has_missing_ext
+                    and cur_true_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+                    and cur_true_forms
+                ):
+                    cur_true_forms = {
+                        cid: (
+                            fwd_engine._apply_stress_policy_to_segments(
+                                toks,
+                                cur_true_stress_policy,
+                                syllable_grammar=cur_true_grammar,
+                            )
+                            if toks and not any(has_stress_mark(t) for t in toks)
+                            else toks
+                        )
+                        for cid, toks in cur_true_forms.items()
+                    }
+
+            # Chronologically replay any mid-branch prosody_shift / tone_loss events up to tr.step_order.
+            tb_prosody_evs = truth_prosody_timeline_by_branch.get(tr.branch_id, ())
+            while (
+                cur_true_prosody_cursor < len(tb_prosody_evs)
+                and tb_prosody_evs[cur_true_prosody_cursor].step_order <= tr.step_order
+            ):
+                pev_t = tb_prosody_evs[cur_true_prosody_cursor]
+                cur_true_prosody_cursor += 1
+                prev_gram = cur_true_grammar
+                cur_true_grammar, cur_true_stress_policy, raw_new_stress = (
+                    _apply_prosody_event_to_state(
+                        pev_t, cur_true_grammar, cur_true_stress_policy
+                    )
+                )
+                if has_missing_ext and cur_true_forms:
+                    if raw_new_stress is not None and raw_new_stress in (
+                        *_DETERMINISTIC_STRESS_POLICIES,
+                        "none",
+                    ):
+                        cur_true_forms = {
+                            cid: fwd_engine._apply_stress_policy_to_segments(
+                                toks,
+                                raw_new_stress,
+                                syllable_grammar=cur_true_grammar,
+                            )
+                            for cid, toks in cur_true_forms.items()
+                        }
+                    elif (
+                        cur_true_grammar != prev_gram
+                        and cur_true_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+                    ):
+                        cur_true_forms = {
+                            cid: (
+                                fwd_engine._apply_stress_policy_to_segments(
+                                    toks,
+                                    cur_true_stress_policy,
+                                    syllable_grammar=cur_true_grammar,
+                                )
+                                if toks and any(has_stress_mark(t) for t in toks)
+                                else toks
+                            )
+                            for cid, toks in cur_true_forms.items()
+                        }
+
+            tr_grammar = cur_true_grammar
             tr_tone_inv = (
                 _resolve_branch_tone_inventory(
                     truth,
@@ -1566,21 +1950,44 @@ def evaluate_branch_rules_axis(
                 )
                 or branch_default_tone_inv
             )
+            tr_tone_cfg = _resolve_branch_tone_constraint_config(
+                truth,
+                tr.branch_id,
+                step_order=tr.step_order,
+                fallback_node_id=true_parent,
+            )
             ext_rec = rule_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
             if ext_rec is not None:
-                ext = frozenset(
-                    (
-                        truth.strip_family_prefix(cid),
-                        strip_stress_marks(bef),
-                        strip_stress_marks(aft),
+                if ext_rec.citation_extension_triples is not None:
+                    ext = frozenset(
+                        (
+                            truth.strip_family_prefix(cid),
+                            strip_stress_marks(bef),
+                            strip_stress_marks(aft),
+                        )
+                        for cid, bef, aft in ext_rec.citation_extension_triples
                     )
-                    for cid, bef, aft in ext_rec.extension_triples
-                )
-                ev_cids = (
-                    {truth.strip_family_prefix(c) for c in ext_rec.affected_concept_ids}
-                    | {cid for cid, _, _ in ext}
-                    | set(event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ()))
-                )
+                    if ext_rec.citation_affected_concept_ids is not None:
+                        ev_cids = {
+                            truth.strip_family_prefix(c)
+                            for c in ext_rec.citation_affected_concept_ids
+                        } | {cid for cid, _, _ in ext}
+                    else:
+                        ev_cids = {cid for cid, _, _ in ext}
+                else:
+                    ext = frozenset(
+                        (
+                            truth.strip_family_prefix(cid),
+                            strip_stress_marks(bef),
+                            strip_stress_marks(aft),
+                        )
+                        for cid, bef, aft in ext_rec.extension_triples
+                    )
+                    ev_cids = (
+                        {truth.strip_family_prefix(c) for c in ext_rec.affected_concept_ids}
+                        | {cid for cid, _, _ in ext}
+                        | set(event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ()))
+                    )
                 if has_missing_ext:
                     parsed_tr, _ = _parse_dsl_with_forward_engine(
                         fwd_engine,
@@ -1601,6 +2008,8 @@ def evaluate_branch_rules_axis(
                                 parsed_rule=parsed_tr,
                                 syllable_grammar=tr_grammar,
                                 tone_inventory=tr_tone_inv,
+                                tone_constraint_config=tr_tone_cfg,
+                                active_stress_policy=cur_true_stress_policy,
                             )[0]
                             for cid, toks in cur_true_forms.items()
                         }
@@ -1642,6 +2051,8 @@ def evaluate_branch_rules_axis(
                         parsed_rule=parsed_tr,
                         syllable_grammar=tr_grammar,
                         tone_inventory=tr_tone_inv,
+                        tone_constraint_config=tr_tone_cfg,
+                        active_stress_policy=cur_true_stress_policy,
                     )
                     next_forms[cid] = new_toks
                     for bef, aft in changes:
@@ -1653,8 +2064,9 @@ def evaluate_branch_rules_axis(
             true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
 
         # Compute inferred rule extensions sequentially along (inf_parent -> inf_child),
-        # threading branch `node_syllable_grammars` as default and handling syllable-tier
-        # `STRESS > ...` and `SYLLABLE_GRAMMAR > ...` directives without segmental FP penalties.
+        # threading branch `node_syllable_grammars` and `node_stress_systems[true_parent]`
+        # as defaults and handling syllable-tier `STRESS > ...` and `SYLLABLE_GRAMMAR > ...`
+        # directives without segmental FP penalties.
         path_prosody_events: list[SynthPhyloSimulationEvent] = []
         for tb_id in true_path:
             path_prosody_events.extend(prosody_events_by_branch.get(tb_id, ()))
@@ -1669,7 +2081,20 @@ def evaluate_branch_rules_axis(
             if branch_default_grammar is not None
             else DEFAULT_SYLLABLE_GRAMMAR
         )
-        cur_inf_stress_policy: str | None = None
+        cur_inf_stress_policy: str | None = _resolve_node_stress_policy(truth, true_parent)
+        if cur_inf_stress_policy in _DETERMINISTIC_STRESS_POLICIES and cur_inf_forms:
+            cur_inf_forms = {
+                cid: (
+                    fwd_engine._apply_stress_policy_to_segments(
+                        toks,
+                        cur_inf_stress_policy,
+                        syllable_grammar=cur_inf_grammar,
+                    )
+                    if toks and not any(has_stress_mark(t) for t in toks)
+                    else toks
+                )
+                for cid, toks in cur_inf_forms.items()
+            }
         for ir in branch_inf_rules:
             if is_stress_bookkeeper_rule(ir):
                 if is_syllable_grammar_dsl(ir.dsl):
@@ -1685,6 +2110,23 @@ def evaluate_branch_rules_axis(
                         cur_inf_grammar = cur_inf_grammar.with_overrides(
                             parsed_sg.syllable_grammar_overrides
                         )
+                        if (
+                            cur_inf_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+                            and cur_inf_forms
+                        ):
+                            cur_inf_forms = {
+                                cid: (
+                                    fwd_engine._apply_stress_policy_to_segments(
+                                        toks,
+                                        cur_inf_stress_policy,
+                                        respect_compound_boundary=parsed_sg.respect_compound_boundary,
+                                        syllable_grammar=cur_inf_grammar,
+                                    )
+                                    if toks and any(has_stress_mark(t) for t in toks)
+                                    else toks
+                                )
+                                for cid, toks in cur_inf_forms.items()
+                            }
                     continue
                 # Replay stress shift onto cur_inf_forms so downstream @stressed/@unstressed rules see updated stress.
                 if cur_inf_forms and is_stress_shift_dsl(ir.dsl):
@@ -1697,7 +2139,9 @@ def evaluate_branch_rules_axis(
                                 f"{inf_parent}->{inf_child}:{ir.rule_id}"
                             ] = st_err
                     else:
-                        cur_inf_stress_policy = parsed_st.replacements[0].literal
+                        cur_inf_stress_policy = _normalize_deterministic_stress_policy(
+                            parsed_st.replacements[0].literal
+                        )
                         next_inf_s: dict[str, tuple[str, ...]] = {}
                         for cid, toks in cur_inf_forms.items():
                             new_toks, _ = _apply_dsl_rule_to_tokens(
@@ -1709,6 +2153,7 @@ def evaluate_branch_rules_axis(
                                 parsed_rule=parsed_st,
                                 syllable_grammar=cur_inf_grammar,
                                 tone_inventory=branch_default_tone_inv,
+                                tone_constraint_config=branch_default_tone_cfg,
                             )
                             next_inf_s[cid] = new_toks
                         cur_inf_forms = next_inf_s
@@ -1763,18 +2208,9 @@ def evaluate_branch_rules_axis(
                             parsed_rule=parsed_ir,
                             syllable_grammar=cur_inf_grammar,
                             tone_inventory=branch_default_tone_inv,
+                            tone_constraint_config=branch_default_tone_cfg,
+                            active_stress_policy=cur_inf_stress_policy,
                         )
-                        if (
-                            cur_inf_stress_policy == "weight_sensitive"
-                            and new_toks != toks
-                            and not fwd_engine._rule_explicitly_targets_stress(parsed_ir)
-                        ):
-                            new_toks = fwd_engine._apply_stress_policy_to_segments(
-                                new_toks,
-                                "weight_sensitive",
-                                respect_compound_boundary=parsed_ir.respect_compound_boundary,
-                                syllable_grammar=cur_inf_grammar,
-                            )
                         next_inf[cid] = new_toks
                         for bef, aft in changes:
                             bef_c = strip_stress_marks(bef)
@@ -1793,6 +2229,9 @@ def evaluate_branch_rules_axis(
             for i_idx, ir in enumerate(seg_inf_rules):
                 row_sims: list[float] = []
                 for t_idx, tr in enumerate(path_true_rules):
+                    if (tr.branch_id, tr.rule_id) in unobservable_true_keys:
+                        row_sims.append(0.0)
+                        continue
                     sim = _rule_extension_similarity(
                         inf_exts[i_idx],
                         true_exts[t_idx],
@@ -1852,7 +2291,11 @@ def evaluate_branch_rules_axis(
         branch_interacting_inf_ranks: list[int] = []
         branch_matched_interacting_indices: set[int] = set()
         for a in range(len(path_true_rules)):
+            if (path_true_rules[a].branch_id, path_true_rules[a].rule_id) in unobservable_true_keys:
+                continue
             for b in range(a + 1, len(path_true_rules)):
+                if (path_true_rules[b].branch_id, path_true_rules[b].rule_id) in unobservable_true_keys:
+                    continue
                 if not _rules_empirically_interact(
                     path_true_rules[a],
                     path_true_rules[b],
@@ -1888,8 +2331,13 @@ def evaluate_branch_rules_axis(
                 tau_values.append(tau)
 
     # Compute overall & per-operation P/R/F1 safely under polytomy path compression
-    # (excluding non-segmental syllable-tier STRESS > ... bookkeepers from segmental FP counts).
-    all_true_keys = {(tr.branch_id, tr.rule_id) for tr in truth.branch_rules.rules}
+    # (excluding non-segmental syllable-tier STRESS > ... bookkeepers from segmental FP counts
+    # and excluding 0-citation-hit unobservable truth rules from citation-scope denominators).
+    all_true_keys = {
+        (tr.branch_id, tr.rule_id)
+        for tr in truth.branch_rules.rules
+        if (tr.branch_id, tr.rule_id) not in unobservable_true_keys
+    }
     segmental_inferred_rules = [
         ir for ir in inferred_rules if not is_stress_bookkeeper_rule(ir)
     ]
@@ -1934,7 +2382,8 @@ def evaluate_branch_rules_axis(
 
     true_by_op: dict[str, set[tuple[str, str]]] = defaultdict(set)
     for tr in truth.branch_rules.rules:
-        true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
+        if (tr.branch_id, tr.rule_id) not in unobservable_true_keys:
+            true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
     inf_by_op: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
     for ir in segmental_inferred_rules:
         inf_by_op[ir.operation].add((ir.parent_id, ir.child_id, ir.rule_id))
@@ -2023,6 +2472,7 @@ def evaluate_branch_rules_axis(
         inferred_to_true_rule_map=inferred_to_true_rule_map,
         true_rule_time_map=true_rule_time_map,
         unparseable_rule_errors=unparseable_rule_errors,
+        n_truth_rules_unobservable_in_scope=len(unobservable_true_keys),
     )
 
 

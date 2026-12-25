@@ -16,8 +16,12 @@ _NEGATION_ERROR = (
     "negation ('!') is not supported in conditioning environments; "
     "express the elsewhere branch with conditioning=None or rule ordering"
 )
-_FORBIDDEN_LITERAL_CHARS = frozenset("#_>/{},!$")
-_FORBIDDEN_CLASS_ID_CHARS = frozenset("#>/{},!$")
+_FORBIDDEN_LITERAL_CHARS = frozenset("#_>/{},!$@")
+_FORBIDDEN_CLASS_ID_CHARS = frozenset("#>/{},!$@")
+_PROSODIC_MODIFIER_ERROR = (
+    "prosodic modifier ('@...', e.g. @stressed/@unstressed/@onset/@coda) is not "
+    "supported by legacy parse_rule/parse_environment; use ForwardRuleEngine.parse() instead"
+)
 
 
 class NoOpRuleError(ValueError):
@@ -36,6 +40,8 @@ def _tokens(text: str, *, allow_empty: bool = False) -> tuple[str, ...]:
         if allow_empty:
             return ()
         raise ValueError("empty segment expression is not allowed here")
+    if "@" in stripped:
+        raise ValueError(_PROSODIC_MODIFIER_ERROR)
     if "#" in stripped or "_" in stripped:
         raise ValueError("word boundary and focus markers are only valid in environments")
     tokens = tuple(stripped.split()) if any(char.isspace() for char in stripped) else (stripped,)
@@ -56,6 +62,8 @@ def _validate_literal_token(token: str) -> str:
     stripped = token.strip()
     if not stripped or stripped in {"Ø", "∅"}:
         raise ValueError("empty segment expression is not allowed here")
+    if "@" in stripped:
+        raise ValueError(f"{_PROSODIC_MODIFIER_ERROR} (got {stripped!r})")
     if any(ch.isspace() for ch in stripped):
         raise ValueError(f"whitespace is not allowed inside context token {stripped!r}")
     if "#" in stripped or "_" in stripped:

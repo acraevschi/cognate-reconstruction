@@ -852,9 +852,12 @@ _SYNTHESIS_POOL: tuple[str, ...] = (
     "ç", "ʝ", "x", "ɣ", "χ", "ʁ", "ħ", "ʕ", "h", "ɦ", "ɬ", "ɮ",
     "ts", "dz", "tʃ", "dʒ", "tɕ", "dʑ", "pf", "bv",
     "r", "ɾ", "ɹ", "ʀ", "l", "ɭ", "ʎ", "j", "w", "ɥ",
-    "i", "y", "ɪ", "ɨ", "ɯ", "u", "ʊ", "e", "ø", "ɛ", "œ", "ə", "ɤ", "o", "ʌ", "ɔ", "æ", "a", "ɑ", "ɒ",
+    "i", "y", "ɪ", "ɨ", "ɯ", "u", "ʊ", "e", "ø", "ɛ", "œ", "ə", "ɤ", "o", "ʌ", "ɔ", "æ", "ɐ", "a", "ɑ", "ɒ",
     "iː", "yː", "ɯː", "uː", "eː", "øː", "ɛː", "əː", "ɤː", "oː", "ɔː", "æː", "aː", "ɑː",
-    "ĩ", "ũ", "ẽ", "õ", "ã",
+    "ĩ", "ĩː", "ỹ", "ỹː", "ɨ̃", "ɨ̃ː", "ɯ̃", "ɯ̃ː", "ũ", "ũː",
+    "ẽ", "ẽː", "ø̃", "ø̃ː", "ɛ̃", "ɛ̃ː", "œ̃", "œ̃ː", "ə̃", "ə̃ː",
+    "ɤ̃", "ɤ̃ː", "õ", "õː", "ʌ̃", "ʌ̃ː", "ɔ̃", "ɔ̃ː", "æ̃", "æ̃ː",
+    "ɐ̃", "ɐ̃ː", "ã", "ãː", "ɑ̃", "ɑ̃ː", "ɒ̃", "ɒ̃ː",
 )
 
 
@@ -868,6 +871,7 @@ def apply_feature_delta(
 
     Prefers exact matches in ``candidate_inventory`` (if provided), then
     compositional IPA diacritic updates (e.g. ``+long`` -> ``ː``,
+    ``+nasal`` -> combining tilde ``\u0303`` before ``ː``,
     ``+spread_glottis`` -> ``ʰ``) or nearest canonical BIPA segment preserving
     ``syllabic``.
     """
@@ -885,7 +889,7 @@ def apply_feature_delta(
     if not updates:
         return segment
 
-    # Clean compositional shortcuts for pure length / nasal / aspiration deltas.
+    # Clean compositional shortcuts for pure length / vowel-nasalization deltas.
     if set(updates) == {"long"}:
         stem, tone = strip_tone_from_segment(base_seg)
         if updates["long"] == "+":
@@ -895,6 +899,34 @@ def apply_feature_delta(
         if updates["long"] == "-":
             shortened = stem.replace("ː", "").replace("ˑ", "")
             return apply_stress_mark(f"{shortened}{tone or ''}", stress_mark)
+
+    if (
+        parsed.features["syllabic"] == "+"
+        and "nasal" in updates
+        and set(updates) <= {"nasal", "long"}
+        and updates["nasal"] in ("+", "-")
+    ):
+        stem, tone = strip_tone_from_segment(base_seg)
+        length_suffix = ""
+        while stem and stem[-1] in ("ː", "ˑ", ":"):
+            length_suffix = stem[-1] + length_suffix
+            stem = stem[:-1]
+        if "long" in updates:
+            if updates["long"] == "+":
+                if not length_suffix:
+                    length_suffix = "ː"
+            elif updates["long"] == "-":
+                length_suffix = ""
+        nfd_stem = unicodedata.normalize("NFD", stem)
+        if updates["nasal"] == "+":
+            if "\u0303" not in nfd_stem:
+                nfd_stem = f"{nfd_stem}\u0303"
+        else:
+            nfd_stem = nfd_stem.replace("\u0303", "")
+        composed_stem = unicodedata.normalize("NFC", nfd_stem)
+        return apply_stress_mark(
+            f"{composed_stem}{length_suffix}{tone or ''}", stress_mark
+        )
 
     # Deterministic palatalization composition for `[-back, +high]` on `[+consonantal]`
     # segments: non-dorsal consonants compose `Cʲ` (`tʲ, dʲ, sʲ, zʲ, nʲ, lʲ`), while plain

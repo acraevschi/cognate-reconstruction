@@ -270,6 +270,7 @@ class SynthPhyloProtoLexicons(_SynthPhyloSidecarModel):
     node_tone_realizations: dict[str, dict[str, str]] = Field(default_factory=dict)
     node_tone_regimes: dict[str, str] = Field(default_factory=dict)
     node_tone_domains: dict[str, str] = Field(default_factory=dict)
+    node_tone_constraint_configs: dict[str, dict[str, Any]] = Field(default_factory=dict)
     node_stress_systems: dict[str, str] = Field(default_factory=dict)
     leaf_stress_transcribed: dict[str, bool] = Field(default_factory=dict)
     node_syllable_grammars: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -2023,7 +2024,7 @@ class SynthPhyloBranchRulesFile(_SynthPhyloSidecarModel):
 
 
 class SynthPhyloRuleExtensionRecord(_SynthPhyloSidecarModel):
-    """Exact empirical citation-form firing extension for one true branch rule."""
+    """Exact empirical firing extension for one true branch rule (all forms + optional citation scope)."""
 
     branch_id: NonEmptyStr
     rule_id: NonEmptyStr
@@ -2031,6 +2032,8 @@ class SynthPhyloRuleExtensionRecord(_SynthPhyloSidecarModel):
     operation: NonEmptyStr
     affected_concept_ids: tuple[NonEmptyStr, ...] = ()
     extension_triples: tuple[tuple[NonEmptyStr, NonEmptyStr, NonEmptyStr], ...] = ()
+    citation_affected_concept_ids: tuple[NonEmptyStr, ...] | None = None
+    citation_extension_triples: tuple[tuple[str, str, str], ...] | None = None
 
     @field_validator("extension_triples", mode="after")
     @classmethod
@@ -2038,6 +2041,23 @@ class SynthPhyloRuleExtensionRecord(_SynthPhyloSidecarModel):
         cls,
         value: tuple[tuple[str, str, str], ...],
     ) -> tuple[tuple[str, str, str], ...]:
+        return tuple(
+            (
+                unicodedata.normalize("NFC", cid),
+                unicodedata.normalize("NFC", bef),
+                unicodedata.normalize("NFC", aft),
+            )
+            for cid, bef, aft in value
+        )
+
+    @field_validator("citation_extension_triples", mode="after")
+    @classmethod
+    def _nfc_citation_extension_triples(
+        cls,
+        value: tuple[tuple[str, str, str], ...] | None,
+    ) -> tuple[tuple[str, str, str], ...] | None:
+        if value is None:
+            return None
         return tuple(
             (
                 unicodedata.normalize("NFC", cid),

@@ -73,6 +73,8 @@ class SyllableGrammar:
     licensed_onset_classes: tuple[str, ...] = ()
     allow_medial_liquid: bool = False
     allowed_medial_symbols: frozenset[str] | None = None
+    compound_boundary_opaque: bool = True
+    affix_boundary_transparent: bool = True
 
     def __post_init__(self) -> None:
         if self.max_onset < 0:
@@ -104,6 +106,8 @@ class SyllableGrammar:
             "licensed_onset_classes": self.licensed_onset_classes,
             "allow_medial_liquid": self.allow_medial_liquid,
             "allowed_medial_symbols": self.allowed_medial_symbols,
+            "compound_boundary_opaque": self.compound_boundary_opaque,
+            "affix_boundary_transparent": self.affix_boundary_transparent,
         }
         for raw_key, val in items:
             key = "allow_medial_glide" if raw_key == "medial_glide" else raw_key
@@ -116,6 +120,8 @@ class SyllableGrammar:
                 "allow_s_appendix",
                 "allow_initial_geminates",
                 "allow_medial_liquid",
+                "compound_boundary_opaque",
+                "affix_boundary_transparent",
             ):
                 kwargs[key] = bool(val)
             elif key == "licensed_onset_classes":
@@ -585,16 +591,22 @@ def analyze_prosodic_word(
     if not segs:
         raise ValueError("Cannot analyze empty segment sequence")
 
+    grammar = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
+    split_plus = grammar.compound_boundary_opaque
+    split_dash = not grammar.affix_boundary_transparent
+
     boundary_indices: list[int] = []
-    # Split prosodic syllabification spans ONLY on opaque '+' compound boundaries;
-    # keep '-' affix boundaries transparent inside the prosodic span while still
-    # recording '-' with role="boundary" (never placed in onset/nucleus/coda tuples).
+    # Split prosodic syllabification spans matching SynthPhylo `_domain_spans_from_parts`:
+    # split on '+' when `compound_boundary_opaque` is True (default True), and on '-'
+    # when `not affix_boundary_transparent` (default affix_boundary_transparent=True).
+    # All morphological boundary tokens keep role="boundary" and are never placed in
+    # onset/medial/nucleus/coda tuples.
     plus_domains: list[list[int]] = []
     current: list[int] = []
     for idx, tok in enumerate(segs):
         if tok in boundary_tokens:
             boundary_indices.append(idx)
-            if tok == "+":
+            if (tok == "+" and split_plus) or (tok == "-" and split_dash):
                 if current:
                     plus_domains.append(current)
                     current = []

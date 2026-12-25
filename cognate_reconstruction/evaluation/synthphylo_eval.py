@@ -1065,7 +1065,26 @@ def _evaluate_branch_rules_with_chains(
                 f"{orig_branch_str}:{orig_ir.rule_id}", mapped_t
             )
 
-    all_true_keys = {(tr.branch_id, tr.rule_id) for tr in truth.branch_rules.rules}
+    unobservable_true_keys: set[tuple[str, str]] = set()
+    if truth.rule_extensions is not None:
+        ext_map = {
+            (rec.branch_id, rec.rule_id): rec
+            for rec in truth.rule_extensions.rule_extensions
+        }
+        unobservable_true_keys = {
+            (tr.branch_id, tr.rule_id)
+            for tr in truth.branch_rules.rules
+            if (
+                (rec := ext_map.get((tr.branch_id, tr.rule_id))) is not None
+                and rec.citation_extension_triples is not None
+                and len(rec.citation_extension_triples) == 0
+            )
+        }
+    all_true_keys = {
+        (tr.branch_id, tr.rule_id)
+        for tr in truth.branch_rules.rules
+        if (tr.branch_id, tr.rule_id) not in unobservable_true_keys
+    }
     seg_orig_inferred = [
         ir for ir in inferred_rules if not is_stress_bookkeeper_rule(ir)
     ]
@@ -1081,7 +1100,8 @@ def _evaluate_branch_rules_with_chains(
 
     true_by_op: dict[str, set[tuple[str, str]]] = defaultdict(set)
     for tr in truth.branch_rules.rules:
-        true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
+        if (tr.branch_id, tr.rule_id) not in unobservable_true_keys:
+            true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
     inf_by_op: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
     for ir in seg_orig_inferred:
         inf_by_op[ir.operation].add((ir.parent_id, ir.child_id, ir.rule_id))
@@ -2360,6 +2380,37 @@ def _infer_rule_change_segments(
     }
     locs = getattr(step, "locations", ())
     if locs:
+        in_cursor = 0
+        out_cursor = 0
+        for loc in locs:
+            start = getattr(loc, "start_token", None)
+            end = getattr(loc, "end_token", None)
+            rep_len = getattr(loc, "replacement_length", None)
+            if not (
+                isinstance(start, int)
+                and isinstance(end, int)
+                and isinstance(rep_len, int)
+            ):
+                continue
+            out_cursor += start - in_cursor
+            b_slice = before_tokens[start:end]
+            a_slice = after_tokens[out_cursor : out_cursor + rep_len]
+            in_cursor = end
+            out_cursor += rep_len
+            b_seg = tuple(
+                t
+                for t in b_slice
+                if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
+            )
+            a_seg = tuple(
+                t
+                for t in a_slice
+                if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
+            )
+            if b_seg != a_seg and (b_seg or a_seg):
+                src = " ".join(b_seg) if b_seg else "Ø"
+                tgt = " ".join(a_seg) if a_seg else "Ø"
+                return src, tgt
         first = locs[0]
         start = getattr(first, "start_token", None)
         end = getattr(first, "end_token", None)

@@ -89,6 +89,10 @@ class ParsedForwardRule(WorkbenchModel):
     environment_prosodic_side: Literal["left", "right", "either"] = "either"
     coupled_tone_value: NonEmptyStr | None = None
     coupled_register_value: Literal["H", "L"] | None = None
+    affix_tone_policy: Literal["toneless", "stem_spread", "default_low", "polar"] | None = None
+    tone_split_high: tuple[tuple[NonEmptyStr, NonEmptyStr], ...] = ()
+    tone_split_low: tuple[tuple[NonEmptyStr, NonEmptyStr], ...] = ()
+    sonorant_register: Literal["low", "high"] = "low"
     syllable_grammar_overrides: tuple[
         tuple[NonEmptyStr, bool | int | tuple[NonEmptyStr, ...]], ...
     ] = ()

@@ -30,48 +30,61 @@ def _occurrences(sequence: tuple[str, ...], target: tuple[str, ...]) -> tuple[in
     )
 
 
-def _context_matches(rule: ParsedSoundRule, sequence: tuple[str, ...], start: int) -> bool:
+def _context_matches(
+    rule: ParsedSoundRule,
+    sequence: tuple[str, ...],
+    start: int,
+    *,
+    compound_boundary_opaque: bool = False,
+) -> bool:
     environment = rule.environment
     end = start + len(rule.target.tokens)
     left_slots = environment.left.slots if environment.left is not None else ()
     right_slots = environment.right.slots if environment.right is not None else ()
 
+    if compound_boundary_opaque:
+        dom_start = start
+        while dom_start > 0 and sequence[dom_start - 1] != "+":
+            dom_start -= 1
+        dom_end = end
+        while dom_end < len(sequence) and sequence[dom_end] != "+":
+            dom_end += 1
+        skippable_boundaries = MORPHOLOGICAL_BOUNDARY_TOKENS - {"+"}
+    else:
+        dom_start = 0
+        dom_end = len(sequence)
+        skippable_boundaries = MORPHOLOGICAL_BOUNDARY_TOKENS
+
     # Match left slots walking leftward from `start - 1`.
     # Morphological boundary tokens (`+`, `-`) are skipped by default unless
-    # the environment slot explicitly names a boundary token.
+    # the environment slot explicitly names a boundary token (or `+` is opaque).
     cursor = start - 1
     for slot in reversed(left_slots):
         if not _slot_mentions_boundary(slot):
-            while cursor >= 0 and sequence[cursor] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            while cursor >= dom_start and sequence[cursor] in skippable_boundaries:
                 cursor -= 1
-        if cursor < 0 or sequence[cursor] not in slot:
+        if cursor < dom_start or sequence[cursor] not in slot:
             return False
         cursor -= 1
     if environment.word_initial:
-        while cursor >= 0 and sequence[cursor] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        while cursor >= dom_start and sequence[cursor] in skippable_boundaries:
             cursor -= 1
-        if cursor >= 0:
+        if cursor >= dom_start:
             return False
 
     # Match right slots walking rightward from `end`.
     cursor = end
     for slot in right_slots:
         if not _slot_mentions_boundary(slot):
-            while (
-                cursor < len(sequence)
-                and sequence[cursor] in MORPHOLOGICAL_BOUNDARY_TOKENS
-            ):
+            while cursor < dom_end and sequence[cursor] in skippable_boundaries:
                 cursor += 1
-        if cursor >= len(sequence) or sequence[cursor] not in slot:
+        if cursor >= dom_end or sequence[cursor] not in slot:
             return False
         cursor += 1
     if environment.word_final:
-        while (
-            cursor < len(sequence)
-            and sequence[cursor] in MORPHOLOGICAL_BOUNDARY_TOKENS
-        ):
+        while cursor < dom_end and sequence[cursor] in skippable_boundaries:
             cursor += 1
-        if cursor < len(sequence):
+        if cursor < dom_end:
             return False
     return True
 
@@ -343,6 +356,9 @@ def _anchors_for_form(
 class RuleEngine:
     """Apply parsed rules without any dependency on tree traversal."""
 
+    def __init__(self, *, compound_boundary_opaque: bool = False) -> None:
+        self.compound_boundary_opaque = bool(compound_boundary_opaque)
+
     def apply_rule(
         self,
         rule: ParsedSoundRule,
@@ -350,14 +366,27 @@ class RuleEngine:
         *,
         anchor_expected: AnchorExpectation | None = None,
         source_candidate_ids: Mapping[str, str] | None = None,
+        compound_boundary_opaque: bool | None = None,
     ) -> RuleApplicationReport:
         anchors = anchor_expected or {}
         candidate_ids = source_candidate_ids or {}
+        eff_opaque = (
+            self.compound_boundary_opaque
+            if compound_boundary_opaque is None
+            else bool(compound_boundary_opaque)
+        )
         results: list[FormRuleResult] = []
         for form in forms:
             occurrences = _occurrences(form.segments, rule.target.tokens)
             matching = tuple(
-                start for start in occurrences if _context_matches(rule, form.segments, start)
+                start
+                for start in occurrences
+                if _context_matches(
+                    rule,
+                    form.segments,
+                    start,
+                    compound_boundary_opaque=eff_opaque,
+                )
             )
             applied = _select_non_overlapping(matching, len(rule.target.tokens))
             output = _replace(form.segments, rule.target.tokens, rule.replacement.tokens, applied)
@@ -430,6 +459,7 @@ class RuleEngine:
         *,
         anchor_expected: AnchorExpectation | None = None,
         source_candidate_ids: Mapping[str, str] | None = None,
+        compound_boundary_opaque: bool | None = None,
     ) -> tuple[tuple[LexicalForm, ...], tuple[RuleApplicationReport, ...]]:
         """Apply an ordered rule cascade, returning final forms and every diff."""
         current = tuple(forms)
@@ -440,6 +470,7 @@ class RuleEngine:
                 current,
                 anchor_expected=anchor_expected,
                 source_candidate_ids=source_candidate_ids,
+                compound_boundary_opaque=compound_boundary_opaque,
             )
             reports.append(report)
             current = tuple(

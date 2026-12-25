@@ -245,11 +245,11 @@ def test_stress_shift_rules_and_verner_stress_syncope_cascade() -> None:
     assert engine.apply_rule(engine.parse("STRESS > none"), ("p", "a", "t", "ˈa", "k", "a")).output_segments == (
         "p", "a", "t", "a", "k", "a"
     )
-    # Compound '+' splits domains independently; '-' is transparent!
+    # Compound '+' splits domains independently (ˈ on head domain, ˌ on non-head); '-' is transparent!
     assert engine.apply_rule(
         engine.parse("STRESS > initial"),
         ("p", "a", "-", "t", "ˈa", "+", "k", "a", "m", "ˈa"),
-    ).output_segments == ("p", "ˈa", "-", "t", "a", "+", "k", "ˈa", "m", "a")
+    ).output_segments == ("p", "ˈa", "-", "t", "a", "+", "k", "ˌa", "m", "a")
 
     # weight_sensitive (Latin/quantity-sensitive): heavy penult vs light penult -> antepenult.
     r_ws = engine.parse("STRESS > weight_sensitive")

@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Literal
+from typing import Any, Literal
 
 from cognate_reconstruction.phonology.features import (
     BUILTIN_BIPA_NATURAL_CLASSES,
@@ -42,6 +42,31 @@ from cognate_reconstruction.phonology.prosody import (
     SyllableGrammar,
     _syllabify_domain,
     analyze_prosodic_word,
+)
+from cognate_reconstruction.phonology.tonal import (
+    ToneConstraintConfig,
+    ToneLevel,
+    _group_syllables_by_domain,
+    _is_reduced_minor_presyllable,
+    build_anchored_match_locations,
+    chao_to_targets,
+    dock_tones_on_new_nuclei,
+    extract_nucleus_docked_tones,
+    format_chao_tone,
+    identify_affix_token_roles,
+    infer_tone_category,
+    is_chao_tone_token,
+    is_checked_syllable_tokens,
+    is_equipollent_syllable_tone_system,
+    is_implosive_token,
+    merge_coalesced_tones,
+    normalize_tone_targets,
+    parse_chao_tone,
+    realize_tone_autosegment,
+    reconcile_and_constrain_tones,
+    resolve_floating_tones_for_bare_deletion,
+    resolve_redocked_tone_category,
+    serialize_bare_with_docked_tones,
 )
 from cognate_reconstruction.rules.engine import remap_form_analysis_for_rule
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
@@ -68,6 +93,14 @@ _FORBIDDEN_REPLACEMENT_LITERAL_CHARS = frozenset({"{", "}", ",", "$"})
 _TIER_DIRECTIVE_RE = re.compile(r"\[\s*tier\s*=\s*([a-zA-Z_]+)\s*\]")
 _COUPLED_TONE_RE = re.compile(r"&\s*TONE\s*:=\s*(\S+)", re.IGNORECASE)
 _COUPLED_REG_RE = re.compile(r"&\s*REGISTER\s*:=\s*([HLhl])", re.IGNORECASE)
+_COUPLED_AFFIX_TONE_RE = re.compile(r"&\s*AFFIX_TONE\s*:=\s*([A-Za-z_]+)", re.IGNORECASE)
+_BRACKET_AFFIX_TONE_RE = re.compile(r"\[\s*affix_tone\s*=\s*([A-Za-z_]+)\s*\]", re.IGNORECASE)
+_TONE_SPLIT_H_RE = re.compile(r"&\s*TONE_SPLIT_H\s*:=\s*\{([^}]*)\}", re.IGNORECASE)
+_TONE_SPLIT_L_RE = re.compile(r"&\s*TONE_SPLIT_L\s*:=\s*\{([^}]*)\}", re.IGNORECASE)
+_SONORANT_REG_RE = re.compile(r"&\s*SONORANT_REGISTER\s*:=\s*(low|high)", re.IGNORECASE)
+_VALID_AFFIX_TONE_POLICIES: frozenset[str] = frozenset(
+    {"toneless", "stem_spread", "default_low", "polar"}
+)
 _OP_PREFIX_RE = re.compile(
     r"^\s*(SUBSTITUTE|DELETE|EPENTHESIS|COALESCE|SPLIT|METATHESIS|"
     r"COMPENSATORY_LENGTHENING|VOWEL_HARMONY|TONOGENESIS_CODA|REGISTROGENESIS_ONSET)\s*:\s*(.+)$",
@@ -100,15 +133,16 @@ _VALID_PROSODIC_ANCHORS: frozenset[str] = frozenset(
     }
 )
 
-_VALID_STRESS_POLICIES: frozenset[str] = frozenset(
+_DETERMINISTIC_STRESS_POLICIES: frozenset[str] = frozenset(
     {
         "initial",
         "penultimate",
         "final",
         "weight_sensitive",
-        "none",
     }
 )
+_VALID_STRESS_POLICIES: frozenset[str] = _DETERMINISTIC_STRESS_POLICIES | frozenset({"none"})
+_ALL_STRESS_POLICIES: frozenset[str] = _VALID_STRESS_POLICIES | frozenset({"lexical"})
 _STRESS_DSL_RE = re.compile(r"^\s*STRESS\s*>", re.IGNORECASE)
 _SYLLABLE_GRAMMAR_DSL_RE = re.compile(r"^\s*SYLLABLE_GRAMMAR\s*>", re.IGNORECASE)
 
@@ -117,251 +151,6 @@ _GrammarOverrides = tuple[tuple[str, _GrammarOverrideValue], ...]
 
 _BOOL_TRUE_TOKENS: frozenset[str] = frozenset({"true", "t", "yes", "y", "1", "+"})
 _BOOL_FALSE_TOKENS: frozenset[str] = frozenset({"false", "f", "no", "n", "0", "-"})
-
-ToneLevel = Literal["H", "M", "L"]
-
-_CHAO_SUPERSCRIPT_TO_INT: Mapping[str, int] = {
-    "¹": 1,
-    "²": 2,
-    "³": 3,
-    "⁴": 4,
-    "⁵": 5,
-}
-_CHAO_BAR_TO_INT: Mapping[str, int] = {
-    "˩": 1,
-    "˨": 2,
-    "˧": 3,
-    "˦": 4,
-    "˥": 5,
-}
-_INT_TO_CHAO_SUPERSCRIPT: Mapping[int, str] = {
-    1: "¹",
-    2: "²",
-    3: "³",
-    4: "⁴",
-    5: "⁵",
-}
-_INT_TO_CHAO_BAR: Mapping[int, str] = {
-    1: "˩",
-    2: "˨",
-    3: "˧",
-    4: "˦",
-    5: "˥",
-}
-_DEFAULT_CHAO_REALIZATION_TABLE: Mapping[tuple[ToneLevel, ...], str] = {
-    ("H",): "⁵⁵",
-    ("M",): "³³",
-    ("L",): "¹¹",
-    ("H", "L"): "⁵¹",
-    ("H", "M"): "⁵³",
-    ("M", "H"): "³⁵",
-    ("M", "L"): "³¹",
-    ("L", "H"): "¹⁵",
-    ("L", "M"): "¹³",
-    ("M", "L", "H"): "²¹⁴",
-    ("H", "L", "H"): "⁴¹⁴",
-    ("L", "H", "L"): "²⁴²",
-    ("L", "M", "L"): "¹³¹",
-    ("M", "H", "M"): "³⁵³",
-    ("H", "M", "H"): "⁵³⁵",
-    ("L", "M", "H"): "¹³⁵",
-    ("H", "M", "L"): "⁵³¹",
-}
-
-
-def is_chao_tone_token(token: str) -> bool:
-    """Return True iff ``token`` is a standalone 1–3 digit Chao pitch token (superscript or bar)."""
-    if not (1 <= len(token) <= 3):
-        return False
-    return all(ch in _CHAO_SUPERSCRIPT_TO_INT for ch in token) or all(
-        ch in _CHAO_BAR_TO_INT for ch in token
-    )
-
-
-def parse_chao_tone(token: str) -> tuple[int, ...]:
-    """Parse a 1–3 digit standalone Chao tone token into integer pitch levels (1..5)."""
-    if 1 <= len(token) <= 3:
-        if all(ch in _CHAO_SUPERSCRIPT_TO_INT for ch in token):
-            return tuple(_CHAO_SUPERSCRIPT_TO_INT[ch] for ch in token)
-        if all(ch in _CHAO_BAR_TO_INT for ch in token):
-            return tuple(_CHAO_BAR_TO_INT[ch] for ch in token)
-    raise ValueError(
-        f"Invalid Chao tone token {token!r}: expected 1–3 Chao digits (¹–⁵ or ˩–˥)"
-    )
-
-
-def format_chao_tone(levels: Sequence[int], *, use_bars: bool = False) -> str:
-    """Format 1–3 integer pitch levels (1..5) into a standalone Chao tone token."""
-    if not (1 <= len(levels) <= 3):
-        raise ValueError(f"Chao tone requires 1–3 levels, got {len(levels)}")
-    table = _INT_TO_CHAO_BAR if use_bars else _INT_TO_CHAO_SUPERSCRIPT
-    chars: list[str] = []
-    for lvl in levels:
-        if isinstance(lvl, bool) or not isinstance(lvl, int) or lvl not in table:
-            raise ValueError(f"Chao pitch level must be an int in 1..5, got {lvl!r}")
-        chars.append(table[lvl])
-    return "".join(chars)
-
-
-def normalize_tone_targets(
-    targets: Sequence[ToneLevel],
-    *,
-    max_targets: int = 3,
-    collapse_adjacent: bool = True,
-) -> tuple[ToneLevel, ...]:
-    """Normalize an ``H``/``M``/``L`` tone target sequence under ``max_targets`` (exact SynthPhylo port)."""
-    if not (1 <= max_targets <= 3):
-        raise ValueError(f"max_targets must be in 1..3, got {max_targets}")
-    if not targets:
-        raise ValueError("Tone autosegment sequence must be non-empty")
-    validated: list[ToneLevel] = []
-    for item in targets:
-        if item not in ("H", "M", "L"):
-            raise ValueError(
-                f"Invalid tone autosegment level {item!r}; expected 'H', 'M', or 'L'"
-            )
-        if collapse_adjacent and validated and validated[-1] == item:
-            continue
-        validated.append(item)
-    if len(validated) > max_targets:
-        if max_targets == 1:
-            validated = [validated[0]]
-        elif max_targets == 2:
-            # Preserve contour endpoints (onset and offset) when simplifying 3+ targets to 2.
-            validated = [validated[0], validated[-1]]
-        else:
-            validated = [validated[0], validated[len(validated) // 2], validated[-1]]
-        if collapse_adjacent:
-            deduped: list[ToneLevel] = []
-            for item in validated:
-                if not deduped or deduped[-1] != item:
-                    deduped.append(item)
-            validated = deduped
-    return tuple(validated)
-
-
-def chao_to_targets(chao: str, *, max_targets: int = 3) -> tuple[ToneLevel, ...]:
-    """Convert a Chao pitch token (e.g. ``'¹³'``, ``'⁵⁵'``) into normalized ``H``/``M``/``L`` targets."""
-    levels = parse_chao_tone(chao)
-    raw: list[ToneLevel] = []
-    for lvl in levels:
-        if lvl >= 4:
-            raw.append("H")
-        elif lvl <= 2:
-            raw.append("L")
-        else:
-            raw.append("M")
-    return normalize_tone_targets(tuple(raw), max_targets=max_targets)
-
-
-def realize_tone_autosegment(
-    targets: Sequence[ToneLevel],
-    *,
-    max_targets: int = 3,
-    use_bars: bool = False,
-) -> str:
-    """Realize an ``H``/``M``/``L`` autosegment sequence as a standalone Chao tone token."""
-    norm = normalize_tone_targets(targets, max_targets=max_targets)
-    if norm in _DEFAULT_CHAO_REALIZATION_TABLE:
-        chao = _DEFAULT_CHAO_REALIZATION_TABLE[norm]
-        if len(chao) > max_targets:
-            chao = chao[0] if max_targets == 1 else chao[:max_targets]
-        if use_bars:
-            return format_chao_tone(parse_chao_tone(chao), use_bars=True)
-        return chao
-    level_map: dict[ToneLevel, int] = {"L": 1, "M": 3, "H": 5}
-    if len(norm) == 1:
-        lvl = level_map[norm[0]]
-        return (
-            format_chao_tone((lvl,), use_bars=use_bars)
-            if max_targets == 1
-            else format_chao_tone((lvl, lvl), use_bars=use_bars)
-        )
-    return format_chao_tone(tuple(level_map[t] for t in norm), use_bars=use_bars)
-
-
-def _chao_levels_2digit(contour: str | None) -> tuple[int, ...] | None:
-    """Parse a Chao contour into a >= 2-digit pitch tuple (duplicating 1-digit level tones)."""
-    if not contour or not is_chao_tone_token(contour):
-        return None
-    lvls = parse_chao_tone(contour)
-    if not lvls:
-        return None
-    if len(lvls) == 1:
-        return (lvls[0], lvls[0])
-    return lvls
-
-
-def _chao_pitch_endpoint_distance(
-    lvls_a: tuple[int, ...],
-    lvls_b: tuple[int, ...],
-) -> float:
-    """2-digit Chao pitch mean + start/end endpoint distance (exact SynthPhylo metric)."""
-    mean_a = sum(lvls_a) / float(len(lvls_a))
-    mean_b = sum(lvls_b) / float(len(lvls_b))
-    return abs(mean_a - mean_b) + 0.5 * (
-        abs(lvls_a[0] - lvls_b[0]) + abs(lvls_a[-1] - lvls_b[-1])
-    )
-
-
-def resolve_redocked_tone_category(
-    source_contour: str | None,
-    host_contour: str | None,
-    tone_realization_map: Mapping[str, str] | None,
-    *,
-    fallback_category: str | None = None,
-) -> str:
-    """Map a coalesced/redocked tone onto the nearest active category in ``tone_realization_map``.
-
-    Exact port of SynthPhylo ``prosody.resolve_redocked_tone_category``: uses 2-digit
-    Chao pitch mean + start/end endpoint distance from ``source_contour`` with
-    ``host_contour`` distance and lexicographic category name as tie-breakers.
-    """
-    tmap = tone_realization_map or {}
-    valid_items = [
-        (cat, chao)
-        for cat, chao in tmap.items()
-        if cat and not cat.upper().startswith("REDOCKED")
-    ]
-    if not valid_items and tmap:
-        valid_items = [(cat, chao) for cat, chao in tmap.items() if cat]
-
-    if valid_items:
-        src_lvls = _chao_levels_2digit(source_contour)
-        host_lvls = _chao_levels_2digit(host_contour)
-        primary_lvls = src_lvls if src_lvls is not None else host_lvls
-        if primary_lvls is not None:
-            scored: list[tuple[float, float, str]] = []
-            for cat, chao in valid_items:
-                cand_lvls = _chao_levels_2digit(chao)
-                if cand_lvls is None:
-                    continue
-                d_primary = _chao_pitch_endpoint_distance(primary_lvls, cand_lvls)
-                d_tie = (
-                    _chao_pitch_endpoint_distance(host_lvls, cand_lvls)
-                    if (src_lvls is not None and host_lvls is not None)
-                    else 0.0
-                )
-                scored.append((d_primary, d_tie, cat))
-            if scored:
-                scored.sort(key=lambda item: (item[0], item[1], item[2]))
-                return scored[0][2]
-        for pref in ("A", "A1", "A2", "R1", "H", "M"):
-            if any(cat == pref for cat, _ in valid_items):
-                return pref
-        return sorted(cat for cat, _ in valid_items)[0]
-
-    if fallback_category and not fallback_category.upper().startswith("REDOCKED"):
-        return fallback_category
-    ref_lvls = _chao_levels_2digit(source_contour) or _chao_levels_2digit(host_contour)
-    if ref_lvls is not None:
-        if ref_lvls[0] > ref_lvls[-1]:
-            return "C"
-        if ref_lvls[0] < ref_lvls[-1]:
-            return "B"
-        mean_p = sum(ref_lvls) / float(len(ref_lvls))
-        return "H" if mean_p >= 4.0 else ("L" if mean_p <= 2.0 else "A")
-    return "A"
 
 
 def _normalize_tone_inventory_map(
@@ -399,118 +188,39 @@ def _collect_attested_chao_tones(
     return found
 
 
-def merge_coalesced_tones(
-    t_left: str,
-    t_right: str,
-    *,
-    tone_map: Mapping[str, str] | None = None,
-    max_targets: int | None = None,
-) -> str:
-    """Merge two coalesced vowel tones using SynthPhylo's exact 4-step temporal algorithm.
-
-    1. Parse ``t_left`` and ``t_right`` with ``chao_to_targets`` and concatenate in
-       temporal order (``left_targets + right_targets``).
-    2. Run ``normalize_tone_targets(..., max_targets=max_t)`` (collapsing adjacent
-       identical targets and preserving onset/offset endpoints when over ``max_t``).
-    3. Realize via ``tone_map["".join(norm_targets)]`` if present and valid, else
-       ``realize_tone_autosegment(norm_targets, max_targets=max_t)``.
-    4. When ``tone_map`` is non-empty and ``contour_changed`` or ``t_left`` is absent
-       from ``tone_map``, snap onto the active inventory via
-       ``resolve_redocked_tone_category``.
-    """
-    if not (is_chao_tone_token(t_left) and is_chao_tone_token(t_right)):
-        if (
-            t_left
-            and t_right
-            and set(t_left) <= {"H", "M", "L"}
-            and set(t_right) <= {"H", "M", "L"}
-        ):
-            cap = max(1, min(3, int(max_targets))) if max_targets is not None else 2
-            left_hml: tuple[ToneLevel, ...] = tuple(t_left)  # type: ignore[assignment]
-            right_hml: tuple[ToneLevel, ...] = tuple(t_right)  # type: ignore[assignment]
-            return "".join(
-                normalize_tone_targets(left_hml + right_hml, max_targets=cap)
+def _parse_tone_split_map(raw_inner: str, directive_name: str) -> tuple[tuple[str, str], ...]:
+    """Parse ``{old_chao>new_chao, ⁴⁴@checked>⁵⁵, Ø>⁵⁵}`` register split map."""
+    entries: list[tuple[str, str]] = []
+    for raw_item in raw_inner.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if ">" not in item:
+            raise ValueError(
+                f"Expected 'old>new' entry in {directive_name}:={{{raw_inner}}}, got {item!r}"
             )
-        return t_left
-
-    tmap: dict[str, str] = {
-        str(k): str(v)
-        for k, v in (tone_map or {}).items()
-        if k and v and is_chao_tone_token(str(v))
-    }
-    use_bars = (
-        all(ch in _CHAO_BAR_TO_INT for ch in t_left)
-        and all(ch in _CHAO_BAR_TO_INT for ch in t_right)
-        and not any(
-            ch in _CHAO_SUPERSCRIPT_TO_INT for val in tmap.values() for ch in val
-        )
-    )
-    if max_targets is not None:
-        max_t = max(1, min(3, int(max_targets)))
-    else:
-        observed = [*tmap.values(), t_left, t_right]
-        max_len = max((len(tok) for tok in observed), default=2)
-        max_t = 3 if max_len >= 3 else (2 if max_len == 2 else 1)
-
-    left_targets = chao_to_targets(t_left, max_targets=max_t)
-    right_targets = chao_to_targets(t_right, max_targets=max_t)
-    norm_targets = normalize_tone_targets(
-        left_targets + right_targets,
-        max_targets=max_t,
-    )
-
-    seq_key = "".join(norm_targets)
-    if (
-        seq_key in tmap
-        and is_chao_tone_token(tmap[seq_key])
-        and len(tmap[seq_key]) <= max_t
-        and (max_t == 1 or len(tmap[seq_key]) >= 2)
-    ):
-        new_chao = tmap[seq_key]
-    else:
-        new_chao = realize_tone_autosegment(
-            norm_targets,
-            max_targets=max_t,
-            use_bars=use_bars,
-        )
-        if max_t >= 2 and len(new_chao) == 1:
-            new_chao = new_chao + new_chao
-
-    if tmap:
-        def _canon_chao(tok: str) -> str:
-            return (
-                tok + tok
-                if (max_t >= 2 and len(tok) == 1 and is_chao_tone_token(tok))
-                else tok
+        lhs_part, rhs_part = item.split(">", 1)
+        lhs_clean = unicodedata.normalize("NFC", lhs_part.strip())
+        rhs_clean = unicodedata.normalize("NFC", rhs_part.strip())
+        if not lhs_clean or not rhs_clean:
+            raise ValueError(
+                f"Empty side in {directive_name} entry {item!r}"
             )
+        # Normalize gap aliases (`∅`, `0`, `NONE`, `null`) to canonical `Ø` (preserving `@checked`/`@smooth`).
+        if "@" in lhs_clean:
+            base_l, qual_l = lhs_clean.split("@", 1)
+            base_l = "Ø" if base_l.strip() in _GAP_TOKENS else base_l.strip()
+            lhs_clean = f"{base_l}@{qual_l.strip().lower()}"
+        elif lhs_clean in _GAP_TOKENS:
+            lhs_clean = "Ø"
+        if rhs_clean in _GAP_TOKENS:
+            rhs_clean = "Ø"
+        entries.append((lhs_clean, rhs_clean))
+    if not entries:
+        raise ValueError(f"Empty {directive_name} mapping '{{{raw_inner}}}'")
+    return tuple(entries)
 
-        t_left_canon = _canon_chao(t_left)
-        left_cat = next(
-            (
-                cat
-                for cat, chao in tmap.items()
-                if cat
-                and not cat.upper().startswith("REDOCKED")
-                and _canon_chao(chao) == t_left_canon
-            ),
-            None,
-        )
-        contour_changed = norm_targets != left_targets or new_chao != t_left
-        if contour_changed or left_cat is None or left_cat not in tmap:
-            new_cat = resolve_redocked_tone_category(
-                new_chao,
-                t_left,
-                tmap,
-                fallback_category=left_cat,
-            )
-        else:
-            new_cat = left_cat
-        if new_cat in tmap and is_chao_tone_token(tmap[new_cat]):
-            new_chao = tmap[new_cat]
-            if max_t >= 2 and len(new_chao) == 1:
-                new_chao = new_chao + new_chao
 
-    return new_chao
 _SYLLABLE_GRAMMAR_INT_KEYS: frozenset[str] = frozenset({"max_onset", "max_coda"})
 _SYLLABLE_GRAMMAR_BOOL_KEYS: frozenset[str] = frozenset(
     {
@@ -520,6 +230,8 @@ _SYLLABLE_GRAMMAR_BOOL_KEYS: frozenset[str] = frozenset(
         "sonority_sequencing",
         "allow_initial_geminates",
         "allow_medial_liquid",
+        "compound_boundary_opaque",
+        "affix_boundary_transparent",
     }
 )
 _SYLLABLE_GRAMMAR_KEY_ALIASES: Mapping[str, str] = {
@@ -575,10 +287,12 @@ def _parse_syllable_grammar_overrides(raw: str) -> _GrammarOverrides:
         raise ValueError("Empty syllable grammar parameter specification")
     if len(parts) == 1 and parts[0].lower() in {"default", "reset"}:
         return (
+            ("affix_boundary_transparent", DEFAULT_SYLLABLE_GRAMMAR.affix_boundary_transparent),
             ("allow_initial_geminates", DEFAULT_SYLLABLE_GRAMMAR.allow_initial_geminates),
             ("allow_medial_glide", DEFAULT_SYLLABLE_GRAMMAR.allow_medial_glide),
             ("allow_medial_liquid", DEFAULT_SYLLABLE_GRAMMAR.allow_medial_liquid),
             ("allow_s_appendix", DEFAULT_SYLLABLE_GRAMMAR.allow_s_appendix),
+            ("compound_boundary_opaque", DEFAULT_SYLLABLE_GRAMMAR.compound_boundary_opaque),
             ("licensed_onset_classes", DEFAULT_SYLLABLE_GRAMMAR.licensed_onset_classes),
             ("max_coda", DEFAULT_SYLLABLE_GRAMMAR.max_coda),
             ("max_onset", DEFAULT_SYLLABLE_GRAMMAR.max_onset),
@@ -1185,10 +899,11 @@ def _infer_operation(
     tier: ProsodicTier,
     coupled_tone: str | None,
     coupled_register: str | None,
+    has_tone_split: bool = False,
 ) -> ForwardRuleOperation:
     if coupled_tone is not None:
         return ForwardRuleOperation.TONOGENESIS_CODA
-    if coupled_register is not None:
+    if coupled_register is not None or has_tone_split:
         return ForwardRuleOperation.REGISTROGENESIS_ONSET
     if tier == ProsodicTier.VOWEL:
         return ForwardRuleOperation.VOWEL_HARMONY
@@ -1349,9 +1064,48 @@ def parse_forward_rule(
             notes=notes,
         )
 
-    # Extract coupled prosodic directives (`& TONE:=⁴`, `& REGISTER:=L`) anywhere on RHS/env.
+    # Extract coupled prosodic directives (`& TONE:=⁴`, `& REGISTER:=L`,
+    # `& AFFIX_TONE:=toneless` / `[affix_tone=toneless]`, `& TONE_SPLIT_H:={...}`,
+    # `& TONE_SPLIT_L:={...}`, `& SONORANT_REGISTER:=low|high`) anywhere on RHS/env.
     coupled_tone: str | None = None
     coupled_register: str | None = None
+    affix_tone_policy: str | None = None
+    tone_split_high: tuple[tuple[str, str], ...] = ()
+    tone_split_low: tuple[tuple[str, str], ...] = ()
+    sonorant_register: Literal["low", "high"] = "low"
+
+    m_tsh = _TONE_SPLIT_H_RE.search(rhs_and_env)
+    if m_tsh:
+        tone_split_high = _parse_tone_split_map(m_tsh.group(1), "TONE_SPLIT_H")
+        rhs_and_env = _TONE_SPLIT_H_RE.sub("", rhs_and_env).strip()
+    m_tsl = _TONE_SPLIT_L_RE.search(rhs_and_env)
+    if m_tsl:
+        tone_split_low = _parse_tone_split_map(m_tsl.group(1), "TONE_SPLIT_L")
+        rhs_and_env = _TONE_SPLIT_L_RE.sub("", rhs_and_env).strip()
+    m_aff = _COUPLED_AFFIX_TONE_RE.search(rhs_and_env)
+    if m_aff:
+        raw_aff = m_aff.group(1).strip().lower()
+        if raw_aff not in _VALID_AFFIX_TONE_POLICIES:
+            raise ValueError(
+                f"Unsupported AFFIX_TONE policy {raw_aff!r} in {dsl!r}; "
+                f"expected one of {sorted(_VALID_AFFIX_TONE_POLICIES)}"
+            )
+        affix_tone_policy = raw_aff
+        rhs_and_env = _COUPLED_AFFIX_TONE_RE.sub("", rhs_and_env).strip()
+    m_baff = _BRACKET_AFFIX_TONE_RE.search(rhs_and_env)
+    if m_baff:
+        raw_aff = m_baff.group(1).strip().lower()
+        if raw_aff not in _VALID_AFFIX_TONE_POLICIES:
+            raise ValueError(
+                f"Unsupported affix_tone policy {raw_aff!r} in {dsl!r}; "
+                f"expected one of {sorted(_VALID_AFFIX_TONE_POLICIES)}"
+            )
+        affix_tone_policy = raw_aff
+        rhs_and_env = _BRACKET_AFFIX_TONE_RE.sub("", rhs_and_env).strip()
+    m_son = _SONORANT_REG_RE.search(rhs_and_env)
+    if m_son:
+        sonorant_register = m_son.group(1).strip().lower()  # type: ignore[assignment]
+        rhs_and_env = _SONORANT_REG_RE.sub("", rhs_and_env).strip()
     m_tone = _COUPLED_TONE_RE.search(rhs_and_env)
     if m_tone:
         coupled_tone = unicodedata.normalize("NFC", m_tone.group(1).strip())
@@ -1412,8 +1166,14 @@ def parse_forward_rule(
         else (tier if isinstance(tier, ProsodicTier) else ProsodicTier(str(tier).lower()))
     )
 
+    has_tone_split = bool(tone_split_high or tone_split_low)
     inferred_op = _infer_operation(
-        targets, replacements, resolved_tier, coupled_tone, coupled_register
+        targets,
+        replacements,
+        resolved_tier,
+        coupled_tone,
+        coupled_register,
+        has_tone_split=has_tone_split,
     )
     requested_op: ForwardRuleOperation | None = None
     if operation is not None:
@@ -1496,9 +1256,14 @@ def parse_forward_rule(
         raise ValueError(
             f"TONOGENESIS_CODA rule {dsl!r} requires coupled '& TONE:=<value>'"
         )
-    if resolved_op == ForwardRuleOperation.REGISTROGENESIS_ONSET and coupled_register is None:
+    if (
+        resolved_op == ForwardRuleOperation.REGISTROGENESIS_ONSET
+        and coupled_register is None
+        and not has_tone_split
+    ):
         raise ValueError(
-            f"REGISTROGENESIS_ONSET rule {dsl!r} requires coupled '& REGISTER:=H|L'"
+            f"REGISTROGENESIS_ONSET rule {dsl!r} requires coupled '& REGISTER:=H|L' "
+            "or '& TONE_SPLIT_H:={...}' / '& TONE_SPLIT_L:={...}'"
         )
     if any(r.kind == "set_map" for r in replacements) and resolved_op not in {
         ForwardRuleOperation.SUBSTITUTE,
@@ -1525,6 +1290,10 @@ def parse_forward_rule(
         environment_prosodic_side=env_prosodic_side,
         coupled_tone_value=coupled_tone,
         coupled_register_value=coupled_register,  # type: ignore[arg-type]
+        affix_tone_policy=affix_tone_policy,  # type: ignore[arg-type]
+        tone_split_high=tone_split_high,
+        tone_split_low=tone_split_low,
+        sonorant_register=sonorant_register,
         syllable_grammar_overrides=rule_grammar_overrides,
         respect_compound_boundary=respect_compound_boundary,
         notes=notes,
@@ -1541,6 +1310,7 @@ class ForwardRuleEngine:
         candidate_inventory: Iterable[str] | None = None,
         syllable_grammar: SyllableGrammar | None = None,
         tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+        tone_constraint_config: ToneConstraintConfig | Mapping[str, Any] | None = None,
     ) -> None:
         self.phoneme_classes: dict[str, tuple[str, ...]] = {
             cid: tuple(members) for cid, members in (phoneme_classes or {}).items()
@@ -1556,6 +1326,17 @@ class ForwardRuleEngine:
             if tone_inventory is not None
             else None
         )
+        self.tone_constraint_config: ToneConstraintConfig | None = (
+            ToneConstraintConfig.from_mapping(tone_constraint_config)
+        )
+
+    def _resolve_tone_constraint_config(
+        self,
+        override: ToneConstraintConfig | Mapping[str, Any] | None = None,
+    ) -> ToneConstraintConfig | None:
+        if override is not None:
+            return ToneConstraintConfig.from_mapping(override)
+        return self.tone_constraint_config
 
     def _resolve_active_tone_map(
         self,
@@ -2215,6 +1996,43 @@ class ForwardRuleEngine:
 
         return sorted(set(orphaned))
 
+    @staticmethod
+    def _rule_targets_explicit_tone(rule: ParsedForwardRule) -> bool:
+        for matcher in rule.targets:
+            if matcher.kind == "class" and matcher.class_id == "TONE":
+                return True
+            if matcher.kind in ("literal", "disjunction") and any(
+                is_tone_token(lit) for lit in matcher.literals
+            ):
+                return True
+            if matcher.feature_predicates and any(
+                "high_tone" in fp or "hitone" in fp for fp in matcher.feature_predicates
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _resolve_tone_split_target(
+        split_map: Mapping[str, str],
+        old_chao: str | None,
+        *,
+        is_checked: bool,
+    ) -> str | None:
+        """Resolve register split mapping for ``(old_chao, is_checked)`` (``'Ø'`` -> ``None``)."""
+        old_key = old_chao if old_chao is not None else "Ø"
+        raw_out: str | None = None
+        if is_checked and f"{old_key}@checked" in split_map:
+            raw_out = split_map[f"{old_key}@checked"]
+        elif (not is_checked) and f"{old_key}@smooth" in split_map:
+            raw_out = split_map[f"{old_key}@smooth"]
+        elif old_key in split_map:
+            raw_out = split_map[old_key]
+        else:
+            return old_chao
+        if raw_out in _GAP_TOKENS:
+            return None
+        return raw_out
+
     def _apply_prosodic_coupled(
         self,
         rule: ParsedForwardRule,
@@ -2222,8 +2040,337 @@ class ForwardRuleEngine:
         prosody: ProsodicWordStructure,
         analysis: FormAnalysis | None,
         form_id: str,
+        *,
+        syllable_grammar: SyllableGrammar | None = None,
+        tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+        tone_constraint_config: ToneConstraintConfig | None = None,
+        active_stress_policy: str | None = None,
     ) -> ForwardFormStep:
         """Execute ``TONOGENESIS_CODA`` or ``REGISTROGENESIS_ONSET`` syllable-by-syllable."""
+        eff_grammar = (
+            syllable_grammar
+            if syllable_grammar is not None
+            else DEFAULT_SYLLABLE_GRAMMAR
+        )
+        cfg = tone_constraint_config
+        eff_affix_policy = rule.affix_tone_policy or (
+            cfg.affix_tone_policy if cfg is not None else None
+        )
+        has_tone_split = bool(rule.tone_split_high or rule.tone_split_low)
+
+        # Autosegmental Chao path for:
+        # 1) REGISTROGENESIS_ONSET with explicit TONE_SPLIT_H / TONE_SPLIT_L maps, OR
+        # 2) TONOGENESIS_CODA with Chao tone + (AFFIX_TONE:=toneless or tone_constraint_config).
+        use_autoseg_reg = (
+            rule.operation == ForwardRuleOperation.REGISTROGENESIS_ONSET
+            and has_tone_split
+        )
+        use_autoseg_tono = (
+            rule.operation == ForwardRuleOperation.TONOGENESIS_CODA
+            and rule.coupled_tone_value is not None
+            and is_chao_tone_token(rule.coupled_tone_value)
+            and (eff_affix_policy is not None or cfg is not None)
+        )
+
+        if use_autoseg_reg or use_autoseg_tono:
+            (
+                bare_segs,
+                orig_of_bare,
+                docked_chao,
+                was_checked,
+                _had_tone_after,
+                bare_prosody,
+            ) = extract_nucleus_docked_tones(segments, prosody)
+
+            active_tone_map = self._resolve_active_tone_map(
+                tone_inventory=tone_inventory,
+                fallback_streams=(
+                    segments,
+                    (rule.coupled_tone_value,) if rule.coupled_tone_value else None,
+                    tuple(v for _, v in rule.tone_split_high if is_chao_tone_token(v)),
+                    tuple(v for _, v in rule.tone_split_low if is_chao_tone_token(v)),
+                ),
+            )
+            affix_roles = identify_affix_token_roles(
+                bare_segs,
+                docked_tone_by_idx=docked_chao,
+                analysis=analysis,
+                orig_idx_of_bare=orig_of_bare,
+                respect_compound_boundary=rule.respect_compound_boundary,
+            )
+            equipollent = (
+                is_equipollent_syllable_tone_system(cfg.tone_domain, active_tone_map)
+                if cfg is not None
+                else False
+            )
+            minor_nuc_indices: set[int] = set()
+            if cfg is not None and cfg.minor_presyllable_neutral and not equipollent:
+                for dom_syls, dom_has_stress in _group_syllables_by_domain(
+                    bare_segs, bare_prosody, eff_grammar
+                ):
+                    dlen = len(dom_syls)
+                    for spos, dsyl in enumerate(dom_syls):
+                        if dsyl.nucleus_indices and _is_reduced_minor_presyllable(
+                            dsyl,
+                            dlen,
+                            spos,
+                            bare_segs,
+                            domain_has_explicit_stress=dom_has_stress,
+                            minor_presyllable_neutral=True,
+                        ):
+                            minor_nuc_indices.add(dsyl.nucleus_indices[0])
+
+            bare_spans: list[tuple[int, int, tuple[str, ...]]] = []
+            new_chao_by_bare: dict[int, str] = dict(docked_chao)
+            target_matcher = rule.targets[0]
+            split_h = dict(rule.tone_split_high)
+            split_l = dict(rule.tone_split_low)
+            any_trigger_matched = False
+
+            for syl in bare_prosody.syllables:
+                nuc_idx = syl.nucleus_indices[0] if syl.nucleus_indices else None
+                is_affix_syl = (
+                    eff_affix_policy == "toneless"
+                    and nuc_idx is not None
+                    and nuc_idx in affix_roles
+                )
+                is_minor_syl = nuc_idx is not None and nuc_idx in minor_nuc_indices
+
+                if use_autoseg_tono:
+                    matched_indices: list[int] = []
+                    for idx in reversed(syl.coda_indices):
+                        if self._matches_token(
+                            target_matcher, bare_segs[idx], bare_prosody, idx
+                        ) and self._environment_matches(
+                            rule, bare_segs, bare_prosody, idx, idx + 1
+                        ):
+                            matched_indices.append(idx)
+                            break
+                    if not matched_indices:
+                        continue
+                    any_trigger_matched = True
+                    for m_idx in matched_indices:
+                        rep = self._materialize_replacement(rule, (bare_segs[m_idx],))
+                        if rep != (bare_segs[m_idx],):
+                            bare_spans.append((m_idx, m_idx + 1, rep))
+                    if (
+                        not is_affix_syl
+                        and not is_minor_syl
+                        and nuc_idx is not None
+                        and rule.coupled_tone_value is not None
+                    ):
+                        new_chao_by_bare[nuc_idx] = rule.coupled_tone_value
+                else:
+                    # REGISTROGENESIS_ONSET with TONE_SPLIT_H / TONE_SPLIT_L
+                    matched_voiced: list[int] = []
+                    has_implosive = False
+                    for idx in syl.onset_indices:
+                        if is_implosive_token(bare_segs[idx]):
+                            has_implosive = True
+                            continue
+                        if self._matches_token(
+                            target_matcher, bare_segs[idx], bare_prosody, idx
+                        ) and self._environment_matches(
+                            rule, bare_segs, bare_prosody, idx, idx + 1
+                        ):
+                            matched_voiced.append(idx)
+
+                    is_low_register = False
+                    if matched_voiced:
+                        is_low_register = True
+                    elif has_implosive:
+                        is_low_register = False
+                    elif syl.onset_indices:
+                        fv0 = parse_bipa_segment(bare_segs[syl.onset_indices[0]]).features
+                        if fv0["sonorant"] == "+" and fv0["voice"] == "+":
+                            is_low_register = rule.sonorant_register == "low"
+
+                    for m_idx in matched_voiced:
+                        rep = self._materialize_replacement(rule, (bare_segs[m_idx],))
+                        if rep != (bare_segs[m_idx],):
+                            bare_spans.append((m_idx, m_idx + 1, rep))
+                            any_trigger_matched = True
+
+                    if is_affix_syl or is_minor_syl or nuc_idx is None:
+                        if is_affix_syl and nuc_idx is not None:
+                            new_chao_by_bare.pop(nuc_idx, None)
+                        continue
+
+                    old_chao = docked_chao.get(nuc_idx)
+                    coda_toks = [bare_segs[i] for i in syl.coda_indices]
+                    syl_chk = is_checked_syllable_tokens(coda_toks)
+                    smap = split_l if is_low_register else split_h
+                    mapped_chao = self._resolve_tone_split_target(
+                        smap, old_chao, is_checked=syl_chk
+                    )
+                    if mapped_chao != old_chao:
+                        any_trigger_matched = True
+                    if mapped_chao is None:
+                        new_chao_by_bare.pop(nuc_idx, None)
+                    else:
+                        new_chao_by_bare[nuc_idx] = mapped_chao
+
+            if not any_trigger_matched and not bare_spans:
+                return ForwardFormStep(
+                    rule_id=rule.rule_id,
+                    operation=rule.operation,
+                    dsl=rule.dsl,
+                    input_segments=segments,
+                    output_segments=segments,
+                    status=ApplicationStatus.TARGET_ABSENT,
+                    locations=(),
+                    applied=False,
+                    remapped_analysis=analysis,
+                    explanation=f"{rule.operation.value}: no matching syllable trigger",
+                )
+
+            bare_spans.sort(key=lambda sp: (sp[0], sp[1]))
+            non_ov_bare: list[tuple[int, int, tuple[str, ...]]] = []
+            chk_c = 0
+            for sp in bare_spans:
+                if sp[0] < chk_c:
+                    continue
+                non_ov_bare.append(sp)
+                chk_c = sp[1]
+
+            orphaned_dashes = self._find_orphaned_affix_boundary_indices(
+                bare_segs, non_ov_bare
+            )
+            if orphaned_dashes:
+                for d_idx in orphaned_dashes:
+                    non_ov_bare.append((d_idx, d_idx + 1, ()))
+                non_ov_bare.sort(key=lambda sp: (sp[0], sp[1]))
+
+            bare_out_list: list[str] = []
+            kept_bare_to_out: dict[int, int] = {}
+            unchanged_orig_to_bare_out: list[tuple[int, int]] = []
+            cursor = 0
+            for bs, be, rep_toks in non_ov_bare:
+                for k in range(cursor, bs):
+                    out_k = len(bare_out_list)
+                    bare_out_list.append(bare_segs[k])
+                    kept_bare_to_out[k] = out_k
+                    unchanged_orig_to_bare_out.append((orig_of_bare[k], out_k))
+                out_start = len(bare_out_list)
+                bare_out_list.extend(rep_toks)
+                if be - bs == 1 and len(rep_toks) == 1:
+                    kept_bare_to_out[bs] = out_start
+                cursor = be
+            for k in range(cursor, len(bare_segs)):
+                out_k = len(bare_out_list)
+                bare_out_list.append(bare_segs[k])
+                kept_bare_to_out[k] = out_k
+                unchanged_orig_to_bare_out.append((orig_of_bare[k], out_k))
+
+            bare_out = tuple(bare_out_list)
+            if not any(t not in MORPHOLOGICAL_BOUNDARY_TOKENS for t in bare_out):
+                return ForwardFormStep(
+                    rule_id=rule.rule_id,
+                    operation=rule.operation,
+                    dsl=rule.dsl,
+                    input_segments=segments,
+                    output_segments=segments,
+                    status=ApplicationStatus.WOULD_EMPTY_FORM,
+                    locations=(),
+                    applied=False,
+                    remapped_analysis=analysis,
+                    explanation="coupled prosodic rule refused: would empty segmental stem",
+                )
+
+            if (
+                active_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+                and bare_out != bare_segs
+                and not self._rule_explicitly_targets_stress(rule)
+            ):
+                bare_out = self._apply_stress_policy_to_segments(
+                    bare_out,
+                    active_stress_policy,
+                    respect_compound_boundary=rule.respect_compound_boundary,
+                    syllable_grammar=eff_grammar,
+                )
+
+            # Project tones onto bare_out indices.
+            tones_out: dict[int, tuple[str | None, str]] = {}
+            was_chk_out: dict[int, bool] = {}
+            for old_b, chao_val in new_chao_by_bare.items():
+                if old_b in kept_bare_to_out:
+                    new_b = kept_bare_to_out[old_b]
+                    was_chk_out[new_b] = was_checked.get(old_b, False)
+                    tones_out[new_b] = (None, chao_val)
+
+            if cfg is not None:
+                aff_roles_out = identify_affix_token_roles(
+                    bare_out,
+                    docked_tone_by_idx=tones_out,
+                    respect_compound_boundary=rule.respect_compound_boundary,
+                )
+                tones_out = reconcile_and_constrain_tones(
+                    bare_out,
+                    tones_out,
+                    was_checked_by_nuc=was_chk_out,
+                    tone_map=active_tone_map,
+                    config=cfg,
+                    syllable_grammar=eff_grammar,
+                    affix_roles=aff_roles_out,
+                )
+
+            final_chao_map = {nid: ch for nid, (_, ch) in tones_out.items()}
+            out_tuple = serialize_bare_with_docked_tones(
+                bare_out, final_chao_map, syllable_grammar=eff_grammar
+            )
+
+            if out_tuple == segments:
+                return ForwardFormStep(
+                    rule_id=rule.rule_id,
+                    operation=rule.operation,
+                    dsl=rule.dsl,
+                    input_segments=segments,
+                    output_segments=segments,
+                    status=ApplicationStatus.TARGET_ABSENT,
+                    locations=(),
+                    applied=False,
+                    remapped_analysis=analysis,
+                    explanation=f"{rule.operation.value}: form unchanged",
+                )
+
+            # Map bare_out indices to final out_tuple indices for anchored MatchLocations.
+            out_idx_of_bare_out: list[int] = []
+            for o_idx, tok in enumerate(out_tuple):
+                if not is_chao_tone_token(tok):
+                    out_idx_of_bare_out.append(o_idx)
+            unchanged_anchors = [
+                (orig_i, out_idx_of_bare_out[b_out_i])
+                for orig_i, b_out_i in unchanged_orig_to_bare_out
+                if b_out_i < len(out_idx_of_bare_out)
+                and segments[orig_i] == out_tuple[out_idx_of_bare_out[b_out_i]]
+            ]
+            locs = build_anchored_match_locations(segments, out_tuple, unchanged_anchors)
+            remapped = analysis
+            if analysis is not None:
+                fr = FormRuleResult(
+                    form_id=form_id,
+                    input_segments=segments,
+                    output_segments=out_tuple,
+                    status=ApplicationStatus.APPLIED,
+                    locations=locs,
+                    explanation=f"{rule.operation.value} applied",
+                )
+                remapped = remap_form_analysis_for_rule(
+                    analysis, rule, fr, lossless=True, rule_id=rule.rule_id
+                )
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=segments,
+                output_segments=out_tuple,
+                status=ApplicationStatus.APPLIED,
+                locations=locs,
+                applied=True,
+                remapped_analysis=remapped,
+                explanation=f"{rule.operation.value} applied on {len(locs)} edit site(s)",
+            )
+
         edits: list[tuple[int, int, tuple[str, ...], str]] = []
         target_matcher = rule.targets[0]
 
@@ -2384,14 +2531,32 @@ class ForwardRuleEngine:
         respect_compound_boundary: bool = True,
         syllable_grammar: SyllableGrammar | None = None,
     ) -> tuple[str, ...]:
-        """Compute primary stress placement for ``policy`` per ``+``-delimited domain."""
-        assert policy in _VALID_STRESS_POLICIES
+        """Compute primary (``ˈ``) and compound secondary (``ˌ``) stress per prosodic domain.
 
-        # Split into `+`-delimited prosodic domains (transparent across `-`).
+        - ``"lexical"`` is a safe no-op returning ``segments`` untouched.
+        - ``"none"`` safely strips stress marks without assigning new stress.
+        - Splits domains matching SynthPhylo ``_domain_spans_from_parts``: on ``+`` when
+          ``respect_compound_boundary and grammar.compound_boundary_opaque`` (default True)
+          and on ``-`` when ``not grammar.affix_boundary_transparent`` (default True).
+        - Across multiple domains (compounds), assigns primary ``ˈ`` to the head domain
+          (rightmost for ``"final"``, leftmost otherwise) and secondary ``ˌ`` to the rest.
+        """
+        policy_norm = policy.strip().lower()
+        if policy_norm == "lexical":
+            return tuple(segments)
+        if policy_norm not in _ALL_STRESS_POLICIES:
+            raise ValueError(
+                f"Unsupported stress policy {policy!r}; expected one of {sorted(_ALL_STRESS_POLICIES)}"
+            )
+
+        gram = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
+        split_plus = respect_compound_boundary and gram.compound_boundary_opaque
+        split_dash = not gram.affix_boundary_transparent
+
         domains: list[tuple[int, int]] = []
         start = 0
         for idx, tok in enumerate(segments):
-            if respect_compound_boundary and tok == "+":
+            if (tok == "+" and split_plus) or (tok == "-" and split_dash):
                 if idx > start:
                     domains.append((start, idx))
                 start = idx + 1
@@ -2399,6 +2564,7 @@ class ForwardRuleEngine:
             domains.append((start, len(segments)))
 
         out = list(segments)
+        stressed_nuclei_in_order: list[int] = []
         for dom_lo, dom_hi in domains:
             # 1. Strip existing ˈ/ˌ from all tokens in this prosodic domain.
             for idx in range(dom_lo, dom_hi):
@@ -2407,31 +2573,33 @@ class ForwardRuleEngine:
                     if cleaned:
                         out[idx] = cleaned
 
-            if policy == "none":
+            if policy_norm == "none":
                 continue
 
-            # 2. Syllabify transparently across `-` inside the domain.
-            dom_non_affix = [
-                idx for idx in range(dom_lo, dom_hi) if out[idx] != "-"
+            # 2. Syllabify transparently across any non-splitting boundaries inside the domain.
+            dom_non_boundary = [
+                idx
+                for idx in range(dom_lo, dom_hi)
+                if out[idx] not in MORPHOLOGICAL_BOUNDARY_TOKENS
             ]
-            if not dom_non_affix:
+            if not dom_non_boundary:
                 continue
             syls = _syllabify_domain(
-                dom_non_affix,
+                dom_non_boundary,
                 out,
                 start_syl_index=0,
                 domain_has_explicit_stress=True,
-                syllable_grammar=syllable_grammar,
+                syllable_grammar=gram,
             )
             num_syls = len(syls)
             if num_syls == 0:
                 continue
 
-            if policy == "initial":
+            if policy_norm == "initial":
                 target_syl = syls[0]
-            elif policy == "final":
+            elif policy_norm == "final":
                 target_syl = syls[-1]
-            elif policy == "penultimate":
+            elif policy_norm == "penultimate":
                 target_syl = syls[max(0, num_syls - 2)]
             else:  # weight_sensitive (matching SynthPhylo _pick_stressed_index)
                 if num_syls == 1:
@@ -2464,8 +2632,21 @@ class ForwardRuleEngine:
                         )
 
             if target_syl.nucleus_indices:
-                nuc_idx = target_syl.nucleus_indices[0]
-                out[nuc_idx] = apply_stress_mark(out[nuc_idx], PRIMARY_STRESS_MARK)
+                stressed_nuclei_in_order.append(target_syl.nucleus_indices[0])
+
+        if stressed_nuclei_in_order:
+            primary_nuc_idx = (
+                stressed_nuclei_in_order[-1]
+                if policy_norm == "final"
+                else stressed_nuclei_in_order[0]
+            )
+            for nuc_idx in stressed_nuclei_in_order:
+                mark = (
+                    PRIMARY_STRESS_MARK
+                    if nuc_idx == primary_nuc_idx
+                    else SECONDARY_STRESS_MARK
+                )
+                out[nuc_idx] = apply_stress_mark(out[nuc_idx], mark)
 
         return tuple(out)
 
@@ -2533,6 +2714,556 @@ class ForwardRuleEngine:
             ),
         )
 
+    def _apply_segmental_with_autosegmental_tones(
+        self,
+        rule: ParsedForwardRule,
+        segments: tuple[str, ...],
+        prosody: ProsodicWordStructure,
+        analysis: FormAnalysis | None,
+        form_id: str,
+        *,
+        syllable_grammar: SyllableGrammar,
+        tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+        tone_constraint_config: ToneConstraintConfig | None = None,
+        active_stress_policy: str | None = None,
+    ) -> ForwardFormStep:
+        """Execute segmental rules on Chao-toned forms with nucleus-docked tone tracking.
+
+        Guarantees:
+        - Docked tones ride with their vowel nuclei across ``SUBSTITUTE``, ``DELETE``,
+          ``EPENTHESIS``, ``COALESCE``, ``SPLIT``, ``METATHESIS``,
+          ``COMPENSATORY_LENGTHENING``, and ``VOWEL_HARMONY``.
+        - ``DELETE`` of a tone-bearing vowel redocks its floating tone within the same
+          ``+``-domain (default ``"left"`` even when ``tone_constraint_config is None``).
+        - When ``tone_constraint_config`` is provided, newly created vowels dock defaults
+          in equipollent omnisyllabic systems and all 4 SynthPhylo intraword passes
+          (checked reopening/licensing, minor ``Cə-`` presyllable neutrality, crowding
+          simplification, and ``sandhi_regime`` / ``WORD_CULMINATIVE``) execute post-rule.
+        - Serializes each tone cleanly post-coda (never crossing ``-``/``+``) and builds
+          exact anchored ``MatchLocation``s for lossless ``FormAnalysis`` remapping.
+        """
+        (
+            bare_segs,
+            orig_of_bare,
+            docked_chao,
+            was_checked,
+            had_tone_after_bare,
+            bare_prosody,
+        ) = extract_nucleus_docked_tones(segments, prosody)
+
+        cfg = tone_constraint_config
+        rule_tones = (rule.coupled_tone_value,) if rule.coupled_tone_value else None
+        active_tone_map = self._resolve_active_tone_map(
+            tone_inventory=tone_inventory,
+            fallback_streams=(segments, rule_tones),
+        )
+        tones_before_by_bare: dict[int, tuple[str | None, str]] = {
+            b_idx: (
+                infer_tone_category(
+                    chao,
+                    is_checked=was_checked.get(b_idx, False),
+                    tone_map=active_tone_map,
+                    checked_tone_categories=(
+                        cfg.checked_tone_categories if cfg is not None else None
+                    ),
+                ),
+                chao,
+            )
+            for b_idx, chao in docked_chao.items()
+        }
+
+        bare_spans: list[tuple[int, int, tuple[str, ...]]] = []
+        status = ApplicationStatus.APPLIED
+        explanation = f"{rule.operation.value} applied"
+
+        # 1. Execute the segmental rule cleanly on bare_segs / bare_prosody.
+        if (
+            rule.operation == ForwardRuleOperation.VOWEL_HARMONY
+            or rule.tier == ProsodicTier.VOWEL
+        ):
+            vh_step = self._apply_vowel_harmony(
+                rule, bare_segs, bare_prosody, None, form_id
+            )
+            if not vh_step.applied:
+                return ForwardFormStep(
+                    rule_id=rule.rule_id,
+                    operation=rule.operation,
+                    dsl=rule.dsl,
+                    input_segments=segments,
+                    output_segments=segments,
+                    status=vh_step.status,
+                    locations=(),
+                    applied=False,
+                    remapped_analysis=analysis,
+                    explanation=vh_step.explanation,
+                )
+            for loc in vh_step.locations:
+                bare_spans.append(
+                    (
+                        loc.start_token,
+                        loc.end_token,
+                        (vh_step.output_segments[loc.start_token],),
+                    )
+                )
+            explanation = vh_step.explanation
+        elif rule.operation == ForwardRuleOperation.EPENTHESIS:
+            inserted = self._materialize_replacement(rule, ())
+            raw_sites: list[int] = []
+            for pos in range(len(bare_segs) + 1):
+                if self._environment_matches(rule, bare_segs, bare_prosody, pos, pos):
+                    raw_sites.append(pos)
+            insert_sites: list[int] = []
+            for pos in raw_sites:
+                if insert_sites and all(
+                    bare_segs[k] == "-" for k in range(insert_sites[-1], pos)
+                ):
+                    continue
+                insert_sites.append(pos)
+            if not insert_sites:
+                return ForwardFormStep(
+                    rule_id=rule.rule_id,
+                    operation=rule.operation,
+                    dsl=rule.dsl,
+                    input_segments=segments,
+                    output_segments=segments,
+                    status=ApplicationStatus.CONTEXT_MISMATCH,
+                    locations=(),
+                    applied=False,
+                    remapped_analysis=analysis,
+                    explanation="epenthesis environment did not match",
+                )
+            for pos in insert_sites:
+                bare_spans.append((pos, pos, inserted))
+            explanation = (
+                f"epenthesis inserted {list(inserted)} at {len(insert_sites)} position(s)"
+            )
+        else:
+            is_coalesce_or_cl = rule.operation in {
+                ForwardRuleOperation.COALESCE,
+                ForwardRuleOperation.COMPENSATORY_LENGTHENING,
+            }
+            target_hits = 0
+            idx = 0
+            while idx < len(bare_segs):
+                found = self._find_target_span(
+                    rule,
+                    bare_segs,
+                    bare_prosody,
+                    idx,
+                    skip_intervening_tones=False,
+                )
+                if found is None:
+                    idx += 1
+                    continue
+                span_end, matched_tokens = found
+                # Mirror SynthPhylo `coal_is_v`: never coalesce across an intervening
+                # input tone boundary when the output is non-syllabic (e.g. C + C -> C).
+                has_internal_tone = any(
+                    k in had_tone_after_bare for k in range(idx, span_end - 1)
+                )
+                rep: tuple[str, ...] | None = None
+                output_is_syllabic = False
+                if has_internal_tone:
+                    if not (
+                        is_coalesce_or_cl
+                        and len(rule.targets) >= 2
+                        and is_vowel_segment(bare_segs[idx])
+                    ):
+                        idx += 1
+                        continue
+                    rep = self._materialize_replacement(rule, matched_tokens)
+                    output_is_syllabic = any(is_vowel_segment(tok) for tok in rep)
+                    if not output_is_syllabic:
+                        idx += 1
+                        continue
+
+                target_hits += 1
+                if self._environment_matches(rule, bare_segs, bare_prosody, idx, span_end):
+                    if rep is None:
+                        rep = self._materialize_replacement(rule, matched_tokens)
+                    if (
+                        rule.operation == ForwardRuleOperation.COMPENSATORY_LENGTHENING
+                        and len(rule.targets) == 2
+                        and len(rep) == 1
+                        and "-" in bare_segs[idx:span_end]
+                    ):
+                        _, dom_end = self._compound_domain_bounds(
+                            bare_segs, idx, rule.respect_compound_boundary
+                        )
+                        affix_continues = False
+                        for k in range(span_end, dom_end):
+                            if bare_segs[k] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                                break
+                            affix_continues = True
+                            break
+                        if affix_continues:
+                            if rep != (bare_segs[idx],):
+                                bare_spans.append((idx, idx + 1, rep))
+                            bare_spans.append((span_end - 1, span_end, ()))
+                        else:
+                            bare_spans.append((idx, span_end, rep))
+                    else:
+                        if rep != bare_segs[idx:span_end]:
+                            bare_spans.append((idx, span_end, rep))
+                    idx = span_end
+                else:
+                    idx += 1
+
+            if target_hits == 0:
+                return ForwardFormStep(
+                    rule_id=rule.rule_id,
+                    operation=rule.operation,
+                    dsl=rule.dsl,
+                    input_segments=segments,
+                    output_segments=segments,
+                    status=ApplicationStatus.TARGET_ABSENT,
+                    locations=(),
+                    applied=False,
+                    remapped_analysis=analysis,
+                    explanation="target absent",
+                )
+            if not bare_spans:
+                return ForwardFormStep(
+                    rule_id=rule.rule_id,
+                    operation=rule.operation,
+                    dsl=rule.dsl,
+                    input_segments=segments,
+                    output_segments=segments,
+                    status=ApplicationStatus.CONTEXT_MISMATCH,
+                    locations=(),
+                    applied=False,
+                    remapped_analysis=analysis,
+                    explanation="target present but environment mismatched or change was vacuous",
+                )
+
+            orphaned_dashes = self._find_orphaned_affix_boundary_indices(
+                bare_segs, bare_spans
+            )
+            if orphaned_dashes:
+                for d_idx in orphaned_dashes:
+                    bare_spans.append((d_idx, d_idx + 1, ()))
+                bare_spans.sort(key=lambda sp: (sp[0], sp[1]))
+
+        # 2. Apply bare_spans to produce bare_out, stress re-docking, and tone projection.
+        bare_spans.sort(key=lambda sp: (sp[0], sp[1]))
+        explicit_stress_target = self._rule_explicitly_targets_stress(rule)
+        deleted_stress_sites: list[tuple[int, int, str]] = []
+        bare_out_list: list[str] = []
+        kept_before_to_after: dict[int, int] = {}
+        deleted_before_indices: set[int] = set()
+        coalesced_out_tones: dict[int, tuple[str | None, str]] = {}
+        was_checked_out: dict[int, bool] = {}
+        new_vowel_out_indices: set[int] = set()
+        unchanged_orig_to_bare_out: list[tuple[int, int]] = []
+        non_zero_atoms = [a for a in rule.replacements if a.kind != "zero"]
+
+        cursor = 0
+        for bs, be, rep_toks in bare_spans:
+            for k in range(cursor, bs):
+                out_k = len(bare_out_list)
+                bare_out_list.append(bare_segs[k])
+                kept_before_to_after[k] = out_k
+                was_checked_out[out_k] = was_checked.get(k, False)
+                unchanged_orig_to_bare_out.append((orig_of_bare[k], out_k))
+
+            out_start = len(bare_out_list)
+            if not rep_toks and not explicit_stress_target:
+                del_stress = self._extract_span_stress(bare_segs[bs:be])
+                if del_stress:
+                    dom_idx = (
+                        sum(1 for k in range(bs) if bare_segs[k] == "+")
+                        if rule.respect_compound_boundary
+                        else 0
+                    )
+                    deleted_stress_sites.append((dom_idx, out_start, del_stress))
+
+            bare_out_list.extend(rep_toks)
+            rep_len = len(rep_toks)
+            span_len = be - bs
+
+            if span_len == 0:
+                # EPENTHESIS
+                for j, tok in enumerate(rep_toks):
+                    if is_vowel_segment(tok):
+                        new_vowel_out_indices.add(out_start + j)
+            elif rep_len == 0:
+                # DELETE (or orphaned '-')
+                for k in range(bs, be):
+                    deleted_before_indices.add(k)
+            elif span_len >= 2 and rep_len == 1:
+                # COALESCE / COMPENSATORY_LENGTHENING
+                span_toned_vowels = [
+                    (k, tones_before_by_bare[k])
+                    for k in range(bs, be)
+                    if k in tones_before_by_bare
+                ]
+                if is_vowel_segment(rep_toks[0]):
+                    if len(span_toned_vowels) == 1:
+                        src_k, src_entry = span_toned_vowels[0]
+                        kept_before_to_after[src_k] = out_start
+                        was_checked_out[out_start] = was_checked.get(src_k, False)
+                    elif len(span_toned_vowels) >= 2:
+                        merged_chao = span_toned_vowels[0][1][1]
+                        for _, (_, next_chao) in span_toned_vowels[1:]:
+                            merged_chao = merge_coalesced_tones(
+                                merged_chao,
+                                next_chao,
+                                tone_map=active_tone_map,
+                                max_targets=(
+                                    cfg.max_targets_per_tbu if cfg is not None else None
+                                ),
+                            )
+                        coalesced_out_tones[out_start] = (None, merged_chao)
+                        was_checked_out[out_start] = was_checked.get(
+                            span_toned_vowels[-1][0], False
+                        )
+                    elif not any(is_vowel_segment(bare_segs[k]) for k in range(bs, be)):
+                        new_vowel_out_indices.add(out_start)
+                else:
+                    for k, _ in span_toned_vowels:
+                        deleted_before_indices.add(k)
+            elif span_len == 1 and rep_len >= 2:
+                # SPLIT
+                old_is_v = is_vowel_segment(bare_segs[bs])
+                v_positions = [j for j, tok in enumerate(rep_toks) if is_vowel_segment(tok)]
+                if v_positions:
+                    first_v_out = out_start + v_positions[0]
+                    if bs in tones_before_by_bare:
+                        kept_before_to_after[bs] = first_v_out
+                        was_checked_out[first_v_out] = was_checked.get(bs, False)
+                    if not old_is_v:
+                        new_vowel_out_indices.add(first_v_out)
+                    for extra_j in v_positions[1:]:
+                        new_vowel_out_indices.add(out_start + extra_j)
+                elif bs in tones_before_by_bare:
+                    deleted_before_indices.add(bs)
+            elif (
+                rule.operation == ForwardRuleOperation.METATHESIS
+                and len(non_zero_atoms) == rep_len
+                and all(
+                    a.kind in {"backref", "backref_delta"} and a.backref_index is not None
+                    for a in non_zero_atoms
+                )
+            ):
+                # Indexed METATHESIS (\2 \1)
+                non_bnd_span = [
+                    k
+                    for k in range(bs, be)
+                    if bare_segs[k] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                ]
+                mapped_src: set[int] = set()
+                for j, atom in enumerate(non_zero_atoms):
+                    ref_i = (atom.backref_index or 1) - 1
+                    if 0 <= ref_i < len(non_bnd_span):
+                        src_k = non_bnd_span[ref_i]
+                        kept_before_to_after[src_k] = out_start + j
+                        was_checked_out[out_start + j] = was_checked.get(src_k, False)
+                        mapped_src.add(src_k)
+                for k in range(bs, be):
+                    if k not in mapped_src and k in tones_before_by_bare:
+                        deleted_before_indices.add(k)
+            else:
+                # General SUBSTITUTE / literal metathesis / VOWEL_HARMONY
+                in_v_idxs = [k for k in range(bs, be) if is_vowel_segment(bare_segs[k])]
+                out_v_idxs = [
+                    out_start + j for j, tok in enumerate(rep_toks) if is_vowel_segment(tok)
+                ]
+                for in_v, out_v in zip(in_v_idxs, out_v_idxs):
+                    kept_before_to_after[in_v] = out_v
+                    was_checked_out[out_v] = was_checked.get(in_v, False)
+                for extra_in_v in in_v_idxs[len(out_v_idxs) :]:
+                    deleted_before_indices.add(extra_in_v)
+                for extra_out_v in out_v_idxs[len(in_v_idxs) :]:
+                    new_vowel_out_indices.add(extra_out_v)
+
+            cursor = be
+
+        for k in range(cursor, len(bare_segs)):
+            out_k = len(bare_out_list)
+            bare_out_list.append(bare_segs[k])
+            kept_before_to_after[k] = out_k
+            was_checked_out[out_k] = was_checked.get(k, False)
+            unchanged_orig_to_bare_out.append((orig_of_bare[k], out_k))
+
+        # Re-dock primary/secondary stress when DELETE removes a stress-bearing token.
+        if deleted_stress_sites:
+            out_domains: list[tuple[int, int]] = []
+            d_start = 0
+            for pos_i, tok in enumerate(bare_out_list):
+                if rule.respect_compound_boundary and tok == "+":
+                    out_domains.append((d_start, pos_i))
+                    d_start = pos_i + 1
+            out_domains.append((d_start, len(bare_out_list)))
+            for dom_idx, del_out_pos, del_stress in deleted_stress_sites:
+                if dom_idx < 0 or dom_idx >= len(out_domains):
+                    continue
+                d_lo, d_hi = out_domains[dom_idx]
+                if any(has_stress_mark(bare_out_list[k]) for k in range(d_lo, d_hi)):
+                    continue
+                left_vowels = [
+                    k
+                    for k in range(d_lo, min(del_out_pos, d_hi))
+                    if is_vowel_segment(bare_out_list[k])
+                ]
+                right_vowels = [
+                    k
+                    for k in range(max(d_lo, del_out_pos), d_hi)
+                    if is_vowel_segment(bare_out_list[k])
+                ]
+                dock_idx = (
+                    left_vowels[-1]
+                    if left_vowels
+                    else (right_vowels[0] if right_vowels else None)
+                )
+                if dock_idx is not None:
+                    bare_out_list[dock_idx] = apply_stress_mark(
+                        bare_out_list[dock_idx], del_stress
+                    )
+
+        bare_out = tuple(bare_out_list)
+
+        # WOULD_EMPTY_FORM guard.
+        if not any(tok not in MORPHOLOGICAL_BOUNDARY_TOKENS for tok in bare_out):
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=segments,
+                output_segments=segments,
+                status=ApplicationStatus.WOULD_EMPTY_FORM,
+                locations=(),
+                applied=False,
+                remapped_analysis=analysis,
+                explanation=(
+                    "rule matched, but applying it would empty the stem; "
+                    "form carried through unchanged (WOULD_EMPTY_FORM)"
+                ),
+            )
+
+        # Resync deterministic stress on bare_out BEFORE tone constraints (matching SynthPhylo).
+        if (
+            active_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+            and bare_out != bare_segs
+            and not explicit_stress_target
+        ):
+            bare_out = self._apply_stress_policy_to_segments(
+                bare_out,
+                active_stress_policy,
+                respect_compound_boundary=rule.respect_compound_boundary,
+                syllable_grammar=syllable_grammar,
+            )
+
+        # 3. Resolve floating tones on vowel deletion + merge coalesced tones.
+        tones_after = resolve_floating_tones_for_bare_deletion(
+            bare_segs,
+            bare_out,
+            kept_before_to_after,
+            frozenset(deleted_before_indices),
+            tones_before_by_bare,
+            tone_map=active_tone_map,
+            config=cfg,
+            syllable_grammar=syllable_grammar,
+            respect_compound_boundary=rule.respect_compound_boundary,
+        )
+        tones_after.update(coalesced_out_tones)
+
+        # 4. Dock defaults on new nuclei & run 4-pass intraword constraints when config supplied.
+        if cfg is not None:
+            aff_roles_out = identify_affix_token_roles(
+                bare_out,
+                docked_tone_by_idx=tones_after,
+                respect_compound_boundary=rule.respect_compound_boundary,
+            )
+            if new_vowel_out_indices:
+                tones_after = dock_tones_on_new_nuclei(
+                    bare_out,
+                    new_vowel_out_indices,
+                    tones_after,
+                    tone_map=active_tone_map,
+                    config=cfg,
+                    syllable_grammar=syllable_grammar,
+                    affix_roles=aff_roles_out,
+                )
+            tones_after = reconcile_and_constrain_tones(
+                bare_out,
+                tones_after,
+                was_checked_by_nuc=was_checked_out,
+                tone_map=active_tone_map,
+                config=cfg,
+                syllable_grammar=syllable_grammar,
+                affix_roles=aff_roles_out,
+            )
+
+        # Preserve fused-morph tone boundaries (e.g. `r w e ¹⁵ l` where a fused suffix
+        # consonant `l` was already a coda of `e` in bare_segs yet input placed `¹⁵` before `l`).
+        fused_breaks_bare: set[int] = set()
+        if had_tone_after_bare and bare_segs:
+            bare_unpinned = analyze_prosodic_word(
+                bare_segs, syllable_grammar=syllable_grammar
+            )
+            for usyl in bare_unpinned.syllables:
+                if usyl.nucleus_indices and usyl.coda_indices:
+                    nuc_b = usyl.nucleus_indices[0]
+                    max_coda_b = max(usyl.coda_indices)
+                    for k in range(nuc_b, max_coda_b):
+                        if k in had_tone_after_bare:
+                            fused_breaks_bare.add(k)
+
+        fused_breaks_out: frozenset[int] = frozenset(
+            kept_before_to_after[k]
+            for k in fused_breaks_bare
+            if k in kept_before_to_after
+            and (k + 1) in kept_before_to_after
+            and kept_before_to_after[k + 1] == kept_before_to_after[k] + 1
+        )
+
+        final_chao_map = {nid: chao for nid, (_, chao) in tones_after.items()}
+        out_tuple = serialize_bare_with_docked_tones(
+            bare_out,
+            final_chao_map,
+            syllable_grammar=syllable_grammar,
+            fused_morph_breaks_after=fused_breaks_out,
+        )
+
+        # 5. Build exact anchored MatchLocations & lossless FormAnalysis remap.
+        out_idx_of_bare_out: list[int] = []
+        for o_idx, tok in enumerate(out_tuple):
+            if not is_chao_tone_token(tok):
+                out_idx_of_bare_out.append(o_idx)
+        unchanged_anchors = [
+            (orig_i, out_idx_of_bare_out[b_out_i])
+            for orig_i, b_out_i in unchanged_orig_to_bare_out
+            if b_out_i < len(out_idx_of_bare_out)
+            and segments[orig_i] == out_tuple[out_idx_of_bare_out[b_out_i]]
+        ]
+        locs_tuple = build_anchored_match_locations(segments, out_tuple, unchanged_anchors)
+
+        remapped = analysis
+        if analysis is not None:
+            fr = FormRuleResult(
+                form_id=form_id,
+                input_segments=segments,
+                output_segments=out_tuple,
+                status=status,
+                locations=locs_tuple,
+                explanation=explanation,
+            )
+            remapped = remap_form_analysis_for_rule(
+                analysis, rule, fr, lossless=True, rule_id=rule.rule_id
+            )
+        return ForwardFormStep(
+            rule_id=rule.rule_id,
+            operation=rule.operation,
+            dsl=rule.dsl,
+            input_segments=segments,
+            output_segments=out_tuple,
+            status=status,
+            locations=locs_tuple,
+            applied=True,
+            remapped_analysis=remapped,
+            explanation=f"{rule.operation.value} applied at {len(locs_tuple)} location(s)",
+        )
+
     def apply_rule(
         self,
         rule: ParsedForwardRule,
@@ -2542,6 +3273,8 @@ class ForwardRuleEngine:
         form_id: str = "form",
         syllable_grammar: SyllableGrammar | None = None,
         tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+        tone_constraint_config: ToneConstraintConfig | Mapping[str, Any] | None = None,
+        active_stress_policy: str | None = None,
     ) -> ForwardFormStep:
         """Apply one ``ParsedForwardRule`` to ``segments`` with lossless ``FormAnalysis`` remap."""
         segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
@@ -2574,6 +3307,12 @@ class ForwardRuleEngine:
             )
 
         eff_grammar = self._resolve_rule_grammar(rule, syllable_grammar)
+        eff_tone_cfg = self._resolve_tone_constraint_config(tone_constraint_config)
+        norm_stress_policy = (
+            active_stress_policy.strip().lower()
+            if isinstance(active_stress_policy, str) and active_stress_policy.strip()
+            else None
+        )
 
         if is_stress_shift_rule(rule):
             return self._apply_stress_shift(
@@ -2584,14 +3323,42 @@ class ForwardRuleEngine:
             segs, form_id=form_id, syllable_grammar=eff_grammar
         )
 
-        if rule.operation == ForwardRuleOperation.VOWEL_HARMONY or rule.tier == ProsodicTier.VOWEL:
-            return self._apply_vowel_harmony(rule, segs, prosody, analysis, form_id)
-
         if rule.operation in {
             ForwardRuleOperation.TONOGENESIS_CODA,
             ForwardRuleOperation.REGISTROGENESIS_ONSET,
         }:
-            return self._apply_prosodic_coupled(rule, segs, prosody, analysis, form_id)
+            return self._apply_prosodic_coupled(
+                rule,
+                segs,
+                prosody,
+                analysis,
+                form_id,
+                syllable_grammar=eff_grammar,
+                tone_inventory=tone_inventory,
+                tone_constraint_config=eff_tone_cfg,
+                active_stress_policy=norm_stress_policy,
+            )
+
+        # Nucleus-docked autosegmental path ONLY when the input contains standalone Chao
+        # tone tokens and the rule does not explicitly target tone tokens (zero overhead
+        # no-op on atonal forms and symbolic H/L legacy tests).
+        if any(is_chao_tone_token(tok) for tok in segs) and not self._rule_targets_explicit_tone(
+            rule
+        ):
+            return self._apply_segmental_with_autosegmental_tones(
+                rule,
+                segs,
+                prosody,
+                analysis,
+                form_id,
+                syllable_grammar=eff_grammar,
+                tone_inventory=tone_inventory,
+                tone_constraint_config=eff_tone_cfg,
+                active_stress_policy=norm_stress_policy,
+            )
+
+        if rule.operation == ForwardRuleOperation.VOWEL_HARMONY or rule.tier == ProsodicTier.VOWEL:
+            return self._apply_vowel_harmony(rule, segs, prosody, analysis, form_id)
 
         # Zero-width EPENTHESIS.
         if rule.operation == ForwardRuleOperation.EPENTHESIS:
@@ -2641,6 +3408,17 @@ class ForwardRuleEngine:
                 cursor = pos
             out.extend(segs[cursor:])
             out_tuple = tuple(out)
+            if (
+                norm_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+                and out_tuple != segs
+                and not self._rule_explicitly_targets_stress(rule)
+            ):
+                out_tuple = self._apply_stress_policy_to_segments(
+                    out_tuple,
+                    norm_stress_policy,
+                    respect_compound_boundary=rule.respect_compound_boundary,
+                    syllable_grammar=eff_grammar,
+                )
             remapped = analysis
             if analysis is not None:
                 fr = FormRuleResult(
@@ -2977,6 +3755,18 @@ class ForwardRuleEngine:
                 ),
             )
 
+        if (
+            norm_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+            and out_tuple != segs
+            and not explicit_stress_target
+        ):
+            out_tuple = self._apply_stress_policy_to_segments(
+                out_tuple,
+                norm_stress_policy,
+                respect_compound_boundary=rule.respect_compound_boundary,
+                syllable_grammar=eff_grammar,
+            )
+
         remapped = analysis
         if analysis is not None:
             fr = FormRuleResult(
@@ -3015,6 +3805,7 @@ class ForwardRuleEngine:
         active_stress_policy: str | None = None,
         resync_weight_sensitive_stress: bool = True,
         tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+        tone_constraint_config: ToneConstraintConfig | Mapping[str, Any] | None = None,
         source_forms: Iterable[Sequence[str]] | None = None,
     ) -> ForwardDerivationTrace:
         """Apply an ordered cascade ``rules[0] >> ... >> rules[k-1]`` to one form."""
@@ -3030,6 +3821,7 @@ class ForwardRuleEngine:
                 else DEFAULT_SYLLABLE_GRAMMAR
             )
         )
+        eff_tone_cfg = self._resolve_tone_constraint_config(tone_constraint_config)
         explicit_tone_inv = tone_inventory is not None or self.tone_inventory is not None
         if explicit_tone_inv:
             cur_tone_inv: dict[str, str] = self._resolve_active_tone_map(
@@ -3039,13 +3831,19 @@ class ForwardRuleEngine:
             rule_tones = [
                 r.coupled_tone_value for r in rules if r.coupled_tone_value
             ]
+            split_tones = [
+                v
+                for r in rules
+                for _, v in (*r.tone_split_high, *r.tone_split_low)
+                if is_chao_tone_token(v)
+            ]
             source_tokens = (
                 [tok for form in source_forms for tok in form]
                 if source_forms is not None
                 else None
             )
             cur_tone_inv = self._resolve_active_tone_map(
-                fallback_streams=(source_tokens, orig_segs, rule_tones)
+                fallback_streams=(source_tokens, orig_segs, rule_tones, split_tones)
             )
         cur_stress_policy: str | None = (
             active_stress_policy.strip().lower()
@@ -3053,14 +3851,14 @@ class ForwardRuleEngine:
             else None
         )
         if (
-            cur_stress_policy == "weight_sensitive"
+            cur_stress_policy in _DETERMINISTIC_STRESS_POLICIES
             and resync_weight_sensitive_stress
             and cur_segs
             and not any(has_stress_mark(tok) for tok in cur_segs)
         ):
             cur_segs = self._apply_stress_policy_to_segments(
                 cur_segs,
-                "weight_sensitive",
+                cur_stress_policy,
                 syllable_grammar=cur_grammar,
             )
 
@@ -3075,16 +3873,17 @@ class ForwardRuleEngine:
                     form_id=parent_form_id or concept_id,
                     syllable_grammar=cur_grammar,
                     tone_inventory=cur_tone_inv,
+                    tone_constraint_config=eff_tone_cfg,
                 )
                 if (
-                    cur_stress_policy == "weight_sensitive"
+                    cur_stress_policy in _DETERMINISTIC_STRESS_POLICIES
                     and resync_weight_sensitive_stress
                     and cur_segs
                     and any(has_stress_mark(tok) for tok in cur_segs)
                 ):
                     resynced = self._apply_stress_policy_to_segments(
                         cur_segs,
-                        "weight_sensitive",
+                        cur_stress_policy,
                         respect_compound_boundary=rule.respect_compound_boundary,
                         syllable_grammar=cur_grammar,
                     )
@@ -3103,12 +3902,21 @@ class ForwardRuleEngine:
                     form_id=parent_form_id or concept_id,
                     syllable_grammar=cur_grammar,
                     tone_inventory=cur_tone_inv,
+                    tone_constraint_config=eff_tone_cfg,
                 )
                 steps.append(step)
                 cur_segs = step.output_segments
                 cur_analysis = step.remapped_analysis
                 continue
 
+            eff_step_stress = (
+                cur_stress_policy
+                if (
+                    cur_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+                    and resync_weight_sensitive_stress
+                )
+                else None
+            )
             step = self.apply_rule(
                 rule,
                 cur_segs,
@@ -3116,6 +3924,8 @@ class ForwardRuleEngine:
                 form_id=parent_form_id or concept_id,
                 syllable_grammar=cur_grammar,
                 tone_inventory=cur_tone_inv,
+                tone_constraint_config=eff_tone_cfg,
+                active_stress_policy=eff_step_stress,
             )
             cur_segs = step.output_segments
             cur_analysis = step.remapped_analysis
@@ -3124,15 +3934,14 @@ class ForwardRuleEngine:
                     if is_chao_tone_token(tok):
                         cur_tone_inv.setdefault(tok, tok)
             if (
-                cur_stress_policy == "weight_sensitive"
-                and resync_weight_sensitive_stress
+                eff_step_stress is not None
                 and step.applied
                 and step.output_segments != step.input_segments
                 and not self._rule_explicitly_targets_stress(rule)
             ):
                 resynced = self._apply_stress_policy_to_segments(
                     cur_segs,
-                    "weight_sensitive",
+                    eff_step_stress,
                     respect_compound_boundary=rule.respect_compound_boundary,
                     syllable_grammar=cur_grammar,
                 )
@@ -3154,6 +3963,7 @@ class ForwardRuleEngine:
 __all__ = [
     "ForwardRuleEngine",
     "SyllableGrammar",
+    "ToneConstraintConfig",
     "chao_to_targets",
     "format_chao_tone",
     "is_chao_tone_token",
