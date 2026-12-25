@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+import json
 import logging
 import math
 import re
@@ -927,11 +928,110 @@ def _resolve_branch_syllable_grammar(
     return _resolve_node_syllable_grammar(truth, fallback_node_id)
 
 
+def _normalize_node_tone_entry(
+    raw: Sequence[str] | Mapping[str, str] | None,
+) -> dict[str, str] | None:
+    if not raw:
+        return None
+    if isinstance(raw, Mapping):
+        cleaned = {str(k): str(v) for k, v in raw.items() if k and v}
+        return cleaned or None
+    cleaned_seq = {str(tok): str(tok) for tok in raw if tok}
+    return cleaned_seq or None
+
+
+def _resolve_node_tone_inventory(
+    truth: SynthPhyloTruthBundle,
+    node_id: str | None,
+    *,
+    node_tone_inventories: Mapping[str, Sequence[str] | Mapping[str, str]] | None = None,
+) -> dict[str, str] | None:
+    """Resolve ``tone_realization_map`` for ``node_id`` from overrides or ``truth.proto_lexicons``."""
+    if not node_id:
+        return None
+    stripped = truth.strip_family_prefix(node_id)
+    if node_tone_inventories:
+        raw = node_tone_inventories.get(node_id)
+        if raw is None:
+            raw = node_tone_inventories.get(stripped)
+        norm = _normalize_node_tone_entry(raw)
+        if norm is not None:
+            return norm
+    tone_map = truth.proto_lexicons.node_tone_realizations
+    if not tone_map:
+        return None
+    raw_truth = tone_map.get(node_id)
+    if raw_truth is None:
+        raw_truth = tone_map.get(stripped)
+    return _normalize_node_tone_entry(raw_truth)
+
+
+def _resolve_branch_tone_inventory(
+    truth: SynthPhyloTruthBundle,
+    branch_id: str | None,
+    *,
+    step_order: int | None = None,
+    fallback_node_id: str | None = None,
+    node_tone_inventories: Mapping[str, Sequence[str] | Mapping[str, str]] | None = None,
+) -> dict[str, str] | None:
+    """Resolve active ``tone_realization_map`` for a directed true branch (replaying mid-branch events when ``step_order`` is set)."""
+    parent_raw: str | None = None
+    child_raw: str | None = None
+    if branch_id and "->" in branch_id:
+        p_str, c_str = branch_id.split("->", 1)
+        parent_raw = p_str.strip()
+        child_raw = c_str.strip()
+
+    if branch_id and step_order is not None:
+        active_map: dict[str, str] | None = _resolve_node_tone_inventory(
+            truth,
+            parent_raw,
+            node_tone_inventories=node_tone_inventories,
+        )
+        branch_tonal_events = [
+            ev
+            for ev in truth.events.events
+            if ev.branch_id == branch_id
+            and ev.event_kind in ("tonogenesis", "tone_drift")
+            and ev.step_order <= step_order
+        ]
+        branch_tonal_events.sort(
+            key=lambda e: (e.step_order, e.time_from_root_ky, e.event_id)
+        )
+        for ev in branch_tonal_events:
+            details = ev.details or {}
+            raw_json = details.get("tone_map_json")
+            if isinstance(raw_json, str) and raw_json.strip():
+                try:
+                    parsed_map = json.loads(raw_json)
+                except ValueError:
+                    parsed_map = None
+                if isinstance(parsed_map, Mapping):
+                    active_map = {
+                        str(k): str(v) for k, v in parsed_map.items() if k and v
+                    }
+        if active_map:
+            return active_map
+
+    # Prefer child's tone realization map when available (reflects post-tonogenesis/split
+    # tones on the branch), falling back to parent / fallback_node_id (e.g. tonoexodus).
+    for cand_node in (child_raw, parent_raw, fallback_node_id):
+        resolved = _resolve_node_tone_inventory(
+            truth,
+            cand_node,
+            node_tone_inventories=node_tone_inventories,
+        )
+        if resolved is not None:
+            return resolved
+    return None
+
+
 def _build_forward_engine_for_catalog(
     catalog: Mapping[str, frozenset[str]],
     *,
     candidate_inventory: Iterable[str] | None = None,
     syllable_grammar: SyllableGrammar | None = None,
+    tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
 ) -> ForwardRuleEngine:
     """Build a ``ForwardRuleEngine`` threading custom/bundle ``$CLASS`` definitions from ``catalog``.
 
@@ -954,6 +1054,7 @@ def _build_forward_engine_for_catalog(
         phoneme_classes=phoneme_classes,
         candidate_inventory=candidate_inventory,
         syllable_grammar=syllable_grammar,
+        tone_inventory=tone_inventory,
     )
 
 
@@ -1009,9 +1110,16 @@ def _extract_step_changes(
 
     in_segs = step.input_segments
     out_segs = step.output_segments
-    skip_tones = parsed_rule.operation in {
+    targets_explicit_tone = any(
+        m.kind in ("literal", "disjunction")
+        and any(is_tone_token(lit) for lit in m.literals)
+        for m in parsed_rule.targets
+    )
+    skip_tones = (not targets_explicit_tone) and parsed_rule.operation in {
         ForwardRuleOperation.TONOGENESIS_CODA,
         ForwardRuleOperation.REGISTROGENESIS_ONSET,
+        ForwardRuleOperation.COALESCE,
+        ForwardRuleOperation.COMPENSATORY_LENGTHENING,
     }
     in_cursor = 0
     out_cursor = 0
@@ -1063,6 +1171,7 @@ def _apply_dsl_rule_to_tokens(
     parse_errors: list[str] | None = None,
     raise_on_parse_error: bool = False,
     syllable_grammar: SyllableGrammar | None = None,
+    tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
 ) -> tuple[tuple[str, ...], list[tuple[str, str]]]:
     """Apply one DSL rule via ``ForwardRuleEngine``, returning ``(new_tokens, [(before, after), ...])``.
 
@@ -1080,6 +1189,7 @@ def _apply_dsl_rule_to_tokens(
             catalog,
             candidate_inventory=candidate_inventory,
             syllable_grammar=syllable_grammar,
+            tone_inventory=tone_inventory,
         )
     )
     if parsed_rule is not None:
@@ -1101,7 +1211,12 @@ def _apply_dsl_rule_to_tokens(
             raise ValueError(err_msg)
         return tuple(tokens), []
 
-    step = eng.apply_rule(parsed, tokens, syllable_grammar=syllable_grammar)
+    step = eng.apply_rule(
+        parsed,
+        tokens,
+        syllable_grammar=syllable_grammar,
+        tone_inventory=tone_inventory,
+    )
     changes = _extract_step_changes(step, parsed)
     return step.output_segments, changes
 
@@ -1207,6 +1322,7 @@ def _rules_empirically_interact(
     *,
     engine: ForwardRuleEngine | None = None,
     syllable_grammar: SyllableGrammar | None = None,
+    tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
 ) -> bool:
     """Decide whether ordered true rule pair ``(r_a, r_b)`` is empirically order-identifiable."""
     ta, oa, ca = alpha_a
@@ -1258,6 +1374,7 @@ def _rules_empirically_interact(
             engine=eng,
             parsed_rule=parsed_a,
             syllable_grammar=syllable_grammar,
+            tone_inventory=tone_inventory,
         )
         ab_out, _ = _apply_dsl_rule_to_tokens(
             ab_mid,
@@ -1268,6 +1385,7 @@ def _rules_empirically_interact(
             engine=eng,
             parsed_rule=parsed_b,
             syllable_grammar=syllable_grammar,
+            tone_inventory=tone_inventory,
         )
         ba_mid, _ = _apply_dsl_rule_to_tokens(
             toks,
@@ -1278,6 +1396,7 @@ def _rules_empirically_interact(
             engine=eng,
             parsed_rule=parsed_b,
             syllable_grammar=syllable_grammar,
+            tone_inventory=tone_inventory,
         )
         ba_out, _ = _apply_dsl_rule_to_tokens(
             ba_mid,
@@ -1288,6 +1407,7 @@ def _rules_empirically_interact(
             engine=eng,
             parsed_rule=parsed_a,
             syllable_grammar=syllable_grammar,
+            tone_inventory=tone_inventory,
         )
         if ab_out != ba_out:
             return True
@@ -1303,6 +1423,7 @@ def evaluate_branch_rules_axis(
     matched_node_map: Mapping[str, str],
     forward_leaf_predictions: Mapping[str, Mapping[str, Sequence[str]]] = (),  # type: ignore[assignment]
     match_threshold: float = 0.50,
+    node_tone_inventories: Mapping[str, Sequence[str] | Mapping[str, str]] | None = None,
 ) -> RuleChronologyEvaluation:
     """Evaluate Axis 2: Hungarian rule extension matching, relative chronology & forward derivation.
 
@@ -1396,6 +1517,12 @@ def evaluate_branch_rules_axis(
             true_path[0] if true_path else None,
             fallback_node_id=true_parent,
         )
+        branch_default_tone_inv = _resolve_branch_tone_inventory(
+            truth,
+            true_path[-1] if true_path else None,
+            fallback_node_id=true_parent,
+            node_tone_inventories=node_tone_inventories,
+        )
 
         # Concatenate true rules along the compressed path P*(u* ~> v*)
         path_true_rules: list[SynthPhyloBranchRule] = []
@@ -1429,6 +1556,16 @@ def evaluate_branch_rules_axis(
             tr_grammar = _resolve_branch_syllable_grammar(
                 truth, tr.branch_id, fallback_node_id=true_parent
             ) or branch_default_grammar
+            tr_tone_inv = (
+                _resolve_branch_tone_inventory(
+                    truth,
+                    tr.branch_id,
+                    step_order=tr.step_order,
+                    fallback_node_id=true_parent,
+                    node_tone_inventories=node_tone_inventories,
+                )
+                or branch_default_tone_inv
+            )
             ext_rec = rule_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
             if ext_rec is not None:
                 ext = frozenset(
@@ -1463,6 +1600,7 @@ def evaluate_branch_rules_axis(
                                 engine=fwd_engine,
                                 parsed_rule=parsed_tr,
                                 syllable_grammar=tr_grammar,
+                                tone_inventory=tr_tone_inv,
                             )[0]
                             for cid, toks in cur_true_forms.items()
                         }
@@ -1503,6 +1641,7 @@ def evaluate_branch_rules_axis(
                         engine=fwd_engine,
                         parsed_rule=parsed_tr,
                         syllable_grammar=tr_grammar,
+                        tone_inventory=tr_tone_inv,
                     )
                     next_forms[cid] = new_toks
                     for bef, aft in changes:
@@ -1569,6 +1708,7 @@ def evaluate_branch_rules_axis(
                                 engine=fwd_engine,
                                 parsed_rule=parsed_st,
                                 syllable_grammar=cur_inf_grammar,
+                                tone_inventory=branch_default_tone_inv,
                             )
                             next_inf_s[cid] = new_toks
                         cur_inf_forms = next_inf_s
@@ -1622,6 +1762,7 @@ def evaluate_branch_rules_axis(
                             engine=fwd_engine,
                             parsed_rule=parsed_ir,
                             syllable_grammar=cur_inf_grammar,
+                            tone_inventory=branch_default_tone_inv,
                         )
                         if (
                             cur_inf_stress_policy == "weight_sensitive"
@@ -1723,6 +1864,7 @@ def evaluate_branch_rules_axis(
                     catalog,
                     engine=fwd_engine,
                     syllable_grammar=branch_default_grammar,
+                    tone_inventory=branch_default_tone_inv,
                 ):
                     continue
                 interacting_pair_count += 1

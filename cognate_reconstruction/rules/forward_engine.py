@@ -117,6 +117,400 @@ _GrammarOverrides = tuple[tuple[str, _GrammarOverrideValue], ...]
 
 _BOOL_TRUE_TOKENS: frozenset[str] = frozenset({"true", "t", "yes", "y", "1", "+"})
 _BOOL_FALSE_TOKENS: frozenset[str] = frozenset({"false", "f", "no", "n", "0", "-"})
+
+ToneLevel = Literal["H", "M", "L"]
+
+_CHAO_SUPERSCRIPT_TO_INT: Mapping[str, int] = {
+    "¹": 1,
+    "²": 2,
+    "³": 3,
+    "⁴": 4,
+    "⁵": 5,
+}
+_CHAO_BAR_TO_INT: Mapping[str, int] = {
+    "˩": 1,
+    "˨": 2,
+    "˧": 3,
+    "˦": 4,
+    "˥": 5,
+}
+_INT_TO_CHAO_SUPERSCRIPT: Mapping[int, str] = {
+    1: "¹",
+    2: "²",
+    3: "³",
+    4: "⁴",
+    5: "⁵",
+}
+_INT_TO_CHAO_BAR: Mapping[int, str] = {
+    1: "˩",
+    2: "˨",
+    3: "˧",
+    4: "˦",
+    5: "˥",
+}
+_DEFAULT_CHAO_REALIZATION_TABLE: Mapping[tuple[ToneLevel, ...], str] = {
+    ("H",): "⁵⁵",
+    ("M",): "³³",
+    ("L",): "¹¹",
+    ("H", "L"): "⁵¹",
+    ("H", "M"): "⁵³",
+    ("M", "H"): "³⁵",
+    ("M", "L"): "³¹",
+    ("L", "H"): "¹⁵",
+    ("L", "M"): "¹³",
+    ("M", "L", "H"): "²¹⁴",
+    ("H", "L", "H"): "⁴¹⁴",
+    ("L", "H", "L"): "²⁴²",
+    ("L", "M", "L"): "¹³¹",
+    ("M", "H", "M"): "³⁵³",
+    ("H", "M", "H"): "⁵³⁵",
+    ("L", "M", "H"): "¹³⁵",
+    ("H", "M", "L"): "⁵³¹",
+}
+
+
+def is_chao_tone_token(token: str) -> bool:
+    """Return True iff ``token`` is a standalone 1–3 digit Chao pitch token (superscript or bar)."""
+    if not (1 <= len(token) <= 3):
+        return False
+    return all(ch in _CHAO_SUPERSCRIPT_TO_INT for ch in token) or all(
+        ch in _CHAO_BAR_TO_INT for ch in token
+    )
+
+
+def parse_chao_tone(token: str) -> tuple[int, ...]:
+    """Parse a 1–3 digit standalone Chao tone token into integer pitch levels (1..5)."""
+    if 1 <= len(token) <= 3:
+        if all(ch in _CHAO_SUPERSCRIPT_TO_INT for ch in token):
+            return tuple(_CHAO_SUPERSCRIPT_TO_INT[ch] for ch in token)
+        if all(ch in _CHAO_BAR_TO_INT for ch in token):
+            return tuple(_CHAO_BAR_TO_INT[ch] for ch in token)
+    raise ValueError(
+        f"Invalid Chao tone token {token!r}: expected 1–3 Chao digits (¹–⁵ or ˩–˥)"
+    )
+
+
+def format_chao_tone(levels: Sequence[int], *, use_bars: bool = False) -> str:
+    """Format 1–3 integer pitch levels (1..5) into a standalone Chao tone token."""
+    if not (1 <= len(levels) <= 3):
+        raise ValueError(f"Chao tone requires 1–3 levels, got {len(levels)}")
+    table = _INT_TO_CHAO_BAR if use_bars else _INT_TO_CHAO_SUPERSCRIPT
+    chars: list[str] = []
+    for lvl in levels:
+        if isinstance(lvl, bool) or not isinstance(lvl, int) or lvl not in table:
+            raise ValueError(f"Chao pitch level must be an int in 1..5, got {lvl!r}")
+        chars.append(table[lvl])
+    return "".join(chars)
+
+
+def normalize_tone_targets(
+    targets: Sequence[ToneLevel],
+    *,
+    max_targets: int = 3,
+    collapse_adjacent: bool = True,
+) -> tuple[ToneLevel, ...]:
+    """Normalize an ``H``/``M``/``L`` tone target sequence under ``max_targets`` (exact SynthPhylo port)."""
+    if not (1 <= max_targets <= 3):
+        raise ValueError(f"max_targets must be in 1..3, got {max_targets}")
+    if not targets:
+        raise ValueError("Tone autosegment sequence must be non-empty")
+    validated: list[ToneLevel] = []
+    for item in targets:
+        if item not in ("H", "M", "L"):
+            raise ValueError(
+                f"Invalid tone autosegment level {item!r}; expected 'H', 'M', or 'L'"
+            )
+        if collapse_adjacent and validated and validated[-1] == item:
+            continue
+        validated.append(item)
+    if len(validated) > max_targets:
+        if max_targets == 1:
+            validated = [validated[0]]
+        elif max_targets == 2:
+            # Preserve contour endpoints (onset and offset) when simplifying 3+ targets to 2.
+            validated = [validated[0], validated[-1]]
+        else:
+            validated = [validated[0], validated[len(validated) // 2], validated[-1]]
+        if collapse_adjacent:
+            deduped: list[ToneLevel] = []
+            for item in validated:
+                if not deduped or deduped[-1] != item:
+                    deduped.append(item)
+            validated = deduped
+    return tuple(validated)
+
+
+def chao_to_targets(chao: str, *, max_targets: int = 3) -> tuple[ToneLevel, ...]:
+    """Convert a Chao pitch token (e.g. ``'¹³'``, ``'⁵⁵'``) into normalized ``H``/``M``/``L`` targets."""
+    levels = parse_chao_tone(chao)
+    raw: list[ToneLevel] = []
+    for lvl in levels:
+        if lvl >= 4:
+            raw.append("H")
+        elif lvl <= 2:
+            raw.append("L")
+        else:
+            raw.append("M")
+    return normalize_tone_targets(tuple(raw), max_targets=max_targets)
+
+
+def realize_tone_autosegment(
+    targets: Sequence[ToneLevel],
+    *,
+    max_targets: int = 3,
+    use_bars: bool = False,
+) -> str:
+    """Realize an ``H``/``M``/``L`` autosegment sequence as a standalone Chao tone token."""
+    norm = normalize_tone_targets(targets, max_targets=max_targets)
+    if norm in _DEFAULT_CHAO_REALIZATION_TABLE:
+        chao = _DEFAULT_CHAO_REALIZATION_TABLE[norm]
+        if len(chao) > max_targets:
+            chao = chao[0] if max_targets == 1 else chao[:max_targets]
+        if use_bars:
+            return format_chao_tone(parse_chao_tone(chao), use_bars=True)
+        return chao
+    level_map: dict[ToneLevel, int] = {"L": 1, "M": 3, "H": 5}
+    if len(norm) == 1:
+        lvl = level_map[norm[0]]
+        return (
+            format_chao_tone((lvl,), use_bars=use_bars)
+            if max_targets == 1
+            else format_chao_tone((lvl, lvl), use_bars=use_bars)
+        )
+    return format_chao_tone(tuple(level_map[t] for t in norm), use_bars=use_bars)
+
+
+def _chao_levels_2digit(contour: str | None) -> tuple[int, ...] | None:
+    """Parse a Chao contour into a >= 2-digit pitch tuple (duplicating 1-digit level tones)."""
+    if not contour or not is_chao_tone_token(contour):
+        return None
+    lvls = parse_chao_tone(contour)
+    if not lvls:
+        return None
+    if len(lvls) == 1:
+        return (lvls[0], lvls[0])
+    return lvls
+
+
+def _chao_pitch_endpoint_distance(
+    lvls_a: tuple[int, ...],
+    lvls_b: tuple[int, ...],
+) -> float:
+    """2-digit Chao pitch mean + start/end endpoint distance (exact SynthPhylo metric)."""
+    mean_a = sum(lvls_a) / float(len(lvls_a))
+    mean_b = sum(lvls_b) / float(len(lvls_b))
+    return abs(mean_a - mean_b) + 0.5 * (
+        abs(lvls_a[0] - lvls_b[0]) + abs(lvls_a[-1] - lvls_b[-1])
+    )
+
+
+def resolve_redocked_tone_category(
+    source_contour: str | None,
+    host_contour: str | None,
+    tone_realization_map: Mapping[str, str] | None,
+    *,
+    fallback_category: str | None = None,
+) -> str:
+    """Map a coalesced/redocked tone onto the nearest active category in ``tone_realization_map``.
+
+    Exact port of SynthPhylo ``prosody.resolve_redocked_tone_category``: uses 2-digit
+    Chao pitch mean + start/end endpoint distance from ``source_contour`` with
+    ``host_contour`` distance and lexicographic category name as tie-breakers.
+    """
+    tmap = tone_realization_map or {}
+    valid_items = [
+        (cat, chao)
+        for cat, chao in tmap.items()
+        if cat and not cat.upper().startswith("REDOCKED")
+    ]
+    if not valid_items and tmap:
+        valid_items = [(cat, chao) for cat, chao in tmap.items() if cat]
+
+    if valid_items:
+        src_lvls = _chao_levels_2digit(source_contour)
+        host_lvls = _chao_levels_2digit(host_contour)
+        primary_lvls = src_lvls if src_lvls is not None else host_lvls
+        if primary_lvls is not None:
+            scored: list[tuple[float, float, str]] = []
+            for cat, chao in valid_items:
+                cand_lvls = _chao_levels_2digit(chao)
+                if cand_lvls is None:
+                    continue
+                d_primary = _chao_pitch_endpoint_distance(primary_lvls, cand_lvls)
+                d_tie = (
+                    _chao_pitch_endpoint_distance(host_lvls, cand_lvls)
+                    if (src_lvls is not None and host_lvls is not None)
+                    else 0.0
+                )
+                scored.append((d_primary, d_tie, cat))
+            if scored:
+                scored.sort(key=lambda item: (item[0], item[1], item[2]))
+                return scored[0][2]
+        for pref in ("A", "A1", "A2", "R1", "H", "M"):
+            if any(cat == pref for cat, _ in valid_items):
+                return pref
+        return sorted(cat for cat, _ in valid_items)[0]
+
+    if fallback_category and not fallback_category.upper().startswith("REDOCKED"):
+        return fallback_category
+    ref_lvls = _chao_levels_2digit(source_contour) or _chao_levels_2digit(host_contour)
+    if ref_lvls is not None:
+        if ref_lvls[0] > ref_lvls[-1]:
+            return "C"
+        if ref_lvls[0] < ref_lvls[-1]:
+            return "B"
+        mean_p = sum(ref_lvls) / float(len(ref_lvls))
+        return "H" if mean_p >= 4.0 else ("L" if mean_p <= 2.0 else "A")
+    return "A"
+
+
+def _normalize_tone_inventory_map(
+    tone_inventory: Sequence[str] | Mapping[str, str],
+) -> dict[str, str]:
+    """Normalize a tone inventory mapping or Chao sequence into ``{category: chao}``."""
+    if isinstance(tone_inventory, Mapping):
+        out: dict[str, str] = {}
+        for cat, chao in tone_inventory.items():
+            c_str = str(cat).strip()
+            t_str = unicodedata.normalize("NFC", str(chao).strip())
+            if c_str and is_chao_tone_token(t_str):
+                out[c_str] = t_str
+        return out
+    out_seq: dict[str, str] = {}
+    for tok in tone_inventory:
+        t_str = unicodedata.normalize("NFC", str(tok).strip())
+        if is_chao_tone_token(t_str):
+            out_seq.setdefault(t_str, t_str)
+    return out_seq
+
+
+def _collect_attested_chao_tones(
+    *token_streams: Iterable[str] | None,
+) -> dict[str, str]:
+    """Collect unique attested Chao tone tokens across token streams into a lookup map."""
+    found: dict[str, str] = {}
+    for stream in token_streams:
+        if stream is None:
+            continue
+        for tok in stream:
+            t_str = unicodedata.normalize("NFC", str(tok).strip())
+            if is_chao_tone_token(t_str):
+                found.setdefault(t_str, t_str)
+    return found
+
+
+def merge_coalesced_tones(
+    t_left: str,
+    t_right: str,
+    *,
+    tone_map: Mapping[str, str] | None = None,
+    max_targets: int | None = None,
+) -> str:
+    """Merge two coalesced vowel tones using SynthPhylo's exact 4-step temporal algorithm.
+
+    1. Parse ``t_left`` and ``t_right`` with ``chao_to_targets`` and concatenate in
+       temporal order (``left_targets + right_targets``).
+    2. Run ``normalize_tone_targets(..., max_targets=max_t)`` (collapsing adjacent
+       identical targets and preserving onset/offset endpoints when over ``max_t``).
+    3. Realize via ``tone_map["".join(norm_targets)]`` if present and valid, else
+       ``realize_tone_autosegment(norm_targets, max_targets=max_t)``.
+    4. When ``tone_map`` is non-empty and ``contour_changed`` or ``t_left`` is absent
+       from ``tone_map``, snap onto the active inventory via
+       ``resolve_redocked_tone_category``.
+    """
+    if not (is_chao_tone_token(t_left) and is_chao_tone_token(t_right)):
+        if (
+            t_left
+            and t_right
+            and set(t_left) <= {"H", "M", "L"}
+            and set(t_right) <= {"H", "M", "L"}
+        ):
+            cap = max(1, min(3, int(max_targets))) if max_targets is not None else 2
+            left_hml: tuple[ToneLevel, ...] = tuple(t_left)  # type: ignore[assignment]
+            right_hml: tuple[ToneLevel, ...] = tuple(t_right)  # type: ignore[assignment]
+            return "".join(
+                normalize_tone_targets(left_hml + right_hml, max_targets=cap)
+            )
+        return t_left
+
+    tmap: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (tone_map or {}).items()
+        if k and v and is_chao_tone_token(str(v))
+    }
+    use_bars = (
+        all(ch in _CHAO_BAR_TO_INT for ch in t_left)
+        and all(ch in _CHAO_BAR_TO_INT for ch in t_right)
+        and not any(
+            ch in _CHAO_SUPERSCRIPT_TO_INT for val in tmap.values() for ch in val
+        )
+    )
+    if max_targets is not None:
+        max_t = max(1, min(3, int(max_targets)))
+    else:
+        observed = [*tmap.values(), t_left, t_right]
+        max_len = max((len(tok) for tok in observed), default=2)
+        max_t = 3 if max_len >= 3 else (2 if max_len == 2 else 1)
+
+    left_targets = chao_to_targets(t_left, max_targets=max_t)
+    right_targets = chao_to_targets(t_right, max_targets=max_t)
+    norm_targets = normalize_tone_targets(
+        left_targets + right_targets,
+        max_targets=max_t,
+    )
+
+    seq_key = "".join(norm_targets)
+    if (
+        seq_key in tmap
+        and is_chao_tone_token(tmap[seq_key])
+        and len(tmap[seq_key]) <= max_t
+        and (max_t == 1 or len(tmap[seq_key]) >= 2)
+    ):
+        new_chao = tmap[seq_key]
+    else:
+        new_chao = realize_tone_autosegment(
+            norm_targets,
+            max_targets=max_t,
+            use_bars=use_bars,
+        )
+        if max_t >= 2 and len(new_chao) == 1:
+            new_chao = new_chao + new_chao
+
+    if tmap:
+        def _canon_chao(tok: str) -> str:
+            return (
+                tok + tok
+                if (max_t >= 2 and len(tok) == 1 and is_chao_tone_token(tok))
+                else tok
+            )
+
+        t_left_canon = _canon_chao(t_left)
+        left_cat = next(
+            (
+                cat
+                for cat, chao in tmap.items()
+                if cat
+                and not cat.upper().startswith("REDOCKED")
+                and _canon_chao(chao) == t_left_canon
+            ),
+            None,
+        )
+        contour_changed = norm_targets != left_targets or new_chao != t_left
+        if contour_changed or left_cat is None or left_cat not in tmap:
+            new_cat = resolve_redocked_tone_category(
+                new_chao,
+                t_left,
+                tmap,
+                fallback_category=left_cat,
+            )
+        else:
+            new_cat = left_cat
+        if new_cat in tmap and is_chao_tone_token(tmap[new_cat]):
+            new_chao = tmap[new_cat]
+            if max_t >= 2 and len(new_chao) == 1:
+                new_chao = new_chao + new_chao
+
+    return new_chao
 _SYLLABLE_GRAMMAR_INT_KEYS: frozenset[str] = frozenset({"max_onset", "max_coda"})
 _SYLLABLE_GRAMMAR_BOOL_KEYS: frozenset[str] = frozenset(
     {
@@ -1146,6 +1540,7 @@ class ForwardRuleEngine:
         phoneme_classes: Mapping[str, Sequence[str]] | None = None,
         candidate_inventory: Iterable[str] | None = None,
         syllable_grammar: SyllableGrammar | None = None,
+        tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
     ) -> None:
         self.phoneme_classes: dict[str, tuple[str, ...]] = {
             cid: tuple(members) for cid, members in (phoneme_classes or {}).items()
@@ -1156,6 +1551,24 @@ class ForwardRuleEngine:
             else None
         )
         self.syllable_grammar: SyllableGrammar | None = syllable_grammar
+        self.tone_inventory: dict[str, str] | None = (
+            _normalize_tone_inventory_map(tone_inventory)
+            if tone_inventory is not None
+            else None
+        )
+
+    def _resolve_active_tone_map(
+        self,
+        *,
+        tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+        fallback_streams: Sequence[Iterable[str] | None] = (),
+    ) -> dict[str, str]:
+        """Resolve active Chao tone inventory: explicit arg > engine default > attested fallback."""
+        if tone_inventory is not None:
+            return _normalize_tone_inventory_map(tone_inventory)
+        if self.tone_inventory is not None:
+            return dict(self.tone_inventory)
+        return _collect_attested_chao_tones(self.candidate_inventory, *fallback_streams)
 
     def _resolve_rule_grammar(
         self,
@@ -1357,7 +1770,9 @@ class ForwardRuleEngine:
                     # OR token immediately following the span is coda (e.g. $LIQUID $VOWEL before @coda in metathesis).
                     last_is_coda = self._matches_prosodic("coda", prosody, span_end - 1)
                     next_idx = span_end
-                    while next_idx < dom_end and segments[next_idx] == "-":
+                    while next_idx < dom_end and (
+                        segments[next_idx] == "-" or is_tone_token(segments[next_idx])
+                    ):
                         next_idx += 1
                     next_is_coda = next_idx < dom_end and self._matches_prosodic("coda", prosody, next_idx)
                     if not (last_is_coda or next_is_coda):
@@ -1541,6 +1956,8 @@ class ForwardRuleEngine:
         segments: tuple[str, ...],
         prosody: ProsodicWordStructure,
         start_idx: int,
+        *,
+        skip_intervening_tones: bool = False,
     ) -> tuple[int, tuple[str, ...]] | None:
         """Match ``rule.targets`` starting at ``start_idx`` within one ``+``-domain (transparent across ``-``)."""
         if start_idx >= len(segments) or segments[start_idx] in MORPHOLOGICAL_BOUNDARY_TOKENS:
@@ -1552,7 +1969,10 @@ class ForwardRuleEngine:
         cursor = start_idx
         for t_idx, matcher in enumerate(rule.targets):
             if t_idx > 0:
-                while cursor < dom_end and segments[cursor] == "-":
+                while cursor < dom_end and (
+                    segments[cursor] == "-"
+                    or (skip_intervening_tones and is_tone_token(segments[cursor]))
+                ):
                     cursor += 1
             if cursor >= dom_end or segments[cursor] == "+":
                 return None
@@ -2121,6 +2541,7 @@ class ForwardRuleEngine:
         analysis: FormAnalysis | None = None,
         form_id: str = "form",
         syllable_grammar: SyllableGrammar | None = None,
+        tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
     ) -> ForwardFormStep:
         """Apply one ``ParsedForwardRule`` to ``segments`` with lossless ``FormAnalysis`` remap."""
         segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
@@ -2247,23 +2668,152 @@ class ForwardRuleEngine:
             )
 
         # Segmental span operations: SUBSTITUTE, DELETE, COALESCE, SPLIT, METATHESIS, COMPENSATORY_LENGTHENING.
+        is_coalesce_or_cl = rule.operation in {
+            ForwardRuleOperation.COALESCE,
+            ForwardRuleOperation.COMPENSATORY_LENGTHENING,
+        }
+        active_tone_map: dict[str, str] | None = None
         target_hits = 0
         applied_spans: list[tuple[int, int, tuple[str, ...]]] = []
         idx = 0
         while idx < len(segs):
-            found = self._find_target_span(rule, segs, prosody, idx)
+            can_skip_tones = (
+                is_coalesce_or_cl
+                and len(rule.targets) >= 2
+                and is_vowel_segment(segs[idx])
+            )
+            found = self._find_target_span(
+                rule,
+                segs,
+                prosody,
+                idx,
+                skip_intervening_tones=can_skip_tones,
+            )
             if found is None:
                 idx += 1
                 continue
             span_end, matched_tokens = found
+            internal_tone_indices = [
+                k for k in range(idx, span_end) if is_tone_token(segs[k])
+            ]
+            rep: tuple[str, ...] | None = None
+            output_is_syllabic = False
+            if internal_tone_indices:
+                # Mirror SynthPhylo `coal_is_v`: never skip/dock tone tokens when the
+                # coalesced output is non-syllabic (e.g. V+C -> C or C+C -> C).
+                rep = self._materialize_replacement(rule, matched_tokens)
+                output_is_syllabic = any(is_vowel_segment(tok) for tok in rep)
+                if not output_is_syllabic:
+                    idx += 1
+                    continue
+
             target_hits += 1
             if self._environment_matches(rule, segs, prosody, idx, span_end):
-                rep = self._materialize_replacement(rule, matched_tokens)
+                if rep is None:
+                    rep = self._materialize_replacement(rule, matched_tokens)
+                    output_is_syllabic = any(is_vowel_segment(tok) for tok in rep)
+
+                all_targets_vowels = len(matched_tokens) >= 2 and all(
+                    is_vowel_segment(tok) for tok in matched_tokens
+                )
+                if is_coalesce_or_cl and all_targets_vowels and output_is_syllabic:
+                    # V + V -> V tonal coalescence / compensatory lengthening:
+                    # merge docked syllable tones in temporal order and place the single
+                    # resulting tone at the merged syllable's post-coda tone slot.
+                    syl_right = prosody.syllable_for_index(span_end - 1)
+                    right_tone_indices = tuple(
+                        k
+                        for k in (
+                            syl_right.tone_indices if syl_right is not None else ()
+                        )
+                        if k >= span_end
+                    )
+                    t_right = (
+                        "".join(segs[k] for k in right_tone_indices)
+                        if right_tone_indices
+                        else None
+                    )
+                    all_tones = [segs[k] for k in internal_tone_indices]
+                    if t_right is not None:
+                        all_tones.append(t_right)
+
+                    if not all_tones:
+                        if rep != segs[idx:span_end]:
+                            applied_spans.append((idx, span_end, rep))
+                        idx = span_end
+                    else:
+                        if len(all_tones) == 1:
+                            merged_tone = all_tones[0]
+                        else:
+                            if active_tone_map is None:
+                                rule_tones = (
+                                    (rule.coupled_tone_value,)
+                                    if rule.coupled_tone_value
+                                    else None
+                                )
+                                active_tone_map = self._resolve_active_tone_map(
+                                    tone_inventory=tone_inventory,
+                                    fallback_streams=(segs, rule_tones),
+                                )
+                            merged_tone = all_tones[0]
+                            for next_tone in all_tones[1:]:
+                                merged_tone = merge_coalesced_tones(
+                                    merged_tone,
+                                    next_tone,
+                                    tone_map=active_tone_map,
+                                )
+
+                        if right_tone_indices:
+                            r_tone_start = right_tone_indices[0]
+                            r_tone_end = right_tone_indices[-1] + 1
+                            if r_tone_start == span_end:
+                                rep_with_tone = (*rep, merged_tone)
+                                if rep_with_tone != segs[idx:r_tone_end]:
+                                    applied_spans.append(
+                                        (idx, r_tone_end, rep_with_tone)
+                                    )
+                            else:
+                                if rep != segs[idx:span_end]:
+                                    applied_spans.append((idx, span_end, rep))
+                                if segs[r_tone_start:r_tone_end] != (merged_tone,):
+                                    applied_spans.append(
+                                        (r_tone_start, r_tone_end, (merged_tone,))
+                                    )
+                            idx = r_tone_end
+                        else:
+                            # One-sided left tone only: place after any tautomorphemic coda
+                            # of the second syllable (never crossing '-' or '+').
+                            coda_insert_pos: int | None = None
+                            if syl_right is not None and syl_right.coda_indices:
+                                tauto_codas = [
+                                    c_idx
+                                    for c_idx in syl_right.coda_indices
+                                    if c_idx >= span_end
+                                    and all(
+                                        segs[p] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                                        for p in range(span_end, c_idx + 1)
+                                    )
+                                ]
+                                if tauto_codas:
+                                    coda_insert_pos = max(tauto_codas) + 1
+                            if coda_insert_pos is not None:
+                                applied_spans.append((idx, span_end, rep))
+                                applied_spans.append(
+                                    (coda_insert_pos, coda_insert_pos, (merged_tone,))
+                                )
+                                idx = coda_insert_pos
+                            else:
+                                rep_with_tone = (*rep, merged_tone)
+                                if rep_with_tone != segs[idx:span_end]:
+                                    applied_spans.append(
+                                        (idx, span_end, rep_with_tone)
+                                    )
+                                idx = span_end
                 # Preserve internal '-' on COMPENSATORY_LENGTHENING when the affix
                 # after the deleted coda still retains segmental tokens (mirroring
                 # SynthPhylo boundary retention), while allowing orphaned '-' cleanup
                 # to drop it when the affix is emptied (e.g. `j e a - n -> j e aː`).
-                if (
+                elif (
                     rule.operation == ForwardRuleOperation.COMPENSATORY_LENGTHENING
                     and len(rule.targets) == 2
                     and len(rep) == 1
@@ -2284,10 +2834,22 @@ class ForwardRuleEngine:
                             applied_spans.append((idx, idx + 1, rep))
                         applied_spans.append((span_end - 1, span_end, ()))
                     else:
+                        rep_with_tones = (
+                            (*rep, *(segs[k] for k in internal_tone_indices))
+                            if internal_tone_indices
+                            else rep
+                        )
+                        applied_spans.append((idx, span_end, rep_with_tones))
+                    idx = span_end
+                elif is_coalesce_or_cl and output_is_syllabic and internal_tone_indices:
+                    rep_with_tones = (*rep, *(segs[k] for k in internal_tone_indices))
+                    if rep_with_tones != segs[idx:span_end]:
+                        applied_spans.append((idx, span_end, rep_with_tones))
+                    idx = span_end
+                else:
+                    if rep != segs[idx:span_end]:
                         applied_spans.append((idx, span_end, rep))
-                elif rep != segs[idx:span_end]:
-                    applied_spans.append((idx, span_end, rep))
-                idx = span_end
+                    idx = span_end
             else:
                 idx += 1
 
@@ -2452,6 +3014,8 @@ class ForwardRuleEngine:
         syllable_grammar: SyllableGrammar | None = None,
         active_stress_policy: str | None = None,
         resync_weight_sensitive_stress: bool = True,
+        tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+        source_forms: Iterable[Sequence[str]] | None = None,
     ) -> ForwardDerivationTrace:
         """Apply an ordered cascade ``rules[0] >> ... >> rules[k-1]`` to one form."""
         orig_segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
@@ -2466,6 +3030,23 @@ class ForwardRuleEngine:
                 else DEFAULT_SYLLABLE_GRAMMAR
             )
         )
+        explicit_tone_inv = tone_inventory is not None or self.tone_inventory is not None
+        if explicit_tone_inv:
+            cur_tone_inv: dict[str, str] = self._resolve_active_tone_map(
+                tone_inventory=tone_inventory
+            )
+        else:
+            rule_tones = [
+                r.coupled_tone_value for r in rules if r.coupled_tone_value
+            ]
+            source_tokens = (
+                [tok for form in source_forms for tok in form]
+                if source_forms is not None
+                else None
+            )
+            cur_tone_inv = self._resolve_active_tone_map(
+                fallback_streams=(source_tokens, orig_segs, rule_tones)
+            )
         cur_stress_policy: str | None = (
             active_stress_policy.strip().lower()
             if active_stress_policy
@@ -2493,6 +3074,7 @@ class ForwardRuleEngine:
                     analysis=cur_analysis,
                     form_id=parent_form_id or concept_id,
                     syllable_grammar=cur_grammar,
+                    tone_inventory=cur_tone_inv,
                 )
                 if (
                     cur_stress_policy == "weight_sensitive"
@@ -2520,6 +3102,7 @@ class ForwardRuleEngine:
                     analysis=cur_analysis,
                     form_id=parent_form_id or concept_id,
                     syllable_grammar=cur_grammar,
+                    tone_inventory=cur_tone_inv,
                 )
                 steps.append(step)
                 cur_segs = step.output_segments
@@ -2532,9 +3115,14 @@ class ForwardRuleEngine:
                 analysis=cur_analysis,
                 form_id=parent_form_id or concept_id,
                 syllable_grammar=cur_grammar,
+                tone_inventory=cur_tone_inv,
             )
             cur_segs = step.output_segments
             cur_analysis = step.remapped_analysis
+            if not explicit_tone_inv and step.applied:
+                for tok in cur_segs:
+                    if is_chao_tone_token(tok):
+                        cur_tone_inv.setdefault(tok, tok)
             if (
                 cur_stress_policy == "weight_sensitive"
                 and resync_weight_sensitive_stress
@@ -2566,9 +3154,17 @@ class ForwardRuleEngine:
 __all__ = [
     "ForwardRuleEngine",
     "SyllableGrammar",
+    "chao_to_targets",
+    "format_chao_tone",
+    "is_chao_tone_token",
     "is_stress_shift_dsl",
     "is_stress_shift_rule",
     "is_syllable_grammar_dsl",
     "is_syllable_grammar_rule",
+    "merge_coalesced_tones",
+    "normalize_tone_targets",
+    "parse_chao_tone",
     "parse_forward_rule",
+    "realize_tone_autosegment",
+    "resolve_redocked_tone_category",
 ]

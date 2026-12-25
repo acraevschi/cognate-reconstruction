@@ -23,7 +23,10 @@ from cognate_reconstruction.forward.verifier import (
     verify_branch_derivation as run_verify_branch_derivation,
     verify_family_derivation as run_verify_family_derivation,
 )
-from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
+from cognate_reconstruction.rules.forward_engine import (
+    ForwardRuleEngine,
+    is_chao_tone_token,
+)
 from cognate_reconstruction.schemas.common import (
     MinLen12Str,
     NonEmptyStr,
@@ -541,7 +544,19 @@ def workspace_test_sound_law(
             code="empty-scope",
             remediation="Specify a leaf taxon or an internal node with a drafted proto-lexicon.",
         )
-    engine = ForwardRuleEngine(phoneme_classes=_workspace_phoneme_classes(workspace))
+    attested_tones = sorted(
+        {
+            tok
+            for flist in forms_by_c.values()
+            for f in flist
+            for tok in f.segments
+            if is_chao_tone_token(tok)
+        }
+    )
+    engine = ForwardRuleEngine(
+        phoneme_classes=_workspace_phoneme_classes(workspace),
+        tone_inventory=attested_tones or None,
+    )
     try:
         parsed = engine.parse(args.dsl, operation=args.operation, rule_id="preview", tier=args.tier)
     except ValueError as err:
@@ -610,7 +625,19 @@ def workspace_test_rule_cascade(
             remediation="Specify a leaf taxon or an internal node with a drafted proto-lexicon.",
         )
 
-    engine = ForwardRuleEngine(phoneme_classes=_workspace_phoneme_classes(workspace))
+    attested_tones = sorted(
+        {
+            tok
+            for flist in forms_by_c.values()
+            for f in flist
+            for tok in f.segments
+            if is_chao_tone_token(tok)
+        }
+    )
+    engine = ForwardRuleEngine(
+        phoneme_classes=_workspace_phoneme_classes(workspace),
+        tone_inventory=attested_tones or None,
+    )
     parsed_rules = []
     for idx, spec in enumerate(args.rules, start=1):
         rid = spec.rule_id or f"p{idx}"

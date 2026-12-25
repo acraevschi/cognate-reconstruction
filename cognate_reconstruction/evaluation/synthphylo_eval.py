@@ -2347,6 +2347,17 @@ def _infer_rule_change_segments(
     step: object,
 ) -> tuple[str, str]:
     """Extract concise ``(source_segment, target_segment)`` pair for ``RuleFormChange``."""
+    from cognate_reconstruction.phonology.features import is_tone_token
+    from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
+    from cognate_reconstruction.schemas.forward import ForwardRuleOperation
+
+    step_op = getattr(step, "operation", None)
+    strip_tones = step_op in {
+        ForwardRuleOperation.COALESCE,
+        ForwardRuleOperation.COMPENSATORY_LENGTHENING,
+        ForwardRuleOperation.TONOGENESIS_CODA,
+        ForwardRuleOperation.REGISTROGENESIS_ONSET,
+    }
     locs = getattr(step, "locations", ())
     if locs:
         first = locs[0]
@@ -2362,6 +2373,19 @@ def _infer_rule_change_segments(
             b_slice = before_tokens[start:end]
             a_start = anchor if (start == end and isinstance(anchor, int)) else start
             a_slice = after_tokens[a_start : a_start + rep_len]
+            if strip_tones:
+                b_seg = tuple(
+                    t
+                    for t in b_slice
+                    if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
+                )
+                a_seg = tuple(
+                    t
+                    for t in a_slice
+                    if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
+                )
+                if b_seg or a_seg:
+                    b_slice, a_slice = b_seg, a_seg
             src = " ".join(b_slice) if b_slice else "Ø"
             tgt = " ".join(a_slice) if a_slice else "Ø"
             return src, tgt
