@@ -538,10 +538,12 @@ def test_registrogenesis_onset_devoices_all_voiced_obstruents_in_onset_cluster()
     assert s_disyl_vccv.applied is True
     assert s_disyl_vccv.output_segments == ("s", "k", "a", "d", "L", "p", "u", "L")
 
-    # 2) Boundary-separated / compound `z g a - d b u` and `z g a + d b u` place `d b` in syllable-2 onset -> `t p u L`.
+    # 2) Transparent affix boundary `z g a - d b u` resyllabifies by MOP across `-` as `zga-d.bu`
+    #    (coda `d` stays voiced, onsets `zg` & `b` devoice), whereas opaque compound `z g a + d b u`
+    #    splits prosodic domains and places `d b` in syllable-2 onset -> `t p u L`.
     s_disyl_affix = engine.apply_rule(rule, ("z", "g", "a", "-", "d", "b", "u"))
     assert s_disyl_affix.applied is True
-    assert s_disyl_affix.output_segments == ("s", "k", "a", "L", "-", "t", "p", "u", "L")
+    assert s_disyl_affix.output_segments == ("s", "k", "a", "-", "d", "L", "p", "u", "L")
 
     s_disyl_comp = engine.apply_rule(rule, ("z", "g", "a", "+", "d", "b", "u"))
     assert s_disyl_comp.applied is True

@@ -28,6 +28,7 @@ from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
     apply_stress_mark,
     feature_distance,
+    has_stress_mark,
     is_tone_token,
     is_vowel_segment,
     parse_bipa_segment,
@@ -101,23 +102,19 @@ def _syllabify_domain(
     if not indices:
         return []
 
-    # Identify vowel/syllabic nuclei (grouping contiguous diphthongs/tone-bearing vowels).
-    nuclei_spans: list[list[int]] = []
-    pos = 0
-    while pos < len(indices):
-        idx = indices[pos]
-        if is_vowel_segment(segments[idx]):
-            span = [idx]
-            # Keep immediately adjacent vowel as single diphthong nucleus only if no tone separates them.
-            if pos + 1 < len(indices) and is_vowel_segment(segments[indices[pos + 1]]):
-                p1 = parse_bipa_segment(segments[idx])
-                p2 = parse_bipa_segment(segments[indices[pos + 1]])
-                # Two distinct full vowels like V1 V2 in CVV -> treat second high glide-like vowel as diphthong nucleus.
-                if p2.features["high"] == "+" and p1.tone is None and p2.tone is None:
-                    span.append(indices[pos + 1])
-                    pos += 1
-            nuclei_spans.append(span)
-        pos += 1
+    # Identify vowel/syllabic nuclei: in space-tokenized BIPA, each syllabic
+    # vowel token is its own syllable nucleus (single-phoneme diphthongs like
+    # 'aɪ' are single tokens; adjacent vowel tokens like 'a u' or 't a ˈi' are
+    # hiatus disyllables, matching SynthPhylo syllabification 100%).
+    nuclei_spans: list[list[int]] = [
+        [idx] for idx in indices if is_vowel_segment(segments[idx])
+    ]
+
+    explicit_stress_found = (
+        domain_has_explicit_stress
+        if domain_has_explicit_stress is not None
+        else any(has_stress_mark(segments[i]) for i in indices)
+    )
 
     # Degenerate vowelless domain (e.g., lone consonant/clitic): single degenerate syllable.
     if not nuclei_spans:
@@ -125,6 +122,11 @@ def _syllabify_domain(
         seg_idxs = [i for i in indices if not is_tone_token(segments[i])]
         coda_type = _classify_coda([segments[i] for i in seg_idxs])
         tone_val = "".join(segments[i] for i in tone_idxs) if tone_idxs else None
+        degen_stressed = (
+            any(has_stress_mark(segments[i]) for i in indices)
+            if explicit_stress_found
+            else True
+        )
         return [
             SyllableTemplate(
                 syllable_index=start_syl_index,
@@ -135,7 +137,7 @@ def _syllabify_domain(
                 tone_indices=tuple(tone_idxs),
                 phonation="modal",
                 register=_infer_register([segments[i] for i in seg_idxs], tone_val, "modal"),
-                stressed=(start_syl_index == 0),
+                stressed=degen_stressed,
                 syllable_type=coda_type,
                 tone_value=tone_val,
             )
@@ -224,11 +226,6 @@ def _syllabify_domain(
 
     # Build SyllableTemplates.
     templates: list[SyllableTemplate] = []
-    explicit_stress_found = (
-        domain_has_explicit_stress
-        if domain_has_explicit_stress is not None
-        else any("ˈ" in segments[i] for i in indices)
-    )
     for s in range(num_syls):
         onset_toks = [segments[i] for i in onset_bins[s]]
         nuc_toks = [segments[i] for i in nuclei_spans[s]]
@@ -259,9 +256,9 @@ def _syllabify_domain(
         register = _infer_register(onset_toks, tone_val, phonation)
         all_s_idxs = (*onset_bins[s], *medial_bins[s], *nuclei_spans[s], *coda_bins[s], *tone_bins[s])
         stressed = (
-            any("ˈ" in segments[i] for i in all_s_idxs)
+            any(has_stress_mark(segments[i]) for i in all_s_idxs)
             if explicit_stress_found
-            else (start_syl_index + s == 0)
+            else (s == 0)
         )
         templates.append(
             SyllableTemplate(
@@ -296,42 +293,34 @@ def analyze_prosodic_word(
         raise ValueError("Cannot analyze empty segment sequence")
 
     boundary_indices: list[int] = []
-    # Group sub-domains by opaque '+' prosodic domain so explicit ˈ across '-' affixes
-    # suppresses default syllable-0 stress on an unstressed prefix in the same prosodic word.
-    plus_groups: list[list[list[int]]] = []
-    cur_group: list[list[int]] = []
+    # Split prosodic syllabification spans ONLY on opaque '+' compound boundaries;
+    # keep '-' affix boundaries transparent inside the prosodic span while still
+    # recording '-' with role="boundary" (never placed in onset/nucleus/coda tuples).
+    plus_domains: list[list[int]] = []
     current: list[int] = []
     for idx, tok in enumerate(segs):
         if tok in boundary_tokens:
             boundary_indices.append(idx)
-            if current:
-                cur_group.append(current)
-                current = []
             if tok == "+":
-                if cur_group:
-                    plus_groups.append(cur_group)
-                    cur_group = []
+                if current:
+                    plus_domains.append(current)
+                    current = []
         else:
             current.append(idx)
     if current:
-        cur_group.append(current)
-    if cur_group:
-        plus_groups.append(cur_group)
+        plus_domains.append(current)
 
     syllables: list[SyllableTemplate] = []
-    for grp in plus_groups:
-        grp_has_stress = any(
-            PRIMARY_STRESS_MARK in segs[i] for dom in grp for i in dom
-        )
-        for dom in grp:
-            syllables.extend(
-                _syllabify_domain(
-                    dom,
-                    segs,
-                    start_syl_index=len(syllables),
-                    domain_has_explicit_stress=grp_has_stress,
-                )
+    for dom in plus_domains:
+        dom_has_stress = any(has_stress_mark(segs[i]) for i in dom)
+        syllables.extend(
+            _syllabify_domain(
+                dom,
+                segs,
+                start_syl_index=len(syllables),
+                domain_has_explicit_stress=dom_has_stress,
             )
+        )
 
     roles: list[ProsodicSlotRole] = ["onset"] * len(segs)
     for b_idx in boundary_indices:

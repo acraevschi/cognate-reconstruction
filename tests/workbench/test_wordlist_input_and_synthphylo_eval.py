@@ -1614,6 +1614,7 @@ def test_synthphylo_eval_v2_polytomy_rf_chronology_and_loans(tmp_path: Path) -> 
                     RuleFormChange(concept_id="CONCEPT_001", source_segment="a", target_segment="Ø"),
                     RuleFormChange(concept_id="CONCEPT_002", source_segment="u", target_segment="Ø"),
                     RuleFormChange(concept_id="CONCEPT_003", source_segment="a", target_segment="Ø"),
+                    RuleFormChange(concept_id="CONCEPT_004", source_segment="u", target_segment="Ø"),
                 ),
             ),
             InferredBranchRule(
@@ -1824,6 +1825,7 @@ def test_synthphylo_eval_v2_polytomy_rf_chronology_and_loans(tmp_path: Path) -> 
                 RuleFormChange(concept_id="SYNTH_EVAL_V2:CONCEPT_001", source_segment="a", target_segment="Ø"),
                 RuleFormChange(concept_id="CONCEPT_002", source_segment="u", target_segment="Ø"),
                 RuleFormChange(concept_id="CONCEPT_003", source_segment="a", target_segment="Ø"),
+                RuleFormChange(concept_id="CONCEPT_004", source_segment="u", target_segment="Ø"),
             ),
         ),
         InferredBranchRule(

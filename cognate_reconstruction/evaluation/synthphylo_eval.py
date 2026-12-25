@@ -1098,6 +1098,18 @@ def _evaluate_branch_rules_with_chains(
 
     nat_f1_mean = statistics.fmean(nat_class_f1s) if nat_class_f1s else None
 
+    remapped_unparseable: dict[str, str] = {}
+    for err_key, err_msg in raw_eval.unparseable_rule_errors.items():
+        if ":" in err_key:
+            b_str, s_rid = err_key.split(":", 1)
+            orig_ir = synth_to_orig.get((b_str, s_rid))
+            if orig_ir is not None:
+                remapped_unparseable[
+                    f"{orig_ir.parent_id}->{orig_ir.child_id}:{orig_ir.rule_id}"
+                ] = err_msg
+                continue
+        remapped_unparseable[err_key] = err_msg
+
     return raw_eval.model_copy(
         update={
             "rule_extension_overall": overall_prf,
@@ -1105,6 +1117,7 @@ def _evaluate_branch_rules_with_chains(
             "natural_class_generalization_f1": nat_f1_mean,
             "matched_rules": tuple(remapped_matched_pairs),
             "inferred_to_true_rule_map": inferred_to_true_rule_map,
+            "unparseable_rule_errors": remapped_unparseable,
         }
     )
 

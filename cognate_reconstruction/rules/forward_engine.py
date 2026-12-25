@@ -1352,6 +1352,91 @@ class ForwardRuleEngine:
             ),
         )
 
+    @staticmethod
+    def _find_orphaned_affix_boundary_indices(
+        segs: tuple[str, ...],
+        spans: Sequence[tuple[int, int, tuple[str, ...]]],
+    ) -> list[int]:
+        """Return original indices of unedited ``'-'`` tokens left orphaned after ``spans``.
+
+        Strips leading ``'-'``, trailing ``'-'``, ``'-'`` adjacent to ``'+'``, or
+        duplicate ``'-'`` created when deletion/coalescence empties an affix span
+        (mirroring SynthPhylo ``adjust_boundaries_for_kept_indices``). Never touches ``'+'``.
+        """
+        if "-" not in segs or not spans:
+            return []
+
+        tagged: list[tuple[int | None, str]] = []
+        cursor = 0
+        for s_tok, e_tok, rep_toks in spans:
+            if s_tok < cursor:
+                continue
+            for k in range(cursor, s_tok):
+                tagged.append((k, segs[k]))
+            for tok in rep_toks:
+                tagged.append((None, tok))
+            cursor = e_tok
+        for k in range(cursor, len(segs)):
+            tagged.append((k, segs[k]))
+
+        def _is_seg(tok: str) -> bool:
+            return tok not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(tok)
+
+        # Split tagged stream by opaque '+' compound boundaries (never drop '+').
+        chunks: list[list[tuple[int | None, str]]] = []
+        cur_chunk: list[tuple[int | None, str]] = []
+        for item in tagged:
+            if item[1] == "+":
+                chunks.append(cur_chunk)
+                cur_chunk = []
+            else:
+                cur_chunk.append(item)
+        chunks.append(cur_chunk)
+
+        orphaned: list[int] = []
+        for chunk in chunks:
+            # Partition chunk into sub-runs separated by unedited '-' tokens.
+            sub_has_seg: list[bool] = []
+            dashes: list[int] = []
+            cur_has = False
+            for orig_idx, tok in chunk:
+                if tok == "-" and orig_idx is not None:
+                    sub_has_seg.append(cur_has)
+                    dashes.append(orig_idx)
+                    cur_has = False
+                elif _is_seg(tok):
+                    cur_has = True
+            sub_has_seg.append(cur_has)
+
+            if not dashes:
+                continue
+
+            # Precompute suffix OR of sub_has_seg: any segmental token in sub[i+1..]?
+            n_subs = len(sub_has_seg)
+            has_seg_after = [False] * len(dashes)
+            running_after = False
+            for i in range(len(dashes) - 1, -1, -1):
+                if sub_has_seg[i + 1]:
+                    running_after = True
+                has_seg_after[i] = running_after
+
+            seen_seg_before = False
+            seen_seg_since_kept_dash = False
+            kept_any_dash = False
+            for i, dash_orig_idx in enumerate(dashes):
+                if sub_has_seg[i]:
+                    seen_seg_before = True
+                    seen_seg_since_kept_dash = True
+                if not seen_seg_before or not has_seg_after[i]:
+                    orphaned.append(dash_orig_idx)
+                elif kept_any_dash and not seen_seg_since_kept_dash:
+                    orphaned.append(dash_orig_idx)
+                else:
+                    kept_any_dash = True
+                    seen_seg_since_kept_dash = False
+
+        return sorted(set(orphaned))
+
     def _apply_prosodic_coupled(
         self,
         rule: ParsedForwardRule,
@@ -1427,10 +1512,26 @@ class ForwardRuleEngine:
 
         # Merge/sort edits by span start without overlap.
         edits.sort(key=lambda e: (e[0], e[1]))
+        non_overlapping: list[tuple[int, int, tuple[str, ...], str]] = []
+        chk_cursor = 0
+        for e in edits:
+            if e[0] < chk_cursor:
+                continue
+            non_overlapping.append(e)
+            chk_cursor = e[1]
+        orphaned_dashes = self._find_orphaned_affix_boundary_indices(
+            segments,
+            [(s_tok, e_tok, rep_toks) for s_tok, e_tok, rep_toks, _ in non_overlapping],
+        )
+        if orphaned_dashes:
+            for d_idx in orphaned_dashes:
+                non_overlapping.append((d_idx, d_idx + 1, (), "left_piece"))
+            non_overlapping.sort(key=lambda e: (e[0], e[1]))
+
         out: list[str] = []
         locs: list[MatchLocation] = []
         cursor = 0
-        for s_tok, e_tok, rep_toks, anchor in edits:
+        for s_tok, e_tok, rep_toks, anchor in non_overlapping:
             if s_tok < cursor:
                 continue
             out.extend(segments[cursor:s_tok])
@@ -1657,11 +1758,13 @@ class ForwardRuleEngine:
             for pos in range(len(segs) + 1):
                 if self._environment_matches(rule, segs, prosody, pos, pos):
                     raw_sites.append(pos)
-            # Collapse consecutive zero-width sites straddling transparent '-' affix boundary tokens.
+            # Collapse consecutive zero-width sites straddling transparent '-' affix
+            # boundary tokens or standalone tone tokens (which _environment_matches skips).
             insert_sites: list[int] = []
             for pos in raw_sites:
                 if insert_sites and all(
-                    segs[k] == "-" for k in range(insert_sites[-1], pos)
+                    segs[k] == "-" or is_tone_token(segs[k])
+                    for k in range(insert_sites[-1], pos)
                 ):
                     continue
                 insert_sites.append(pos)
@@ -1735,8 +1838,33 @@ class ForwardRuleEngine:
             target_hits += 1
             if self._environment_matches(rule, segs, prosody, idx, span_end):
                 rep = self._materialize_replacement(rule, matched_tokens)
-                # Preserve internal `-` only if not coalescing/deleting across it and replacement is 1:1.
-                if rep != segs[idx:span_end]:
+                # Preserve internal '-' on COMPENSATORY_LENGTHENING when the affix
+                # after the deleted coda still retains segmental tokens (mirroring
+                # SynthPhylo boundary retention), while allowing orphaned '-' cleanup
+                # to drop it when the affix is emptied (e.g. `j e a - n -> j e aː`).
+                if (
+                    rule.operation == ForwardRuleOperation.COMPENSATORY_LENGTHENING
+                    and len(rule.targets) == 2
+                    and len(rep) == 1
+                    and "-" in segs[idx:span_end]
+                ):
+                    _, dom_end = self._compound_domain_bounds(
+                        segs, idx, rule.respect_compound_boundary
+                    )
+                    affix_continues = False
+                    for k in range(span_end, dom_end):
+                        if segs[k] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                            break
+                        if not is_tone_token(segs[k]):
+                            affix_continues = True
+                            break
+                    if affix_continues:
+                        if rep != (segs[idx],):
+                            applied_spans.append((idx, idx + 1, rep))
+                        applied_spans.append((span_end - 1, span_end, ()))
+                    else:
+                        applied_spans.append((idx, span_end, rep))
+                elif rep != segs[idx:span_end]:
                     applied_spans.append((idx, span_end, rep))
                 idx = span_end
             else:
@@ -1769,24 +1897,30 @@ class ForwardRuleEngine:
                 explanation="target present but environment mismatched or change was vacuous",
             )
 
+        # Clean up any '-' affix boundary tokens orphaned by deletion/coalescence
+        # (never touching '+'), keeping MatchLocations aligned for lossless FormAnalysis remap.
+        orphaned_dashes = self._find_orphaned_affix_boundary_indices(segs, applied_spans)
+        if orphaned_dashes:
+            for d_idx in orphaned_dashes:
+                applied_spans.append((d_idx, d_idx + 1, ()))
+            applied_spans.sort(key=lambda sp: (sp[0], sp[1]))
+
         explicit_stress_target = self._rule_explicitly_targets_stress(rule)
-        deleted_primary_stress_sites: list[tuple[int, int]] = []
+        deleted_stress_sites: list[tuple[int, int, str]] = []
         out_list: list[str] = []
         locs_list: list[MatchLocation] = []
         cursor = 0
         for s_tok, e_tok, rep_toks in applied_spans:
             out_list.extend(segs[cursor:s_tok])
-            if (
-                not rep_toks
-                and not explicit_stress_target
-                and any(PRIMARY_STRESS_MARK in segs[k] for k in range(s_tok, e_tok))
-            ):
-                dom_idx = (
-                    sum(1 for k in range(s_tok) if segs[k] == "+")
-                    if rule.respect_compound_boundary
-                    else 0
-                )
-                deleted_primary_stress_sites.append((dom_idx, len(out_list)))
+            if not rep_toks and not explicit_stress_target:
+                del_stress = self._extract_span_stress(segs[s_tok:e_tok])
+                if del_stress:
+                    dom_idx = (
+                        sum(1 for k in range(s_tok) if segs[k] == "+")
+                        if rule.respect_compound_boundary
+                        else 0
+                    )
+                    deleted_stress_sites.append((dom_idx, len(out_list), del_stress))
             out_list.extend(rep_toks)
             locs_list.append(
                 MatchLocation(
@@ -1798,10 +1932,10 @@ class ForwardRuleEngine:
             cursor = e_tok
         out_list.extend(segs[cursor:])
 
-        # Re-dock primary stress ˈ when DELETE removes a ˈ-bearing token so the domain
-        # never silently reverts to fake syllable-0 default stress (prefer preceding vowel,
-        # else following vowel, strictly within the same `+`-delimited prosodic domain).
-        if deleted_primary_stress_sites:
+        # Re-dock primary/secondary stress ˈ/ˌ when DELETE removes a stress-bearing token
+        # so the domain never silently reverts to fake syllable-0 default stress (prefer
+        # preceding vowel, else following vowel, strictly within the same '+'-delimited domain).
+        if deleted_stress_sites:
             out_domains: list[tuple[int, int]] = []
             d_start = 0
             for pos_i, tok in enumerate(out_list):
@@ -1810,11 +1944,11 @@ class ForwardRuleEngine:
                     d_start = pos_i + 1
             out_domains.append((d_start, len(out_list)))
 
-            for dom_idx, del_out_pos in deleted_primary_stress_sites:
+            for dom_idx, del_out_pos, del_stress in deleted_stress_sites:
                 if dom_idx < 0 or dom_idx >= len(out_domains):
                     continue
                 d_lo, d_hi = out_domains[dom_idx]
-                if any(PRIMARY_STRESS_MARK in out_list[k] for k in range(d_lo, d_hi)):
+                if any(has_stress_mark(out_list[k]) for k in range(d_lo, d_hi)):
                     continue
                 left_vowels = [
                     k
@@ -1833,7 +1967,7 @@ class ForwardRuleEngine:
                 )
                 if dock_idx is not None:
                     out_list[dock_idx] = apply_stress_mark(
-                        out_list[dock_idx], PRIMARY_STRESS_MARK
+                        out_list[dock_idx], del_stress
                     )
 
         out_tuple = tuple(out_list)

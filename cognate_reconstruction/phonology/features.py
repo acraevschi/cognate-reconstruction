@@ -890,6 +890,48 @@ def apply_feature_delta(
             shortened = stem.replace("ː", "").replace("ˑ", "")
             return apply_stress_mark(f"{shortened}{tone or ''}", stress_mark)
 
+    # Deterministic palatalization composition for `[-back, +high]` on `[+consonantal]`
+    # segments: non-dorsal consonants compose `Cʲ` (`tʲ, dʲ, sʲ, zʲ, nʲ, lʲ`), while plain
+    # back dorsals map directly to their true palatal counterparts (`k->c, g->ɟ, ŋ->ɲ,
+    # x->ç, ɣ->ʝ`), mirroring SynthPhylo's `apply_feature_delta` without polluting
+    # `_SYNTHESIS_POOL` for full-palatal deltas.
+    if (
+        updates == {"back": "-", "high": "+"}
+        and parsed.is_recognized
+        and parsed.features["syllabic"] == "-"
+        and parsed.features["consonantal"] == "+"
+        and parsed.features["radical"] == "-"
+    ):
+        if "ʲ" in parsed.diacritics:
+            return parsed.raw
+        stem, tone = strip_tone_from_segment(base_seg)
+        if parsed.features["dorsal"] == "-":
+            length_suffix = ""
+            while stem and stem[-1] in ("ː", "ˑ", ":"):
+                length_suffix = stem[-1] + length_suffix
+                stem = stem[:-1]
+            cand = f"{stem}ʲ{length_suffix}"
+            if parse_bipa_segment(cand).is_recognized:
+                return apply_stress_mark(f"{cand}{tone or ''}", stress_mark)
+        elif parsed.features["back"] == "+" and not parsed.diacritics:
+            _dorsal_palatal_map = {
+                "k": "c",
+                "g": "ɟ",
+                "ɡ": "ɟ",
+                "q": "c",
+                "ɢ": "ɟ",
+                "ŋ": "ɲ",
+                "ɴ": "ɲ",
+                "x": "ç",
+                "χ": "ç",
+                "ɣ": "ʝ",
+                "ʁ": "ʝ",
+                "ʟ": "ʎ",
+            }
+            pal_target = _dorsal_palatal_map.get(stem)
+            if pal_target is not None:
+                return apply_stress_mark(f"{pal_target}{tone or ''}", stress_mark)
+
     target = dict(parsed.features)
     target.update(updates)
     # Harmonize front/back polarity cleanly when back/front changes on vowels.

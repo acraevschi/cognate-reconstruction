@@ -261,7 +261,7 @@ def test_stress_shift_rules_and_verner_stress_syncope_cascade() -> None:
     assert engine.apply_rule(r_ws, ("p", "a", "t", "aː", "k", "a")).output_segments == (
         "p", "a", "t", "ˈaː", "k", "a"
     )
-    # Heavy penult by diphthong ('tai') -> penult
+    # Light penult hiatus ('pa.ta.i.ka') -> antepenult ('ta')
     assert engine.apply_rule(r_ws, ("p", "a", "t", "a", "i", "k", "a")).output_segments == (
         "p", "a", "t", "ˈa", "i", "k", "a"
     )
@@ -1211,7 +1211,7 @@ def test_review_m2_hiatus_and_m3_wanderwort_preimage_fallback_redock(tmp_path: P
     out_comp, _ = _apply_dsl_rule_to_tokens(
         ("p", "a", "t", "ˈa", "+", "k", "a"), "a > Ø / t _", "delete", catalog
     )
-    assert out_comp == ("p", "ˈa", "t", "k", "a")
+    assert out_comp == ("p", "ˈa", "t", "+", "k", "a")
 
     # 4. M3c: Partial truth/rule_extensions.json still advances cur_true_forms so downstream fallback sees fed forms!
     partial_bundle = tmp_path / "SYNTH_PARTIAL_EXT"

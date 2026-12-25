@@ -8,7 +8,8 @@ Kendall's tau-b, and a self-contained 28-feature BIPA phonological distance metr
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+import logging
 import math
 import re
 import statistics
@@ -31,27 +32,38 @@ from cognate_reconstruction.ingestion.synthphylo import (
     SynthPhyloTruthBundle,
 )
 from cognate_reconstruction.phonology.features import (
+    BUILTIN_BIPA_NATURAL_CLASSES,
     PRIMARY_STRESS_MARK,
-    apply_stress_mark,
-    is_vowel_segment,
+    is_tone_token,
     segment_matches_features,
     strip_stress_from_segment,
     strip_stress_from_segments,
     strip_stress_marks,
 )
 from cognate_reconstruction.phonology.prosody import (
-    analyze_prosodic_word,
     normalize_stress_to_nucleus,
 )
 from cognate_reconstruction.rules.forward_engine import (
     ForwardRuleEngine,
     is_stress_shift_dsl,
+    is_stress_shift_rule,
 )
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     NonEmptyStr,
     WorkbenchModel,
 )
+from cognate_reconstruction.schemas.forward import (
+    ForwardFormStep,
+    ForwardRuleOperation,
+    ParsedForwardRule,
+)
+
+_LOGGER = logging.getLogger(__name__)
+_STATIC_BUILTIN_CLASS_MEMBERS: dict[str, frozenset[str]] = {
+    cls_def.class_id: frozenset(cls_def.members)
+    for cls_def in BUILTIN_IPA_NATURAL_CLASSES
+}
 
 ALL_RULE_OPERATIONS: tuple[str, ...] = (
     "substitute",
@@ -616,6 +628,7 @@ class RuleChronologyEvaluation(WorkbenchModel):
     matched_rules: tuple[MatchedRulePair, ...] = ()
     inferred_to_true_rule_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     true_rule_time_map: dict[NonEmptyStr, float] = Field(default_factory=dict)
+    unparseable_rule_errors: dict[NonEmptyStr, str] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -860,30 +873,6 @@ def _parse_dsl_parts_with_prosody(
     )
 
 
-def _matches_prosodic_anchor(
-    anchor: str,
-    prosody: object,
-    token_index: int,
-) -> bool:
-    if anchor in ("any", "", "word_initial", "word_final", "intervocalic"):
-        return True
-    slot_roles = getattr(prosody, "slot_roles", ())
-    if token_index < 0 or token_index >= len(slot_roles):
-        return False
-    if anchor in {"onset", "medial", "nucleus", "coda"}:
-        return slot_roles[token_index] == anchor
-    syl = prosody.syllable_for_index(token_index)  # type: ignore[attr-defined]
-    if syl is None:
-        return False
-    if anchor == "stressed":
-        return bool(syl.stressed)
-    if anchor == "unstressed":
-        return not bool(syl.stressed)
-    if anchor in {"checked_stop_coda", "sonorant_coda", "open"}:
-        return syl.syllable_type == anchor
-    return True
-
-
 def _matches_predicate(symbol: str, predicate: Mapping[str, str]) -> bool:
     if not predicate:
         return True
@@ -892,6 +881,118 @@ def _matches_predicate(symbol: str, predicate: Mapping[str, str]) -> bool:
         if vec.get(feat) != expected:
             return False
     return True
+
+
+def _build_forward_engine_for_catalog(
+    catalog: Mapping[str, frozenset[str]],
+    *,
+    candidate_inventory: Iterable[str] | None = None,
+) -> ForwardRuleEngine:
+    """Build a ``ForwardRuleEngine`` threading custom/bundle ``$CLASS`` definitions from ``catalog``.
+
+    Static fallback lists from ``BUILTIN_IPA_NATURAL_CLASSES`` are omitted when they were
+    not overridden by bundle-specific ``full_phoneme_classes`` so ``ForwardRuleEngine``
+    uses its compositional 28-feature ``BUILTIN_BIPA_NATURAL_CLASSES`` (covering modified
+    BIPA tokens such as ``aː``, ``lʲ``, ``dʰ``).
+    """
+    phoneme_classes: dict[str, tuple[str, ...]] = {}
+    for cid, members in catalog.items():
+        if cid in ("V", "C"):
+            continue
+        if (
+            cid in BUILTIN_BIPA_NATURAL_CLASSES
+            and members == _STATIC_BUILTIN_CLASS_MEMBERS.get(cid)
+        ):
+            continue
+        phoneme_classes[cid] = tuple(sorted(members))
+    return ForwardRuleEngine(
+        phoneme_classes=phoneme_classes,
+        candidate_inventory=candidate_inventory,
+    )
+
+
+def _parse_dsl_with_forward_engine(
+    engine: ForwardRuleEngine,
+    dsl: str,
+    operation: str,
+    *,
+    explicit_mapping: Mapping[str, str] | None = None,
+    rule_id: str = "r1",
+) -> tuple[ParsedForwardRule | None, str | None]:
+    """Parse ``dsl`` directly with ``ForwardRuleEngine.parse`` (zero regex fallback)."""
+    op_enum: ForwardRuleOperation | None = None
+    if operation:
+        try:
+            op_enum = ForwardRuleOperation(operation.strip().lower())
+        except ValueError:
+            op_enum = None
+
+    try:
+        return engine.parse(dsl, operation=op_enum, rule_id=rule_id), None
+    except ValueError as err:
+        # Structured ground-truth rules with legacy class-to-braced projections
+        # (e.g. `$VOICELESS_STOP > {b, d, g} / ...` accompanied by explicit_mapping)
+        # can still be lowered deterministically to paired-brace DSL and executed by
+        # ForwardRuleEngine without any bespoke regex applier.
+        if explicit_mapping and ">" in dsl:
+            items = sorted(explicit_mapping.items())
+            lhs_braced = "{" + ", ".join(k for k, _ in items) + "}"
+            rhs_braced = "{" + ", ".join(v for _, v in items) + "}"
+            env_suffix = f" / {dsl.split('/', 1)[1].strip()}" if "/" in dsl else ""
+            paired_dsl = f"{lhs_braced} > {rhs_braced}{env_suffix}"
+            try:
+                return engine.parse(paired_dsl, operation=op_enum, rule_id=rule_id), None
+            except ValueError:
+                pass
+        _LOGGER.warning("Unparseable DSL rule %r (op=%s): %s", dsl, operation, err)
+        return None, str(err)
+
+
+def _extract_step_changes(
+    step: ForwardFormStep,
+    parsed_rule: ParsedForwardRule,
+) -> list[tuple[str, str]]:
+    """Extract segmental ``(before, after)`` change pairs from one ``ForwardFormStep``."""
+    if is_stress_shift_rule(parsed_rule) or not step.applied or not step.locations:
+        return []
+
+    in_segs = step.input_segments
+    out_segs = step.output_segments
+    skip_tones = parsed_rule.operation in {
+        ForwardRuleOperation.TONOGENESIS_CODA,
+        ForwardRuleOperation.REGISTROGENESIS_ONSET,
+    }
+    in_cursor = 0
+    out_cursor = 0
+    changes: list[tuple[str, str]] = []
+    for loc in step.locations:
+        out_cursor += loc.start_token - in_cursor
+        rep_len = loc.replacement_length if loc.replacement_length is not None else 0
+        bef_clean = [
+            stripped
+            for tok in in_segs[loc.start_token : loc.end_token]
+            if tok not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            and not (skip_tones and is_tone_token(tok))
+            for stripped in (strip_stress_marks(tok),)
+            if stripped
+        ]
+        aft_clean = [
+            stripped
+            for tok in out_segs[out_cursor : out_cursor + rep_len]
+            if tok not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            and not (skip_tones and is_tone_token(tok))
+            for stripped in (strip_stress_marks(tok),)
+            if stripped
+        ]
+        in_cursor = loc.end_token
+        out_cursor += rep_len
+        if not bef_clean and not aft_clean:
+            continue
+        bef_str = " ".join(bef_clean) if bef_clean else "Ø"
+        aft_str = " ".join(aft_clean) if aft_clean else "Ø"
+        if bef_str != aft_str:
+            changes.append((bef_str, aft_str))
+    return changes
 
 
 def _apply_dsl_rule_to_tokens(
@@ -905,261 +1006,50 @@ def _apply_dsl_rule_to_tokens(
     syllable_position: str = "any",
     insert_symbol: str | None = None,
     split_outputs: tuple[str, str] | None = None,
+    candidate_inventory: Iterable[str] | None = None,
+    engine: ForwardRuleEngine | None = None,
+    parsed_rule: ParsedForwardRule | None = None,
+    parse_errors: list[str] | None = None,
+    raise_on_parse_error: bool = False,
 ) -> tuple[tuple[str, ...], list[tuple[str, str]]]:
-    """Apply one rule cleanly to a token sequence, returning ``(new_tokens, [(before, after), ...])``."""
-    if is_stress_shift_dsl(dsl):
-        if not tokens:
-            return tuple(tokens), []
-        eng = ForwardRuleEngine()
-        parsed_s = eng.parse(dsl)
-        step_s = eng.apply_rule(parsed_s, tokens)
-        return step_s.output_segments, []
+    """Apply one DSL rule via ``ForwardRuleEngine``, returning ``(new_tokens, [(before, after), ...])``.
 
-    (
-        lhs_slots,
-        rhs_tokens,
-        left_ctx,
-        right_ctx,
-        word_init,
-        word_final,
-        env_anchor,
-        lhs_anchors,
-        left_anchors,
-        right_anchors,
-    ) = _parse_dsl_parts_with_prosody(dsl, catalog)
-    if syllable_position == "word_initial":
-        word_init = True
-    elif syllable_position == "word_final":
-        word_final = True
-    elif syllable_position == "intervocalic" and not left_ctx and not right_ctx:
-        vset = catalog.get("VOWEL", frozenset())
-        if vset:
-            left_ctx = [vset]
-            right_ctx = [vset]
-            left_anchors = ["any"]
-            right_anchors = ["any"]
-    elif (
-        syllable_position in {"onset", "medial", "nucleus", "coda", "stressed", "unstressed", "open", "checked_stop_coda", "sonorant_coda"}
-        and env_anchor == "any"
-    ):
-        env_anchor = syllable_position
-
-    phon_indices: list[int] = []
-    domain_of_phon: list[int] = []
-    cur_dom = 0
-    for idx, tok in enumerate(tokens):
-        if tok == "+":
-            cur_dom += 1
-        elif tok not in MORPHOLOGICAL_BOUNDARY_TOKENS:
-            phon_indices.append(idx)
-            domain_of_phon.append(cur_dom)
-    phon_segs = [tokens[i] for i in phon_indices]
-    n = len(phon_segs)
-    if n == 0:
+    Unparseable DSL strings are reported cleanly (logged, recorded in ``parse_errors``
+    if supplied, or raised when ``raise_on_parse_error=True``) with zero legacy regex fallback.
+    """
+    _ = (feature_delta, syllable_position, insert_symbol, split_outputs)
+    if not tokens:
         return tuple(tokens), []
 
-    needs_prosody = (
-        env_anchor != "any"
-        or any(a != "any" for a in (*lhs_anchors, *left_anchors, *right_anchors))
+    eng = (
+        engine
+        if engine is not None
+        else _build_forward_engine_for_catalog(
+            catalog, candidate_inventory=candidate_inventory
+        )
     )
-    prosody = analyze_prosodic_word(phon_segs) if needs_prosody else None
+    if parsed_rule is not None:
+        parsed = parsed_rule
+        parse_err = None
+    else:
+        parsed, parse_err = _parse_dsl_with_forward_engine(
+            eng,
+            dsl,
+            operation,
+            explicit_mapping=explicit_mapping,
+        )
 
-    def _ctx_ok(pos: int, span: int) -> bool:
-        if word_init and pos != len(left_ctx):
-            return False
-        if word_final and pos + span + len(right_ctx) != n:
-            return False
-        if prosody is not None and env_anchor != "any":
-            if span == 0:
-                r_ok = pos < n and _matches_prosodic_anchor(env_anchor, prosody, pos)
-                l_ok = pos > 0 and _matches_prosodic_anchor(env_anchor, prosody, pos - 1)
-                if not (r_ok or l_ok):
-                    return False
-            elif not any(
-                _matches_prosodic_anchor(env_anchor, prosody, idx)
-                for idx in range(pos, pos + span)
-            ):
-                return False
-        if left_ctx:
-            if pos < len(left_ctx):
-                return False
-            for offset, allowed in enumerate(left_ctx):
-                c_idx = pos - len(left_ctx) + offset
-                seg_clean = strip_stress_marks(phon_segs[c_idx])
-                if allowed and seg_clean not in allowed:
-                    return False
-                if (
-                    prosody is not None
-                    and offset < len(left_anchors)
-                    and left_anchors[offset] != "any"
-                    and not _matches_prosodic_anchor(left_anchors[offset], prosody, c_idx)
-                ):
-                    return False
-        if right_ctx:
-            if pos + span + len(right_ctx) > n:
-                return False
-            for offset, allowed in enumerate(right_ctx):
-                c_idx = pos + span + offset
-                seg_clean = strip_stress_marks(phon_segs[c_idx])
-                if allowed and seg_clean not in allowed:
-                    return False
-                if (
-                    prosody is not None
-                    and offset < len(right_anchors)
-                    and right_anchors[offset] != "any"
-                    and not _matches_prosodic_anchor(right_anchors[offset], prosody, c_idx)
-                ):
-                    return False
-        return True
+    if parsed is None:
+        err_msg = parse_err or f"Unparseable DSL rule: {dsl!r}"
+        if parse_errors is not None:
+            parse_errors.append(err_msg)
+        if raise_on_parse_error:
+            raise ValueError(err_msg)
+        return tuple(tokens), []
 
-    # Handle epenthesis (zero-width match)
-    if operation == "epenthesis" or (not lhs_slots and rhs_tokens):
-        ins = insert_symbol or (rhs_tokens[0] if rhs_tokens else None)
-        if not ins:
-            return tuple(tokens), []
-        out_segs: list[str] = []
-        changes: list[tuple[str, str]] = []
-        for pos in range(n + 1):
-            if _ctx_ok(pos, 0):
-                out_segs.append(ins)
-                changes.append(("Ø", strip_stress_marks(ins)))
-            if pos < n:
-                out_segs.append(phon_segs[pos])
-        return tuple(out_segs), changes
-
-    span = max(1, len(lhs_slots))
-    out_segs = []
-    out_domains: list[int] = []
-    deleted_stress_sites: list[tuple[int, int]] = []
-    changes = []
-    i = 0
-    while i < n:
-        matched = False
-        if i + span <= n and _ctx_ok(i, span):
-            if all(
-                (
-                    (not lhs_slots[k])
-                    or (strip_stress_marks(phon_segs[i + k]) in lhs_slots[k])
-                )
-                and (
-                    prosody is None
-                    or k >= len(lhs_anchors)
-                    or lhs_anchors[k] == "any"
-                    or _matches_prosodic_anchor(lhs_anchors[k], prosody, i + k)
-                )
-                for k in range(span)
-            ):
-                matched = True
-        if not matched:
-            out_segs.append(phon_segs[i])
-            out_domains.append(domain_of_phon[i])
-            i += 1
-            continue
-
-        span_slice = phon_segs[i : i + span]
-        span_dom = domain_of_phon[i]
-        before_chunk = " ".join(strip_stress_marks(s) for s in span_slice)
-        span_stress = PRIMARY_STRESS_MARK if any(PRIMARY_STRESS_MARK in s for s in span_slice) else ""
-        if operation == "delete" or not rhs_tokens:
-            if len(out_segs) + (n - (i + span)) >= 1:
-                changes.append((before_chunk, "Ø"))
-                if span_stress == PRIMARY_STRESS_MARK:
-                    deleted_stress_sites.append((span_dom, len(out_segs)))
-            else:
-                out_segs.extend(span_slice)
-                out_domains.extend(domain_of_phon[i : i + span])
-            i += span
-        elif operation == "metathesis" and span == 2:
-            swapped = [phon_segs[i + 1], phon_segs[i]]
-            out_segs.extend(swapped)
-            out_domains.extend([span_dom, span_dom])
-            changes.append(
-                (before_chunk, " ".join(strip_stress_marks(s) for s in swapped))
-            )
-            i += 2
-        elif operation == "split" and split_outputs is not None:
-            rep_split = list(split_outputs)
-            if span_stress:
-                dock_s = next(
-                    (idx_s for idx_s, s in enumerate(rep_split) if is_vowel_segment(s)),
-                    0,
-                )
-                rep_split[dock_s] = apply_stress_mark(rep_split[dock_s], span_stress)
-            out_segs.extend(rep_split)
-            out_domains.extend([span_dom] * len(rep_split))
-            changes.append(
-                (before_chunk, " ".join(strip_stress_marks(s) for s in rep_split))
-            )
-            i += span
-        elif explicit_mapping and strip_stress_marks(phon_segs[i]) in explicit_mapping and span == 1:
-            base_i, stress_i = strip_stress_from_segment(phon_segs[i])
-            rep = explicit_mapping[base_i]
-            out_segs.append(apply_stress_mark(rep, stress_i))
-            out_domains.append(span_dom)
-            if rep != base_i:
-                changes.append((base_i, strip_stress_marks(rep)))
-            i += 1
-        else:
-            rep_tokens: list[str] = []
-            for r_tok in rhs_tokens:
-                if r_tok.startswith("$") or r_tok.startswith("{"):
-                    expanded = sorted(_expand_dsl_atom(r_tok, catalog))
-                    if expanded:
-                        best = min(
-                            expanded,
-                            key=lambda cand: (
-                                segment_feature_distance(strip_stress_marks(phon_segs[i]), cand),
-                                cand,
-                            ),
-                        )
-                        rep_tokens.append(best)
-                elif r_tok in ("\\1", "\\2"):
-                    idx_ref = int(r_tok[1:]) - 1
-                    if 0 <= idx_ref < span:
-                        rep_tokens.append(phon_segs[i + idx_ref])
-                else:
-                    rep_tokens.append(unicodedata.normalize("NFC", r_tok))
-            if not rep_tokens:
-                rep_tokens = list(span_slice)
-            elif span_stress and not any(PRIMARY_STRESS_MARK in t for t in rep_tokens):
-                dock_r = next(
-                    (idx_r for idx_r, s in enumerate(rep_tokens) if is_vowel_segment(s)),
-                    0,
-                )
-                rep_tokens[dock_r] = apply_stress_mark(rep_tokens[dock_r], span_stress)
-            out_segs.extend(rep_tokens)
-            out_domains.extend([span_dom] * len(rep_tokens))
-            after_chunk = " ".join(strip_stress_marks(s) for s in rep_tokens)
-            if after_chunk != before_chunk:
-                changes.append((before_chunk, after_chunk))
-            i += span
-
-    # Re-dock primary stress ˈ onto the nearest surviving vowel in the same `+`-domain
-    # (preferring preceding, else following) when DELETE removes a ˈ-bearing segment.
-    if deleted_stress_sites and out_segs:
-        for dom_id, del_out_pos in deleted_stress_sites:
-            dom_indices = [k for k, d in enumerate(out_domains) if d == dom_id]
-            if not dom_indices:
-                continue
-            if any(PRIMARY_STRESS_MARK in out_segs[k] for k in dom_indices):
-                continue
-            left_vowels = [
-                k for k in dom_indices if k < del_out_pos and is_vowel_segment(out_segs[k])
-            ]
-            right_vowels = [
-                k for k in dom_indices if k >= del_out_pos and is_vowel_segment(out_segs[k])
-            ]
-            dock_idx = (
-                left_vowels[-1]
-                if left_vowels
-                else (right_vowels[0] if right_vowels else None)
-            )
-            if dock_idx is not None:
-                out_segs[dock_idx] = apply_stress_mark(
-                    out_segs[dock_idx], PRIMARY_STRESS_MARK
-                )
-
-    return tuple(out_segs), changes
+    step = eng.apply_rule(parsed, tokens)
+    changes = _extract_step_changes(step, parsed)
+    return step.output_segments, changes
 
 
 def _extract_true_rule_alphabets(
@@ -1260,6 +1150,8 @@ def _rules_empirically_interact(
     concepts_b: frozenset[str],
     parent_forms: Mapping[str, tuple[str, ...]],
     catalog: Mapping[str, frozenset[str]],
+    *,
+    engine: ForwardRuleEngine | None = None,
 ) -> bool:
     """Decide whether ordered true rule pair ``(r_a, r_b)`` is empirically order-identifiable."""
     ta, oa, ca = alpha_a
@@ -1291,6 +1183,16 @@ def _rules_empirically_interact(
     if concepts_a & concepts_b:
         return True
 
+    eng = engine if engine is not None else _build_forward_engine_for_catalog(catalog)
+    parsed_a, _ = _parse_dsl_with_forward_engine(
+        eng, r_a.dsl_projection, r_a.operation, explicit_mapping=r_a.explicit_mapping, rule_id=r_a.rule_id
+    )
+    parsed_b, _ = _parse_dsl_with_forward_engine(
+        eng, r_b.dsl_projection, r_b.operation, explicit_mapping=r_b.explicit_mapping, rule_id=r_b.rule_id
+    )
+    if parsed_a is None or parsed_b is None:
+        return False
+
     for concept_id, toks in parent_forms.items():
         ab_mid, _ = _apply_dsl_rule_to_tokens(
             toks,
@@ -1298,10 +1200,8 @@ def _rules_empirically_interact(
             r_a.operation,
             catalog,
             explicit_mapping=r_a.explicit_mapping,
-            feature_delta=r_a.feature_delta,
-            syllable_position=r_a.syllable_position,
-            insert_symbol=r_a.insert_symbol,
-            split_outputs=r_a.split_outputs,
+            engine=eng,
+            parsed_rule=parsed_a,
         )
         ab_out, _ = _apply_dsl_rule_to_tokens(
             ab_mid,
@@ -1309,10 +1209,8 @@ def _rules_empirically_interact(
             r_b.operation,
             catalog,
             explicit_mapping=r_b.explicit_mapping,
-            feature_delta=r_b.feature_delta,
-            syllable_position=r_b.syllable_position,
-            insert_symbol=r_b.insert_symbol,
-            split_outputs=r_b.split_outputs,
+            engine=eng,
+            parsed_rule=parsed_b,
         )
         ba_mid, _ = _apply_dsl_rule_to_tokens(
             toks,
@@ -1320,10 +1218,8 @@ def _rules_empirically_interact(
             r_b.operation,
             catalog,
             explicit_mapping=r_b.explicit_mapping,
-            feature_delta=r_b.feature_delta,
-            syllable_position=r_b.syllable_position,
-            insert_symbol=r_b.insert_symbol,
-            split_outputs=r_b.split_outputs,
+            engine=eng,
+            parsed_rule=parsed_b,
         )
         ba_out, _ = _apply_dsl_rule_to_tokens(
             ba_mid,
@@ -1331,10 +1227,8 @@ def _rules_empirically_interact(
             r_a.operation,
             catalog,
             explicit_mapping=r_a.explicit_mapping,
-            feature_delta=r_a.feature_delta,
-            syllable_position=r_a.syllable_position,
-            insert_symbol=r_a.insert_symbol,
-            split_outputs=r_a.split_outputs,
+            engine=eng,
+            parsed_rule=parsed_a,
         )
         if ab_out != ba_out:
             return True
@@ -1373,6 +1267,11 @@ def evaluate_branch_rules_axis(
             t for t in row.segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
         )
     family_seg_set = frozenset(family_segments)
+    fwd_engine = _build_forward_engine_for_catalog(
+        catalog,
+        candidate_inventory=sorted(family_seg_set) if family_seg_set else None,
+    )
+    unparseable_rule_errors: dict[str, str] = {}
 
     # Index true parent proto-forms by (true_node_id, concept_id)
     true_proto_by_node: dict[str, dict[str, tuple[str, ...]]] = defaultdict(dict)
@@ -1479,20 +1378,26 @@ def evaluate_branch_rules_axis(
                     | set(event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ()))
                 )
                 if has_missing_ext:
-                    cur_true_forms = {
-                        cid: _apply_dsl_rule_to_tokens(
-                            toks,
-                            tr.dsl_projection,
-                            tr.operation,
-                            catalog,
-                            explicit_mapping=tr.explicit_mapping,
-                            feature_delta=tr.feature_delta,
-                            syllable_position=tr.syllable_position,
-                            insert_symbol=tr.insert_symbol,
-                            split_outputs=tr.split_outputs,
-                        )[0]
-                        for cid, toks in cur_true_forms.items()
-                    }
+                    parsed_tr, _ = _parse_dsl_with_forward_engine(
+                        fwd_engine,
+                        tr.dsl_projection,
+                        tr.operation,
+                        explicit_mapping=tr.explicit_mapping,
+                        rule_id=tr.rule_id,
+                    )
+                    if parsed_tr is not None:
+                        cur_true_forms = {
+                            cid: _apply_dsl_rule_to_tokens(
+                                toks,
+                                tr.dsl_projection,
+                                tr.operation,
+                                catalog,
+                                explicit_mapping=tr.explicit_mapping,
+                                engine=fwd_engine,
+                                parsed_rule=parsed_tr,
+                            )[0]
+                            for cid, toks in cur_true_forms.items()
+                        }
                 true_exts.append(ext)
                 true_concepts_list.append(frozenset(ev_cids))
                 true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
@@ -1508,24 +1413,33 @@ def evaluate_branch_rules_axis(
 
             ext = set()
             ev_cids = set(event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ()))
-            next_forms: dict[str, tuple[str, ...]] = {}
-            for cid, toks in cur_true_forms.items():
-                new_toks, changes = _apply_dsl_rule_to_tokens(
-                    toks,
-                    tr.dsl_projection,
-                    tr.operation,
-                    catalog,
-                    explicit_mapping=tr.explicit_mapping,
-                    feature_delta=tr.feature_delta,
-                    syllable_position=tr.syllable_position,
-                    insert_symbol=tr.insert_symbol,
-                    split_outputs=tr.split_outputs,
-                )
-                next_forms[cid] = new_toks
-                for bef, aft in changes:
-                    ext.add((cid, strip_stress_marks(bef), strip_stress_marks(aft)))
-                    ev_cids.add(cid)
-            cur_true_forms = next_forms
+            parsed_tr, tr_err = _parse_dsl_with_forward_engine(
+                fwd_engine,
+                tr.dsl_projection,
+                tr.operation,
+                explicit_mapping=tr.explicit_mapping,
+                rule_id=tr.rule_id,
+            )
+            if parsed_tr is None:
+                if tr_err:
+                    unparseable_rule_errors[f"truth:{tr.branch_id}:{tr.rule_id}"] = tr_err
+            else:
+                next_forms: dict[str, tuple[str, ...]] = {}
+                for cid, toks in cur_true_forms.items():
+                    new_toks, changes = _apply_dsl_rule_to_tokens(
+                        toks,
+                        tr.dsl_projection,
+                        tr.operation,
+                        catalog,
+                        explicit_mapping=tr.explicit_mapping,
+                        engine=fwd_engine,
+                        parsed_rule=parsed_tr,
+                    )
+                    next_forms[cid] = new_toks
+                    for bef, aft in changes:
+                        ext.add((cid, strip_stress_marks(bef), strip_stress_marks(aft)))
+                        ev_cids.add(cid)
+                cur_true_forms = next_forms
             true_exts.append(frozenset(ext))
             true_concepts_list.append(frozenset(ev_cids))
             true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
@@ -1545,13 +1459,27 @@ def evaluate_branch_rules_axis(
             if is_stress_bookkeeper_rule(ir):
                 # Replay stress shift onto cur_inf_forms so downstream @stressed/@unstressed rules see updated stress.
                 if cur_inf_forms and is_stress_shift_dsl(ir.dsl):
-                    next_inf_s: dict[str, tuple[str, ...]] = {}
-                    for cid, toks in cur_inf_forms.items():
-                        new_toks, _ = _apply_dsl_rule_to_tokens(
-                            toks, ir.dsl, ir.operation, catalog
-                        )
-                        next_inf_s[cid] = new_toks
-                    cur_inf_forms = next_inf_s
+                    parsed_st, st_err = _parse_dsl_with_forward_engine(
+                        fwd_engine, ir.dsl, ir.operation, rule_id=ir.rule_id
+                    )
+                    if parsed_st is None:
+                        if st_err:
+                            unparseable_rule_errors[
+                                f"{inf_parent}->{inf_child}:{ir.rule_id}"
+                            ] = st_err
+                    else:
+                        next_inf_s: dict[str, tuple[str, ...]] = {}
+                        for cid, toks in cur_inf_forms.items():
+                            new_toks, _ = _apply_dsl_rule_to_tokens(
+                                toks,
+                                ir.dsl,
+                                ir.operation,
+                                catalog,
+                                engine=fwd_engine,
+                                parsed_rule=parsed_st,
+                            )
+                            next_inf_s[cid] = new_toks
+                        cur_inf_forms = next_inf_s
                 if prosody_ev_cursor < len(path_prosody_events):
                     pev = path_prosody_events[prosody_ev_cursor]
                     prosody_ev_cursor += 1
@@ -1583,22 +1511,33 @@ def evaluate_branch_rules_axis(
                                 ext.add((cid_clean, a or "Ø", b or "Ø"))
                                 cids.add(cid_clean)
             else:
-                next_inf: dict[str, tuple[str, ...]] = {}
-                for cid, toks in cur_inf_forms.items():
-                    new_toks, changes = _apply_dsl_rule_to_tokens(
-                        toks,
-                        ir.dsl,
-                        ir.operation,
-                        catalog,
-                    )
-                    next_inf[cid] = new_toks
-                    for bef, aft in changes:
-                        bef_c = strip_stress_marks(bef)
-                        aft_c = strip_stress_marks(aft)
-                        if bef_c != aft_c:
-                            ext.add((cid, bef_c, aft_c))
-                            cids.add(cid)
-                cur_inf_forms = next_inf
+                parsed_ir, ir_err = _parse_dsl_with_forward_engine(
+                    fwd_engine, ir.dsl, ir.operation, rule_id=ir.rule_id
+                )
+                if parsed_ir is None:
+                    if ir_err:
+                        unparseable_rule_errors[
+                            f"{inf_parent}->{inf_child}:{ir.rule_id}"
+                        ] = ir_err
+                else:
+                    next_inf: dict[str, tuple[str, ...]] = {}
+                    for cid, toks in cur_inf_forms.items():
+                        new_toks, changes = _apply_dsl_rule_to_tokens(
+                            toks,
+                            ir.dsl,
+                            ir.operation,
+                            catalog,
+                            engine=fwd_engine,
+                            parsed_rule=parsed_ir,
+                        )
+                        next_inf[cid] = new_toks
+                        for bef, aft in changes:
+                            bef_c = strip_stress_marks(bef)
+                            aft_c = strip_stress_marks(aft)
+                            if bef_c != aft_c:
+                                ext.add((cid, bef_c, aft_c))
+                                cids.add(cid)
+                    cur_inf_forms = next_inf
             inf_exts.append(frozenset(ext))
             inf_concepts_list.append(frozenset(cids))
 
@@ -1678,6 +1617,7 @@ def evaluate_branch_rules_axis(
                     true_concepts_list[b],
                     base_true_forms,
                     catalog,
+                    engine=fwd_engine,
                 ):
                     continue
                 interacting_pair_count += 1
@@ -1835,6 +1775,7 @@ def evaluate_branch_rules_axis(
         matched_rules=tuple(matched_pairs),
         inferred_to_true_rule_map=inferred_to_true_rule_map,
         true_rule_time_map=true_rule_time_map,
+        unparseable_rule_errors=unparseable_rule_errors,
     )
 
 
