@@ -2393,7 +2393,15 @@ def workspace_to_synthphylo_submission(
     borrowings, cognate clusters, active morpheme boundaries, semantic shifts,
     orthography emendations, and promoted proto-form revisions.
     """
-    from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
+    from cognate_reconstruction.phonology.prosody import (
+        DEFAULT_SYLLABLE_GRAMMAR,
+        SyllableGrammar,
+    )
+    from cognate_reconstruction.rules.forward_engine import (
+        ForwardRuleEngine,
+        is_stress_shift_rule,
+        is_syllable_grammar_rule,
+    )
 
     snap = workspace.current_snapshot
     inferred_newick = workspace_to_newick(workspace)
@@ -2431,6 +2439,8 @@ def workspace_to_synthphylo_submission(
                 bfs_q.append(child)
 
     compiled_by_edge: dict[str, tuple[object, ...]] = {}
+    node_grammar: dict[str, SyllableGrammar] = {"Root": DEFAULT_SYLLABLE_GRAMMAR}
+    node_stress_policy: dict[str, str | None] = {"Root": None}
     inferred_rules: list[InferredBranchRule] = []
     for parent_id, child_id in edges_bfs:
         edge_key = f"{parent_id}->{child_id}"
@@ -2446,6 +2456,10 @@ def workspace_to_synthphylo_submission(
             else {}
         )
         compiled_edge_rules: list[object] = []
+        edge_grammar: SyllableGrammar = node_grammar.get(
+            parent_id, DEFAULT_SYLLABLE_GRAMMAR
+        )
+        edge_stress_policy: str | None = node_stress_policy.get(parent_id)
         for step_order, rule in enumerate(raw_rules):
             parsed = None
             try:
@@ -2467,6 +2481,12 @@ def workspace_to_synthphylo_submission(
             changes: list[RuleFormChange] = []
 
             if parsed is not None:
+                if is_syllable_grammar_rule(parsed):
+                    edge_grammar = edge_grammar.with_overrides(
+                        parsed.syllable_grammar_overrides
+                    )
+                elif is_stress_shift_rule(parsed):
+                    edge_stress_policy = parsed.replacements[0].literal
                 for matcher in parsed.targets:
                     if matcher.literals:
                         target_syms.extend(matcher.literals)
@@ -2486,8 +2506,22 @@ def workspace_to_synthphylo_submission(
                         parsed,
                         before_segs,
                         form_id=f"{parent_id}:{cid}",
+                        syllable_grammar=edge_grammar,
                     )
                     if step.applied and step.output_segments != step.input_segments:
+                        next_segs = step.output_segments
+                        if (
+                            edge_stress_policy == "weight_sensitive"
+                            and not is_stress_shift_rule(parsed)
+                            and not is_syllable_grammar_rule(parsed)
+                            and not engine._rule_explicitly_targets_stress(parsed)
+                        ):
+                            next_segs = engine._apply_stress_policy_to_segments(
+                                next_segs,
+                                "weight_sensitive",
+                                respect_compound_boundary=parsed.respect_compound_boundary,
+                                syllable_grammar=edge_grammar,
+                            )
                         src_seg, tgt_seg = _infer_rule_change_segments(
                             step.input_segments, step.output_segments, step
                         )
@@ -2500,7 +2534,7 @@ def workspace_to_synthphylo_submission(
                                 target_segment=tgt_seg,
                             )
                         )
-                        cur_forms[cid] = step.output_segments
+                        cur_forms[cid] = next_segs
 
             inferred_rules.append(
                 InferredBranchRule(
@@ -2519,6 +2553,8 @@ def workspace_to_synthphylo_submission(
                 )
             )
         compiled_by_edge[edge_key] = tuple(compiled_edge_rules)
+        node_grammar[child_id] = edge_grammar
+        node_stress_policy[child_id] = edge_stress_policy
 
     # 2. Node proto-forms & top-K proto candidates
     node_proto_forms: dict[str, dict[str, tuple[str, ...]]] = {}
@@ -2560,6 +2596,7 @@ def workspace_to_synthphylo_submission(
                 if not root_segs:
                     continue
                 cur_segs = tuple(root_segs)
+                cur_node_id = "Root"
                 for ek in path_edges:
                     e_rules = compiled_by_edge.get(ek, ())
                     if e_rules:
@@ -2567,7 +2604,12 @@ def workspace_to_synthphylo_submission(
                             e_rules,  # type: ignore[arg-type]
                             cur_segs,
                             concept_id=cid,
+                            syllable_grammar=node_grammar.get(
+                                cur_node_id, DEFAULT_SYLLABLE_GRAMMAR
+                            ),
+                            active_stress_policy=node_stress_policy.get(cur_node_id),
                         ).predicted_segments
+                    cur_node_id = ek.split("->", 1)[1]
                 preds[cid] = cur_segs
             if preds:
                 forward_leaf_predictions[lid] = preds

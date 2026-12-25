@@ -89,6 +89,9 @@ class ParsedForwardRule(WorkbenchModel):
     environment_prosodic_side: Literal["left", "right", "either"] = "either"
     coupled_tone_value: NonEmptyStr | None = None
     coupled_register_value: Literal["H", "L"] | None = None
+    syllable_grammar_overrides: tuple[
+        tuple[NonEmptyStr, bool | int | tuple[NonEmptyStr, ...]], ...
+    ] = ()
     respect_compound_boundary: bool = True
     notes: str = ""
 

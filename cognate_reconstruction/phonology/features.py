@@ -244,6 +244,7 @@ _BASE_SEGMENTS: dict[str, dict[str, TernaryValue]] = {
     "ɡ͡b": _cons(labial="+", dorsal="+", high="+", back="+", voice="+"),
     "ɓ": _cons(labial="+", voice="+", constricted_glottis="+"),
     "ɗ": _cons(coronal="+", anterior="+", distributed="-", voice="+", constricted_glottis="+"),
+    "ᶑ": _cons(coronal="+", anterior="-", distributed="-", voice="+", constricted_glottis="+"),
     "ʄ": _cons(dorsal="+", high="+", front="+", voice="+", constricted_glottis="+"),
     "ɠ": _cons(dorsal="+", high="+", back="+", voice="+", constricted_glottis="+"),
     "ʛ": _cons(dorsal="+", high="-", back="+", radical="+", voice="+", constricted_glottis="+"),
@@ -317,7 +318,9 @@ _BASE_SEGMENTS: dict[str, dict[str, TernaryValue]] = {
     "ɹ": _cons(sonorant="+", continuant="+", voice="+", coronal="+", anterior="+", distributed="-"),
     "ɻ": _cons(sonorant="+", continuant="+", voice="+", coronal="+", anterior="-", distributed="-"),
     "ʀ": _cons(sonorant="+", continuant="+", trill="+", voice="+", dorsal="+", high="-", back="+", radical="+"),
+    "ʙ": _cons(sonorant="+", continuant="+", trill="+", voice="+", labial="+"),
     "l": _cons(sonorant="+", continuant="+", lateral="+", voice="+", coronal="+", anterior="+", distributed="-"),
+    "ɺ": _cons(sonorant="+", continuant="-", lateral="+", tap="+", voice="+", coronal="+", anterior="+", distributed="-"),
     "ɭ": _cons(sonorant="+", continuant="+", lateral="+", voice="+", coronal="+", anterior="-", distributed="-"),
     "ʎ": _cons(sonorant="+", continuant="+", lateral="+", voice="+", dorsal="+", high="+", front="+", coronal="+", anterior="-", distributed="+"),
     "ʟ": _cons(sonorant="+", continuant="+", lateral="+", voice="+", dorsal="+", high="+", back="+"),
@@ -542,6 +545,9 @@ def parse_bipa_segment(token: str) -> ParsedBipaSegment:
         elif ch == "\u0361" or ch == "\u035c":
             # Tie bar inside affricates/coarticulations: drop during base match.
             continue
+        elif ch == "\u0327" and body_chars and body_chars[-1] == "c":
+            # Recompose NFD 'c' + combining cedilla back to palatal fricative 'ç'.
+            body_chars[-1] = "ç"
         elif unicodedata.category(ch) == "Mn":
             diacritics.append(ch)
         else:

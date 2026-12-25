@@ -9,8 +9,10 @@ then strictly slot-to-slot (structurally forbidding tone-to-consonant alignment)
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from itertools import combinations
+from typing import Any, Final
 import unicodedata
 
 from cognate_reconstruction.alignment.lingpy_adapter import (
@@ -52,7 +54,288 @@ from cognate_reconstruction.schemas.prosody import (
     SyllableType,
 )
 
-_MEDIAL_SEGMENTS = frozenset({"j", "w", "ɥ", "r", "l", "ɾ", "ɹ", "ɰ"})
+DEFAULT_MEDIAL_GLIDES: Final[frozenset[str]] = frozenset({"j", "w", "ɥ", "ɰ"})
+DEFAULT_MEDIAL_LIQUIDS: Final[frozenset[str]] = frozenset({"l", "r", "ɾ", "ɹ", "ɻ", "ʎ", "ɭ"})
+_MEDIAL_SEGMENTS = DEFAULT_MEDIAL_GLIDES | DEFAULT_MEDIAL_LIQUIDS
+
+
+@dataclass(frozen=True)
+class SyllableGrammar:
+    """Declarative syllabification grammar matching SynthPhylo's ``SyllabificationGrammar``."""
+
+    max_onset: int = 2
+    max_coda: int = 2
+    allow_medial_glide: bool = True
+    medial_glide_only: bool = False
+    sonority_sequencing: bool = True
+    allow_s_appendix: bool = True
+    allow_initial_geminates: bool = False
+    licensed_onset_classes: tuple[str, ...] = ()
+    allow_medial_liquid: bool = False
+    allowed_medial_symbols: frozenset[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_onset < 0:
+            raise ValueError(f"max_onset must be >= 0, got {self.max_onset}")
+        if self.max_coda < 0:
+            raise ValueError(f"max_coda must be >= 0, got {self.max_coda}")
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any] | None) -> SyllableGrammar:
+        """Build a ``SyllableGrammar`` from a JSON/dict mapping (e.g. ``node_syllable_grammars``)."""
+        if not data:
+            return DEFAULT_SYLLABLE_GRAMMAR
+        return DEFAULT_SYLLABLE_GRAMMAR.with_overrides(data)
+
+    def with_overrides(
+        self,
+        overrides: Mapping[str, Any] | Sequence[tuple[str, Any]],
+    ) -> SyllableGrammar:
+        """Return a copy of this grammar with the given field overrides applied."""
+        items = overrides.items() if isinstance(overrides, Mapping) else overrides
+        kwargs: dict[str, Any] = {
+            "max_onset": self.max_onset,
+            "max_coda": self.max_coda,
+            "allow_medial_glide": self.allow_medial_glide,
+            "medial_glide_only": self.medial_glide_only,
+            "sonority_sequencing": self.sonority_sequencing,
+            "allow_s_appendix": self.allow_s_appendix,
+            "allow_initial_geminates": self.allow_initial_geminates,
+            "licensed_onset_classes": self.licensed_onset_classes,
+            "allow_medial_liquid": self.allow_medial_liquid,
+            "allowed_medial_symbols": self.allowed_medial_symbols,
+        }
+        for raw_key, val in items:
+            key = "allow_medial_glide" if raw_key == "medial_glide" else raw_key
+            if key in ("max_onset", "max_coda"):
+                kwargs[key] = int(val)
+            elif key in (
+                "allow_medial_glide",
+                "medial_glide_only",
+                "sonority_sequencing",
+                "allow_s_appendix",
+                "allow_initial_geminates",
+                "allow_medial_liquid",
+            ):
+                kwargs[key] = bool(val)
+            elif key == "licensed_onset_classes":
+                if val is None:
+                    kwargs[key] = ()
+                elif isinstance(val, str):
+                    kwargs[key] = (val,) if val else ()
+                else:
+                    kwargs[key] = tuple(str(v) for v in val)
+            elif key == "allowed_medial_symbols":
+                kwargs[key] = None if val is None else frozenset(str(v) for v in val)
+        return SyllableGrammar(**kwargs)
+
+    def medial_symbols(self) -> frozenset[str]:
+        """Return the set of canonical BIPA symbols permitted in the medial (M) slot."""
+        if self.allowed_medial_symbols is not None:
+            return frozenset(
+                strip_stress_marks(unicodedata.normalize("NFC", s))
+                for s in self.allowed_medial_symbols
+            )
+        allowed: set[str] = set()
+        if self.allow_medial_glide:
+            allowed.update(DEFAULT_MEDIAL_GLIDES)
+        if self.allow_medial_liquid:
+            allowed.update(DEFAULT_MEDIAL_LIQUIDS)
+        return frozenset(allowed)
+
+    def is_medial_segment(self, symbol: str) -> bool:
+        """Return True iff ``symbol`` can occupy a syllable medial (M) slot."""
+        canon = strip_stress_marks(unicodedata.normalize("NFC", symbol))
+        if self.allowed_medial_symbols is not None:
+            return canon in self.medial_symbols()
+        if self.allow_medial_glide and canon in DEFAULT_MEDIAL_GLIDES:
+            return True
+        if self.allow_medial_liquid and canon in DEFAULT_MEDIAL_LIQUIDS:
+            return True
+        parsed = parse_bipa_segment(canon)
+        if parsed.is_boundary or parsed.is_tone_only:
+            return False
+        fv = parsed.features
+        # Match SynthPhylo: labiodental approximant 'ʋ' is [+consonantal] (not a glide).
+        is_labiodental_approx = parsed.base == "ʋ"
+        if (
+            self.allow_medial_glide
+            and not is_labiodental_approx
+            and fv["syllabic"] == "-"
+            and fv["consonantal"] == "-"
+            and fv["sonorant"] == "+"
+        ):
+            return True
+        if (
+            self.allow_medial_liquid
+            and fv["syllabic"] == "-"
+            and (fv["consonantal"] == "+" or is_labiodental_approx)
+            and fv["sonorant"] == "+"
+            and fv["nasal"] == "-"
+        ):
+            return True
+        return False
+
+
+DEFAULT_SYLLABLE_GRAMMAR: Final[SyllableGrammar] = SyllableGrammar()
+
+
+def sonority_rank(symbol: str) -> int:
+    """Return an ordinal sonority rank (0 = voiceless stop .. 7 = vowel), matching SynthPhylo."""
+    canon = strip_stress_marks(unicodedata.normalize("NFC", symbol))
+    parsed = parse_bipa_segment(canon)
+    fv = parsed.features
+    if fv["syllabic"] == "+":
+        return 7
+    if parsed.base == "ʋ":
+        return 5
+    if fv["sonorant"] == "+":
+        if fv["consonantal"] == "-":
+            return 6  # glides
+        if fv["nasal"] == "+":
+            return 4  # nasals
+        return 5  # liquids & approximants
+    # Obstruents and laryngeals
+    if fv["continuant"] == "+":
+        return 3 if fv["voice"] == "+" else 2
+    if fv["consonantal"] == "-":
+        return 2  # glottal stop / laryngeal
+    return 1 if fv["voice"] == "+" else 0
+
+
+def _is_licit_onset_cluster(
+    cluster: Sequence[str],
+    grammar: SyllableGrammar,
+    *,
+    allow_s_appendix: bool = False,
+) -> bool:
+    """Line-for-line port of SynthPhylo's ``_is_licit_onset_cluster``."""
+    k = len(cluster)
+    if k == 0:
+        return True
+    syms = [strip_stress_marks(unicodedata.normalize("NFC", s)) for s in cluster]
+
+    # Strict medial_glide_only regime (e.g. Sinosphere CGV: pj, kw, lj; never pr/pl/km/pm/ks/st).
+    strict_glide_only = grammar.medial_glide_only or (
+        "medial_glide_only" in grammar.licensed_onset_classes
+    )
+    if strict_glide_only:
+        if k == 2 and grammar.allow_medial_glide:
+            s0 = syms[0]
+            s1 = syms[1]
+            r0 = sonority_rank(s0)
+            r1 = sonority_rank(s1)
+            if (
+                r0 <= 5
+                and r1 == 6
+                and s0 not in ("h", "ʔ", "ɦ")
+                and grammar.is_medial_segment(s1)
+            ):
+                return True
+        return False
+
+    # Allow 2-slot C + medial glide (CGV: pj, kw, lj) when allow_medial_glide is enabled,
+    # even when max_onset == 1 (e.g. Sinosphere O + M syllable templates).
+    if k == 2 and grammar.max_onset == 1 and grammar.allow_medial_glide:
+        r0 = sonority_rank(syms[0])
+        r1 = sonority_rank(syms[1])
+        if r0 <= 5 and r1 == 6 and grammar.is_medial_segment(syms[1]):
+            return True
+    if k > grammar.max_onset:
+        return False
+    if k == 1:
+        return True
+
+    # Two or more segments: enforce licensed onset clusters & SSP.
+    ranks = [sonority_rank(s) for s in syms]
+    if not grammar.sonority_sequencing:
+        return True
+
+    # Strictly rising sonority:
+    # - For k == 2: license obstruent/sonorant + glide (ranks[1] == 6) OR obstruent + liquid
+    #   (ranks[0] <= 3, ranks[1] == 5). Stop + nasal (.km-, .pm-) and stop + fricative (.ks-)
+    #   remain heterosyllabic (C1.C2) unless explicitly licensed by grammar.licensed_onset_classes.
+    if all(ranks[i] < ranks[i + 1] for i in range(k - 1)):
+        if k == 2:
+            c1_sym = syms[0]
+            c2_sym = syms[1]
+            if ranks[1] == 6 and ranks[0] <= 5 and grammar.is_medial_segment(c2_sym):
+                return True
+            if ranks[1] == 5 and ranks[0] <= 3 and c1_sym not in ("h", "ʔ", "ɦ"):
+                return True
+            if (
+                ranks[1] == 4
+                and ranks[0] <= 3
+                and c1_sym not in ("h", "ʔ", "ɦ")
+                and "obstruent_nasal" in grammar.licensed_onset_classes
+            ):
+                return True
+            return False
+        # k >= 3: require final medial glide/liquid and non-laryngeal obstruent-headed rise.
+        return (
+            ranks[0] <= 3
+            and syms[0] not in ("h", "ʔ", "ɦ")
+            and ranks[-1] >= 5
+            and grammar.is_medial_segment(syms[-1])
+        )
+
+    # Word-initial sibilant + stop appendix (e.g. #st, #sp, #sk); intervocalic VsCV splits V.sCV -> Vs.CV.
+    if allow_s_appendix and grammar.allow_s_appendix:
+        first_fv = parse_bipa_segment(syms[0]).features
+        if (
+            first_fv["coronal"] == "+"
+            and first_fv["strident"] == "+"
+            and first_fv["continuant"] == "+"
+            and first_fv["voice"] == "-"
+        ):
+            if k == 2 and ranks[1] <= 1:
+                return True
+            if k == 3 and ranks[1] <= 1 and ranks[2] >= 5:
+                return True
+
+    return False
+
+
+def _is_licit_coda_cluster(
+    cluster: Sequence[str],
+    grammar: SyllableGrammar,
+) -> bool:
+    """Line-for-line port of SynthPhylo's ``_is_licit_coda_cluster``."""
+    k = len(cluster)
+    if k == 0:
+        return True
+    if k > grammar.max_coda:
+        return False
+    if k == 1 or not grammar.sonority_sequencing:
+        return True
+    ranks = [sonority_rank(s) for s in cluster]
+    return all(ranks[i] > ranks[i + 1] for i in range(k - 1))
+
+
+def _split_onset_and_medial(
+    pre_nuclear_indices: Sequence[int],
+    segments: Sequence[str],
+    grammar: SyllableGrammar,
+) -> tuple[list[int], list[int]]:
+    """Line-for-line port of SynthPhylo's ``_split_onset_and_medial``."""
+    if len(pre_nuclear_indices) <= 1:
+        return list(pre_nuclear_indices), []
+
+    # Peel trailing medial glide/liquid(s) while keeping at least one onset consonant.
+    split_idx = len(pre_nuclear_indices)
+    while split_idx > 1 and grammar.is_medial_segment(segments[pre_nuclear_indices[split_idx - 1]]):
+        # Avoid peeling if the preceding segment has equal or higher sonority (e.g. w + j -> keep j as medial).
+        prev_rank = sonority_rank(segments[pre_nuclear_indices[split_idx - 2]])
+        curr_rank = sonority_rank(segments[pre_nuclear_indices[split_idx - 1]])
+        if prev_rank <= curr_rank:
+            split_idx -= 1
+            # Normally at most 1 medial slot unless glide follows liquid.
+            if len(pre_nuclear_indices) - split_idx >= 1 and curr_rank < 6:
+                break
+        else:
+            break
+
+    return list(pre_nuclear_indices[:split_idx]), list(pre_nuclear_indices[split_idx:])
 
 
 def _classify_coda(coda_tokens: Sequence[str]) -> SyllableType:
@@ -97,10 +380,13 @@ def _syllabify_domain(
     start_syl_index: int,
     *,
     domain_has_explicit_stress: bool | None = None,
+    syllable_grammar: SyllableGrammar | None = None,
 ) -> list[SyllableTemplate]:
-    """Syllabify one boundary-free contiguous span using Maximal Onset Principle."""
+    """Syllabify one boundary-free contiguous span using SynthPhylo's ``SyllableGrammar`` MOP."""
     if not indices:
         return []
+
+    grammar = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
 
     # Identify vowel/syllabic nuclei: in space-tokenized BIPA, each syllabic
     # vowel token is its own syllable nucleus (single-phoneme diphthongs like
@@ -146,24 +432,21 @@ def _syllabify_domain(
     # Map each token index in `indices` to its position inside `indices`.
     pos_of = {tok_idx: p for p, tok_idx in enumerate(indices)}
     num_syls = len(nuclei_spans)
-    onset_bins: list[list[int]] = [[] for _ in range(num_syls)]
-    medial_bins: list[list[int]] = [[] for _ in range(num_syls)]
+    pre_nuclear_bins: list[list[int]] = [[] for _ in range(num_syls)]
     coda_bins: list[list[int]] = [[] for _ in range(num_syls)]
     tone_bins: list[list[int]] = [[] for _ in range(num_syls)]
 
-    # Leading tokens before first nucleus.
+    # Leading tokens before first nucleus attach to syllable 0's pre-nuclear span.
     first_nuc_pos = pos_of[nuclei_spans[0][0]]
     leading = [indices[p] for p in range(0, first_nuc_pos)]
     leading_seg = [i for i in leading if not is_tone_token(segments[i])]
     leading_tone = [i for i in leading if is_tone_token(segments[i])]
     tone_bins[0].extend(leading_tone)
-    if len(leading_seg) >= 2 and parse_bipa_segment(segments[leading_seg[-1]]).base in _MEDIAL_SEGMENTS:
-        onset_bins[0].extend(leading_seg[:-1])
-        medial_bins[0].append(leading_seg[-1])
-    else:
-        onset_bins[0].extend(leading_seg)
+    pre_nuclear_bins[0].extend(leading_seg)
 
-    # Intervocalic material between syllable s and s+1.
+    # Partition each intervocalic consonant cluster using SynthPhylo's exact MOP.
+    max_onset = grammar.max_onset
+    eff_max_onset = max_onset + (1 if (max_onset == 1 and grammar.allow_medial_glide) else 0)
     for s in range(num_syls - 1):
         left_end = pos_of[nuclei_spans[s][-1]] + 1
         right_start = pos_of[nuclei_spans[s + 1][0]]
@@ -178,43 +461,44 @@ def _syllabify_domain(
                 tone_split_idx = k
         if tone_split_idx >= 0:
             # Everything up through the tone token belongs to syllable s (coda + tone);
-            # everything after belongs to syllable s+1's onset/medial!
+            # everything after belongs to syllable s+1's pre-nuclear span!
             for tok_idx in between[: tone_split_idx + 1]:
                 if is_tone_token(segments[tok_idx]):
                     tone_bins[s].append(tok_idx)
                 else:
                     coda_bins[s].append(tok_idx)
-            after_tone = [t for t in between[tone_split_idx + 1 :] if not is_tone_token(segments[t])]
-            if len(after_tone) >= 2 and parse_bipa_segment(segments[after_tone[-1]]).base in _MEDIAL_SEGMENTS:
-                onset_bins[s + 1].extend(after_tone[:-1])
-                medial_bins[s + 1].append(after_tone[-1])
-            else:
-                onset_bins[s + 1].extend(after_tone)
+            after_tone = [
+                t for t in between[tone_split_idx + 1 :] if not is_tone_token(segments[t])
+            ]
+            pre_nuclear_bins[s + 1].extend(after_tone)
         else:
-            # No tone separator: Maximal Onset Principle (1 consonant -> onset; 2+ -> 1st coda, rest onset/medial).
-            if len(between) == 1:
-                onset_bins[s + 1].append(between[0])
-            elif len(between) == 2:
-                # Check if C1 C2 is a valid stop/fricative + medial cluster (e.g., p r, k w, m j) vs coda + onset.
-                p0 = parse_bipa_segment(segments[between[0]])
-                p1 = parse_bipa_segment(segments[between[1]])
-                if (
-                    p0.features["sonorant"] == "-"
-                    and p1.base in _MEDIAL_SEGMENTS
+            m = len(between)
+            if m == 1:
+                if max_onset >= 1:
+                    pre_nuclear_bins[s + 1].extend(between)
+                else:
+                    coda_bins[s].extend(between)
+                continue
+
+            # Maximize onset length <= min(m, eff_max_onset) subject to licit onset cluster rules.
+            best_onset_len = 0
+            max_try = m if m < eff_max_onset else eff_max_onset
+            for cand_len in range(max_try, 0, -1):
+                if cand_len == 1 or _is_licit_onset_cluster(
+                    [segments[i] for i in between[m - cand_len :]],
+                    grammar,
+                    allow_s_appendix=False,
                 ):
-                    onset_bins[s + 1].append(between[0])
-                    medial_bins[s + 1].append(between[1])
-                else:
-                    coda_bins[s].append(between[0])
-                    onset_bins[s + 1].append(between[1])
-            else:
-                coda_bins[s].append(between[0])
-                rem = between[1:]
-                if len(rem) >= 2 and parse_bipa_segment(segments[rem[-1]]).base in _MEDIAL_SEGMENTS:
-                    onset_bins[s + 1].extend(rem[:-1])
-                    medial_bins[s + 1].append(rem[-1])
-                else:
-                    onset_bins[s + 1].extend(rem)
+                    best_onset_len = cand_len
+                    break
+
+            # Fallback: prefer a single onset consonant whenever max_onset >= 1.
+            if best_onset_len == 0 and max_onset >= 1:
+                best_onset_len = 1
+
+            split_at = m - best_onset_len
+            coda_bins[s].extend(between[:split_at])
+            pre_nuclear_bins[s + 1].extend(between[split_at:])
 
     # Trailing tokens after last nucleus.
     last_nuc_end = pos_of[nuclei_spans[-1][-1]] + 1
@@ -223,6 +507,14 @@ def _syllabify_domain(
             tone_bins[-1].append(tok_idx)
         else:
             coda_bins[-1].append(tok_idx)
+
+    # Split each pre-nuclear span into (onset_bins, medial_bins) matching SynthPhylo.
+    onset_bins: list[list[int]] = []
+    medial_bins: list[list[int]] = []
+    for pn in pre_nuclear_bins:
+        ons, med = _split_onset_and_medial(pn, segments, grammar)
+        onset_bins.append(ons)
+        medial_bins.append(med)
 
     # Build SyllableTemplates.
     templates: list[SyllableTemplate] = []
@@ -283,6 +575,7 @@ def analyze_prosodic_word(
     *,
     form_id: str | None = None,
     boundary_tokens: frozenset[str] = MORPHOLOGICAL_BOUNDARY_TOKENS,
+    syllable_grammar: SyllableGrammar | None = None,
 ) -> ProsodicWordStructure:
     """Deterministically decompose ``segments`` into a ``ProsodicWordStructure``.
 
@@ -319,6 +612,7 @@ def analyze_prosodic_word(
                 segs,
                 start_syl_index=len(syllables),
                 domain_has_explicit_stress=dom_has_stress,
+                syllable_grammar=syllable_grammar,
             )
         )
 
@@ -350,6 +644,7 @@ def explicit_stressed_syllable_indices(
     segments: Sequence[str],
     *,
     boundary_tokens: frozenset[str] = MORPHOLOGICAL_BOUNDARY_TOKENS,
+    syllable_grammar: SyllableGrammar | None = None,
 ) -> tuple[int, ...]:
     """Return 0-based syllable indices carrying an explicit primary stress mark ``ˈ``.
 
@@ -382,6 +677,7 @@ def explicit_stressed_syllable_indices(
             segs,
             start_syl_index=syl_offset,
             domain_has_explicit_stress=True,
+            syllable_grammar=syllable_grammar,
         )
         for syl in syls:
             if any(PRIMARY_STRESS_MARK in segs[i] for i in syl.all_indices):
@@ -421,6 +717,7 @@ def normalize_stress_to_nucleus(
     segments: Sequence[str],
     *,
     boundary_tokens: frozenset[str] = MORPHOLOGICAL_BOUNDARY_TOKENS,
+    syllable_grammar: SyllableGrammar | None = None,
 ) -> tuple[str, ...]:
     """Normalize explicit ``ˈ`` onto each stressed syllable's vowel nucleus.
 
@@ -462,6 +759,7 @@ def normalize_stress_to_nucleus(
                 segs,
                 start_syl_index=0,
                 domain_has_explicit_stress=True,
+                syllable_grammar=syllable_grammar,
             )
             for syl in syls:
                 if not any(PRIMARY_STRESS_MARK in segs[i] for i in syl.all_indices):
@@ -875,10 +1173,17 @@ class SyllableTierAligner:
 
 
 __all__ = [
+    "DEFAULT_MEDIAL_GLIDES",
+    "DEFAULT_MEDIAL_LIQUIDS",
+    "DEFAULT_SYLLABLE_GRAMMAR",
+    "SyllableGrammar",
     "SyllableTierAligner",
+    "_is_licit_coda_cluster",
+    "_is_licit_onset_cluster",
     "align_sequences_syllable_tier",
     "analyze_prosodic_word",
     "explicit_stressed_syllable_indices",
     "explicit_stressed_vowel_indices",
     "normalize_stress_to_nucleus",
+    "sonority_rank",
 ]

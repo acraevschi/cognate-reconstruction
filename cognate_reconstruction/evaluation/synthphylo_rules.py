@@ -41,12 +41,16 @@ from cognate_reconstruction.phonology.features import (
     strip_stress_marks,
 )
 from cognate_reconstruction.phonology.prosody import (
+    DEFAULT_SYLLABLE_GRAMMAR,
+    SyllableGrammar,
     normalize_stress_to_nucleus,
 )
 from cognate_reconstruction.rules.forward_engine import (
     ForwardRuleEngine,
     is_stress_shift_dsl,
     is_stress_shift_rule,
+    is_syllable_grammar_dsl,
+    is_syllable_grammar_rule,
 )
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
@@ -650,17 +654,21 @@ def _build_class_catalog(truth: SynthPhyloTruthBundle) -> dict[str, frozenset[st
 
 
 def is_stress_bookkeeper_rule(rule: InferredBranchRule) -> bool:
-    """Return True iff ``rule`` is a syllable-tier ``STRESS > ...`` shift rule."""
-    return rule.tier == "syllable" or is_stress_shift_dsl(rule.dsl)
+    """Return True iff ``rule`` is a syllable-tier ``STRESS > ...`` or ``SYLLABLE_GRAMMAR > ...`` directive."""
+    return (
+        rule.tier == "syllable"
+        or is_stress_shift_dsl(rule.dsl)
+        or is_syllable_grammar_dsl(rule.dsl)
+    )
 
 
 def _extract_slot_anchor_and_atom(
     atom: str,
 ) -> tuple[str, str, tuple[str, ...]]:
-    """Split optional ``@anchor:`` prefix and ``[+feat, @anchor]`` suffix from a DSL token."""
+    """Split optional ``@anchor[...]:`` prefix and ``[+feat, @anchor[...]]`` suffix from a DSL token."""
     text = atom.strip()
     anchor = "any"
-    m_pref = re.match(r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?):(.+)$", text)
+    m_pref = re.match(r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?)(?:\[[^\]]+\])?:(.+)$", text)
     if m_pref:
         raw_a = m_pref.group(1).strip().lower()
         anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
@@ -675,7 +683,7 @@ def _extract_slot_anchor_and_atom(
             if not p:
                 continue
             if p.startswith("@"):
-                raw_a = p[1:].strip().lower()
+                raw_a = p[1:].split("[", 1)[0].strip().lower()
                 anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
             else:
                 feats.append(p)
@@ -842,8 +850,8 @@ def _parse_dsl_parts_with_prosody(
         for tok in _tokenize_dsl_expr(l_env):
             if tok == "#":
                 word_initial = True
-            elif tok.startswith("@") and ":" not in tok:
-                raw_a = tok[1:].strip().lower()
+            elif tok.startswith("@") and ":" not in tok.split("[", 1)[0]:
+                raw_a = tok[1:].split("[", 1)[0].strip().lower()
                 env_anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
             else:
                 _stem, anc, _feats = _extract_slot_anchor_and_atom(tok)
@@ -852,8 +860,8 @@ def _parse_dsl_parts_with_prosody(
         for tok in _tokenize_dsl_expr(r_env):
             if tok == "#":
                 word_final = True
-            elif tok.startswith("@") and ":" not in tok:
-                raw_a = tok[1:].strip().lower()
+            elif tok.startswith("@") and ":" not in tok.split("[", 1)[0]:
+                raw_a = tok[1:].split("[", 1)[0].strip().lower()
                 env_anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
             else:
                 _stem, anc, _feats = _extract_slot_anchor_and_atom(tok)
@@ -883,10 +891,47 @@ def _matches_predicate(symbol: str, predicate: Mapping[str, str]) -> bool:
     return True
 
 
+def _resolve_node_syllable_grammar(
+    truth: SynthPhyloTruthBundle,
+    node_id: str | None,
+) -> SyllableGrammar | None:
+    """Resolve ``SyllableGrammar`` for ``node_id`` from ``truth.proto_lexicons.node_syllable_grammars``."""
+    if not node_id:
+        return None
+    gram_map = truth.proto_lexicons.node_syllable_grammars
+    if not gram_map:
+        return None
+    raw = gram_map.get(node_id)
+    if raw is None:
+        stripped = truth.strip_family_prefix(node_id)
+        raw = gram_map.get(stripped)
+    if raw is None:
+        return None
+    return SyllableGrammar.from_mapping(raw)
+
+
+def _resolve_branch_syllable_grammar(
+    truth: SynthPhyloTruthBundle,
+    branch_id: str | None,
+    fallback_node_id: str | None = None,
+) -> SyllableGrammar | None:
+    """Resolve default ``SyllableGrammar`` for a directed true branch (e.g. ``'N05->L07'``)."""
+    if branch_id and "->" in branch_id:
+        parent_raw, child_raw = branch_id.split("->", 1)
+        gram = _resolve_node_syllable_grammar(truth, parent_raw.strip())
+        if gram is not None:
+            return gram
+        gram = _resolve_node_syllable_grammar(truth, child_raw.strip())
+        if gram is not None:
+            return gram
+    return _resolve_node_syllable_grammar(truth, fallback_node_id)
+
+
 def _build_forward_engine_for_catalog(
     catalog: Mapping[str, frozenset[str]],
     *,
     candidate_inventory: Iterable[str] | None = None,
+    syllable_grammar: SyllableGrammar | None = None,
 ) -> ForwardRuleEngine:
     """Build a ``ForwardRuleEngine`` threading custom/bundle ``$CLASS`` definitions from ``catalog``.
 
@@ -908,6 +953,7 @@ def _build_forward_engine_for_catalog(
     return ForwardRuleEngine(
         phoneme_classes=phoneme_classes,
         candidate_inventory=candidate_inventory,
+        syllable_grammar=syllable_grammar,
     )
 
 
@@ -953,7 +999,12 @@ def _extract_step_changes(
     parsed_rule: ParsedForwardRule,
 ) -> list[tuple[str, str]]:
     """Extract segmental ``(before, after)`` change pairs from one ``ForwardFormStep``."""
-    if is_stress_shift_rule(parsed_rule) or not step.applied or not step.locations:
+    if (
+        is_stress_shift_rule(parsed_rule)
+        or is_syllable_grammar_rule(parsed_rule)
+        or not step.applied
+        or not step.locations
+    ):
         return []
 
     in_segs = step.input_segments
@@ -1011,6 +1062,7 @@ def _apply_dsl_rule_to_tokens(
     parsed_rule: ParsedForwardRule | None = None,
     parse_errors: list[str] | None = None,
     raise_on_parse_error: bool = False,
+    syllable_grammar: SyllableGrammar | None = None,
 ) -> tuple[tuple[str, ...], list[tuple[str, str]]]:
     """Apply one DSL rule via ``ForwardRuleEngine``, returning ``(new_tokens, [(before, after), ...])``.
 
@@ -1025,7 +1077,9 @@ def _apply_dsl_rule_to_tokens(
         engine
         if engine is not None
         else _build_forward_engine_for_catalog(
-            catalog, candidate_inventory=candidate_inventory
+            catalog,
+            candidate_inventory=candidate_inventory,
+            syllable_grammar=syllable_grammar,
         )
     )
     if parsed_rule is not None:
@@ -1047,7 +1101,7 @@ def _apply_dsl_rule_to_tokens(
             raise ValueError(err_msg)
         return tuple(tokens), []
 
-    step = eng.apply_rule(parsed, tokens)
+    step = eng.apply_rule(parsed, tokens, syllable_grammar=syllable_grammar)
     changes = _extract_step_changes(step, parsed)
     return step.output_segments, changes
 
@@ -1152,6 +1206,7 @@ def _rules_empirically_interact(
     catalog: Mapping[str, frozenset[str]],
     *,
     engine: ForwardRuleEngine | None = None,
+    syllable_grammar: SyllableGrammar | None = None,
 ) -> bool:
     """Decide whether ordered true rule pair ``(r_a, r_b)`` is empirically order-identifiable."""
     ta, oa, ca = alpha_a
@@ -1202,6 +1257,7 @@ def _rules_empirically_interact(
             explicit_mapping=r_a.explicit_mapping,
             engine=eng,
             parsed_rule=parsed_a,
+            syllable_grammar=syllable_grammar,
         )
         ab_out, _ = _apply_dsl_rule_to_tokens(
             ab_mid,
@@ -1211,6 +1267,7 @@ def _rules_empirically_interact(
             explicit_mapping=r_b.explicit_mapping,
             engine=eng,
             parsed_rule=parsed_b,
+            syllable_grammar=syllable_grammar,
         )
         ba_mid, _ = _apply_dsl_rule_to_tokens(
             toks,
@@ -1220,6 +1277,7 @@ def _rules_empirically_interact(
             explicit_mapping=r_b.explicit_mapping,
             engine=eng,
             parsed_rule=parsed_b,
+            syllable_grammar=syllable_grammar,
         )
         ba_out, _ = _apply_dsl_rule_to_tokens(
             ba_mid,
@@ -1229,6 +1287,7 @@ def _rules_empirically_interact(
             explicit_mapping=r_a.explicit_mapping,
             engine=eng,
             parsed_rule=parsed_a,
+            syllable_grammar=syllable_grammar,
         )
         if ab_out != ba_out:
             return True
@@ -1332,6 +1391,11 @@ def evaluate_branch_rules_axis(
     for inf_branch, true_path in sorted(branch_to_true_path.items()):
         inf_parent, inf_child = inf_branch
         true_parent = matched_node_map.get(inf_parent)
+        branch_default_grammar = _resolve_branch_syllable_grammar(
+            truth,
+            true_path[0] if true_path else None,
+            fallback_node_id=true_parent,
+        )
 
         # Concatenate true rules along the compressed path P*(u* ~> v*)
         path_true_rules: list[SynthPhyloBranchRule] = []
@@ -1362,6 +1426,9 @@ def evaluate_branch_rules_axis(
         true_alphas: list[tuple[frozenset[str], frozenset[str], frozenset[str]]] = []
         cur_true_forms = dict(base_true_forms)
         for tr in path_true_rules:
+            tr_grammar = _resolve_branch_syllable_grammar(
+                truth, tr.branch_id, fallback_node_id=true_parent
+            ) or branch_default_grammar
             ext_rec = rule_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
             if ext_rec is not None:
                 ext = frozenset(
@@ -1395,6 +1462,7 @@ def evaluate_branch_rules_axis(
                                 explicit_mapping=tr.explicit_mapping,
                                 engine=fwd_engine,
                                 parsed_rule=parsed_tr,
+                                syllable_grammar=tr_grammar,
                             )[0]
                             for cid, toks in cur_true_forms.items()
                         }
@@ -1434,6 +1502,7 @@ def evaluate_branch_rules_axis(
                         explicit_mapping=tr.explicit_mapping,
                         engine=fwd_engine,
                         parsed_rule=parsed_tr,
+                        syllable_grammar=tr_grammar,
                     )
                     next_forms[cid] = new_toks
                     for bef, aft in changes:
@@ -1445,7 +1514,8 @@ def evaluate_branch_rules_axis(
             true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
 
         # Compute inferred rule extensions sequentially along (inf_parent -> inf_child),
-        # handling syllable-tier STRESS > ... bookkeepers gracefully without segmental FP penalties.
+        # threading branch `node_syllable_grammars` as default and handling syllable-tier
+        # `STRESS > ...` and `SYLLABLE_GRAMMAR > ...` directives without segmental FP penalties.
         path_prosody_events: list[SynthPhyloSimulationEvent] = []
         for tb_id in true_path:
             path_prosody_events.extend(prosody_events_by_branch.get(tb_id, ()))
@@ -1455,8 +1525,28 @@ def evaluate_branch_rules_axis(
         inf_exts: list[frozenset[tuple[str, str, str]]] = []
         inf_concepts_list: list[frozenset[str]] = []
         cur_inf_forms = dict(base_inf_forms)
+        cur_inf_grammar: SyllableGrammar = (
+            branch_default_grammar
+            if branch_default_grammar is not None
+            else DEFAULT_SYLLABLE_GRAMMAR
+        )
+        cur_inf_stress_policy: str | None = None
         for ir in branch_inf_rules:
             if is_stress_bookkeeper_rule(ir):
+                if is_syllable_grammar_dsl(ir.dsl):
+                    parsed_sg, sg_err = _parse_dsl_with_forward_engine(
+                        fwd_engine, ir.dsl, ir.operation, rule_id=ir.rule_id
+                    )
+                    if parsed_sg is None:
+                        if sg_err:
+                            unparseable_rule_errors[
+                                f"{inf_parent}->{inf_child}:{ir.rule_id}"
+                            ] = sg_err
+                    else:
+                        cur_inf_grammar = cur_inf_grammar.with_overrides(
+                            parsed_sg.syllable_grammar_overrides
+                        )
+                    continue
                 # Replay stress shift onto cur_inf_forms so downstream @stressed/@unstressed rules see updated stress.
                 if cur_inf_forms and is_stress_shift_dsl(ir.dsl):
                     parsed_st, st_err = _parse_dsl_with_forward_engine(
@@ -1468,6 +1558,7 @@ def evaluate_branch_rules_axis(
                                 f"{inf_parent}->{inf_child}:{ir.rule_id}"
                             ] = st_err
                     else:
+                        cur_inf_stress_policy = parsed_st.replacements[0].literal
                         next_inf_s: dict[str, tuple[str, ...]] = {}
                         for cid, toks in cur_inf_forms.items():
                             new_toks, _ = _apply_dsl_rule_to_tokens(
@@ -1477,6 +1568,7 @@ def evaluate_branch_rules_axis(
                                 catalog,
                                 engine=fwd_engine,
                                 parsed_rule=parsed_st,
+                                syllable_grammar=cur_inf_grammar,
                             )
                             next_inf_s[cid] = new_toks
                         cur_inf_forms = next_inf_s
@@ -1529,7 +1621,19 @@ def evaluate_branch_rules_axis(
                             catalog,
                             engine=fwd_engine,
                             parsed_rule=parsed_ir,
+                            syllable_grammar=cur_inf_grammar,
                         )
+                        if (
+                            cur_inf_stress_policy == "weight_sensitive"
+                            and new_toks != toks
+                            and not fwd_engine._rule_explicitly_targets_stress(parsed_ir)
+                        ):
+                            new_toks = fwd_engine._apply_stress_policy_to_segments(
+                                new_toks,
+                                "weight_sensitive",
+                                respect_compound_boundary=parsed_ir.respect_compound_boundary,
+                                syllable_grammar=cur_inf_grammar,
+                            )
                         next_inf[cid] = new_toks
                         for bef, aft in changes:
                             bef_c = strip_stress_marks(bef)
@@ -1618,6 +1722,7 @@ def evaluate_branch_rules_axis(
                     base_true_forms,
                     catalog,
                     engine=fwd_engine,
+                    syllable_grammar=branch_default_grammar,
                 ):
                     continue
                 interacting_pair_count += 1

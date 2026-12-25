@@ -46,18 +46,22 @@ from cognate_reconstruction.phonology.naturalness import (
     rule_specificity_weight,
 )
 from cognate_reconstruction.phonology.prosody import (
+    DEFAULT_SYLLABLE_GRAMMAR,
+    SyllableGrammar,
     SyllableTierAligner,
     align_sequences_syllable_tier,
     analyze_prosodic_word,
     explicit_stressed_syllable_indices,
     explicit_stressed_vowel_indices,
     normalize_stress_to_nucleus,
+    sonority_rank,
 )
 
 __all__ = [
     "BIPA_FEATURE_NAMES",
     "BUILTIN_BIPA_NATURAL_CLASSES",
     "ChildConservatismReport",
+    "DEFAULT_SYLLABLE_GRAMMAR",
     "FEATURE_ALIASES",
     "FEATURE_WEIGHTS",
     "MarginalSegmentProfile",
@@ -66,6 +70,7 @@ __all__ = [
     "ParsedBipaSegment",
     "SECONDARY_STRESS_MARK",
     "STRESS_MARKS",
+    "SyllableGrammar",
     "SyllableTierAligner",
     "align_sequences_syllable_tier",
     "analyze_prosodic_word",
@@ -96,6 +101,7 @@ __all__ = [
     "segment_matches_builtin_class",
     "segment_matches_features",
     "sequence_feature_ned",
+    "sonority_rank",
     "strip_stress_from_segment",
     "strip_stress_from_segments",
     "strip_stress_marks",

@@ -549,8 +549,23 @@ def test_registrogenesis_onset_devoices_all_voiced_obstruents_in_onset_cluster()
     assert s_disyl_comp.applied is True
     assert s_disyl_comp.output_segments == ("s", "k", "a", "L", "+", "t", "p", "u", "L")
 
-    # 3) Word-medial VCCCV (`z g a r . d b u`) devoices both `z g` and `d b` with one `L` per syllable.
-    s_disyl_med_cc = engine.apply_rule(rule, ("z", "g", "a", "r", "d", "b", "u"))
+    # 3) Word-medial VCCCV: under default SSP, `z g a r d b u` syllabifies as `zgard.bu`
+    #    (`d b` is flat-sonority obstruent+obstruent, so `r d` stays in coda and `b` devoices),
+    #    while licit rising medial onset `z g a r . b l u` puts `b l` in syl-2 onset, and
+    #    disabling SSP (`@onset[sonority_sequencing=false]`) puts `d b` in syl-2 onset (`t p u L`).
+    s_disyl_med_ssp = engine.apply_rule(rule, ("z", "g", "a", "r", "d", "b", "u"))
+    assert s_disyl_med_ssp.applied is True
+    assert s_disyl_med_ssp.output_segments == ("s", "k", "a", "r", "d", "L", "p", "u", "L")
+
+    s_disyl_med_licit = engine.apply_rule(rule, ("z", "g", "a", "r", "b", "l", "u"))
+    assert s_disyl_med_licit.applied is True
+    assert s_disyl_med_licit.output_segments == ("s", "k", "a", "r", "L", "p", "l", "u", "L")
+
+    rule_nossp = engine.parse(
+        "REGISTROGENESIS_ONSET: {b, d, g, z, ɣ} > {p, t, k, s, x} / _ @onset[sonority_sequencing=false] & REGISTER:=L",
+        rule_id="RG_CLUSTER_NOSSP",
+    )
+    s_disyl_med_cc = engine.apply_rule(rule_nossp, ("z", "g", "a", "r", "d", "b", "u"))
     assert s_disyl_med_cc.applied is True
     assert s_disyl_med_cc.output_segments == ("s", "k", "a", "r", "L", "t", "p", "u", "L")
 

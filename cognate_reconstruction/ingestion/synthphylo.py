@@ -272,7 +272,7 @@ class SynthPhyloProtoLexicons(_SynthPhyloSidecarModel):
     node_tone_domains: dict[str, str] = Field(default_factory=dict)
     node_stress_systems: dict[str, str] = Field(default_factory=dict)
     leaf_stress_transcribed: dict[str, bool] = Field(default_factory=dict)
-    node_syllable_grammars: dict[str, dict[str, int]] = Field(default_factory=dict)
+    node_syllable_grammars: dict[str, dict[str, Any]] = Field(default_factory=dict)
     blind_leaf_id_map: dict[str, str] = Field(default_factory=dict)
     blind_cognateset_map: dict[str, str] = Field(default_factory=dict)
     blind_form_id_map: dict[str, str] = Field(default_factory=dict)

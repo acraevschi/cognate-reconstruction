@@ -78,6 +78,7 @@ from cognate_reconstruction.phonology.features import (
 from cognate_reconstruction.rules.forward_engine import (
     ForwardRuleEngine,
     is_stress_shift_rule,
+    is_syllable_grammar_rule,
 )
 from cognate_reconstruction.phonology.naturalness import (
     candidate_naturalness_score,
@@ -2146,7 +2147,7 @@ def _invert_single_rule_candidates(
     seen: set[tuple[str, ...]] = {form}
     candidates: list[tuple[str, ...]] = [form]
 
-    if is_stress_shift_rule(rule):
+    if is_stress_shift_rule(rule) or is_syllable_grammar_rule(rule):
         return candidates
 
     def _try_add(cand: tuple[str, ...]) -> None:

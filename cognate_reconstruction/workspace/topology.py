@@ -36,7 +36,10 @@ from cognate_reconstruction.alignment.short_ids import (
     format_pattern_id,
     validate_branch_rule_id,
 )
-from cognate_reconstruction.rules.forward_engine import is_stress_shift_dsl
+from cognate_reconstruction.rules.forward_engine import (
+    is_stress_shift_dsl,
+    is_syllable_grammar_dsl,
+)
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
 from cognate_reconstruction.schemas.wordlist_input import InputForm
 from cognate_reconstruction.schemas.workspace import (
@@ -1645,7 +1648,7 @@ def propose_clade(
             )
         resolved_tier = (
             "syllable"
-            if is_stress_shift_dsl(dsl_text)
+            if (is_stress_shift_dsl(dsl_text) or is_syllable_grammar_dsl(dsl_text))
             else spec_dict.get("tier", "segmental")
         )
         normalized_rule_specs.append(

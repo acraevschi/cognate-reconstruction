@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
+from typing import Literal
 
 from cognate_reconstruction.phonology.features import (
     BUILTIN_BIPA_NATURAL_CLASSES,
@@ -37,6 +38,8 @@ from cognate_reconstruction.phonology.features import (
     strip_stress_marks,
 )
 from cognate_reconstruction.phonology.prosody import (
+    DEFAULT_SYLLABLE_GRAMMAR,
+    SyllableGrammar,
     _syllabify_domain,
     analyze_prosodic_word,
 )
@@ -70,8 +73,12 @@ _OP_PREFIX_RE = re.compile(
     r"COMPENSATORY_LENGTHENING|VOWEL_HARMONY|TONOGENESIS_CODA|REGISTROGENESIS_ONSET)\s*:\s*(.+)$",
     re.IGNORECASE,
 )
-_PROSODIC_PREFIX_RE = re.compile(r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?):(.+)$")
-_PROSODIC_STANDALONE_RE = re.compile(r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?)$")
+_PROSODIC_PREFIX_RE = re.compile(
+    r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?)(?:\[([^\]]+)\])?:(.+)$"
+)
+_PROSODIC_STANDALONE_RE = re.compile(
+    r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?)(?:\[([^\]]+)\])?$"
+)
 _CLASS_WITH_FEATS_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]$")
 _CLASS_ONLY_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)$")
 _FEAT_ONLY_RE = re.compile(r"^\[([^\]]+)\]$")
@@ -103,6 +110,30 @@ _VALID_STRESS_POLICIES: frozenset[str] = frozenset(
     }
 )
 _STRESS_DSL_RE = re.compile(r"^\s*STRESS\s*>", re.IGNORECASE)
+_SYLLABLE_GRAMMAR_DSL_RE = re.compile(r"^\s*SYLLABLE_GRAMMAR\s*>", re.IGNORECASE)
+
+_GrammarOverrideValue = bool | int | tuple[str, ...]
+_GrammarOverrides = tuple[tuple[str, _GrammarOverrideValue], ...]
+
+_BOOL_TRUE_TOKENS: frozenset[str] = frozenset({"true", "t", "yes", "y", "1", "+"})
+_BOOL_FALSE_TOKENS: frozenset[str] = frozenset({"false", "f", "no", "n", "0", "-"})
+_SYLLABLE_GRAMMAR_INT_KEYS: frozenset[str] = frozenset({"max_onset", "max_coda"})
+_SYLLABLE_GRAMMAR_BOOL_KEYS: frozenset[str] = frozenset(
+    {
+        "allow_medial_glide",
+        "medial_glide_only",
+        "allow_s_appendix",
+        "sonority_sequencing",
+        "allow_initial_geminates",
+        "allow_medial_liquid",
+    }
+)
+_SYLLABLE_GRAMMAR_KEY_ALIASES: Mapping[str, str] = {
+    "medial_glide": "allow_medial_glide",
+    "medial_liquid": "allow_medial_liquid",
+    "s_appendix": "allow_s_appendix",
+    "ssp": "sonority_sequencing",
+}
 
 
 def is_stress_shift_dsl(dsl: str) -> bool:
@@ -122,6 +153,150 @@ def is_stress_shift_rule(rule: ParsedForwardRule) -> bool:
         and rule.replacements[0].kind == "literal"
         and rule.replacements[0].literal in _VALID_STRESS_POLICIES
     )
+
+
+def is_syllable_grammar_dsl(dsl: str) -> bool:
+    """Return True iff ``dsl`` is a syllable-tier ``SYLLABLE_GRAMMAR > ...`` directive."""
+    return bool(_SYLLABLE_GRAMMAR_DSL_RE.match(dsl))
+
+
+def is_syllable_grammar_rule(rule: ParsedForwardRule) -> bool:
+    """Return True iff ``rule`` is a parsed syllable-tier ``SYLLABLE_GRAMMAR > ...`` directive."""
+    return (
+        rule.tier == ProsodicTier.SYLLABLE
+        and rule.operation == ForwardRuleOperation.SUBSTITUTE
+        and len(rule.targets) == 1
+        and rule.targets[0].kind == "literal"
+        and rule.targets[0].literals == ("SYLLABLE_GRAMMAR",)
+    )
+
+
+def _parse_syllable_grammar_overrides(raw: str) -> _GrammarOverrides:
+    """Parse comma- or space-separated ``key=value`` syllable grammar parameter overrides."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("Empty syllable grammar parameter specification")
+    parts = [p for p in re.split(r"[\s,]+", cleaned) if p]
+    if not parts:
+        raise ValueError("Empty syllable grammar parameter specification")
+    if len(parts) == 1 and parts[0].lower() in {"default", "reset"}:
+        return (
+            ("allow_initial_geminates", DEFAULT_SYLLABLE_GRAMMAR.allow_initial_geminates),
+            ("allow_medial_glide", DEFAULT_SYLLABLE_GRAMMAR.allow_medial_glide),
+            ("allow_medial_liquid", DEFAULT_SYLLABLE_GRAMMAR.allow_medial_liquid),
+            ("allow_s_appendix", DEFAULT_SYLLABLE_GRAMMAR.allow_s_appendix),
+            ("licensed_onset_classes", DEFAULT_SYLLABLE_GRAMMAR.licensed_onset_classes),
+            ("max_coda", DEFAULT_SYLLABLE_GRAMMAR.max_coda),
+            ("max_onset", DEFAULT_SYLLABLE_GRAMMAR.max_onset),
+            ("medial_glide_only", DEFAULT_SYLLABLE_GRAMMAR.medial_glide_only),
+            ("sonority_sequencing", DEFAULT_SYLLABLE_GRAMMAR.sonority_sequencing),
+        )
+
+    parsed: dict[str, _GrammarOverrideValue] = {}
+    for part in parts:
+        if "=" not in part:
+            raise ValueError(
+                f"Expected 'key=value' in syllable grammar parameters, got {part!r} in {raw!r}"
+            )
+        raw_key, raw_val = part.split("=", 1)
+        key_clean = raw_key.strip().lower()
+        key = _SYLLABLE_GRAMMAR_KEY_ALIASES.get(key_clean, key_clean)
+        val_clean = raw_val.strip()
+        if not val_clean:
+            raise ValueError(f"Empty value for syllable grammar parameter {raw_key!r} in {raw!r}")
+
+        parsed_val: _GrammarOverrideValue
+        if key in _SYLLABLE_GRAMMAR_INT_KEYS:
+            try:
+                int_val = int(val_clean)
+            except ValueError as err:
+                raise ValueError(
+                    f"Syllable grammar parameter {key!r} must be a non-negative integer, got {val_clean!r}"
+                ) from err
+            if int_val < 0:
+                raise ValueError(
+                    f"Syllable grammar parameter {key!r} must be >= 0, got {int_val}"
+                )
+            parsed_val = int_val
+        elif key in _SYLLABLE_GRAMMAR_BOOL_KEYS:
+            low = val_clean.lower()
+            if low in _BOOL_TRUE_TOKENS:
+                parsed_val = True
+            elif low in _BOOL_FALSE_TOKENS:
+                parsed_val = False
+            else:
+                raise ValueError(
+                    f"Syllable grammar parameter {key!r} must be boolean (true/false/+/−/1/0), got {val_clean!r}"
+                )
+        elif key == "licensed_onset_classes":
+            low = val_clean.lower()
+            if low in {"none", "empty", "()"}:
+                parsed_val = ()
+            else:
+                parsed_val = tuple(
+                    tok.strip()
+                    for tok in re.split(r"[+|]+", val_clean)
+                    if tok.strip()
+                )
+        else:
+            supported = sorted(
+                (*_SYLLABLE_GRAMMAR_INT_KEYS, *_SYLLABLE_GRAMMAR_BOOL_KEYS, "licensed_onset_classes")
+            )
+            raise ValueError(
+                f"Unsupported syllable grammar parameter {raw_key!r} in {raw!r}; "
+                f"expected one of {supported}"
+            )
+
+        if key in parsed and parsed[key] != parsed_val:
+            raise ValueError(
+                f"Conflicting values for syllable grammar parameter {key!r}: "
+                f"{parsed[key]!r} vs {parsed_val!r}"
+            )
+        parsed[key] = parsed_val
+
+    return tuple(sorted(parsed.items()))
+
+
+def _merge_syllable_grammar_overrides(
+    existing: _GrammarOverrides,
+    extra: _GrammarOverrides,
+    context: str,
+) -> _GrammarOverrides:
+    if not extra:
+        return existing
+    if not existing:
+        return extra
+    merged: dict[str, _GrammarOverrideValue] = dict(existing)
+    for k, v in extra:
+        if k in merged and merged[k] != v:
+            raise ValueError(
+                f"Conflicting syllable grammar override for {k!r} ({merged[k]!r} vs {v!r}) in {context!r}"
+            )
+        merged[k] = v
+    return tuple(sorted(merged.items()))
+
+
+def _split_bracket_items(raw: str) -> list[str]:
+    """Split comma/whitespace-separated bracket specs while keeping nested ``[...]`` intact."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in raw.strip():
+        if ch == "[":
+            depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif (ch.isspace() or ch == ",") and depth == 0:
+            if buf:
+                parts.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
 
 
 def _normalize_prosodic_anchor(raw: str) -> SyllablePositionAnchor:
@@ -188,16 +363,27 @@ def _parse_feature_list(raw: str) -> tuple[str, ...]:
 
 def _parse_bracket_specs(
     raw: str,
-) -> tuple[tuple[str, ...], SyllablePositionAnchor | None]:
-    """Parse ``[+feat, -feat, @stressed]`` allowing features and/or a prosodic anchor."""
-    parts = [p for p in re.split(r"[\s,]+", raw.strip()) if p]
+) -> tuple[tuple[str, ...], SyllablePositionAnchor | None, _GrammarOverrides]:
+    """Parse ``[+feat, -feat, @stressed]`` or ``[@coda[max_onset=1]]``."""
+    parts = _split_bracket_items(raw)
     if not parts:
         raise ValueError(f"Empty feature/prosodic specification '[{raw}]'")
     validated_feats: list[str] = []
     prosodic: SyllablePositionAnchor | None = None
+    grammar_overrides: _GrammarOverrides = ()
     for part in parts:
         if part.startswith("@"):
-            anchor = _normalize_prosodic_anchor(part[1:])
+            m_sa = _PROSODIC_STANDALONE_RE.match(part)
+            if m_sa:
+                anchor = _normalize_prosodic_anchor(m_sa.group(1))
+                if m_sa.group(2) is not None:
+                    grammar_overrides = _merge_syllable_grammar_overrides(
+                        grammar_overrides,
+                        _parse_syllable_grammar_overrides(m_sa.group(2)),
+                        raw,
+                    )
+            else:
+                anchor = _normalize_prosodic_anchor(part[1:])
             if prosodic is not None and prosodic != anchor:
                 raise ValueError(
                     f"Conflicting prosodic anchors '@{prosodic}' and '@{anchor}' in '[{raw}]'"
@@ -206,7 +392,7 @@ def _parse_bracket_specs(
         else:
             fname, fval = parse_feature_spec(part)
             validated_feats.append(f"{fval}{fname}")
-    return tuple(validated_feats), prosodic
+    return tuple(validated_feats), prosodic, grammar_overrides
 
 
 def _merge_prosodic_slots(
@@ -265,19 +451,26 @@ def _parse_braced_items(
     return tuple(items)
 
 
-def _parse_token_matcher(
+def _parse_token_matcher_with_grammar(
     raw_tok: str,
     *,
     phoneme_classes: Mapping[str, Sequence[str]] | None = None,
-) -> ForwardTokenMatcher:
+) -> tuple[ForwardTokenMatcher, _GrammarOverrides]:
     tok = unicodedata.normalize("NFC", raw_tok.strip())
     if not tok:
         raise ValueError("Empty token matcher in forward rule")
     prosodic_slot: SyllablePositionAnchor = "any"
+    grammar_overrides: _GrammarOverrides = ()
     m_pref = _PROSODIC_PREFIX_RE.match(tok)
     if m_pref:
         prosodic_slot = _normalize_prosodic_anchor(m_pref.group(1))
-        tok = m_pref.group(2).strip()
+        if m_pref.group(2) is not None:
+            grammar_overrides = _merge_syllable_grammar_overrides(
+                grammar_overrides,
+                _parse_syllable_grammar_overrides(m_pref.group(2)),
+                raw_tok,
+            )
+        tok = m_pref.group(3).strip()
 
     # Extract optional trailing `[+feat, @stressed]` modifier on any atom.
     bracket_feats: tuple[str, ...] = ()
@@ -286,38 +479,56 @@ def _parse_token_matcher(
         lb = tok.index("[")
         stem = tok[:lb].strip()
         inner = tok[lb + 1 : -1]
-        bracket_feats, bracket_slot = _parse_bracket_specs(inner)
+        bracket_feats, bracket_slot, bracket_grammar = _parse_bracket_specs(inner)
+        grammar_overrides = _merge_syllable_grammar_overrides(
+            grammar_overrides, bracket_grammar, raw_tok
+        )
         prosodic_slot = _merge_prosodic_slots(prosodic_slot, bracket_slot, raw_tok)
         if not stem:
-            return ForwardTokenMatcher(
-                kind="feature_predicate",
-                feature_predicates=bracket_feats,
-                prosodic_slot=prosodic_slot,
+            return (
+                ForwardTokenMatcher(
+                    kind="feature_predicate",
+                    feature_predicates=bracket_feats,
+                    prosodic_slot=prosodic_slot,
+                ),
+                grammar_overrides,
             )
         tok = stem
 
     if tok in _GAP_TOKENS:
-        return ForwardTokenMatcher(kind="zero", prosodic_slot=prosodic_slot)
+        return (
+            ForwardTokenMatcher(kind="zero", prosodic_slot=prosodic_slot),
+            grammar_overrides,
+        )
     if tok == "V":
-        return ForwardTokenMatcher(
-            kind="any_vowel",
-            class_id="VOWEL",
-            feature_predicates=bracket_feats,
-            prosodic_slot=prosodic_slot,
+        return (
+            ForwardTokenMatcher(
+                kind="any_vowel",
+                class_id="VOWEL",
+                feature_predicates=bracket_feats,
+                prosodic_slot=prosodic_slot,
+            ),
+            grammar_overrides,
         )
     if tok == f"{PRIMARY_STRESS_MARK}V":
-        return ForwardTokenMatcher(
-            kind="any_vowel",
-            class_id="VOWEL",
-            feature_predicates=bracket_feats,
-            prosodic_slot=_merge_prosodic_slots(prosodic_slot, "stressed", raw_tok),
+        return (
+            ForwardTokenMatcher(
+                kind="any_vowel",
+                class_id="VOWEL",
+                feature_predicates=bracket_feats,
+                prosodic_slot=_merge_prosodic_slots(prosodic_slot, "stressed", raw_tok),
+            ),
+            grammar_overrides,
         )
     if tok == "C":
-        return ForwardTokenMatcher(
-            kind="any_consonant",
-            class_id="CONSONANT",
-            feature_predicates=bracket_feats,
-            prosodic_slot=prosodic_slot,
+        return (
+            ForwardTokenMatcher(
+                kind="any_consonant",
+                class_id="CONSONANT",
+                feature_predicates=bracket_feats,
+                prosodic_slot=prosodic_slot,
+            ),
+            grammar_overrides,
         )
 
     # Disjunction {a, b, c} (no duplicate LHS items allowed; preserves exact positional order)
@@ -325,11 +536,14 @@ def _parse_token_matcher(
         members = _parse_braced_items(
             raw_tok, tok, allow_duplicates=False, role="disjunction"
         )
-        return ForwardTokenMatcher(
-            kind="disjunction",
-            literals=members,
-            feature_predicates=bracket_feats,
-            prosodic_slot=prosodic_slot,
+        return (
+            ForwardTokenMatcher(
+                kind="disjunction",
+                literals=members,
+                feature_predicates=bracket_feats,
+                prosodic_slot=prosodic_slot,
+            ),
+            grammar_overrides,
         )
 
     # $CLASS (with or without parsed bracket features/prosodic slot)
@@ -340,19 +554,36 @@ def _parse_token_matcher(
             phoneme_classes and cid in phoneme_classes
         ):
             raise ValueError(f"Unknown phoneme class '${cid}' in forward rule")
-        return ForwardTokenMatcher(
-            kind="class",
-            class_id=cid,
-            feature_predicates=bracket_feats,
-            prosodic_slot=prosodic_slot,
+        return (
+            ForwardTokenMatcher(
+                kind="class",
+                class_id=cid,
+                feature_predicates=bracket_feats,
+                prosodic_slot=prosodic_slot,
+            ),
+            grammar_overrides,
         )
 
-    return ForwardTokenMatcher(
-        kind="literal",
-        literals=(tok,),
-        feature_predicates=bracket_feats,
-        prosodic_slot=prosodic_slot,
+    return (
+        ForwardTokenMatcher(
+            kind="literal",
+            literals=(tok,),
+            feature_predicates=bracket_feats,
+            prosodic_slot=prosodic_slot,
+        ),
+        grammar_overrides,
     )
+
+
+def _parse_token_matcher(
+    raw_tok: str,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+) -> ForwardTokenMatcher:
+    matcher, _ = _parse_token_matcher_with_grammar(
+        raw_tok, phoneme_classes=phoneme_classes
+    )
+    return matcher
 
 
 def _parse_replacement_atom(
@@ -423,6 +654,7 @@ def _parse_environment_clause(
     SyllablePositionAnchor,
     Literal["left", "right", "either"],
     ProsodicTier | None,
+    _GrammarOverrides,
 ]:
     cleaned = env_text.strip()
     tier_override: ProsodicTier | None = None
@@ -436,12 +668,18 @@ def _parse_environment_clause(
         cleaned = _TIER_DIRECTIVE_RE.sub("", cleaned).strip()
 
     if not cleaned or cleaned == "_":
-        return (), (), False, False, "any", "either", tier_override
+        return (), (), False, False, "any", "either", tier_override, ()
 
-    # Standalone prosodic anchor environment without explicit `_`, e.g. `/ @stressed` or `/ @coda`.
-    if _PROSODIC_STANDALONE_RE.match(cleaned):
-        anchor = _normalize_prosodic_anchor(cleaned[1:])
-        return (), (), False, False, anchor, "either", tier_override
+    # Standalone prosodic anchor environment without explicit `_`, e.g. `/ @stressed` or `/ @coda[max_onset=1]`.
+    m_sa = _PROSODIC_STANDALONE_RE.match(cleaned)
+    if m_sa:
+        anchor = _normalize_prosodic_anchor(m_sa.group(1))
+        gram_ov: _GrammarOverrides = (
+            _parse_syllable_grammar_overrides(m_sa.group(2))
+            if m_sa.group(2) is not None
+            else ()
+        )
+        return (), (), False, False, anchor, "either", tier_override, gram_ov
 
     # Normalize compact `#_` or `_#` or `V_V` into space-separated `_`.
     if "_" not in cleaned:
@@ -476,11 +714,12 @@ def _parse_environment_clause(
     left_toks = _tokenize_clause(left_raw) if left_raw else []
     right_toks = _tokenize_clause(right_raw) if right_raw else []
 
-    # Separate `#` word-edge markers and standalone `@prosodic` anchors.
+    # Separate `#` word-edge markers and standalone `@prosodic[...]` anchors.
     word_initial = False
     word_final = False
     prosodic_anchor: SyllablePositionAnchor = "any"
     prosodic_side: Literal["left", "right", "either"] = "either"
+    grammar_overrides: _GrammarOverrides = ()
 
     left_matchers: list[ForwardTokenMatcher] = []
     for i, tok in enumerate(left_toks):
@@ -488,11 +727,25 @@ def _parse_environment_clause(
             if i != 0:
                 raise ValueError(f"'#' on left side must be outermost in {env_text!r}")
             word_initial = True
-        elif _PROSODIC_STANDALONE_RE.match(tok):
-            prosodic_anchor = _normalize_prosodic_anchor(tok[1:])
-            prosodic_side = "left"
         else:
-            left_matchers.append(_parse_token_matcher(tok, phoneme_classes=phoneme_classes))
+            m_tok_sa = _PROSODIC_STANDALONE_RE.match(tok)
+            if m_tok_sa:
+                prosodic_anchor = _normalize_prosodic_anchor(m_tok_sa.group(1))
+                prosodic_side = "left"
+                if m_tok_sa.group(2) is not None:
+                    grammar_overrides = _merge_syllable_grammar_overrides(
+                        grammar_overrides,
+                        _parse_syllable_grammar_overrides(m_tok_sa.group(2)),
+                        env_text,
+                    )
+            else:
+                matcher, tok_gram = _parse_token_matcher_with_grammar(
+                    tok, phoneme_classes=phoneme_classes
+                )
+                left_matchers.append(matcher)
+                grammar_overrides = _merge_syllable_grammar_overrides(
+                    grammar_overrides, tok_gram, env_text
+                )
 
     right_matchers: list[ForwardTokenMatcher] = []
     for i, tok in enumerate(right_toks):
@@ -500,11 +753,25 @@ def _parse_environment_clause(
             if i != len(right_toks) - 1:
                 raise ValueError(f"'#' on right side must be outermost in {env_text!r}")
             word_final = True
-        elif _PROSODIC_STANDALONE_RE.match(tok):
-            prosodic_anchor = _normalize_prosodic_anchor(tok[1:])
-            prosodic_side = "either" if prosodic_side == "left" else "right"
         else:
-            right_matchers.append(_parse_token_matcher(tok, phoneme_classes=phoneme_classes))
+            m_tok_sa = _PROSODIC_STANDALONE_RE.match(tok)
+            if m_tok_sa:
+                prosodic_anchor = _normalize_prosodic_anchor(m_tok_sa.group(1))
+                prosodic_side = "either" if prosodic_side == "left" else "right"
+                if m_tok_sa.group(2) is not None:
+                    grammar_overrides = _merge_syllable_grammar_overrides(
+                        grammar_overrides,
+                        _parse_syllable_grammar_overrides(m_tok_sa.group(2)),
+                        env_text,
+                    )
+            else:
+                matcher, tok_gram = _parse_token_matcher_with_grammar(
+                    tok, phoneme_classes=phoneme_classes
+                )
+                right_matchers.append(matcher)
+                grammar_overrides = _merge_syllable_grammar_overrides(
+                    grammar_overrides, tok_gram, env_text
+                )
 
     return (
         tuple(left_matchers),
@@ -514,6 +781,7 @@ def _parse_environment_clause(
         prosodic_anchor,
         prosodic_side,
         tier_override,
+        grammar_overrides,
     )
 
 
@@ -629,6 +897,64 @@ def parse_forward_rule(
             notes=notes,
         )
 
+    # Diachronic syllable-tier grammar directive (`SYLLABLE_GRAMMAR > max_onset=1, max_coda=1, ...`)
+    if lhs_raw.upper() == "SYLLABLE_GRAMMAR":
+        if "/" in rhs_and_env:
+            rhs_gram_raw, env_gram_raw = rhs_and_env.split("/", 1)
+        else:
+            rhs_gram_raw, env_gram_raw = rhs_and_env, "_"
+        gram_spec = _TIER_DIRECTIVE_RE.sub("", rhs_gram_raw).strip()
+        env_gram_clean = _TIER_DIRECTIVE_RE.sub("", env_gram_raw).strip()
+        if env_gram_clean not in ("", "_"):
+            raise ValueError(
+                f"SYLLABLE_GRAMMAR directive {dsl!r} does not accept segmental environment {env_gram_clean!r}"
+            )
+        if prefix_op is not None and prefix_op != ForwardRuleOperation.SUBSTITUTE:
+            raise ValueError(
+                f"SYLLABLE_GRAMMAR directive {dsl!r} must use operation='substitute' on ProsodicTier.SYLLABLE, "
+                f"got prefix '{prefix_op.value.upper()}:'"
+            )
+        if operation is not None:
+            requested_op = (
+                operation
+                if isinstance(operation, ForwardRuleOperation)
+                else ForwardRuleOperation(str(operation).lower())
+            )
+            if requested_op != ForwardRuleOperation.SUBSTITUTE:
+                raise ValueError(
+                    f"SYLLABLE_GRAMMAR directive {dsl!r} must use operation='substitute' on ProsodicTier.SYLLABLE, "
+                    f"got {requested_op.value!r}"
+                )
+        gram_overrides = _parse_syllable_grammar_overrides(gram_spec)
+        summary_parts: list[str] = []
+        for k, v in gram_overrides:
+            if isinstance(v, bool):
+                summary_parts.append(f"{k}={'true' if v else 'false'}")
+            elif isinstance(v, tuple):
+                summary_parts.append(f"{k}={'+'.join(v) if v else 'none'}")
+            else:
+                summary_parts.append(f"{k}={v}")
+        canonical_spec = ",".join(summary_parts) if summary_parts else "default"
+        return ParsedForwardRule(
+            rule_id=rule_id,
+            operation=ForwardRuleOperation.SUBSTITUTE,
+            dsl=raw,
+            tier=ProsodicTier.SYLLABLE,
+            targets=(ForwardTokenMatcher(kind="literal", literals=("SYLLABLE_GRAMMAR",)),),
+            replacements=(ForwardReplacementAtom(kind="literal", literal=canonical_spec),),
+            left_context=(),
+            right_context=(),
+            word_initial=False,
+            word_final=False,
+            environment_prosodic_anchor="any",
+            environment_prosodic_side="either",
+            coupled_tone_value=None,
+            coupled_register_value=None,
+            syllable_grammar_overrides=gram_overrides,
+            respect_compound_boundary=respect_compound_boundary,
+            notes=notes,
+        )
+
     # Extract coupled prosodic directives (`& TONE:=⁴`, `& REGISTER:=L`) anywhere on RHS/env.
     coupled_tone: str | None = None
     coupled_register: str | None = None
@@ -652,10 +978,17 @@ def parse_forward_rule(
 
     lhs_tokens = _tokenize_clause(lhs_raw)
     rhs_tokens = _tokenize_clause(rhs_raw)
-    targets = tuple(
-        _parse_token_matcher(tok, phoneme_classes=phoneme_classes)
-        for tok in lhs_tokens
-    )
+    parsed_targets: list[ForwardTokenMatcher] = []
+    rule_grammar_overrides: _GrammarOverrides = ()
+    for tok in lhs_tokens:
+        matcher, tok_gram = _parse_token_matcher_with_grammar(
+            tok, phoneme_classes=phoneme_classes
+        )
+        parsed_targets.append(matcher)
+        rule_grammar_overrides = _merge_syllable_grammar_overrides(
+            rule_grammar_overrides, tok_gram, dsl
+        )
+    targets = tuple(parsed_targets)
     pairable_lhs = len(targets) == len(rhs_tokens)
     replacements = tuple(
         _parse_replacement_atom(
@@ -673,7 +1006,11 @@ def parse_forward_rule(
         env_prosodic,
         env_prosodic_side,
         tier_override,
+        env_grammar_overrides,
     ) = _parse_environment_clause(env_raw, phoneme_classes=phoneme_classes)
+    rule_grammar_overrides = _merge_syllable_grammar_overrides(
+        rule_grammar_overrides, env_grammar_overrides, dsl
+    )
 
     resolved_tier = (
         tier_override
@@ -794,6 +1131,7 @@ def parse_forward_rule(
         environment_prosodic_side=env_prosodic_side,
         coupled_tone_value=coupled_tone,
         coupled_register_value=coupled_register,  # type: ignore[arg-type]
+        syllable_grammar_overrides=rule_grammar_overrides,
         respect_compound_boundary=respect_compound_boundary,
         notes=notes,
     )
@@ -807,6 +1145,7 @@ class ForwardRuleEngine:
         *,
         phoneme_classes: Mapping[str, Sequence[str]] | None = None,
         candidate_inventory: Iterable[str] | None = None,
+        syllable_grammar: SyllableGrammar | None = None,
     ) -> None:
         self.phoneme_classes: dict[str, tuple[str, ...]] = {
             cid: tuple(members) for cid, members in (phoneme_classes or {}).items()
@@ -816,6 +1155,25 @@ class ForwardRuleEngine:
             if candidate_inventory is not None
             else None
         )
+        self.syllable_grammar: SyllableGrammar | None = syllable_grammar
+
+    def _resolve_rule_grammar(
+        self,
+        rule: ParsedForwardRule,
+        syllable_grammar: SyllableGrammar | None = None,
+    ) -> SyllableGrammar:
+        base = (
+            syllable_grammar
+            if syllable_grammar is not None
+            else (
+                self.syllable_grammar
+                if self.syllable_grammar is not None
+                else DEFAULT_SYLLABLE_GRAMMAR
+            )
+        )
+        if rule.syllable_grammar_overrides:
+            return base.with_overrides(rule.syllable_grammar_overrides)
+        return base
 
     def parse(
         self,
@@ -1453,7 +1811,8 @@ class ForwardRuleEngine:
             if rule.operation == ForwardRuleOperation.TONOGENESIS_CODA:
                 candidate_indices = syl.coda_indices
                 matched_indices: list[int] = []
-                for idx in candidate_indices:
+                # Scan codas right-to-left matching SynthPhylo's apply_coda_tonogenesis_to_form.
+                for idx in reversed(candidate_indices):
                     if self._matches_token(
                         target_matcher, segments[idx], prosody, idx
                     ) and self._environment_matches(rule, segments, prosody, idx, idx + 1):
@@ -1472,11 +1831,14 @@ class ForwardRuleEngine:
             if not matched_indices:
                 continue
 
+            deleted_in_syl: set[int] = set()
             for matched_idx in matched_indices:
                 rep = self._materialize_replacement(rule, (segments[matched_idx],))
                 # Coupled segmental edit (omit vacuous no-op segmental edit).
                 if rep != (segments[matched_idx],):
                     edits.append((matched_idx, matched_idx + 1, rep, "left_piece"))
+                    if not rep:
+                        deleted_in_syl.add(matched_idx)
 
             # Coupled tone / register insertion or replacement at syllable end
             # (at most ONE tone/register edit per syllable even on multi-C onsets).
@@ -1492,8 +1854,13 @@ class ForwardRuleEngine:
                     if segments[t_start:t_end] != (supraseg_val,):
                         edits.append((t_start, t_end, (supraseg_val,), "left_piece"))
                 else:
-                    # Insert right after last index of this syllable.
-                    insert_pos = max(syl.all_indices) + 1
+                    # Dock tone/register right after the last surviving index of this
+                    # syllable (after any remaining coda; before any boundary whose
+                    # trailing coda was deleted).
+                    surviving = [i for i in syl.all_indices if i not in deleted_in_syl]
+                    insert_pos = (
+                        max(surviving) + 1 if surviving else max(syl.all_indices) + 1
+                    )
                     edits.append((insert_pos, insert_pos, (supraseg_val,), "left_piece"))
 
         if not edits:
@@ -1589,22 +1956,22 @@ class ForwardRuleEngine:
             explanation=f"{rule.operation.value} applied on {len(locs)} edit site(s)",
         )
 
-    def _apply_stress_shift(
-        self,
-        rule: ParsedForwardRule,
+    @staticmethod
+    def _apply_stress_policy_to_segments(
         segments: tuple[str, ...],
-        analysis: FormAnalysis | None,
-        form_id: str,
-    ) -> ForwardFormStep:
-        """Execute a syllable-tier ``STRESS > ...`` shift rule per ``+``-delimited domain."""
-        policy = rule.replacements[0].literal
+        policy: str,
+        *,
+        respect_compound_boundary: bool = True,
+        syllable_grammar: SyllableGrammar | None = None,
+    ) -> tuple[str, ...]:
+        """Compute primary stress placement for ``policy`` per ``+``-delimited domain."""
         assert policy in _VALID_STRESS_POLICIES
 
         # Split into `+`-delimited prosodic domains (transparent across `-`).
         domains: list[tuple[int, int]] = []
         start = 0
         for idx, tok in enumerate(segments):
-            if rule.respect_compound_boundary and tok == "+":
+            if respect_compound_boundary and tok == "+":
                 if idx > start:
                     domains.append((start, idx))
                 start = idx + 1
@@ -1634,6 +2001,7 @@ class ForwardRuleEngine:
                 out,
                 start_syl_index=0,
                 domain_has_explicit_stress=True,
+                syllable_grammar=syllable_grammar,
             )
             num_syls = len(syls)
             if num_syls == 0:
@@ -1645,30 +2013,61 @@ class ForwardRuleEngine:
                 target_syl = syls[-1]
             elif policy == "penultimate":
                 target_syl = syls[max(0, num_syls - 2)]
-            else:  # weight_sensitive
-                if num_syls >= 2:
-                    penult = syls[num_syls - 2]
-                    penult_heavy = (
-                        bool(penult.coda_indices)
-                        or len(penult.nucleus_indices) >= 2
-                        or any(
-                            parse_bipa_segment(out[i]).features["long"] == "+"
-                            or "ː" in out[i]
-                            or "ˑ" in out[i]
-                            for i in penult.nucleus_indices
-                        )
-                    )
-                    target_syl = (
-                        penult if penult_heavy else syls[max(0, num_syls - 3)]
-                    )
-                else:
+            else:  # weight_sensitive (matching SynthPhylo _pick_stressed_index)
+                if num_syls == 1:
                     target_syl = syls[0]
+                else:
+                    heavy_flags = [
+                        (
+                            bool(syl.coda_indices)
+                            or len(syl.nucleus_indices) >= 2
+                            or any(
+                                parse_bipa_segment(out[i]).features["long"] == "+"
+                                or "ː" in out[i]
+                                or "ˑ" in out[i]
+                                for i in syl.nucleus_indices
+                            )
+                        )
+                        for syl in syls
+                    ]
+                    if num_syls == 2:
+                        target_syl = (
+                            syls[1]
+                            if (heavy_flags[1] and not heavy_flags[0])
+                            else syls[0]
+                        )
+                    else:
+                        target_syl = (
+                            syls[num_syls - 2]
+                            if heavy_flags[num_syls - 2]
+                            else syls[num_syls - 3]
+                        )
 
             if target_syl.nucleus_indices:
                 nuc_idx = target_syl.nucleus_indices[0]
                 out[nuc_idx] = apply_stress_mark(out[nuc_idx], PRIMARY_STRESS_MARK)
 
-        out_tuple = tuple(out)
+        return tuple(out)
+
+    def _apply_stress_shift(
+        self,
+        rule: ParsedForwardRule,
+        segments: tuple[str, ...],
+        analysis: FormAnalysis | None,
+        form_id: str,
+        *,
+        syllable_grammar: SyllableGrammar | None = None,
+    ) -> ForwardFormStep:
+        """Execute a syllable-tier ``STRESS > ...`` shift rule per ``+``-delimited domain."""
+        policy = rule.replacements[0].literal
+        assert policy in _VALID_STRESS_POLICIES
+
+        out_tuple = self._apply_stress_policy_to_segments(
+            segments,
+            policy,
+            respect_compound_boundary=rule.respect_compound_boundary,
+            syllable_grammar=syllable_grammar,
+        )
         locs = tuple(
             MatchLocation(
                 start_token=i,
@@ -1721,6 +2120,7 @@ class ForwardRuleEngine:
         *,
         analysis: FormAnalysis | None = None,
         form_id: str = "form",
+        syllable_grammar: SyllableGrammar | None = None,
     ) -> ForwardFormStep:
         """Apply one ``ParsedForwardRule`` to ``segments`` with lossless ``FormAnalysis`` remap."""
         segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
@@ -1737,10 +2137,31 @@ class ForwardRuleEngine:
                 explanation="empty input segments",
             )
 
-        if is_stress_shift_rule(rule):
-            return self._apply_stress_shift(rule, segs, analysis, form_id)
+        if is_syllable_grammar_rule(rule):
+            spec = rule.replacements[0].literal if rule.replacements else "default"
+            return ForwardFormStep(
+                rule_id=rule.rule_id,
+                operation=rule.operation,
+                dsl=rule.dsl,
+                input_segments=segs,
+                output_segments=segs,
+                status=ApplicationStatus.CONTEXT_MISMATCH,
+                locations=(),
+                applied=False,
+                remapped_analysis=analysis,
+                explanation=f"SYLLABLE_GRAMMAR directive active ({spec})",
+            )
 
-        prosody = analyze_prosodic_word(segs, form_id=form_id)
+        eff_grammar = self._resolve_rule_grammar(rule, syllable_grammar)
+
+        if is_stress_shift_rule(rule):
+            return self._apply_stress_shift(
+                rule, segs, analysis, form_id, syllable_grammar=eff_grammar
+            )
+
+        prosody = analyze_prosodic_word(
+            segs, form_id=form_id, syllable_grammar=eff_grammar
+        )
 
         if rule.operation == ForwardRuleOperation.VOWEL_HARMONY or rule.tier == ProsodicTier.VOWEL:
             return self._apply_vowel_harmony(rule, segs, prosody, analysis, form_id)
@@ -2028,25 +2449,114 @@ class ForwardRuleEngine:
         concept_id: str = "concept",
         parent_form_id: str | None = None,
         analysis: FormAnalysis | None = None,
+        syllable_grammar: SyllableGrammar | None = None,
+        active_stress_policy: str | None = None,
+        resync_weight_sensitive_stress: bool = True,
     ) -> ForwardDerivationTrace:
         """Apply an ordered cascade ``rules[0] >> ... >> rules[k-1]`` to one form."""
-        cur_segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+        orig_segs = tuple(unicodedata.normalize("NFC", s) for s in segments)
+        cur_segs = orig_segs
         cur_analysis = analysis
+        cur_grammar: SyllableGrammar = (
+            syllable_grammar
+            if syllable_grammar is not None
+            else (
+                self.syllable_grammar
+                if self.syllable_grammar is not None
+                else DEFAULT_SYLLABLE_GRAMMAR
+            )
+        )
+        cur_stress_policy: str | None = (
+            active_stress_policy.strip().lower()
+            if active_stress_policy
+            else None
+        )
+        if (
+            cur_stress_policy == "weight_sensitive"
+            and resync_weight_sensitive_stress
+            and cur_segs
+            and not any(has_stress_mark(tok) for tok in cur_segs)
+        ):
+            cur_segs = self._apply_stress_policy_to_segments(
+                cur_segs,
+                "weight_sensitive",
+                syllable_grammar=cur_grammar,
+            )
+
         steps: list[ForwardFormStep] = []
         for rule in rules:
+            if is_syllable_grammar_rule(rule):
+                cur_grammar = cur_grammar.with_overrides(rule.syllable_grammar_overrides)
+                step = self.apply_rule(
+                    rule,
+                    cur_segs,
+                    analysis=cur_analysis,
+                    form_id=parent_form_id or concept_id,
+                    syllable_grammar=cur_grammar,
+                )
+                if (
+                    cur_stress_policy == "weight_sensitive"
+                    and resync_weight_sensitive_stress
+                    and cur_segs
+                    and any(has_stress_mark(tok) for tok in cur_segs)
+                ):
+                    resynced = self._apply_stress_policy_to_segments(
+                        cur_segs,
+                        "weight_sensitive",
+                        respect_compound_boundary=rule.respect_compound_boundary,
+                        syllable_grammar=cur_grammar,
+                    )
+                    if resynced != cur_segs:
+                        cur_segs = resynced
+                        step = step.model_copy(update={"output_segments": resynced})
+                steps.append(step)
+                continue
+
+            if is_stress_shift_rule(rule):
+                cur_stress_policy = rule.replacements[0].literal
+                step = self.apply_rule(
+                    rule,
+                    cur_segs,
+                    analysis=cur_analysis,
+                    form_id=parent_form_id or concept_id,
+                    syllable_grammar=cur_grammar,
+                )
+                steps.append(step)
+                cur_segs = step.output_segments
+                cur_analysis = step.remapped_analysis
+                continue
+
             step = self.apply_rule(
                 rule,
                 cur_segs,
                 analysis=cur_analysis,
                 form_id=parent_form_id or concept_id,
+                syllable_grammar=cur_grammar,
             )
-            steps.append(step)
             cur_segs = step.output_segments
             cur_analysis = step.remapped_analysis
+            if (
+                cur_stress_policy == "weight_sensitive"
+                and resync_weight_sensitive_stress
+                and step.applied
+                and step.output_segments != step.input_segments
+                and not self._rule_explicitly_targets_stress(rule)
+            ):
+                resynced = self._apply_stress_policy_to_segments(
+                    cur_segs,
+                    "weight_sensitive",
+                    respect_compound_boundary=rule.respect_compound_boundary,
+                    syllable_grammar=cur_grammar,
+                )
+                if resynced != cur_segs:
+                    cur_segs = resynced
+                    step = step.model_copy(update={"output_segments": resynced})
+            steps.append(step)
+
         return ForwardDerivationTrace(
             concept_id=concept_id,
             parent_form_id=parent_form_id,
-            input_segments=tuple(unicodedata.normalize("NFC", s) for s in segments),
+            input_segments=orig_segs,
             predicted_segments=cur_segs,
             steps=tuple(steps),
             final_analysis=cur_analysis,
@@ -2055,7 +2565,10 @@ class ForwardRuleEngine:
 
 __all__ = [
     "ForwardRuleEngine",
+    "SyllableGrammar",
     "is_stress_shift_dsl",
     "is_stress_shift_rule",
+    "is_syllable_grammar_dsl",
+    "is_syllable_grammar_rule",
     "parse_forward_rule",
 ]

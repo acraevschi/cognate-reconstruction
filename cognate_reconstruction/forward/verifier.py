@@ -14,8 +14,16 @@ from cognate_reconstruction.forward.synthesizer import (
     taxon_has_explicit_stress,
 )
 from cognate_reconstruction.phonology.features import strip_stress_from_segments
-from cognate_reconstruction.phonology.prosody import normalize_stress_to_nucleus
-from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
+from cognate_reconstruction.phonology.prosody import (
+    DEFAULT_SYLLABLE_GRAMMAR,
+    SyllableGrammar,
+    normalize_stress_to_nucleus,
+)
+from cognate_reconstruction.rules.forward_engine import (
+    ForwardRuleEngine,
+    is_stress_shift_rule,
+    is_syllable_grammar_rule,
+)
 from cognate_reconstruction.schemas.forward import (
     BranchDerivationItem,
     FamilyBranchRollup,
@@ -639,7 +647,9 @@ def verify_branch_derivation(
             )
     for pr in parsed_rules:
         ac = app_counts[pr.rule_id]
-        if ac == 0:
+        if is_syllable_grammar_rule(pr):
+            flag = "ok"
+        elif ac == 0:
             flag = "vacuous_zero_applications"
             advisories.append(
                 f"vacuous_rule: Rule {pr.rule_id} ({pr.dsl}) applied 0 times on {edge_key}; "
@@ -882,10 +892,25 @@ def verify_family_derivation(
             trace_parts: list[str] = [f"Root:{''.join(root_segs)}"]
             first_diverging: str | None = None
 
+            cur_path_grammar: SyllableGrammar = DEFAULT_SYLLABLE_GRAMMAR
+            cur_path_stress: str | None = None
             for p_id, c_id in path:
                 edge_key = f"{p_id}->{c_id}"
                 edge_rules = compiled_by_edge.get(edge_key, ())
-                step_trace = engine.apply_cascade(edge_rules, cur_segs, concept_id=cid)
+                step_trace = engine.apply_cascade(
+                    edge_rules,
+                    cur_segs,
+                    concept_id=cid,
+                    syllable_grammar=cur_path_grammar,
+                    active_stress_policy=cur_path_stress,
+                )
+                for er in edge_rules:
+                    if is_syllable_grammar_rule(er):
+                        cur_path_grammar = cur_path_grammar.with_overrides(
+                            er.syllable_grammar_overrides
+                        )
+                    elif is_stress_shift_rule(er):
+                        cur_path_stress = er.replacements[0].literal
                 cur_segs = step_trace.predicted_segments
                 trace_parts.append(f"{c_id}:{''.join(cur_segs)}")
 
