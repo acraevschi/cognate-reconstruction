@@ -189,6 +189,18 @@ class SynthPhyloProtoForm(_SynthPhyloSidecarModel):
     validity_by_view: tuple[SynthPhyloViewValidity, ...] = ()
     stressed_syllable_index: int | None = Field(default=None, ge=0)
     stressed_vowel_index: int | None = Field(default=None, ge=0)
+    stressed_syllable_indices: tuple[int, ...] = ()
+    stressed_vowel_indices: tuple[int, ...] = ()
+
+    @field_validator("stressed_syllable_indices", "stressed_vowel_indices", mode="after")
+    @classmethod
+    def _validate_stressed_indices(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        for idx in value:
+            if isinstance(idx, bool) or idx < 0:
+                raise ValueError(
+                    f"stressed index must be a non-negative integer, got {idx!r}"
+                )
+        return tuple(sorted(dict.fromkeys(value)))
 
     @field_validator("tokens", mode="after")
     @classmethod

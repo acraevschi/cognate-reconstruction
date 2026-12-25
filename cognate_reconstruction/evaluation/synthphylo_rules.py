@@ -28,6 +28,7 @@ from cognate_reconstruction.evaluation.metrics import (
 )
 from cognate_reconstruction.ingestion.synthphylo import (
     SynthPhyloBranchRule,
+    SynthPhyloProtoForm,
     SynthPhyloRuleExtensionRecord,
     SynthPhyloSimulationEvent,
     SynthPhyloTruthBundle,
@@ -35,8 +36,11 @@ from cognate_reconstruction.ingestion.synthphylo import (
 from cognate_reconstruction.phonology.features import (
     BUILTIN_BIPA_NATURAL_CLASSES,
     PRIMARY_STRESS_MARK,
+    SECONDARY_STRESS_MARK,
+    apply_stress_mark,
     has_stress_mark,
     is_tone_token,
+    is_vowel_segment,
     segment_matches_features,
     strip_stress_from_segment,
     strip_stress_from_segments,
@@ -45,6 +49,7 @@ from cognate_reconstruction.phonology.features import (
 from cognate_reconstruction.phonology.prosody import (
     DEFAULT_SYLLABLE_GRAMMAR,
     SyllableGrammar,
+    analyze_prosodic_word,
     normalize_stress_to_nucleus,
 )
 from cognate_reconstruction.rules.forward_engine import (
@@ -1673,6 +1678,80 @@ def _rules_empirically_interact(
     return False
 
 
+def seed_proto_form_stress_marks(
+    pf: SynthPhyloProtoForm,
+    *,
+    syllable_grammar: SyllableGrammar | None = None,
+) -> tuple[str, ...]:
+    """Seed ``pf.tokens`` with ``ˈ`` (primary) and ``ˌ`` (secondary) stress marks from truth indices.
+
+    Prefers 0-based vowel-token ordinals (``stressed_vowel_indices`` /
+    ``stressed_vowel_index``) over syllable ordinals (``stressed_syllable_indices`` /
+    ``stressed_syllable_index``) so hiatus VV spans stay invariant across syllabifiers.
+    When ``stressed_vowel_indices`` has ``>= 2`` indices (e.g. a multi-domain ``+``
+    compound), stamps primary ``ˈ`` on the head domain (``pf.stressed_vowel_index``,
+    defaulting to the first entry) and secondary ``ˌ`` on all remaining indices.
+    """
+    tokens = tuple(pf.tokens)
+    if not tokens or any(has_stress_mark(tok) for tok in tokens):
+        return tokens
+
+    vowel_positions = [i for i, tok in enumerate(tokens) if is_vowel_segment(tok)]
+    if pf.stressed_vowel_indices or pf.stressed_vowel_index is not None:
+        if pf.stressed_vowel_indices:
+            primary_v = (
+                pf.stressed_vowel_index
+                if pf.stressed_vowel_index is not None
+                else pf.stressed_vowel_indices[0]
+            )
+            indices_v: list[int] = list(pf.stressed_vowel_indices)
+            if primary_v not in indices_v:
+                indices_v.append(primary_v)
+        else:
+            assert pf.stressed_vowel_index is not None
+            primary_v = pf.stressed_vowel_index
+            indices_v = [primary_v]
+
+        out = list(tokens)
+        for v_ord in indices_v:
+            if 0 <= v_ord < len(vowel_positions):
+                tok_idx = vowel_positions[v_ord]
+                mark = PRIMARY_STRESS_MARK if v_ord == primary_v else SECONDARY_STRESS_MARK
+                out[tok_idx] = apply_stress_mark(out[tok_idx], mark)
+        return tuple(out)
+
+    if pf.stressed_syllable_indices or pf.stressed_syllable_index is not None:
+        gram = (
+            syllable_grammar
+            if syllable_grammar is not None
+            else DEFAULT_SYLLABLE_GRAMMAR
+        )
+        prosody = analyze_prosodic_word(tokens, syllable_grammar=gram)
+        if pf.stressed_syllable_indices:
+            primary_s = (
+                pf.stressed_syllable_index
+                if pf.stressed_syllable_index is not None
+                else pf.stressed_syllable_indices[0]
+            )
+            indices_s: list[int] = list(pf.stressed_syllable_indices)
+            if primary_s not in indices_s:
+                indices_s.append(primary_s)
+        else:
+            assert pf.stressed_syllable_index is not None
+            primary_s = pf.stressed_syllable_index
+            indices_s = [primary_s]
+
+        out = list(tokens)
+        for s_ord in indices_s:
+            if 0 <= s_ord < len(prosody.syllables) and prosody.syllables[s_ord].nucleus_indices:
+                tok_idx = prosody.syllables[s_ord].nucleus_indices[0]
+                mark = PRIMARY_STRESS_MARK if s_ord == primary_s else SECONDARY_STRESS_MARK
+                out[tok_idx] = apply_stress_mark(out[tok_idx], mark)
+        return tuple(out)
+
+    return tokens
+
+
 def evaluate_branch_rules_axis(
     *,
     truth: SynthPhyloTruthBundle,
@@ -1712,10 +1791,32 @@ def evaluate_branch_rules_axis(
     )
     unparseable_rule_errors: dict[str, str] = {}
 
-    # Index true parent proto-forms by (true_node_id, concept_id)
+    # Index true parent proto-forms by (true_node_id, concept_id), seeding truth stress
+    # marks (primary ˈ + secondary ˌ for multi-domain compounds) when recorded.
+    node_stress_systems = truth.proto_lexicons.node_stress_systems
     true_proto_by_node: dict[str, dict[str, tuple[str, ...]]] = defaultdict(dict)
     for pf in truth.proto_lexicons.proto_forms:
-        true_proto_by_node[pf.node_id][pf.concept_id] = pf.tokens
+        raw_node_stress = (
+            node_stress_systems.get(pf.node_id)
+            or node_stress_systems.get(truth.strip_family_prefix(pf.node_id))
+        )
+        norm_det_stress = _normalize_deterministic_stress_policy(raw_node_stress)
+        node_gram = _resolve_node_syllable_grammar(truth, pf.node_id)
+        if (
+            norm_det_stress is not None
+            and "+" in pf.tokens
+            and not pf.stressed_vowel_indices
+            and not pf.stressed_syllable_indices
+        ):
+            seeded = pf.tokens
+        elif (
+            isinstance(raw_node_stress, str)
+            and raw_node_stress.strip().lower() == "none"
+        ):
+            seeded = pf.tokens
+        else:
+            seeded = seed_proto_form_stress_marks(pf, syllable_grammar=node_gram)
+        true_proto_by_node[pf.node_id][pf.concept_id] = seeded
 
     # Index true rule events -> affected concepts and prosody_shift / tone_loss events by branch
     event_concepts_by_branch_rule: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -2489,6 +2590,7 @@ __all__ = [
     "hungarian_max_weight_matching",
     "is_stress_bookkeeper_rule",
     "kendall_tau_b",
+    "seed_proto_form_stress_marks",
     "segment_feature_distance",
     "segment_feature_vector",
 ]

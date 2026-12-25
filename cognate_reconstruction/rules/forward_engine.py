@@ -1740,7 +1740,12 @@ class ForwardRuleEngine:
         *,
         skip_intervening_tones: bool = False,
     ) -> tuple[int, tuple[str, ...]] | None:
-        """Match ``rule.targets`` starting at ``start_idx`` within one ``+``-domain (transparent across ``-``)."""
+        """Match ``rule.targets`` starting at ``start_idx`` within one ``+``-domain.
+
+        Transparent across ``-`` affix boundaries for multi-target rules such as
+        ``COALESCE`` and ``COMPENSATORY_LENGTHENING``, except ``METATHESIS`` which
+        blocks at overt ``-`` (matching SynthPhylo ``rules.py``).
+        """
         if start_idx >= len(segments) or segments[start_idx] in MORPHOLOGICAL_BOUNDARY_TOKENS:
             return None
         _, dom_end = self._compound_domain_bounds(
@@ -1754,6 +1759,11 @@ class ForwardRuleEngine:
                     segments[cursor] == "-"
                     or (skip_intervening_tones and is_tone_token(segments[cursor]))
                 ):
+                    if (
+                        segments[cursor] == "-"
+                        and rule.operation == ForwardRuleOperation.METATHESIS
+                    ):
+                        return None
                     cursor += 1
             if cursor >= dom_end or segments[cursor] == "+":
                 return None
@@ -2012,6 +2022,54 @@ class ForwardRuleEngine:
         return False
 
     @staticmethod
+    def _evolve_tone_inventory_for_register_split(
+        parent_tone_map: Mapping[str, str],
+        rule: ParsedForwardRule,
+    ) -> dict[str, str]:
+        """Compute post-split Chao inventory for ``REGISTROGENESIS_ONSET`` with split maps.
+
+        Guarantees ``set(evolved.values()) == (parent_tones - unqualified_lhs_chao) | all_rhs_chao``
+        while preserving category names on unsplit categories (such as ``'D'``) and already
+        post-split inventories.
+        """
+        if not (rule.tone_split_high or rule.tone_split_low):
+            return dict(parent_tone_map)
+
+        split_h = dict(rule.tone_split_high)
+        split_l = dict(rule.tone_split_low)
+
+        unqualified_lhs_chao: set[str] = set()
+        all_rhs_chao: list[str] = []
+        seen_rhs: set[str] = set()
+        for lhs, rhs in (*rule.tone_split_high, *rule.tone_split_low):
+            if "@" not in lhs and lhs not in _GAP_TOKENS and is_chao_tone_token(lhs):
+                unqualified_lhs_chao.add(lhs)
+            if rhs not in _GAP_TOKENS and is_chao_tone_token(rhs) and rhs not in seen_rhs:
+                all_rhs_chao.append(rhs)
+                seen_rhs.add(rhs)
+
+        parent_vals = {v for v in parent_tone_map.values() if is_chao_tone_token(v)}
+        dropped_lhs_chao = unqualified_lhs_chao - seen_rhs
+        if seen_rhs <= parent_vals and not (dropped_lhs_chao & parent_vals):
+            return dict(parent_tone_map)
+
+        evolved: dict[str, str] = {}
+        for cat, chao in parent_tone_map.items():
+            if not is_chao_tone_token(chao):
+                continue
+            if chao not in unqualified_lhs_chao or (
+                split_h.get(chao, chao) == chao and split_l.get(chao, chao) == chao
+            ):
+                evolved[cat] = chao
+
+        existing_vals = set(evolved.values())
+        for rhs_chao in all_rhs_chao:
+            if rhs_chao not in existing_vals:
+                evolved[rhs_chao] = rhs_chao
+                existing_vals.add(rhs_chao)
+        return evolved
+
+    @staticmethod
     def _resolve_tone_split_target(
         split_map: Mapping[str, str],
         old_chao: str | None,
@@ -2091,12 +2149,21 @@ class ForwardRuleEngine:
                     tuple(v for _, v in rule.tone_split_low if is_chao_tone_token(v)),
                 ),
             )
+            if use_autoseg_reg:
+                active_tone_map = self._evolve_tone_inventory_for_register_split(
+                    active_tone_map, rule
+                )
+            stress_is_pos = bool(
+                active_stress_policy
+                and active_stress_policy.strip().lower() in _DETERMINISTIC_STRESS_POLICIES
+            )
             affix_roles = identify_affix_token_roles(
                 bare_segs,
                 docked_tone_by_idx=docked_chao,
                 analysis=analysis,
                 orig_idx_of_bare=orig_of_bare,
                 respect_compound_boundary=rule.respect_compound_boundary,
+                stress_is_positional=stress_is_pos,
             )
             equipollent = (
                 is_equipollent_syllable_tone_system(cfg.tone_domain, active_tone_map)
@@ -2303,6 +2370,7 @@ class ForwardRuleEngine:
                     bare_out,
                     docked_tone_by_idx=tones_out,
                     respect_compound_boundary=rule.respect_compound_boundary,
+                    stress_is_positional=stress_is_pos,
                 )
                 tones_out = reconcile_and_constrain_tones(
                     bare_out,
@@ -2312,6 +2380,7 @@ class ForwardRuleEngine:
                     config=cfg,
                     syllable_grammar=eff_grammar,
                     affix_roles=aff_roles_out,
+                    stress_is_positional=stress_is_pos,
                 )
 
             final_chao_map = {nid: ch for nid, (_, ch) in tones_out.items()}
@@ -2766,6 +2835,10 @@ class ForwardRuleEngine:
                     checked_tone_categories=(
                         cfg.checked_tone_categories if cfg is not None else None
                     ),
+                    tone_regime=(cfg.tone_regime if cfg is not None else None),
+                    checked_opening_map=(
+                        cfg.checked_opening_map if cfg is not None else None
+                    ),
                 ),
                 chao,
             )
@@ -3169,10 +3242,15 @@ class ForwardRuleEngine:
 
         # 4. Dock defaults on new nuclei & run 4-pass intraword constraints when config supplied.
         if cfg is not None:
+            stress_is_pos = bool(
+                active_stress_policy
+                and active_stress_policy.strip().lower() in _DETERMINISTIC_STRESS_POLICIES
+            )
             aff_roles_out = identify_affix_token_roles(
                 bare_out,
                 docked_tone_by_idx=tones_after,
                 respect_compound_boundary=rule.respect_compound_boundary,
+                stress_is_positional=stress_is_pos,
             )
             if new_vowel_out_indices:
                 tones_after = dock_tones_on_new_nuclei(
@@ -3192,6 +3270,7 @@ class ForwardRuleEngine:
                 config=cfg,
                 syllable_grammar=syllable_grammar,
                 affix_roles=aff_roles_out,
+                stress_is_positional=stress_is_pos,
             )
 
         # Preserve fused-morph tone boundaries (e.g. `r w e ¹⁵ l` where a fused suffix
@@ -3929,7 +4008,14 @@ class ForwardRuleEngine:
             )
             cur_segs = step.output_segments
             cur_analysis = step.remapped_analysis
-            if not explicit_tone_inv and step.applied:
+            if (
+                rule.operation == ForwardRuleOperation.REGISTROGENESIS_ONSET
+                and (rule.tone_split_high or rule.tone_split_low)
+            ):
+                cur_tone_inv = self._evolve_tone_inventory_for_register_split(
+                    cur_tone_inv, rule
+                )
+            elif not explicit_tone_inv and step.applied:
                 for tok in cur_segs:
                     if is_chao_tone_token(tok):
                         cur_tone_inv.setdefault(tok, tok)

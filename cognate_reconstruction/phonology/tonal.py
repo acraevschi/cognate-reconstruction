@@ -864,10 +864,21 @@ def snap_tone_to_active_inventory(
 def _checked_set_for_map(
     tmap: Mapping[str, str],
     checked_tone_categories: Sequence[str] | None,
+    *,
+    tone_regime: str | None = None,
+    checked_opening_map: Mapping[str, str] | None = None,
 ) -> set[str]:
-    if checked_tone_categories is not None:
-        return {c for c in checked_tone_categories if c in tmap}
-    return {c for c in tmap if _is_checked_tone_category_name(c)}
+    if checked_tone_categories is None:
+        return {c for c in tmap if _is_checked_tone_category_name(c)}
+    checked = {c for c in checked_tone_categories if c in tmap}
+    if (
+        not checked_tone_categories
+        and (tone_regime or "").strip().lower() == "complex"
+        and not checked_opening_map
+        and len(tmap) >= 3
+    ):
+        return {c for c in tmap if _is_checked_tone_category_name(c)}
+    return checked
 
 
 def _lowest_level_category_and_chao(
@@ -998,14 +1009,15 @@ def identify_affix_token_roles(
     analysis: FormAnalysis | None = None,
     orig_idx_of_bare: Sequence[int] | None = None,
     respect_compound_boundary: bool = True,
+    stress_is_positional: bool = False,
 ) -> dict[int, Literal["prefix", "suffix", "infix"]]:
     """Identify affix token indices and roles (prefix/suffix/infix) within each ``+``-domain.
 
     If ``analysis`` explicitly marks ``affix`` pieces, uses them directly; otherwise
     splits each ``+``-domain on ``'-'`` and identifies the root chunk (preferring toned
-    chunk if mixed toned/toneless, else chunk with primary stress ``ˈ``, else longest
-    segmental chunk breaking ties leftmost), marking preceding chunks as ``'prefix'``
-    and following chunks as ``'suffix'``.
+    chunk if mixed toned/toneless, else longest segmental chunk, breaking ties by
+    primary stress ``ˈ`` when ``stress_is_positional=False``, and finally leftmost),
+    marking preceding chunks as ``'prefix'`` and following chunks as ``'suffix'``.
     """
     n = len(bare_segments)
     roles: dict[int, Literal["prefix", "suffix", "infix"]] = {}
@@ -1074,7 +1086,12 @@ def identify_affix_token_roles(
 
         chunk_toned = [any(i in toned_keys for i in ch) for ch in chunks]
         chunk_primary_stressed = [
-            any(PRIMARY_STRESS_MARK in bare_segments[i] for i in ch) for ch in chunks
+            (
+                False
+                if stress_is_positional
+                else any(PRIMARY_STRESS_MARK in bare_segments[i] for i in ch)
+            )
+            for ch in chunks
         ]
         chunk_lens = [len(ch) for ch in chunks]
 
@@ -1105,11 +1122,18 @@ def infer_tone_category(
     is_checked: bool,
     tone_map: Mapping[str, str],
     checked_tone_categories: Sequence[str] | None = None,
+    tone_regime: str | None = None,
+    checked_opening_map: Mapping[str, str] | None = None,
 ) -> str | None:
     """Infer declared tone category from ``(chao, is_checked, tone_map)``."""
     if not tone_map:
         return None
-    checked_set = _checked_set_for_map(tone_map, checked_tone_categories)
+    checked_set = _checked_set_for_map(
+        tone_map,
+        checked_tone_categories,
+        tone_regime=tone_regime,
+        checked_opening_map=checked_opening_map,
+    )
     smooth_keys = [c for c in tone_map if c not in checked_set]
     checked_keys = [c for c in tone_map if c in checked_set]
     has_part = bool(checked_keys) and bool(smooth_keys)
@@ -1525,6 +1549,7 @@ def reconcile_and_constrain_tones(
     config: ToneConstraintConfig,
     syllable_grammar: SyllableGrammar | None = None,
     affix_roles: Mapping[int, Literal["prefix", "suffix", "infix"]] | None = None,
+    stress_is_positional: bool = False,
 ) -> dict[int, tuple[str | None, str]]:
     """Exact 4-pass deterministic SynthPhylo tone reconciliation & intraword constraints."""
     if not bare_segments:
@@ -1551,10 +1576,16 @@ def reconcile_and_constrain_tones(
             bare_segments,
             docked_tone_by_idx=tones_by_nuc,
             respect_compound_boundary=gram.compound_boundary_opaque,
+            stress_is_positional=stress_is_positional,
         )
     )
 
-    checked_cats = _checked_set_for_map(tmap, config.checked_tone_categories)
+    checked_cats = _checked_set_for_map(
+        tmap,
+        config.checked_tone_categories,
+        tone_regime=config.tone_regime,
+        checked_opening_map=config.checked_opening_map,
+    )
     smooth_cats = [c for c in tmap if c not in checked_cats and is_chao_tone_token(tmap[c])]
     has_checked_partition = bool(checked_cats & set(tmap)) and bool(smooth_cats)
     fallback_smooth_cat = smooth_cats[0] if smooth_cats else (next(iter(tmap), "A"))
@@ -1578,6 +1609,8 @@ def reconcile_and_constrain_tones(
                 is_checked=was_chk.get(nid, False),
                 tone_map=tmap,
                 checked_tone_categories=config.checked_tone_categories,
+                tone_regime=config.tone_regime,
+                checked_opening_map=config.checked_opening_map,
             )
         tone_by_nuc[nid] = (cat, chao)
 
@@ -1613,6 +1646,8 @@ def reconcile_and_constrain_tones(
                     is_checked=False,
                     tone_map=tmap,
                     checked_tone_categories=config.checked_tone_categories,
+                    tone_regime=config.tone_regime,
+                    checked_opening_map=config.checked_opening_map,
                 )
                 tone_by_nuc[nid] = (dst_cat_inf, dst_chao)
 
