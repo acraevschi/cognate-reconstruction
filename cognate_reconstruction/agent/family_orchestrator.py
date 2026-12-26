@@ -1641,6 +1641,14 @@ class FamilySessionOrchestrator:
         # Phase B.3: Atomically swap messages.prompt while keeping 100% raw history in messages.audit!
         self._messages.prompt = new_prompt
         self._messages.audit.append(new_prompt[3])
+        prune_thinking = getattr(self.provider, "prune_thinking_blocks", None)
+        if callable(prune_thinking):
+            active_prompt_call_ids = {
+                call.call_id
+                for message in self._messages.prompt
+                for call in message.tool_calls
+            }
+            prune_thinking(active_prompt_call_ids)
 
         reclaimed = max(0, tokens_before - new_est_tokens)
         self.telemetry = next_telemetry.model_copy(
@@ -2227,6 +2235,12 @@ class FamilySessionOrchestrator:
             provider_reasoning_history = dict(
                 export_reasoning(active_call_ids=active_call_ids)
             )
+        provider_thinking_blocks: dict[str, list[dict[str, Any]]] = {}
+        export_thinking = getattr(self.provider, "export_thinking_blocks", None)
+        if callable(export_thinking):
+            provider_thinking_blocks = dict(
+                export_thinking(active_call_ids=active_call_ids)
+            )
         return WorkspaceSessionCheckpoint(
             dataset_id=self.workspace.dataset_id,
             wordlist_input=self.workspace.wordlist_input,
@@ -2262,6 +2276,7 @@ class FamilySessionOrchestrator:
             units_v3_id_maps=units_v3_maps,
             provider_thought_signatures=provider_thought_signatures,
             provider_reasoning_history=provider_reasoning_history,
+            provider_thinking_blocks=provider_thinking_blocks,
             cumulative_cost_usd=round(self._total_cost_usd, 6),
             cumulative_elapsed_seconds=round(self._elapsed_seconds(), 4),
             usage_totals=self._usage_totals,
@@ -2418,6 +2433,14 @@ class FamilySessionOrchestrator:
         )
         if persisted_reasoning and callable(restore_reasoning):
             restore_reasoning(persisted_reasoning)
+        persisted_thinking_blocks = getattr(
+            session_state, "provider_thinking_blocks", None
+        )
+        restore_thinking_blocks = getattr(
+            orch.provider, "restore_thinking_blocks", None
+        )
+        if persisted_thinking_blocks and callable(restore_thinking_blocks):
+            restore_thinking_blocks(persisted_thinking_blocks)
         orch._turn_count = int(session_state.turn_count)
         orch._tool_call_count = int(session_state.tool_call_count)
         base_cost = float(getattr(session_state, "cumulative_cost_usd", 0.0) or 0.0)

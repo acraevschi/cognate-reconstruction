@@ -58,7 +58,13 @@ from cognate_reconstruction.agent.providers.chat_template import (
     locate_unsloth_studio_template,
     probe_reasoning_consumption,
 )
-from cognate_reconstruction.agent.providers.litellm_provider import ReasoningHistory
+from cognate_reconstruction.agent.providers.litellm_provider import (
+    ReasoningHistory,
+    anthropic_thinking_enabled,
+    is_anthropic_route,
+    normalize_anthropic_thinking_options,
+    openai_requires_unit_temperature,
+)
 from cognate_reconstruction.agent.instructions import (
     INVENTORY_PROTOCOLS,
     load_agent_instructions,
@@ -177,6 +183,11 @@ UNSLOTH_STUDIO_KEY_ENV_CANDIDATES = (
 )
 DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_KEY_ENV = "GEMINI_API_KEY"
+DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
+DEFAULT_OPENAI_KEY_ENV = "OPENAI_API_KEY"
+DEFAULT_ANTHROPIC_BASE = "https://api.anthropic.com/v1"
+DEFAULT_ANTHROPIC_KEY_ENV = "ANTHROPIC_API_KEY"
+ANTHROPIC_API_VERSION = "2023-06-01"
 REASONING_EFFORT_CHOICES = (
     "none",
     "minimal",
@@ -191,6 +202,10 @@ REASONING_EFFORT_CHOICES = (
 # of them is left exactly as the user wrote it.
 GEMINI_MODEL_PREFIX = "gemini/"
 _EXPLICIT_GEMINI_PREFIXES = (GEMINI_MODEL_PREFIX, "vertex_ai/")
+OPENAI_MODEL_PREFIX = "openai/"
+_EXPLICIT_OPENAI_PREFIXES = (OPENAI_MODEL_PREFIX, "azure/")
+ANTHROPIC_MODEL_PREFIX = "anthropic/"
+_EXPLICIT_ANTHROPIC_PREFIXES = (ANTHROPIC_MODEL_PREFIX, "bedrock/", "vertex_ai/")
 
 
 def _api_base(value: str) -> str:
@@ -212,8 +227,12 @@ def _auto_reasoning_history(args, preset, model, api_base, api_key, *, strict: b
     (`strict`), it refuses instead.
     """
     requested = "auto" if strict else "auto (default)"
+    if is_anthropic_route(model):
+        return "drop", {"requested": requested, "reason": "Anthropic keeps signed thinking blocks"}
     if model.startswith(_EXPLICIT_GEMINI_PREFIXES):
         return "drop", {"requested": requested, "reason": "Gemini keeps thought signatures"}
+    if preset == "openai":
+        return "drop", {"requested": requested, "reason": "OpenAI cloud API manages reasoning server-side"}
     raw_model = model.removeprefix("openai/")
 
     def fallback(reason: str) -> tuple[str, dict[str, Any]]:
@@ -326,6 +345,75 @@ def _command_gemini_models(args: argparse.Namespace) -> None:
     if api_key is None:
         raise ValueError("--api-key-env is required to query the Gemini API")
     for model_id in _gemini_models(args.api_base, api_key):
+        print(model_id)
+
+
+def _openai_models(api_base: str, api_key: str) -> tuple[str, ...]:
+    """List model IDs exposed by the OpenAI API."""
+    request = Request(
+        f"{_api_base(api_base)}/models",
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+    )
+    try:
+        with urlopen(request, timeout=30) as response:  # noqa: S310
+            payload = json.load(response)
+    except (OSError, URLError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"could not query the OpenAI API at {_api_base(api_base)!r}: {error}"
+        ) from error
+    models = payload.get("data", []) if isinstance(payload, dict) else []
+    return tuple(
+        str(model["id"])
+        for model in models
+        if isinstance(model, dict) and model.get("id")
+    )
+
+
+def _command_openai_models(args: argparse.Namespace) -> None:
+    api_key = api_key_from_environment(args.api_key_env)
+    if api_key is None:
+        raise ValueError("--api-key-env is required to query the OpenAI API")
+    for model_id in _openai_models(args.api_base, api_key):
+        print(model_id)
+
+
+def _anthropic_models(api_base: str, api_key: str) -> tuple[str, ...]:
+    """List model IDs exposed by the Anthropic Messages API.
+
+    Authenticates via the ``x-api-key`` and ``anthropic-version`` headers so
+    credentials never appear in URLs.
+    """
+    request = Request(
+        f"{_api_base(api_base)}/models?limit=1000",
+        headers={
+            "Accept": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": ANTHROPIC_API_VERSION,
+        },
+    )
+    try:
+        with urlopen(request, timeout=30) as response:  # noqa: S310
+            payload = json.load(response)
+    except (OSError, URLError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"could not query the Anthropic API at {_api_base(api_base)!r}: {error}"
+        ) from error
+    models = payload.get("data", []) if isinstance(payload, dict) else []
+    return tuple(
+        str(model["id"])
+        for model in models
+        if isinstance(model, dict) and model.get("id")
+    )
+
+
+def _command_anthropic_models(args: argparse.Namespace) -> None:
+    api_key = api_key_from_environment(args.api_key_env)
+    if api_key is None:
+        raise ValueError("--api-key-env is required to query the Anthropic API")
+    for model_id in _anthropic_models(args.api_base, api_key):
         print(model_id)
 
 
@@ -743,6 +831,12 @@ def _command_run_benchmark(args: argparse.Namespace) -> None:
             "has no seed; run the sweep without it and read the spread as the "
             "provider nondeterminism it is"
         )
+    if args.preset == "anthropic" and args.provider_seed_base is not None:
+        raise ValueError(
+            "--provider-seed-base cannot be honoured by the Anthropic API, which "
+            "has no seed; run the sweep without it and read the spread as the "
+            "provider nondeterminism it is"
+        )
     _parse_phoneme_class_config(args)
     payload_path = resolve_payload(args.benchmark)
     out_dir = Path(args.out_dir).expanduser()
@@ -1142,7 +1236,34 @@ def _gemini_thinking_level_model(model: str) -> bool:
     return match is not None and int(match.group(1)) >= 3
 
 
-def _resolved_temperature(requested: float | None, preset: str | None) -> float:
+def _resolved_temperature(
+    requested: float | None,
+    preset: str | None,
+    *,
+    model: str = "",
+    reasoning_effort: str | None = None,
+    provider_options: Mapping[str, Any] | None = None,
+) -> float:
+    if preset == "openai":
+        requires_unit = openai_requires_unit_temperature(model, reasoning_effort)
+        if requested is not None:
+            if requires_unit and requested != 1.0:
+                raise ValueError(
+                    f"OpenAI reasoning model {model!r} requires temperature=1.0 "
+                    f"(got --temperature {requested})"
+                )
+            return requested
+        return 1.0 if requires_unit else DEFAULT_TEMPERATURE
+    if preset == "anthropic" or (model and is_anthropic_route(model)):
+        thinking_active = anthropic_thinking_enabled(reasoning_effort, provider_options)
+        if requested is not None:
+            if thinking_active and requested != 1.0:
+                raise ValueError(
+                    "Anthropic requires temperature=1.0 when extended/adaptive "
+                    f"thinking is enabled (got --temperature {requested})"
+                )
+            return requested
+        return 1.0 if thinking_active else DEFAULT_TEMPERATURE
     if requested is not None:
         return requested
     return (
@@ -1303,6 +1424,10 @@ def _provider_and_configuration(
     api_key_env = args.api_key_env
     if preset == "gemini" and api_key_env is None:
         api_key_env = DEFAULT_GEMINI_KEY_ENV
+    elif preset == "openai" and api_key_env is None:
+        api_key_env = DEFAULT_OPENAI_KEY_ENV
+    elif preset == "anthropic" and api_key_env is None:
+        api_key_env = DEFAULT_ANTHROPIC_KEY_ENV
     if preset == "unsloth-studio":
         api_key = _resolve_unsloth_studio_api_key(api_key_env)
     else:
@@ -1314,7 +1439,7 @@ def _provider_and_configuration(
         # Gemini 3 thinks at "low" unless told otherwise, and the comparative
         # method is not a low-thinking task. Passed as the OpenAI-shaped name so
         # every backend that has a reasoning control gets it, except for the
-        # Gemini 3+ models handled after routing below.
+        # Gemini 3+ and Anthropic models handled after routing below.
         options["reasoning_effort"] = args.reasoning_effort
     if preset == "gemini":
         assert api_key is not None  # the preset always names a key variable
@@ -1346,6 +1471,59 @@ def _provider_and_configuration(
         # user asked for something else.
         if api_base != DEFAULT_GEMINI_BASE:
             options["api_base"] = api_base
+        options["api_key"] = api_key
+    elif preset == "openai":
+        assert api_key is not None  # the preset always names a key variable
+        api_base = api_base or DEFAULT_OPENAI_BASE
+        if not model.startswith(_EXPLICIT_OPENAI_PREFIXES):
+            model = f"{OPENAI_MODEL_PREFIX}{model}"
+        raw_model = model.partition("/")[2]
+        if args.reasoning_effort == "max":
+            raise ValueError(
+                "OpenAI does not support --reasoning-effort 'max'; use one of "
+                "'none', 'minimal', 'low', 'medium', 'high', or 'xhigh'"
+            )
+        if not args.no_preflight:
+            available = _openai_models(api_base, api_key)
+            if raw_model not in available:
+                rendered = ", ".join(available) if available else "no models reported"
+                raise ValueError(
+                    f"model {raw_model!r} is not served by the OpenAI API; "
+                    f"available: {rendered}"
+                )
+        if api_base != DEFAULT_OPENAI_BASE:
+            options["api_base"] = api_base
+        options["api_key"] = api_key
+    elif preset == "anthropic":
+        assert api_key is not None  # the preset always names a key variable
+        api_base = api_base or DEFAULT_ANTHROPIC_BASE
+        if not model.startswith(_EXPLICIT_ANTHROPIC_PREFIXES):
+            model = f"{ANTHROPIC_MODEL_PREFIX}{model}"
+        raw_model = model.partition("/")[2]
+        if "seed" in options:
+            raise ValueError(
+                "the Anthropic API does not support 'seed'; drop the option (and "
+                "--provider-seed-base) and let the sweep report the spread it "
+                "actually measured"
+            )
+        if not args.no_preflight:
+            available = _anthropic_models(api_base, api_key)
+            if raw_model not in available:
+                rendered = ", ".join(available) if available else "no models reported"
+                raise ValueError(
+                    f"model {raw_model!r} is not served by the Anthropic API; "
+                    f"available: {rendered}"
+                )
+        # LiteLLM defaults to https://api.anthropic.com/v1/messages when
+        # api_base is omitted, and appends "/v1/messages" to any custom
+        # api_base not already ending in "/v1/messages". Stripping a trailing
+        # "/v1" on overrides prevents "/v1/v1/messages".
+        if api_base != DEFAULT_ANTHROPIC_BASE:
+            options["api_base"] = (
+                api_base.removesuffix("/v1")
+                if api_base.endswith("/v1")
+                else api_base
+            )
         options["api_key"] = api_key
     elif preset == "lm-studio":
         api_base = api_base or DEFAULT_LM_STUDIO_BASE
@@ -1453,8 +1631,14 @@ def _provider_and_configuration(
         del options["reasoning_effort"]
         options["thinkingConfig"] = {"thinkingLevel": args.reasoning_effort, "includeThoughts": True}
         reasoning_transport = GEMINI_THINKING_TRANSPORT
-    if options.get("reasoning_effort") is not None and model.startswith("openai/"):
-        # LiteLLM rejects `reasoning_effort` for unknown `openai/<local-model>`
+    if is_anthropic_route(model):
+        options = normalize_anthropic_thinking_options(
+            model,
+            options,
+            strict_max_tokens=True,
+        )
+    if options.get("reasoning_effort") is not None and model.startswith(_EXPLICIT_OPENAI_PREFIXES):
+        # LiteLLM rejects `reasoning_effort` for unknown `openai/<model>`
         # names unless explicitly listed in `allowed_openai_params`.
         existing_allowed = options.get("allowed_openai_params")
         if existing_allowed is None:
@@ -1468,7 +1652,13 @@ def _provider_and_configuration(
         if "reasoning_effort" not in allowed_params:
             allowed_params.append("reasoning_effort")
         options["allowed_openai_params"] = allowed_params
-    temperature = _resolved_temperature(args.temperature, preset)
+    temperature = _resolved_temperature(
+        args.temperature,
+        preset,
+        model=model,
+        reasoning_effort=args.reasoning_effort,
+        provider_options=options,
+    )
     options["temperature"] = temperature
     options["timeout"] = args.timeout
     price_entry = None
@@ -1479,6 +1669,11 @@ def _provider_and_configuration(
         requested_history, history_record = _auto_reasoning_history(
             args, preset, model, api_base, options.get("api_key"), strict=requested_history == "auto")
     if requested_history == "keep":
+        if is_anthropic_route(model):
+            raise ValueError(
+                "--reasoning-history keep is for OpenAI-shaped routes; "
+                "Anthropic keeps signed thinking blocks"
+            )
         if model.startswith(_EXPLICIT_GEMINI_PREFIXES):
             # Gemini carries its reasoning as thought signatures, which the
             # adapter already returns; resent text would be a second channel.
@@ -3716,6 +3911,30 @@ def _parser() -> argparse.ArgumentParser:
     )
     gemini_models.set_defaults(handler=_command_gemini_models)
 
+    openai_models = subparsers.add_parser(
+        "openai-models",
+        help="List OpenAI model IDs accessible to this API key.",
+    )
+    openai_models.add_argument("--api-base", default=DEFAULT_OPENAI_BASE)
+    openai_models.add_argument(
+        "--api-key-env",
+        default=DEFAULT_OPENAI_KEY_ENV,
+        help="Read the OpenAI API key from this environment variable.",
+    )
+    openai_models.set_defaults(handler=_command_openai_models)
+
+    anthropic_models = subparsers.add_parser(
+        "anthropic-models",
+        help="List Anthropic model IDs accessible to this API key.",
+    )
+    anthropic_models.add_argument("--api-base", default=DEFAULT_ANTHROPIC_BASE)
+    anthropic_models.add_argument(
+        "--api-key-env",
+        default=DEFAULT_ANTHROPIC_KEY_ENV,
+        help="Read the Anthropic API key from this environment variable.",
+    )
+    anthropic_models.set_defaults(handler=_command_anthropic_models)
+
     varieties = subparsers.add_parser(
         "list-lexibank-varieties",
         help="List dataset-scoped variety IDs in local Lexibank CLDF.",
@@ -3872,7 +4091,7 @@ def _parser() -> argparse.ArgumentParser:
     infer.add_argument("--anchors", help="Strict versioned anchor JSON file.")
     infer.add_argument(
         "--preset",
-        choices=["lm-studio", "unsloth-studio", "gemini"],
+        choices=["lm-studio", "unsloth-studio", "gemini", "openai", "anthropic"],
         help="Optional provider preset; generic LiteLLM identifiers need none.",
     )
     infer.add_argument(
@@ -3951,8 +4170,8 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         help=(
             "Sampling temperature. Unset means 0.1, except under --preset "
-            "gemini, where Gemini 3 is documented to loop and reason worse "
-            "below 1.0 and the default is 1.0."
+            "gemini, OpenAI reasoning models (o1/o3/o4/gpt-5), and Anthropic "
+            "with thinking enabled, where the default is 1.0."
         ),
     )
     infer.add_argument(
@@ -4381,7 +4600,10 @@ def _parser() -> argparse.ArgumentParser:
     sweep.add_argument("--seeds", type=int, default=3)
     sweep.add_argument("--out-dir", required=True)
     sweep.add_argument("--run-id-prefix", default="sweep")
-    sweep.add_argument("--preset", choices=("lm-studio", "unsloth-studio", "gemini"))
+    sweep.add_argument(
+        "--preset",
+        choices=("lm-studio", "unsloth-studio", "gemini", "openai", "anthropic"),
+    )
     sweep.add_argument(
         "--reasoning-effort",
         choices=REASONING_EFFORT_CHOICES,

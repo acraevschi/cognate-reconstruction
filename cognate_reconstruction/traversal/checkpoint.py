@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field, NonNegativeFloat, model_serializer, model_validator
+from pydantic import Field, NonNegativeFloat, field_validator, model_serializer, model_validator
 
 from cognate_reconstruction.agent.compaction import (
     DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
@@ -80,9 +80,29 @@ class WorkspaceSessionCheckpoint(WorkbenchModel):
     provider_reasoning_history: dict[str, tuple[str, int]] = Field(
         default_factory=dict
     )
+    provider_thinking_blocks: dict[str, list[dict[str, Any]]] = Field(
+        default_factory=dict
+    )
     cumulative_cost_usd: NonNegativeFloat = 0.0
     cumulative_elapsed_seconds: NonNegativeFloat = 0.0
     usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)
+
+    @field_validator("provider_thinking_blocks")
+    @classmethod
+    def _validate_provider_thinking_blocks(
+        cls,
+        value: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        for call_id, blocks in value.items():
+            if not call_id or not call_id.strip():
+                raise ValueError("provider_thinking_blocks keys must be non-empty call IDs")
+            for block in blocks:
+                block_type = block.get("type")
+                if not isinstance(block_type, str) or not block_type.strip():
+                    raise ValueError(
+                        "each persisted provider thinking block must include a non-empty string 'type'"
+                    )
+        return value
 
 
 class FamilyCheckpoint(WorkbenchModel):

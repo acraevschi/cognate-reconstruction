@@ -47,11 +47,316 @@ def _value(item: object, name: str, default: Any = None) -> Any:
 THOUGHT_SIGNATURE_SEPARATOR = "__thought__"
 # LiteLLM provider prefixes that reach Gemini (AI Studio or Vertex AI).
 GEMINI_ROUTES = ("gemini", "vertex_ai")
+# LiteLLM provider prefixes that reach OpenAI cloud routes.
+OPENAI_ROUTES = ("openai", "azure")
+# LiteLLM provider prefix for the direct Anthropic Messages API.
+ANTHROPIC_ROUTES = ("anthropic",)
+# Anthropic extended-thinking token budgets mapped from `--reasoning-effort`
+# for budget-based Claude thinking models (every budget >= 1024, Anthropic's minimum).
+ANTHROPIC_THINKING_BUDGETS: dict[str, int] = {
+    "minimal": 1024,
+    "low": 2048,
+    "medium": 4096,
+    "high": 8192,
+    "xhigh": 16384,
+    "max": 32768,
+}
+# Anthropic adaptive-thinking effort values (`output_config.effort`) for Claude 4.6.
+ANTHROPIC_ADAPTIVE_EFFORT_MAP: dict[str, str] = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "max",
+    "max": "max",
+}
+_ANTHROPIC_MIN_OUTPUT_HEADROOM_TOKENS = 4096
+_OPENAI_O_SERIES_RE = re.compile(r"^o[1345](?:$|-)")
+_ANTHROPIC_ADAPTIVE_4_6_MARKERS = (
+    "opus-4-6",
+    "opus_4_6",
+    "opus-4.6",
+    "opus_4.6",
+    "sonnet-4-6",
+    "sonnet_4_6",
+    "sonnet-4.6",
+    "sonnet_4.6",
+)
 # Google's documented dummy thought_signature placeholder for replaying Gemini
 # tool-call turns whose original signature was not recorded (e.g., resuming a
 # legacy checkpoint). LiteLLM does not inject this automatically, so the adapter
 # emits it on tool_calls[0] of an unsigned Gemini assistant turn.
 GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+
+
+def _model_route_and_name(model: str) -> tuple[str, str]:
+    if "/" not in model:
+        return "", model
+    route, _, raw = model.partition("/")
+    return route, raw
+
+
+def is_anthropic_route(model: str) -> bool:
+    """Return True if ``model`` routes to an Anthropic Claude Messages backend."""
+    route, raw = _model_route_and_name(model)
+    if route in ANTHROPIC_ROUTES:
+        return True
+    if route in ("bedrock", "vertex_ai") and "claude" in raw.lower():
+        return True
+    return False
+
+
+def is_gemini_route(model: str) -> bool:
+    """Return True if ``model`` routes to Gemini (AI Studio or Vertex AI Gemini)."""
+    route, raw = _model_route_and_name(model)
+    if route == "gemini":
+        return True
+    if route == "vertex_ai" and "claude" not in raw.lower():
+        return True
+    return False
+
+
+def is_openai_o_series_model(model: str) -> bool:
+    """Return True for OpenAI o1/o3/o4/o5 reasoning model names (with or without prefix)."""
+    _, raw = _model_route_and_name(model)
+    return bool(_OPENAI_O_SERIES_RE.match(raw.lower()))
+
+
+def is_openai_gpt5_model(model: str) -> bool:
+    """Return True for OpenAI GPT-5 reasoning family models (excluding ``gpt-5-chat*``)."""
+    _, raw = _model_route_and_name(model)
+    lowered = raw.lower()
+    return lowered.startswith("gpt-5") and not lowered.startswith("gpt-5-chat")
+
+
+def is_openai_reasoning_model(model: str) -> bool:
+    """Return True for OpenAI/Azure o-series or GPT-5 reasoning models."""
+    route, _ = _model_route_and_name(model)
+    if route and route not in OPENAI_ROUTES:
+        return False
+    return is_openai_o_series_model(model) or is_openai_gpt5_model(model)
+
+
+def is_openai_gpt5_xhigh_native(model: str) -> bool:
+    """Return True when installed LiteLLM's ``OpenAIGPT5Config`` accepts ``xhigh`` directly."""
+    _, raw = _model_route_and_name(model)
+    lowered = raw.lower()
+    return lowered == "gpt-5.1-codex-max" or lowered.startswith("gpt-5.2")
+
+
+def openai_requires_unit_temperature(
+    model: str,
+    reasoning_effort: str | None = None,
+) -> bool:
+    """Return True when OpenAI / installed LiteLLM requires ``temperature == 1.0``.
+
+    - All o-series models (``o1*``, ``o3*``, ``o4*``, ``o5*``) require ``temperature == 1.0``.
+    - ``gpt-5*`` (excluding ``gpt-5-chat*``) requires ``temperature == 1.0`` whenever
+      reasoning is active (``reasoning_effort`` set and ``!= "none"``), and also on
+      base ``gpt-5`` / ``gpt-5-mini`` / ``gpt-5-nano`` / ``gpt-5-pro`` / ``gpt-5.2-pro``
+      / ``gpt-5.3+`` where installed LiteLLM enforces ``temperature == 1.0``.
+      Non-pro ``gpt-5.1*`` and ``gpt-5.2*`` permit non-unit temperatures when
+      ``reasoning_effort`` is unset or ``"none"``.
+    """
+    if is_openai_o_series_model(model):
+        return True
+    if not is_openai_gpt5_model(model):
+        return False
+    if reasoning_effort is not None and reasoning_effort != "none":
+        return True
+    _, raw = _model_route_and_name(model)
+    lowered = raw.lower()
+    is_flex_temp_variant = (
+        lowered.startswith("gpt-5.1")
+        or (lowered.startswith("gpt-5.2") and "pro" not in lowered)
+    )
+    return not is_flex_temp_variant
+
+
+def is_anthropic_adaptive_thinking_model(model: str) -> bool:
+    """Return True for Claude 4.6 models supporting Anthropic adaptive thinking."""
+    _, raw = _model_route_and_name(model)
+    lowered = raw.lower()
+    return any(marker in lowered for marker in _ANTHROPIC_ADAPTIVE_4_6_MARKERS)
+
+
+def anthropic_thinking_enabled(
+    reasoning_effort: str | None,
+    options: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if Anthropic extended or adaptive thinking is enabled."""
+    if reasoning_effort is not None and reasoning_effort != "none":
+        return True
+    if options is not None:
+        thinking = options.get("thinking")
+        if isinstance(thinking, Mapping):
+            thinking_type = thinking.get("type")
+            if thinking_type in ("enabled", "adaptive"):
+                return True
+    return False
+
+
+def _ensure_allowed_openai_param(options: dict[str, Any], param_name: str) -> None:
+    existing = options.get("allowed_openai_params")
+    if existing is None:
+        allowed: list[str] = []
+    elif isinstance(existing, (list, tuple)):
+        allowed = list(existing)
+    else:
+        raise ValueError(
+            "provider config 'allowed_openai_params' must be a list of parameter names"
+        )
+    if param_name not in allowed:
+        allowed.append(param_name)
+    options["allowed_openai_params"] = allowed
+
+
+def _remove_allowed_openai_param(options: dict[str, Any], param_name: str) -> None:
+    allowed = options.get("allowed_openai_params")
+    if isinstance(allowed, (list, tuple)):
+        remaining = [param for param in allowed if param != param_name]
+        if remaining:
+            options["allowed_openai_params"] = remaining
+        else:
+            options.pop("allowed_openai_params", None)
+
+
+def _is_valid_int_tokens(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def normalize_anthropic_thinking_options(
+    model: str,
+    options: dict[str, Any],
+    *,
+    strict_max_tokens: bool = False,
+) -> dict[str, Any]:
+    """Translate ``reasoning_effort`` and thinking budgets safely for installed LiteLLM.
+
+    Handles four quirks of LiteLLM 1.81.16's Anthropic adapter:
+    1. ``reasoning_effort="none"`` crashes ``AnthropicConfig.is_thinking_enabled`` with
+       ``AttributeError`` because ``optional_params["thinking"]`` is set to ``None``.
+       We pop ``reasoning_effort`` cleanly instead.
+    2. Claude 4.6 models use ``thinking={"type": "adaptive"}`` plus ``output_config={"effort": ...}``
+       so every requested effort tier actually reaches Anthropic.
+    3. Non-4.6 Claude models (including novel future IDs like ``claude-sonnet-4-7`` missing
+       from LiteLLM's static model registry) require explicit ``thinking={"type": "enabled",
+       "budget_tokens": ...}`` plus ``allowed_openai_params=["thinking"]`` — passing
+       ``allowed_openai_params=["reasoning_effort"]`` would leak an illegal top-level
+       ``"reasoning_effort"`` key into the Anthropic JSON body!
+    4. Anthropic requires ``max_tokens > thinking.budget_tokens`` whenever
+       ``thinking.type == "enabled"``.
+    """
+    normalized = dict(options)
+    raw_effort = normalized.pop("reasoning_effort", None)
+    if raw_effort is not None:
+        if not isinstance(raw_effort, str):
+            raise ValueError("reasoning_effort must be a string")
+        if raw_effort == "none":
+            existing_thinking = normalized.get("thinking")
+            if isinstance(existing_thinking, Mapping) and existing_thinking.get("type") in (
+                "enabled",
+                "adaptive",
+            ):
+                raise ValueError(
+                    "--reasoning-effort none conflicts with enabled 'thinking' in provider config"
+                )
+        elif "thinking" in normalized:
+            existing_thinking = normalized.get("thinking")
+            if (
+                isinstance(existing_thinking, Mapping)
+                and existing_thinking.get("type") == "disabled"
+            ):
+                raise ValueError(
+                    f"--reasoning-effort {raw_effort!r} conflicts with "
+                    "thinking.type='disabled' in provider config"
+                )
+        else:
+            if is_anthropic_adaptive_thinking_model(model):
+                effort_value = ANTHROPIC_ADAPTIVE_EFFORT_MAP.get(raw_effort)
+                if effort_value is None:
+                    raise ValueError(
+                        f"Unsupported Anthropic --reasoning-effort {raw_effort!r}"
+                    )
+                normalized["thinking"] = {"type": "adaptive"}
+                if "output_config" not in normalized:
+                    normalized["output_config"] = {"effort": effort_value}
+            else:
+                budget = ANTHROPIC_THINKING_BUDGETS.get(raw_effort)
+                if budget is None:
+                    raise ValueError(
+                        f"Unsupported Anthropic --reasoning-effort {raw_effort!r}"
+                    )
+                normalized["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }
+
+    thinking = normalized.get("thinking")
+    if isinstance(thinking, Mapping):
+        thinking_dict = dict(thinking)
+        normalized["thinking"] = thinking_dict
+        thinking_type = thinking_dict.get("type")
+        if thinking_type in ("enabled", "adaptive"):
+            _ensure_allowed_openai_param(normalized, "thinking")
+        if thinking_type == "enabled":
+            budget_tokens = thinking_dict.get("budget_tokens")
+            if _is_valid_int_tokens(budget_tokens):
+                if budget_tokens < 1024:
+                    raise ValueError(
+                        f"Anthropic thinking.budget_tokens must be >= 1024 (got {budget_tokens})"
+                    )
+                raw_max = normalized.get("max_tokens")
+                if raw_max is None:
+                    raw_max = normalized.get("max_completion_tokens")
+                if _is_valid_int_tokens(raw_max) and raw_max <= budget_tokens:
+                    if strict_max_tokens:
+                        raise ValueError(
+                            f"Anthropic requires max_tokens ({raw_max}) > "
+                            f"thinking.budget_tokens ({budget_tokens})"
+                        )
+                    normalized.pop("max_completion_tokens", None)
+                    normalized["max_tokens"] = (
+                        budget_tokens + _ANTHROPIC_MIN_OUTPUT_HEADROOM_TOKENS
+                    )
+    return normalized
+
+
+def _normalize_thinking_blocks(
+    raw_blocks: Any,
+) -> list[dict[str, Any]]:
+    """Convert provider thinking blocks into JSON-safe dicts preserving signatures verbatim."""
+    if not isinstance(raw_blocks, Sequence) or isinstance(
+        raw_blocks, (str, bytes, bytearray)
+    ):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for item in raw_blocks:
+        if isinstance(item, Mapping):
+            block = dict(item)
+        elif hasattr(item, "model_dump"):
+            dumped = item.model_dump(exclude_none=True)
+            block = dict(dumped) if isinstance(dumped, Mapping) else {}
+        else:
+            continue
+        block_type = block.get("type")
+        if not isinstance(block_type, str) or not block_type.strip():
+            continue
+        # Ensure pure JSON-safe deep copy so signatures/data are never mutated in place.
+        normalized.append(json.loads(json.dumps(block)))
+    return normalized
+
+
+def _has_cache_control_in_mapping(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        if value.get("cache_control") is not None:
+            return True
+        if value.get("cache_control_injection_points") is not None:
+            return True
+        return any(_has_cache_control_in_mapping(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_cache_control_in_mapping(item) for item in value)
+    return False
 
 
 def _split_thought_signature(call_id: str) -> tuple[str, str | None]:
@@ -376,6 +681,11 @@ class LiteLLMProvider:
         # `export_reasoning_history` / `restore_reasoning_history` so resumed
         # sessions keep their exact post-resume KV prefix.
         self._reasoning: dict[str, tuple[str, int]] = {}
+        # Signed Anthropic `thinking` and `redacted_thinking` content blocks
+        # keyed by `calls[0].call_id`. Replayed verbatim onto assistant
+        # tool-call messages on Anthropic routes and persisted/restored across
+        # checkpoints via `export_thinking_blocks` / `restore_thinking_blocks`.
+        self._thinking_blocks: dict[str, list[dict[str, Any]]] = {}
 
     def export_thought_signatures(
         self,
@@ -444,6 +754,47 @@ class LiteLLMProvider:
             ):
                 self._reasoning[call_id] = (text, tokens)
 
+    def export_thinking_blocks(
+        self,
+        active_call_ids: AbstractSet[str] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Export recorded Anthropic thinking blocks, optionally pruned to active call IDs."""
+        if active_call_ids is None:
+            return {
+                call_id: copy.deepcopy(blocks)
+                for call_id, blocks in self._thinking_blocks.items()
+            }
+        return {
+            call_id: copy.deepcopy(blocks)
+            for call_id, blocks in self._thinking_blocks.items()
+            if call_id in active_call_ids
+        }
+
+    def restore_thinking_blocks(
+        self,
+        blocks_by_call_id: Mapping[str, Sequence[Mapping[str, Any]]],
+    ) -> None:
+        """Restore previously exported Anthropic thinking blocks into this adapter."""
+        for call_id, raw_blocks in blocks_by_call_id.items():
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            normalized = _normalize_thinking_blocks(raw_blocks)
+            if normalized:
+                self._thinking_blocks[call_id] = normalized
+
+    def prune_thinking_blocks(
+        self,
+        active_call_ids: AbstractSet[str],
+    ) -> None:
+        """Drop recorded thinking blocks whose call IDs are no longer in the active prompt."""
+        stale = [
+            call_id
+            for call_id in self._thinking_blocks
+            if call_id not in active_call_ids
+        ]
+        for call_id in stale:
+            self._thinking_blocks.pop(call_id, None)
+
     def _tool_call_payload(
         self,
         call: LLMToolCall,
@@ -502,7 +853,18 @@ class LiteLLMProvider:
         return payload
 
     def _is_gemini(self) -> bool:
-        return self.model.partition("/")[0] in GEMINI_ROUTES
+        return is_gemini_route(self.model)
+
+    def _is_anthropic(self) -> bool:
+        return is_anthropic_route(self.model)
+
+    def _is_openai_reasoning_model(self) -> bool:
+        route, _ = _model_route_and_name(self.model)
+        return route in OPENAI_ROUTES and is_openai_reasoning_model(self.model)
+
+    def _is_openai_gpt5_model(self) -> bool:
+        route, _ = _model_route_and_name(self.model)
+        return route in OPENAI_ROUTES and is_openai_gpt5_model(self.model)
 
     def _tool_parameters(self, parameters: Mapping[str, Any]) -> dict[str, Any]:
         if self._is_gemini():
@@ -522,6 +884,12 @@ class LiteLLMProvider:
         if content is not None:
             payload["content"] = content
         if message.tool_calls:
+            if self._is_anthropic():
+                for call in message.tool_calls:
+                    stored_blocks = self._thinking_blocks.get(call.call_id)
+                    if stored_blocks:
+                        payload["thinking_blocks"] = copy.deepcopy(stored_blocks)
+                        break
             has_recorded_signature = any(
                 bool(self._thought_signatures.get(call.call_id))
                 for call in message.tool_calls
@@ -542,6 +910,136 @@ class LiteLLMProvider:
             payload["tool_call_id"] = message.tool_call_id
             payload["name"] = message.name
         return payload
+
+    def _apply_anthropic_ephemeral_cache_control(
+        self,
+        messages_payload: list[dict[str, Any]],
+        tools_payload: list[dict[str, Any]],
+        options: Mapping[str, Any],
+    ) -> None:
+        """Inject up to 3 Anthropic ephemeral cache breakpoints (strictly <= 4).
+
+        Breakpoints:
+        (a) System prompt (last non-empty ``system`` message)
+        (b) Final tool definition (caches all workspace tool schemas)
+        (c) Latest non-assistant message tail (rolling prefix cache across tool
+            turns without ever mutating historical assistant ``thinking_blocks``)
+
+        Skipped completely if custom ``cache_control`` or
+        ``cache_control_injection_points`` is already configured.
+        """
+        if (
+            options.get("cache_control_injection_points") is not None
+            or options.get("cache_control") is not None
+            or _has_cache_control_in_mapping(options.get("extra_body"))
+            or _has_cache_control_in_mapping(messages_payload)
+            or _has_cache_control_in_mapping(tools_payload)
+        ):
+            return
+        ephemeral = {"type": "ephemeral"}
+        for index in range(len(messages_payload) - 1, -1, -1):
+            msg = messages_payload[index]
+            if msg.get("role") == "system" and isinstance(msg.get("content"), str) and msg["content"]:
+                msg["cache_control"] = dict(ephemeral)
+                break
+        if tools_payload:
+            tools_payload[-1]["cache_control"] = dict(ephemeral)
+        for index in range(len(messages_payload) - 1, -1, -1):
+            msg = messages_payload[index]
+            role = msg.get("role")
+            if role == "tool":
+                msg["cache_control"] = dict(ephemeral)
+                break
+            if role == "user" and isinstance(msg.get("content"), str) and msg["content"]:
+                msg["cache_control"] = dict(ephemeral)
+                break
+
+    def _prepare_request_options(
+        self,
+        options: dict[str, Any],
+        messages_payload: list[dict[str, Any]],
+        *,
+        max_tokens_override: int | None = None,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
+        options = dict(options)
+        options["num_retries"] = 0
+        options["max_retries"] = 0
+        if max_tokens_override is not None:
+            if self._is_openai_reasoning_model():
+                options.pop("max_tokens", None)
+                options["max_completion_tokens"] = max_tokens_override
+            else:
+                options["max_tokens"] = max_tokens_override
+        elif self._is_openai_reasoning_model() and "max_tokens" in options:
+            max_tok = options.pop("max_tokens")
+            options.setdefault("max_completion_tokens", max_tok)
+
+        route, _ = _model_route_and_name(self.model)
+        if route in OPENAI_ROUTES and options.get("reasoning_effort") is not None:
+            if (
+                self._is_openai_gpt5_model()
+                and options.get("reasoning_effort") == "xhigh"
+                and not is_openai_gpt5_xhigh_native(self.model)
+            ):
+                # LiteLLM 1.81.16 only whitelists `xhigh` on `gpt-5.1-codex-max`
+                # and `gpt-5.2*`. Forward via `extra_body` so newer GPT-5.x models
+                # (e.g. `gpt-5.4`) send `"reasoning_effort": "xhigh"` cleanly.
+                effort = options.pop("reasoning_effort")
+                _remove_allowed_openai_param(options, "reasoning_effort")
+                existing_extra = options.get("extra_body")
+                merged_extra = dict(existing_extra) if isinstance(existing_extra, Mapping) else {}
+                merged_extra.setdefault("reasoning_effort", effort)
+                options["extra_body"] = merged_extra
+            else:
+                _ensure_allowed_openai_param(options, "reasoning_effort")
+
+        if self._is_anthropic():
+            options = normalize_anthropic_thinking_options(
+                self.model,
+                options,
+                strict_max_tokens=False,
+            )
+            if anthropic_thinking_enabled(None, options):
+                # Legacy unsigned checkpoint resume guard: Anthropic rejects
+                # `thinking` when the active tool loop contains an assistant
+                # `tool_use` turn without `thinking_blocks`, and rejects
+                # disabling `thinking` if any assistant turn DOES carry
+                # `thinking_blocks`.
+                any_assistant_has_thinking = any(
+                    msg.get("role") == "assistant" and bool(msg.get("thinking_blocks"))
+                    for msg in messages_payload
+                )
+                last_user_idx = max(
+                    (
+                        idx
+                        for idx, msg in enumerate(messages_payload)
+                        if msg.get("role") == "user"
+                    ),
+                    default=-1,
+                )
+                missing_thinking_on_tool_turn = any(
+                    msg.get("role") == "assistant"
+                    and bool(msg.get("tool_calls"))
+                    and not msg.get("thinking_blocks")
+                    for msg in messages_payload[last_user_idx + 1 :]
+                )
+                if missing_thinking_on_tool_turn and not any_assistant_has_thinking:
+                    options.pop("thinking", None)
+                    options.pop("output_config", None)
+                    # LiteLLM 1.81.16 injects `"thinking": None` onto the wire
+                    # if `"thinking"` remains in `allowed_openai_params` without
+                    # a `thinking` kwarg; strip it cleanly as well.
+                    _remove_allowed_openai_param(options, "thinking")
+
+        if timeout_override is not None:
+            configured = options.get("timeout")
+            options["timeout"] = (
+                min(float(configured), timeout_override)
+                if isinstance(configured, (int, float))
+                else timeout_override
+            )
+        return options
 
     def complete(
         self,
@@ -566,29 +1064,35 @@ class LiteLLMProvider:
                 ) from error
         # Merged into a copy: the stored options are the user's, and an
         # override applies to this one request only.
-        options = dict(self.completion_kwargs)
-        options["num_retries"] = 0
-        options["max_retries"] = 0
-        if max_tokens_override is not None:
-            options["max_tokens"] = max_tokens_override
-        if timeout_override is not None:
-            configured = options.get("timeout")
-            options["timeout"] = min(float(configured), timeout_override) if isinstance(configured, (int, float)) else timeout_override
+        messages_payload = self._messages_payload(messages)
+        tools_payload = [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": self._tool_parameters(tool.parameters),
+                },
+            }
+            for tool in tools
+        ]
+        options = self._prepare_request_options(
+            self.completion_kwargs,
+            messages_payload,
+            max_tokens_override=max_tokens_override,
+            timeout_override=timeout_override,
+        )
+        if self._is_anthropic():
+            self._apply_anthropic_ephemeral_cache_control(
+                messages_payload,
+                tools_payload,
+                options,
+            )
         try:
             response = completion(
                 model=self.model,
-                messages=self._messages_payload(messages),
-                tools=[
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": self._tool_parameters(tool.parameters),
-                        },
-                    }
-                    for tool in tools
-                ],
+                messages=messages_payload,
+                tools=tools_payload,
                 tool_choice=tool_choice,
                 **options,
             )
@@ -722,6 +1226,16 @@ class LiteLLMProvider:
             # Without a reported count, about four characters per token.
             count = int(reasoning_tokens) if reasoning_tokens is not None else len(reasoning_text) // 4 + 1
             self._reasoning[calls[0].call_id] = (reasoning_text, count)
+        if calls:
+            raw_thinking_blocks = _value(raw_message, "thinking_blocks")
+            if raw_thinking_blocks is None:
+                raw_thinking_blocks = _value(
+                    _value(raw_message, "provider_specific_fields") or {},
+                    "thinking_blocks",
+                )
+            normalized_thinking_blocks = _normalize_thinking_blocks(raw_thinking_blocks)
+            if normalized_thinking_blocks:
+                self._thinking_blocks[calls[0].call_id] = normalized_thinking_blocks
         if content is None and not calls:
             # Gemini cut off at max_output_tokens while thinking returns no
             # text and no call. Kept as an empty turn, the orchestrator's
