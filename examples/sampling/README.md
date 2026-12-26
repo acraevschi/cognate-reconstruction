@@ -25,6 +25,7 @@ one model's file onto another model is a silent change of sampler.
 | `gemma-4-26b-a4b.json` | Gemma's published `generation_config` — `top_k 64`, `top_p 0.95`, no repetition penalty (1.0 disables LM Studio's 1.1 default) |
 | `qwen3.6-35b-a3b.json` | The Qwen family's published sampling. This MLX conversion ships no `generation_config.json`, so the values come from the family's model cards: `top_k 20`, `top_p 0.95`, `min_p 0`, `repeat_penalty 1.0` |
 | `inkling-2-mini.json` | Thinking Machines Lab / Unsloth Studio published defaults for Inkling 2 Mini (`--preset unsloth-studio`, `--temperature 1.0`) — `max_tokens 16384`, `top_p 1.0`, `extra_body`: `top_k 0`, `min_p 0.0`, `repetition_penalty 1.0`, `enable_thinking true`, `enable_tools false` (disables Unsloth Studio's built-in side-channel tools), `permission_mode "off"` |
+| `muse-glimmer-1.5-30b.json` | Meta Superintelligence Labs / `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` published `generation_config.json` defaults (`--preset unsloth-studio`, `--temperature 1.0`, `--reasoning-effort xhigh`, `--reasoning-history keep --reasoning-history-budget 250000`) — `max_tokens 24576`, `top_p 0.95`, `extra_body`: `top_k 64`, `min_p 0.0`, `repetition_penalty 1.0`, `enable_tools false`, `permission_mode "off"`, and pinned `chat_template_kwargs.current_date` so midnight rollovers do not invalidate the MLX KV prefix cache |
 
 **Temperature is not in these files, deliberately.** Pass it as `--temperature`:
 `_provider_and_configuration` sets `options["temperature"]` *after* loading the

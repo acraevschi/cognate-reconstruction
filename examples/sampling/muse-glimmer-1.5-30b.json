@@ -1,0 +1,14 @@
+{
+  "max_tokens": 24576,
+  "top_p": 0.95,
+  "extra_body": {
+    "top_k": 64,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "enable_tools": false,
+    "permission_mode": "off",
+    "chat_template_kwargs": {
+      "current_date": "2026-12-26"
+    }
+  }
+}
