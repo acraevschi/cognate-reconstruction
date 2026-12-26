@@ -76,6 +76,7 @@ class WorkspaceSessionCheckpoint(WorkbenchModel):
     units_v3_id_maps: dict[NonEmptyStr, PersistedUnitsV3IdMap] = Field(
         default_factory=dict
     )
+    provider_thought_signatures: dict[str, str] = Field(default_factory=dict)
     cumulative_cost_usd: NonNegativeFloat = 0.0
     cumulative_elapsed_seconds: NonNegativeFloat = 0.0
     usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)

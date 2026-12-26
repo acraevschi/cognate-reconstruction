@@ -2025,6 +2025,17 @@ class FamilySessionOrchestrator:
 
         latest_snap, delta_journal, id_counters = self.workspace.export_checkpoint_state()
         stored_hyps, units_v3_maps = self.workspace.export_runtime_state()
+        provider_thought_signatures: dict[str, str] = {}
+        export_signatures = getattr(self.provider, "export_thought_signatures", None)
+        if callable(export_signatures):
+            active_call_ids = {
+                call.call_id
+                for message in self._messages.prompt
+                for call in message.tool_calls
+            }
+            provider_thought_signatures = dict(
+                export_signatures(active_call_ids=active_call_ids)
+            )
         return WorkspaceSessionCheckpoint(
             dataset_id=self.workspace.dataset_id,
             wordlist_input=self.workspace.wordlist_input,
@@ -2058,6 +2069,7 @@ class FamilySessionOrchestrator:
             ),
             stored_node_hypotheses=stored_hyps,
             units_v3_id_maps=units_v3_maps,
+            provider_thought_signatures=provider_thought_signatures,
             cumulative_cost_usd=round(self._total_cost_usd, 6),
             cumulative_elapsed_seconds=round(self._elapsed_seconds(), 4),
             usage_totals=self._usage_totals,
@@ -2198,6 +2210,14 @@ class FamilySessionOrchestrator:
             seed_prompt = [orch._system_message, orch._initial_user_message]
             audit_msgs = list(session_state.audit_messages) or list(seed_prompt)
             orch._messages = _MessageLog(audit=audit_msgs, prompt=seed_prompt)
+        persisted_signatures = getattr(
+            session_state, "provider_thought_signatures", None
+        )
+        restore_signatures = getattr(
+            orch.provider, "restore_thought_signatures", None
+        )
+        if persisted_signatures and callable(restore_signatures):
+            restore_signatures(persisted_signatures)
         orch._turn_count = int(session_state.turn_count)
         orch._tool_call_count = int(session_state.tool_call_count)
         base_cost = float(getattr(session_state, "cumulative_cost_usd", 0.0) or 0.0)

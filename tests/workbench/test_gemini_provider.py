@@ -17,6 +17,7 @@ import pytest
 from cognate_reconstruction import cli
 from cognate_reconstruction.agent.providers import LiteLLMProvider
 from cognate_reconstruction.agent.providers.litellm_provider import (
+    GEMINI_SKIP_THOUGHT_SIGNATURE,
     THOUGHT_SIGNATURE_SEPARATOR,
 )
 from cognate_reconstruction.agent.schemas import (
@@ -872,3 +873,412 @@ def test_an_empty_turn_never_reaches_gemini_as_an_empty_text_part() -> None:
     contents = _gemini_convert_messages_with_history(messages=captured[1]["messages"])
     assert [c.get("role") for c in contents] == ["user", "user"]
     assert all(part.get("text") for c in contents for part in c["parts"])
+
+
+@pytest.mark.parametrize(
+    ("model", "expect_skip"),
+    [
+        ("gemini/gemini-4-helium", True),
+        ("vertex_ai/gemini-4-helium", True),
+        ("openai/local-model", False),
+        ("anthropic/claude", False),
+    ],
+)
+def test_fresh_gemini_provider_injects_skip_thought_signature_on_first_parallel_call_only(
+    model: str,
+    expect_skip: bool,
+) -> None:
+    """Resuming an unsigned assistant tool-call history emits Google's skip placeholder on tool_calls[0] only for Gemini."""
+    captured: dict = {}
+    provider = LiteLLMProvider(
+        model,
+        completion_kwargs={"api_key": "test-key"},
+        completion_fn=_responder(captured, "call_next"),
+    )
+    resumed_history = (
+        LLMMessage(role=MessageRole.USER, content="reconstruct"),
+        LLMMessage(
+            role=MessageRole.ASSISTANT,
+            content=None,
+            tool_calls=(
+                LLMToolCall(
+                    call_id="call_parallel_1",
+                    name="commit_reconstruction",
+                    arguments={"step": 1},
+                ),
+                LLMToolCall(
+                    call_id="call_parallel_2",
+                    name="commit_reconstruction",
+                    arguments={"step": 2},
+                ),
+            ),
+        ),
+        LLMMessage(
+            role=MessageRole.TOOL,
+            content='{"ok":true}',
+            tool_call_id="call_parallel_1",
+            name="commit_reconstruction",
+        ),
+        LLMMessage(
+            role=MessageRole.TOOL,
+            content='{"ok":true}',
+            tool_call_id="call_parallel_2",
+            name="commit_reconstruction",
+        ),
+    )
+    _complete(provider, resumed_history)
+    replayed_calls = captured["messages"][1]["tool_calls"]
+    assert len(replayed_calls) == 2
+    if expect_skip:
+        assert replayed_calls[0]["provider_specific_fields"] == {
+            "thought_signature": GEMINI_SKIP_THOUGHT_SIGNATURE
+        }
+    else:
+        assert "provider_specific_fields" not in replayed_calls[0]
+    assert "provider_specific_fields" not in replayed_calls[1]
+
+    if model == "gemini/gemini-4-helium":
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.llms.vertex_ai.gemini.transformation import (
+            sync_transform_request_body,
+        )
+        from litellm.utils import get_optional_params
+
+        optional_params = get_optional_params(
+            model="gemini-4-helium",
+            custom_llm_provider="gemini",
+            tools=captured["tools"],
+            tool_choice="auto",
+        )
+        body = sync_transform_request_body(
+            gemini_api_key="test-key",
+            messages=captured["messages"],
+            api_base=None,
+            model="gemini-4-helium",
+            client=None,
+            timeout=None,
+            extra_headers=None,
+            optional_params=optional_params,
+            logging_obj=Logging(
+                model="gemini-4-helium",
+                messages=captured["messages"],
+                stream=False,
+                call_type="completion",
+                start_time=None,
+                litellm_call_id="test",
+                function_id="test",
+            ),
+            custom_llm_provider="gemini",
+            litellm_params={},
+            vertex_project=None,
+            vertex_location=None,
+            vertex_auth_header=None,
+        )
+        model_turn = body["contents"][1]
+        assert model_turn["role"] == "model"
+        assert model_turn["parts"][0]["thoughtSignature"] == GEMINI_SKIP_THOUGHT_SIGNATURE
+        assert "thoughtSignature" not in model_turn["parts"][1]
+
+
+def test_export_and_restore_thought_signatures_with_active_call_pruning() -> None:
+    """Adapter exports recorded signatures (with optional active-ID pruning) and restores them verbatim."""
+    captured: dict = {}
+    provider = LiteLLMProvider(
+        "gemini/gemini-4-helium",
+        completion_fn=_responder(
+            captured, f"call_keep{THOUGHT_SIGNATURE_SEPARATOR}{SIGNATURE}"
+        ),
+    )
+    _complete(provider)
+    provider.restore_thought_signatures({"call_old": "OLD_SIG"})
+
+    assert provider.export_thought_signatures() == {
+        "call_keep": SIGNATURE,
+        "call_old": "OLD_SIG",
+    }
+    assert provider.export_thought_signatures(active_call_ids={"call_keep"}) == {
+        "call_keep": SIGNATURE
+    }
+    assert provider.export_thought_signatures(active_call_ids=set()) == {}
+
+    restored = LiteLLMProvider(
+        "gemini/gemini-4-helium",
+        completion_fn=_responder(captured, "call_after"),
+    )
+    restored.restore_thought_signatures({"call_keep": SIGNATURE})
+    _complete(
+        restored,
+        (
+            LLMMessage(role=MessageRole.USER, content="reconstruct"),
+            LLMMessage(
+                role=MessageRole.ASSISTANT,
+                content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        call_id="call_keep",
+                        name="commit_reconstruction",
+                        arguments={},
+                    ),
+                    LLMToolCall(
+                        call_id="call_sibling",
+                        name="commit_reconstruction",
+                        arguments={},
+                    ),
+                ),
+            ),
+            LLMMessage(
+                role=MessageRole.TOOL,
+                content="{}",
+                tool_call_id="call_keep",
+                name="commit_reconstruction",
+            ),
+            LLMMessage(
+                role=MessageRole.TOOL,
+                content="{}",
+                tool_call_id="call_sibling",
+                name="commit_reconstruction",
+            ),
+        ),
+    )
+    replayed_calls = captured["messages"][1]["tool_calls"]
+    assert replayed_calls[0]["provider_specific_fields"] == {
+        "thought_signature": SIGNATURE
+    }
+    assert "provider_specific_fields" not in replayed_calls[1]
+
+
+def _minimal_workspace_for_gemini_resume():
+    from cognate_reconstruction.schemas.wordlist_input import (
+        InputForm,
+        TaxonSpec,
+        WordlistInput,
+    )
+    from cognate_reconstruction.workspace.state import FamilyWorkspace
+
+    taxa = (TaxonSpec(taxon_id="T01"), TaxonSpec(taxon_id="T02"), TaxonSpec(taxon_id="T03"))
+    concepts = tuple(f"C{i}" for i in range(1, 11))
+    forms = tuple(
+        InputForm(
+            form_id=f"F_{taxon.taxon_id}_{cid}_01",
+            taxon_id=taxon.taxon_id,
+            concept_id=cid,
+            segments=("p", "a", "t", "a") if idx % 2 == 0 else ("t", "a", "k", "a"),
+        )
+        for taxon in taxa
+        for idx, cid in enumerate(concepts)
+    )
+    wl = WordlistInput(
+        dataset_id="GEMINI_RESUME_TEST",
+        taxa=taxa,
+        concept_ids=concepts,
+        forms=forms,
+    )
+    return FamilyWorkspace(wl)
+
+
+def test_workspace_checkpoint_persists_restores_prunes_and_falls_back_on_legacy_thought_signatures(
+    tmp_path,
+) -> None:
+    """Layer 1+2 e2e: real signatures survive checkpoint resume (pruning compacted IDs) and legacy checkpoints fall back."""
+    from cognate_reconstruction.agent.family_orchestrator import (
+        FamilySessionOrchestrator,
+    )
+    from cognate_reconstruction.agent.providers.errors import ProviderError
+    from cognate_reconstruction.traversal.checkpoint import (
+        CHECKPOINT_SCHEMA_VERSION_V4,
+        CheckpointStore,
+        FamilyCheckpoint,
+    )
+
+    sig_pre = "SIG_PRE_COMPACTION_SHOULD_BE_PRUNED"
+    sig_post = "SIG_POST_COMPACTION_SHOULD_SURVIVE"
+    notebook_json = json.dumps(
+        {
+            "rev": 0,
+            "active_hypotheses_in_flight": ["Checked initial board."],
+            "ruled_out_ideas": [],
+            "open_concept_puzzles": [],
+            "immediate_next_steps": ["Inspect working board after compaction."],
+        }
+    )
+
+    step = {"index": 0}
+
+    def run1_completion(**_kwargs):
+        idx = step["index"]
+        step["index"] += 1
+        if idx == 0:
+            # Turn 1: signed compact_context call (will be compacted out of prompt)
+            return {
+                "id": "resp-1",
+                "model": "gemini-4-helium",
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": f"call_pre_compact{THOUGHT_SIGNATURE_SEPARATOR}{sig_pre}",
+                                    "function": {
+                                        "name": "compact_context",
+                                        "arguments": json.dumps(
+                                            {
+                                                "rationale": "Compact after initial survey.",
+                                                "phase_completed": "initial_survey",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        if idx == 1:
+            # Phase A compaction response (tool_choice="none")
+            return {
+                "id": "resp-2",
+                "model": "gemini-4-helium",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": notebook_json},
+                    }
+                ],
+            }
+        if idx == 2:
+            # Turn 2: parallel tool calls where call[0] carries a real thought signature
+            return {
+                "id": "resp-3",
+                "model": "gemini-4-helium",
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": f"call_post_1{THOUGHT_SIGNATURE_SEPARATOR}{sig_post}",
+                                    "function": {
+                                        "name": "read_working_board",
+                                        "arguments": "{}",
+                                    },
+                                },
+                                {
+                                    "id": "call_post_2",
+                                    "function": {
+                                        "name": "read_working_board",
+                                        "arguments": "{}",
+                                    },
+                                },
+                            ],
+                        },
+                    }
+                ],
+            }
+        # Turn 3: transient socket drop interrupts the run (like live Turn 18)
+        raise ConnectionResetError("transient socket drop")
+
+    provider1 = LiteLLMProvider("gemini/gemini-4-helium", completion_fn=run1_completion)
+    orch1 = FamilySessionOrchestrator(
+        provider1,
+        _minimal_workspace_for_gemini_resume(),
+        require_explicit_finalize=False,
+    )
+    with pytest.raises(ProviderError):
+        orch1.run()
+
+    # Provider RAM still holds both signatures, but checkpoint export must prune call_pre_compact
+    assert set(provider1.export_thought_signatures()) == {"call_pre_compact", "call_post_1"}
+    ws_ckpt = orch1.export_workspace_checkpoint_state()
+    assert ws_ckpt.provider_thought_signatures == {"call_post_1": sig_post}
+
+    ckpt_path = tmp_path / "gemini_v4_checkpoint.json"
+    CheckpointStore(ckpt_path).save(
+        FamilyCheckpoint(
+            schema_version=CHECKPOINT_SCHEMA_VERSION_V4,
+            run_id="gemini-resume-run",
+            input_sha256="a" * 64,
+            configuration_sha256="b" * 64,
+            normalized_tree_sha256="c" * 64,
+            workspace_session=ws_ckpt,
+        )
+    )
+    loaded = CheckpointStore(ckpt_path).load()
+    assert loaded.workspace_session is not None
+    assert loaded.workspace_session.provider_thought_signatures == {"call_post_1": sig_post}
+
+    # Layer 1 resume: fresh Gemini provider receives persisted real thought_signature
+    resumed_captured: dict = {}
+
+    def run2_completion(**kwargs):
+        resumed_captured.update(kwargs)
+        return {
+            "id": "resp-resumed",
+            "model": "gemini-4-helium",
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": "Resumed cleanly."}}
+            ],
+        }
+
+    provider2 = LiteLLMProvider("gemini/gemini-4-helium", completion_fn=run2_completion)
+    orch2 = FamilySessionOrchestrator.from_workspace_checkpoint_state(
+        provider2,
+        loaded.workspace_session,
+        require_explicit_finalize=False,
+    )
+    assert provider2.export_thought_signatures() == {"call_post_1": sig_post}
+    orch2.run()
+
+    assistant_tool_turns = [
+        m for m in resumed_captured["messages"] if m.get("role") == "assistant" and m.get("tool_calls")
+    ]
+    assert len(assistant_tool_turns) == 1
+    replayed_calls = assistant_tool_turns[0]["tool_calls"]
+    assert [c["id"] for c in replayed_calls] == ["call_post_1", "call_post_2"]
+    assert replayed_calls[0]["provider_specific_fields"] == {"thought_signature": sig_post}
+    assert "provider_specific_fields" not in replayed_calls[1]
+
+    # Layer 2 legacy fallback: strip provider_thought_signatures from checkpoint JSON
+    raw_cp = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    raw_cp["workspace_session"].pop("provider_thought_signatures", None)
+    legacy_path = tmp_path / "legacy_gemini_v4_checkpoint.json"
+    legacy_path.write_text(json.dumps(raw_cp, indent=2), encoding="utf-8")
+
+    legacy_loaded = CheckpointStore(legacy_path).load()
+    assert legacy_loaded.workspace_session is not None
+    assert legacy_loaded.workspace_session.provider_thought_signatures == {}
+
+    legacy_captured: dict = {}
+
+    def legacy_completion(**kwargs):
+        legacy_captured.update(kwargs)
+        return {
+            "id": "resp-legacy",
+            "model": "gemini-4-helium",
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": "Legacy resumed cleanly."}}
+            ],
+        }
+
+    legacy_provider = LiteLLMProvider(
+        "gemini/gemini-4-helium", completion_fn=legacy_completion
+    )
+    legacy_orch = FamilySessionOrchestrator.from_workspace_checkpoint_state(
+        legacy_provider,
+        legacy_loaded.workspace_session,
+        require_explicit_finalize=False,
+    )
+    legacy_orch.run()
+
+    legacy_tool_turns = [
+        m for m in legacy_captured["messages"] if m.get("role") == "assistant" and m.get("tool_calls")
+    ]
+    assert len(legacy_tool_turns) == 1
+    legacy_calls = legacy_tool_turns[0]["tool_calls"]
+    assert [c["id"] for c in legacy_calls] == ["call_post_1", "call_post_2"]
+    assert legacy_calls[0]["provider_specific_fields"] == {
+        "thought_signature": GEMINI_SKIP_THOUGHT_SIGNATURE
+    }
+    assert "provider_specific_fields" not in legacy_calls[1]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,6 +47,11 @@ def _value(item: object, name: str, default: Any = None) -> Any:
 THOUGHT_SIGNATURE_SEPARATOR = "__thought__"
 # LiteLLM provider prefixes that reach Gemini (AI Studio or Vertex AI).
 GEMINI_ROUTES = ("gemini", "vertex_ai")
+# Google's documented dummy thought_signature placeholder for replaying Gemini
+# tool-call turns whose original signature was not recorded (e.g., resuming a
+# legacy checkpoint). LiteLLM does not inject this automatically, so the adapter
+# emits it on tool_calls[0] of an unsigned Gemini assistant turn.
+GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 
 
 def _split_thought_signature(call_id: str) -> tuple[str, str | None]:
@@ -356,9 +361,12 @@ class LiteLLMProvider:
         self._completion_fn = completion_fn
         # Keyed by the short call ID the harness and the model see. Kept on the
         # adapter rather than on LLMToolCall so the audit artifacts stay free of
-        # opaque provider state. A session resumed with a fresh adapter loses
-        # them, and LiteLLM then substitutes Google's documented
-        # skip-the-validator placeholder, which degrades rather than fails.
+        # opaque provider state. Checkpoints persist and restore this map via
+        # `export_thought_signatures` / `restore_thought_signatures`; if a
+        # Gemini assistant turn still has no recorded signature on replay (e.g.
+        # resuming a legacy checkpoint), `_message_payload` attaches
+        # `GEMINI_SKIP_THOUGHT_SIGNATURE` to `tool_calls[0]` explicitly because
+        # LiteLLM does not inject it automatically.
         self._thought_signatures: dict[str, str] = {}
         # Same keying and the same resume caveat: the text of one response's
         # reasoning and its reported token count, under its first call's ID.
@@ -366,7 +374,39 @@ class LiteLLMProvider:
         # budget thinking and called nothing is not worth its tokens again.
         self._reasoning: dict[str, tuple[str, int]] = {}
 
-    def _tool_call_payload(self, call: LLMToolCall) -> dict[str, Any]:
+    def export_thought_signatures(
+        self,
+        active_call_ids: AbstractSet[str] | None = None,
+    ) -> dict[str, str]:
+        """Export recorded thought signatures, optionally pruned to active call IDs."""
+        if active_call_ids is None:
+            return dict(self._thought_signatures)
+        return {
+            call_id: signature
+            for call_id, signature in self._thought_signatures.items()
+            if call_id in active_call_ids
+        }
+
+    def restore_thought_signatures(
+        self,
+        signatures: Mapping[str, str],
+    ) -> None:
+        """Restore previously exported thought signatures into this adapter."""
+        for call_id, signature in signatures.items():
+            if (
+                isinstance(call_id, str)
+                and call_id
+                and isinstance(signature, str)
+                and signature
+            ):
+                self._thought_signatures[call_id] = signature
+
+    def _tool_call_payload(
+        self,
+        call: LLMToolCall,
+        *,
+        fallback_thought_signature: str | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "id": call.call_id,
             "type": "function",
@@ -375,8 +415,8 @@ class LiteLLMProvider:
                 "arguments": json.dumps(call.arguments),
             },
         }
-        signature = self._thought_signatures.get(call.call_id)
-        if signature is not None:
+        signature = self._thought_signatures.get(call.call_id) or fallback_thought_signature
+        if signature:
             payload["provider_specific_fields"] = {"thought_signature": signature}
         return payload
 
@@ -439,8 +479,21 @@ class LiteLLMProvider:
         if content is not None:
             payload["content"] = content
         if message.tool_calls:
+            has_recorded_signature = any(
+                bool(self._thought_signatures.get(call.call_id))
+                for call in message.tool_calls
+            )
+            inject_gemini_skip = not has_recorded_signature and self._is_gemini()
             payload["tool_calls"] = [
-                self._tool_call_payload(call) for call in message.tool_calls
+                self._tool_call_payload(
+                    call,
+                    fallback_thought_signature=(
+                        GEMINI_SKIP_THOUGHT_SIGNATURE
+                        if (inject_gemini_skip and idx == 0)
+                        else None
+                    ),
+                )
+                for idx, call in enumerate(message.tool_calls)
             ]
         if message.tool_call_id is not None:
             payload["tool_call_id"] = message.tool_call_id
