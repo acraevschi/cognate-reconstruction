@@ -77,6 +77,7 @@ from cognate_reconstruction.phonology.conservatism import (
 from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
     feature_distance,
+    is_consonant_segment,
     reattach_standalone_stress_tokens,
     sequence_feature_ned,
     strip_stress_from_segments,
@@ -3773,6 +3774,286 @@ def backfill_ancestor_descendant_proto_gaps(
     return updated, tuple(filled)
 
 
+def _norm_redup_segment(tok: str) -> str:
+    """Normalize segment for reduplication copy matching (strip stress & length marks)."""
+    return strip_stress_marks(tok).replace("ː", "").replace("ˑ", "")
+
+
+def _is_reduplicant_affix(
+    affix_phon: Sequence[str],
+    stem_phon: Sequence[str],
+    position: Literal["prefix", "suffix"],
+) -> bool:
+    """Return True iff ``affix_phon`` is a partial/full reduplicant copying ``stem_phon``."""
+    if not affix_phon or not stem_phon or len(affix_phon) > len(stem_phon):
+        return False
+    target = (
+        stem_phon[: len(affix_phon)]
+        if position == "prefix"
+        else stem_phon[-len(affix_phon) :]
+    )
+    norm_a = tuple(_norm_redup_segment(t) for t in affix_phon)
+    norm_t = tuple(_norm_redup_segment(t) for t in target)
+    if norm_a == norm_t:
+        return True
+    if len(affix_phon) >= 2:
+        if sequence_feature_ned(affix_phon, target) <= 0.12:
+            # Verify consonant skeleton copies closely (allows fixed-vowel Ci+CVCV or minor
+            # voicing/lenition assimilation while rejecting unrelated CV prefixes like ka+tapa).
+            c_pairs = [
+                (a_t, t_t)
+                for a_t, t_t in zip(affix_phon, target, strict=True)
+                if is_consonant_segment(a_t) or is_consonant_segment(t_t)
+            ]
+            if c_pairs and all(
+                is_consonant_segment(a_t)
+                and is_consonant_segment(t_t)
+                and sequence_feature_ned((a_t,), (t_t,)) <= 0.05
+                for a_t, t_t in c_pairs
+            ):
+                return True
+    return False
+
+
+def _detect_boundary_affix_spans(
+    ordered_children: tuple[str, ...],
+    present_children: tuple[str, ...],
+    by_v: Mapping[str, tuple[str | None, ...]],
+    norm_rows: Mapping[str, tuple[str | None, ...]],
+    claim_by_reflexes: Mapping[tuple[str | None, ...], WorkspaceSharedClaimSpec],
+    width: int,
+) -> dict[
+    int,
+    tuple[
+        int,
+        int,
+        Literal["prefix", "suffix", "infix"],
+        tuple[str, ...],
+        dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]],
+    ],
+]:
+    """Detect non-overlapping gapped boundary-anchored affix/reduplication spans.
+
+    Handles peripheral (``prefix +`` / ``+ suffix``), stacked multi-affix runs
+    (e.g. ``A+B+C`` vs ``C`` or ``A``), shifted medial reduplicants
+    (e.g. ``TaxonA: ('χ','a','+','χ','a','j','aː')`` vs ``TaxonB: ('χ','a',None,None,None,'j','aː')``),
+    interior-``+`` fixed-vowel reduplicants (e.g. ``('k','i','+','k','a','j','aː')`` vs
+    ``('k',None,None,None,'a','j','aː')`` where ``cols 1..3 = ('i','+','k')``), and
+    boundary-enclosed infixes (``+infix+``).
+
+    Algebraic safety invariant: for every affix-carrying daughter ``a in A``, removing
+    ``cols = [s..e]`` from ``a``'s row MUST equal either the exact post-boundary stem ``S``
+    (prefix drop) or the exact pre-boundary stem ``P`` (suffix drop) — or ``cols`` is
+    enclosed by boundary tokens on both ends — guaranteeing ``DROP(cols)`` never emits
+    spliced hybrids and preserving exact ``(affix, stem)`` pairs for reduplication checks.
+    """
+    if width < 2 or len(present_children) < 2:
+        return {}
+
+    has_claim = [
+        tuple(by_v[ch][c] for ch in ordered_children) in claim_by_reflexes
+        for c in range(width)
+    ]
+    used_cols: set[int] = set()
+    spans_by_start: dict[
+        int,
+        tuple[
+            int,
+            int,
+            Literal["prefix", "suffix", "infix"],
+            tuple[str, ...],
+            dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]],
+        ],
+    ] = {}
+
+    for b_col in range(width):
+        if b_col in used_cols or has_claim[b_col]:
+            continue
+        affix_children = tuple(
+            ch for ch in present_children if norm_rows[ch][b_col] is not None
+        )
+        if not (0 < len(affix_children) < len(present_children)):
+            continue
+        if not all(
+            norm_rows[ch][b_col] in MORPHOLOGICAL_BOUNDARY_TOKENS
+            for ch in affix_children
+        ):
+            continue
+
+        bare_children = tuple(
+            ch for ch in present_children if ch not in affix_children
+        )
+
+        # Expand maximal contiguous gapped run containing b_col where every bare child is None.
+        g_start = b_col
+        while (
+            g_start > 0
+            and (g_start - 1) not in used_cols
+            and not has_claim[g_start - 1]
+            and all(norm_rows[ch][g_start - 1] is None for ch in bare_children)
+            and any(norm_rows[ch][g_start - 1] is not None for ch in affix_children)
+        ):
+            g_start -= 1
+
+        g_end = b_col
+        while (
+            g_end + 1 < width
+            and (g_end + 1) not in used_cols
+            and not has_claim[g_end + 1]
+            and all(norm_rows[ch][g_end + 1] is None for ch in bare_children)
+            and any(norm_rows[ch][g_end + 1] is not None for ch in affix_children)
+        ):
+            g_end += 1
+
+        if g_end - g_start + 1 < 2:
+            continue
+
+        # Collect every boundary column inside the maximal gapped run [g_start..g_end]
+        # so stacked multi-affix runs (e.g. A+B+C vs C or A) test the full maximal run
+        # against every internal boundary before falling back to partial sub-runs.
+        run_b_cols = [
+            c
+            for c in range(g_start, g_end + 1)
+            if not has_claim[c]
+            and all(
+                norm_rows[ch][c] in MORPHOLOGICAL_BOUNDARY_TOKENS
+                for ch in affix_children
+            )
+        ]
+
+        # Pass 1: full maximal run (g_start, g_end) against every boundary column in the run
+        # (covers peripheral, stacked A+B+C, medial, interior-+, and bounded infix).
+        candidate_specs: list[tuple[int, int, int]] = [
+            (g_start, g_end, bc) for bc in run_b_cols
+        ]
+        # Pass 2: boundary-anchored sub-runs (largest span first) if extra non-affix gapped
+        # segments adjoin the run on either side.
+        partial_specs: list[tuple[int, int, int]] = []
+        for bc in run_b_cols:
+            if g_start < bc:
+                partial_specs.append((g_start, bc, bc))
+            if bc < g_end:
+                partial_specs.append((bc, g_end, bc))
+        partial_specs.sort(key=lambda item: (-(item[1] - item[0] + 1), item[0], item[2]))
+        candidate_specs.extend(partial_specs)
+
+        matched_span: (
+            tuple[
+                int,
+                int,
+                Literal["prefix", "suffix", "infix"],
+                dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]],
+            ]
+            | None
+        ) = None
+
+        for s, e, anchor_b_col in candidate_specs:
+            if e - s + 1 < 2:
+                continue
+            per_child_kinds: set[Literal["prefix", "suffix", "infix"]] = set()
+            per_child_meta: dict[
+                str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+            ] = {}
+            valid_all = True
+            for ch in affix_children:
+                row = norm_rows[ch]
+                full_ch = tuple(t for t in row if t is not None)
+                b_pos = sum(1 for c in range(anchor_b_col) if row[c] is not None)
+                p_side = full_ch[:b_pos]
+                s_side = full_ch[b_pos + 1 :]
+                dropped_ch = tuple(
+                    row[c]
+                    for c in range(width)
+                    if (c < s or c > e) and row[c] is not None
+                )
+                if not any(t not in MORPHOLOGICAL_BOUNDARY_TOKENS for t in dropped_ch):
+                    valid_all = False
+                    break
+
+                # Prefix drop: removing [s..e] yields exact post-boundary stem S.
+                if (
+                    p_side
+                    and any(t not in MORPHOLOGICAL_BOUNDARY_TOKENS for t in p_side)
+                    and dropped_ch == s_side
+                ):
+                    affix_phon = tuple(
+                        t for t in p_side if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    )
+                    # Immediate adjacent stem morpheme after '+' (stop at any later boundary).
+                    adj_stem: list[str] = []
+                    for t in s_side:
+                        if t in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                            break
+                        adj_stem.append(t)
+                    per_child_kinds.add("prefix")
+                    per_child_meta[ch] = (
+                        affix_phon,
+                        tuple(adj_stem),
+                        tuple(t for t in dropped_ch if t not in MORPHOLOGICAL_BOUNDARY_TOKENS),
+                        tuple(t for t in full_ch if t not in MORPHOLOGICAL_BOUNDARY_TOKENS),
+                    )
+                # Suffix drop: removing [s..e] yields exact pre-boundary stem P.
+                elif (
+                    s_side
+                    and any(t not in MORPHOLOGICAL_BOUNDARY_TOKENS for t in s_side)
+                    and dropped_ch == p_side
+                ):
+                    affix_phon = tuple(
+                        t for t in s_side if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    )
+                    # Immediate adjacent stem morpheme before '+' (stop at any earlier boundary).
+                    adj_stem_rev: list[str] = []
+                    for t in reversed(p_side):
+                        if t in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                            break
+                        adj_stem_rev.append(t)
+                    adj_stem_rev.reverse()
+                    per_child_kinds.add("suffix")
+                    per_child_meta[ch] = (
+                        affix_phon,
+                        tuple(adj_stem_rev),
+                        tuple(t for t in dropped_ch if t not in MORPHOLOGICAL_BOUNDARY_TOKENS),
+                        tuple(t for t in full_ch if t not in MORPHOLOGICAL_BOUNDARY_TOKENS),
+                    )
+                # Bounded infix drop: span starts and ends with boundary tokens enclosing >=1 segment.
+                elif (
+                    e - s + 1 >= 3
+                    and row[s] in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    and row[e] in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    and any(
+                        row[c] is not None and row[c] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                        for c in range(s + 1, e)
+                    )
+                ):
+                    infix_phon = tuple(
+                        row[c]
+                        for c in range(s + 1, e)
+                        if row[c] is not None
+                        and row[c] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    )
+                    per_child_kinds.add("infix")
+                    per_child_meta[ch] = (
+                        infix_phon,
+                        tuple(t for t in dropped_ch if t not in MORPHOLOGICAL_BOUNDARY_TOKENS),
+                        tuple(t for t in dropped_ch if t not in MORPHOLOGICAL_BOUNDARY_TOKENS),
+                        tuple(t for t in full_ch if t not in MORPHOLOGICAL_BOUNDARY_TOKENS),
+                    )
+                else:
+                    valid_all = False
+                    break
+
+            if valid_all and len(per_child_kinds) == 1:
+                matched_span = (s, e, next(iter(per_child_kinds)), per_child_meta)
+                break
+
+        if matched_span is not None:
+            s, e, kind, meta = matched_span
+            spans_by_start[s] = (s, e, kind, affix_children, meta)
+            used_cols.update(range(s, e + 1))
+
+    return spans_by_start
+
+
 def _assemble_aligned_rows(
     ordered_children: tuple[str, ...],
     present_children: tuple[str, ...],
@@ -3784,6 +4065,7 @@ def _assemble_aligned_rows(
     tie_break_policy: str,
     adaptive_policy: AdaptiveBeamRetentionPolicy,
     allow_auto_stress: bool = True,
+    outgroup_forms: Sequence[tuple[str, ...]] = (),
 ) -> tuple[tuple[str, ...], list[tuple[tuple[str, ...], float]], int, int]:
     """Assemble top-1 proto-form, adaptive beam, unaccounted count, and width for aligned rows."""
     width = len(by_v[ordered_children[0]]) if ordered_children else 0
@@ -3796,6 +4078,7 @@ def _assemble_aligned_rows(
     eff_witness_idx = witness_idx
     if ordered_children[witness_idx] not in present_children and present_indices:
         eff_witness_idx = present_indices[0]
+    eff_witness_ch = ordered_children[eff_witness_idx] if ordered_children else ""
 
     def _maybe_strip(seg: str | None) -> str | None:
         if seg is None or allow_auto_stress:
@@ -3803,22 +4086,131 @@ def _assemble_aligned_rows(
         cleaned = strip_stress_marks(seg)
         return cleaned if cleaned else None
 
-    col_options: list[list[tuple[str | None, float]]] = []
-    concept_unacc = 0
+    norm_rows: dict[str, tuple[str | None, ...]] = {
+        ch: tuple(_maybe_strip(by_v[ch][c]) for c in range(width))
+        for ch in present_children
+    }
+    boundary_spans = _detect_boundary_affix_spans(
+        ordered_children,
+        present_children,
+        by_v,
+        norm_rows,
+        claim_by_reflexes,
+        width,
+    )
 
-    for col_idx in range(width):
+    step_options: list[list[tuple[tuple[str, ...], float]]] = []
+    concept_unacc = 0
+    col_idx = 0
+
+    while col_idx < width:
+        span_info = boundary_spans.get(col_idx)
+        if span_info is not None:
+            s_col, e_col, span_kind, affix_children, span_meta = span_info
+            span_len = e_col - s_col + 1
+            concept_unacc += span_len
+
+            if residue_policy == "drop":
+                step_options.append([((), math.log(0.25))])
+                col_idx = e_col + 1
+                continue
+
+            # Collect clean atomic RETAIN tuples (witness first if in affix_children).
+            ordered_affix_ch = (
+                (eff_witness_ch, *(ch for ch in affix_children if ch != eff_witness_ch))
+                if eff_witness_ch in affix_children
+                else affix_children
+            )
+            retain_tuples: list[tuple[str, ...]] = []
+            for ch in ordered_affix_ch:
+                span_toks = tuple(
+                    t
+                    for t in norm_rows[ch][s_col : e_col + 1]
+                    if t is not None
+                )
+                if span_toks and span_toks not in retain_tuples:
+                    retain_tuples.append(span_toks)
+            if not retain_tuples:
+                step_options.append([((), math.log(0.25))])
+                col_idx = e_col + 1
+                continue
+
+            n_affix = len(affix_children)
+            n_pres = len(present_children)
+            if 2 * n_affix < n_pres:
+                # Strict minority (< 50%) carries the boundary-delimited affix -> bare stem wins.
+                prefer_drop = True
+            elif 2 * n_affix > n_pres:
+                # Strict majority (> 50%) carries the affix -> full affix + stem wins.
+                prefer_drop = False
+            else:
+                # Exact 50%-50% tie (e.g. 1-vs-1 on a binary clade):
+                # (a) Reduplicant copying adjacent stem -> bare stem wins regardless of witness!
+                is_redup = span_kind in ("prefix", "suffix") and any(
+                    _is_reduplicant_affix(
+                        span_meta[ch][0], span_meta[ch][1], span_kind
+                    )
+                    for ch in affix_children
+                )
+                if is_redup:
+                    prefer_drop = True
+                elif outgroup_forms:
+                    # (b) Outgroup attestation tie-breaker on non-reduplicant 50%-50% ties.
+                    rep_ch = ordered_affix_ch[0]
+                    bare_phon = span_meta[rep_ch][2]
+                    full_phon = span_meta[rep_ch][3]
+                    og_bare = 0
+                    og_full = 0
+                    for og_phon in outgroup_forms:
+                        if not og_phon:
+                            continue
+                        d_bare = sequence_feature_ned(og_phon, bare_phon)
+                        d_full = sequence_feature_ned(og_phon, full_phon)
+                        if min(d_bare, d_full) > 0.25:
+                            continue
+                        if d_bare + 0.05 < d_full:
+                            og_bare += 1
+                        elif d_full + 0.05 < d_bare:
+                            og_full += 1
+                    if og_bare > og_full:
+                        prefer_drop = True
+                    elif og_full > og_bare:
+                        prefer_drop = False
+                    else:
+                        prefer_drop = eff_witness_ch not in affix_children
+                else:
+                    # (c) Unresolved 1-vs-1 tie: witness wins #1, opposite clean form is #2!
+                    prefer_drop = eff_witness_ch not in affix_children
+
+            if prefer_drop:
+                span_opts: list[tuple[tuple[str, ...], float]] = [((), math.log(0.25))]
+                for r_i, r_toks in enumerate(retain_tuples[:2], start=1):
+                    span_opts.append((r_toks, math.log(0.25) - 0.45 * r_i))
+            else:
+                span_opts = [
+                    (retain_tuples[0], math.log(0.25)),
+                    ((), math.log(0.25) - 0.45),
+                ]
+                for r_toks in retain_tuples[1:2]:
+                    span_opts.append((r_toks, math.log(0.25) - 0.90))
+            step_options.append(span_opts)
+            col_idx = e_col + 1
+            continue
+
         reflexes = tuple(by_v[ch][col_idx] for ch in ordered_children)
         present_reflexes = tuple(reflexes[i] for i in present_indices)
         non_null = [s for s in present_reflexes if s is not None]
         if not non_null:
-            col_options.append([(None, 0.0)])
+            step_options.append([((), 0.0)])
+            col_idx += 1
             continue
 
         claim = claim_by_reflexes.get(reflexes)
         if claim is not None:
             # Always preserve stress marks explicitly supplied by the agent in shared_claims!
-            opts: list[tuple[str | None, float]] = [
-                (claim.proto_segment, math.log(max(1e-6, claim.confidence)))
+            p_tok = () if claim.proto_segment is None else (claim.proto_segment,)
+            opts: list[tuple[tuple[str, ...], float]] = [
+                (p_tok, math.log(max(1e-6, claim.confidence)))
             ]
             if claim.confidence < 0.99:
                 rem = max(1e-6, 1.0 - claim.confidence)
@@ -3832,40 +4224,44 @@ def _assemble_aligned_rows(
                 if alt_segs:
                     share = rem / float(len(alt_segs))
                     for alt in alt_segs[:2]:
-                        opts.append((alt, math.log(share)))
-            col_options.append(opts)
+                        opts.append(((alt,), math.log(share)))
+            step_options.append(opts)
+            col_idx += 1
             continue
 
-        norm_present_reflexes = tuple(_maybe_strip(s) for s in present_reflexes)
+        norm_present_reflexes = tuple(norm_rows[ch][col_idx] for ch in present_children)
         norm_non_null = [s for s in norm_present_reflexes if s is not None]
         if not norm_non_null:
-            col_options.append([(None, 0.0)])
+            step_options.append([((), 0.0)])
+            col_idx += 1
             continue
 
         # Unanimous non-null column across ALL attesting witnesses resolves as identity!
         if len(set(norm_non_null)) == 1 and all(s is not None for s in norm_present_reflexes):
-            col_options.append([(norm_non_null[0], 0.0)])
+            step_options.append([((norm_non_null[0],), 0.0)])
+            col_idx += 1
             continue
 
         # Unaccounted / residue column.
         concept_unacc += 1
         if residue_policy == "drop":
-            col_options.append([(None, math.log(0.25))])
+            step_options.append([((), math.log(0.25))])
         else:
             w_seg = _maybe_strip(reflexes[eff_witness_idx])
             ranked_segs = list(dict.fromkeys([w_seg, *norm_present_reflexes]))
             opts = []
             for r_i, seg in enumerate(ranked_segs[:3]):
                 penalty = 0.0 if r_i == 0 else -0.45 * r_i
-                opts.append((seg, math.log(0.25) + penalty))
-            col_options.append(opts)
+                opts.append((() if seg is None else (seg,), math.log(0.25) + penalty))
+            step_options.append(opts)
+        col_idx += 1
 
     paths: list[tuple[tuple[str, ...], float]] = [((), 0.0)]
-    for opts in col_options:
+    for opts in step_options:
         next_paths: dict[tuple[str, ...], float] = {}
         for prefix, sc in paths:
-            for seg, log_m in opts:
-                nxt = prefix if seg is None else (*prefix, seg)
+            for toks, log_m in opts:
+                nxt = (*prefix, *toks) if toks else prefix
                 cand_sc = sc + log_m
                 prev_sc = next_paths.get(nxt)
                 if prev_sc is None:
@@ -4198,6 +4594,34 @@ def _assemble_node_proto_candidates(
             return str(etymon)
         return None
 
+    # Lazily cached outgroup phonetic forms by concept (loaded ONLY when a non-Root clade
+    # actually encounters a boundary-delimited '+'/'-' affix alignment).
+    outgroup_forms_by_concept: dict[str, tuple[tuple[str, ...], ...]] | None = None
+
+    def _get_outgroup_forms(concept_id: str) -> tuple[tuple[str, ...], ...]:
+        nonlocal outgroup_forms_by_concept
+        if node_id == "Root":
+            return ()
+        if outgroup_forms_by_concept is None:
+            desc_leaves = workspace.descendant_leaves(node_id)
+            og_leaves = sorted(set(workspace.taxa_by_id) - desc_leaves)
+            grouped_og: dict[str, list[tuple[str, ...]]] = defaultdict(list)
+            for og_lid in og_leaves:
+                og_map, _ = resolve_leaf_active_forms(
+                    workspace,
+                    og_lid,
+                    exclude_borrowed=True,
+                    apply_morpheme_patterns=True,
+                )
+                for og_cid, og_flist in og_map.items():
+                    for rf in og_flist:
+                        if rf.concept_id == og_cid and rf.phonetic_segments:
+                            grouped_og[og_cid].append(rf.phonetic_segments)
+            outgroup_forms_by_concept = {
+                k: tuple(v) for k, v in grouped_og.items()
+            }
+        return outgroup_forms_by_concept.get(concept_id, ())
+
     for aln in aln_map.alignments:
         cid = aln.concept_id
         members_by_v = {m.variety_id: m for m in aln.members if not m.is_anchor}
@@ -4239,6 +4663,14 @@ def _assemble_node_proto_candidates(
                         source_cluster_by_concept[cid] = ovr_cg
             continue
 
+        has_boundary_tok = any(
+            tok in MORPHOLOGICAL_BOUNDARY_TOKENS
+            for ch in present_children
+            for tok in by_v[ch]
+            if tok is not None
+        )
+        og_forms_for_cid = _get_outgroup_forms(cid) if has_boundary_tok else ()
+
         top1, normalized, concept_unacc, width = _assemble_aligned_rows(
             child_ids,
             present_children,
@@ -4249,6 +4681,7 @@ def _assemble_node_proto_candidates(
             tie_break_policy=tie_break_policy,
             adaptive_policy=adaptive_policy,
             allow_auto_stress=supports_stress,
+            outgroup_forms=og_forms_for_cid,
         )
 
         # Generalized multi-outlier truncation guard: if >= 3 witnesses collapse to a severe stub
@@ -4383,6 +4816,7 @@ def _assemble_node_proto_candidates(
                     tie_break_policy=tie_break_policy,
                     adaptive_policy=adaptive_policy,
                     allow_auto_stress=supports_stress,
+                    outgroup_forms=og_forms_for_cid,
                 )
                 sub_lengths = [len(phon_by_ch[ch]) for ch in sub_children if phon_by_ch[ch]]
                 sub_median_len = float(statistics.median(sub_lengths)) if sub_lengths else 0.0
@@ -4404,6 +4838,7 @@ def _assemble_node_proto_candidates(
                         tie_break_policy=tie_break_policy,
                         adaptive_policy=adaptive_policy,
                         allow_auto_stress=supports_stress,
+                        outgroup_forms=og_forms_for_cid,
                     )
                     sub_top1_len = len(_phonetic_tokens(sub_top1))
 
