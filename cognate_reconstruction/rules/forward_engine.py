@@ -1472,6 +1472,9 @@ class ForwardRuleEngine:
             if candidate_inventory is not None
             else None
         )
+        self._candidate_chao_tones: dict[str, str] = _collect_attested_chao_tones(
+            self.candidate_inventory
+        )
         self.syllable_grammar: SyllableGrammar | None = syllable_grammar
         self.tone_inventory: dict[str, str] | None = (
             _normalize_tone_inventory_map(tone_inventory)
@@ -1501,7 +1504,17 @@ class ForwardRuleEngine:
             return _normalize_tone_inventory_map(tone_inventory)
         if self.tone_inventory is not None:
             return dict(self.tone_inventory)
-        return _collect_attested_chao_tones(self.candidate_inventory, *fallback_streams)
+        if not fallback_streams:
+            return dict(self._candidate_chao_tones)
+        found = dict(self._candidate_chao_tones)
+        for stream in fallback_streams:
+            if stream is None:
+                continue
+            for tok in stream:
+                t_str = unicodedata.normalize("NFC", str(tok).strip())
+                if is_chao_tone_token(t_str):
+                    found.setdefault(t_str, t_str)
+        return found
 
     def _resolve_rule_grammar(
         self,

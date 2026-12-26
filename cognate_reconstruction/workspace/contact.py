@@ -13,7 +13,10 @@ Provides:
 from __future__ import annotations
 
 import unicodedata
+import weakref
+from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from cognate_reconstruction.alignment.short_ids import (
@@ -587,6 +590,132 @@ def mark_borrowing(
 # ---------------------------------------------------------------------------
 
 
+_LOAN_STRATUM_CACHE_MAXSIZE = 8
+
+
+@dataclass
+class _LoanStratumWorkspaceContext:
+    """Revision-scoped cached data for ``check_loan_stratum``."""
+
+    leaf_forms_all: dict[str, dict[str, list[ResolvedNodeForm]]]
+    inv_tokens: frozenset[str]
+    phoneme_classes: dict[str, tuple[str, ...]] | None
+    engine: ForwardRuleEngine
+    compiled_by_edge: dict[str, tuple[Any, ...]]
+    all_marginals: tuple[MarginalSegmentProfile, ...]
+    leaf_forms_excl: dict[str, dict[str, list[ResolvedNodeForm]]] = field(
+        default_factory=dict
+    )
+    internal_node_forms_excl: dict[tuple[str, str], list[ResolvedNodeForm]] = field(
+        default_factory=dict
+    )
+    donor_stages_cache: dict[
+        tuple[str, str],
+        dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool]],
+    ] = field(default_factory=dict)
+
+
+_LOAN_STRATUM_CACHE: OrderedDict[
+    tuple[int, int],
+    tuple[
+        weakref.ReferenceType[Any],
+        weakref.ReferenceType[Any],
+        _LoanStratumWorkspaceContext,
+    ],
+] = OrderedDict()
+
+
+def _get_loan_stratum_context(
+    workspace: FamilyWorkspace,
+    snap: WorkspaceSnapshot,
+) -> _LoanStratumWorkspaceContext:
+    """Return bounded weakref-safe per-``(id(workspace), snap.rev)`` loan-stratum context."""
+    key = (id(workspace), snap.rev)
+    entry = _LOAN_STRATUM_CACHE.get(key)
+    if entry is not None:
+        ws_ref, snap_ref, ctx = entry
+        if ws_ref() is workspace and snap_ref() is snap:
+            _LOAN_STRATUM_CACHE.move_to_end(key)
+            return ctx
+        _LOAN_STRATUM_CACHE.pop(key, None)
+
+    leaf_forms_all: dict[str, dict[str, list[ResolvedNodeForm]]] = {}
+    forms_by_taxon_for_marginal: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+    concept_forms_by_taxon: dict[str, dict[str, tuple[str, ...]]] = {}
+    inv_tokens: set[str] = set()
+
+    for tid in sorted(workspace.taxa_by_id):
+        lf_map, _ = resolve_leaf_active_forms(
+            workspace, tid, exclude_borrowed=False, apply_morpheme_patterns=True
+        )
+        leaf_forms_all[tid] = lf_map
+        entries: list[tuple[str, tuple[str, ...]]] = []
+        cmap: dict[str, tuple[str, ...]] = {}
+        for cid, flist in sorted(lf_map.items()):
+            for rf in flist:
+                phon = rf.phonetic_segments
+                entries.append((cid, phon))
+                cmap.setdefault(cid, phon)
+                inv_tokens.update(phon)
+        forms_by_taxon_for_marginal[tid] = entries
+        concept_forms_by_taxon[tid] = cmap
+
+    phoneme_classes = (
+        {
+            cls_spec.class_id: cls_spec.members
+            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
+        }
+        if workspace.wordlist_input.leaf_phoneme_classes is not None
+        else None
+    )
+    engine = ForwardRuleEngine(
+        phoneme_classes=phoneme_classes,
+        candidate_inventory=sorted(inv_tokens),
+    )
+    compiled_by_edge: dict[str, tuple[Any, ...]] = {
+        edge_key: _compile_rules(engine, edge_rules)
+        for edge_key, edge_rules in snap.branch_rules.items()
+    }
+    cons_reports = compute_child_conservatism_reports(
+        {
+            tid: [segs for _cid, segs in entries]
+            for tid, entries in forms_by_taxon_for_marginal.items()
+        },
+        concept_forms_by_taxon=concept_forms_by_taxon,
+    )
+    all_marginals = compute_marginal_segment_profiles(
+        forms_by_taxon_for_marginal,
+        conservatism_reports=cons_reports,
+    )
+
+    ctx = _LoanStratumWorkspaceContext(
+        leaf_forms_all=leaf_forms_all,
+        inv_tokens=frozenset(inv_tokens),
+        phoneme_classes=phoneme_classes,
+        engine=engine,
+        compiled_by_edge=compiled_by_edge,
+        all_marginals=all_marginals,
+    )
+    _LOAN_STRATUM_CACHE[key] = (
+        weakref.ref(workspace),
+        weakref.ref(snap),
+        ctx,
+    )
+    while len(_LOAN_STRATUM_CACHE) > _LOAN_STRATUM_CACHE_MAXSIZE:
+        _LOAN_STRATUM_CACHE.popitem(last=False)
+    return ctx
+
+
+def _compiled_path_rules(
+    path: Sequence[str],
+    compiled_by_edge: dict[str, tuple[Any, ...]],
+) -> tuple[Any, ...]:
+    out: list[Any] = []
+    for idx in range(len(path) - 1):
+        out.extend(compiled_by_edge.get(f"{path[idx]}->{path[idx + 1]}", ()))
+    return tuple(out)
+
+
 def check_loan_stratum(
     workspace: FamilyWorkspace,
     *,
@@ -601,17 +730,16 @@ def check_loan_stratum(
     recipient_taxon = form.taxon_id
     concept_id = form.concept_id
 
+    ctx = _get_loan_stratum_context(workspace, snap)
+
     # Resolve target form active segments WITH exclude_borrowed=False so diagnostic works
     # both before and after mark_borrowing(status="borrowed", donor="?").
-    rec_forms_map, _ = resolve_leaf_active_forms(
-        workspace,
-        recipient_taxon,
-        concept_ids=(concept_id,),
-        exclude_borrowed=False,
-        apply_morpheme_patterns=True,
-    )
     resolved_target = next(
-        (rf for rf in rec_forms_map.get(concept_id, []) if rf.form_id == form_id),
+        (
+            rf
+            for rf in ctx.leaf_forms_all.get(recipient_taxon, {}).get(concept_id, ())
+            if rf.form_id == form_id
+        ),
         None,
     )
     observed_phon = (
@@ -660,46 +788,34 @@ def check_loan_stratum(
             )
         ]
 
-    # Collect recipient lineage rules & compile
+    # Collect recipient lineage rules & reuse cached compiled rules (falling back to a
+    # one-off engine only if observed_phon carries a relic-archaism token outside inv_tokens).
+    rec_path = _lineage_path_from_root(snap, recipient_taxon)
     rec_lineage = _lineage_rules(snap, recipient_taxon)
     rec_rule_objs = tuple(r for _, r in rec_lineage)
     rec_rule_ids = tuple(r.rule_id for r in rec_rule_objs)
 
-    # Gather all visible tokens across active leaf forms for ForwardRuleEngine inventory
-    forms_by_taxon_for_marginal: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
-    inv_tokens: set[str] = set(observed_phon)
-    for tid in sorted(workspace.taxa_by_id):
-        lf_map, _ = resolve_leaf_active_forms(
-            workspace, tid, exclude_borrowed=False, apply_morpheme_patterns=True
+    use_ctx_engine = all(tok in ctx.inv_tokens for tok in observed_phon)
+    if use_ctx_engine:
+        engine = ctx.engine
+        compiled_by_edge = ctx.compiled_by_edge
+    else:
+        engine = ForwardRuleEngine(
+            phoneme_classes=ctx.phoneme_classes,
+            candidate_inventory=sorted(ctx.inv_tokens | set(observed_phon)),
         )
-        entries: list[tuple[str, tuple[str, ...]]] = []
-        for cid, flist in sorted(lf_map.items()):
-            for rf in flist:
-                phon = rf.phonetic_segments
-                entries.append((cid, phon))
-                inv_tokens.update(phon)
-        forms_by_taxon_for_marginal[tid] = entries
-
-    phoneme_classes = (
-        {
-            cls_spec.class_id: cls_spec.members
-            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
+        compiled_by_edge = {
+            edge_key: _compile_rules(engine, edge_rules)
+            for edge_key, edge_rules in snap.branch_rules.items()
         }
-        if workspace.wordlist_input.leaf_phoneme_classes is not None
-        else None
-    )
-    engine = ForwardRuleEngine(
-        phoneme_classes=phoneme_classes,
-        candidate_inventory=sorted(inv_tokens),
-    )
-    compiled_rec = _compile_rules(engine, rec_rule_objs)
+
+    compiled_rec = _compiled_path_rules(rec_path, compiled_by_edge)
     m = len(compiled_rec)
 
     # Inherited baseline: cascade every committed ancestor along rec_path down to recipient_taxon,
     # walking past intermediate ancestors that are quarantined, cluster-exclusive without outgroup
     # witness, or discontinuous with a higher committed ancestor (so inherited_ned reflects true
     # inheritance from above a suspect recipient subclade).
-    rec_path = _lineage_path_from_root(snap, recipient_taxon)
     form_cg_ids: set[str] = {
         cg_id for cg_id, cg in snap.cognate_clusters.items() if form_id in cg.form_ids
     }
@@ -709,12 +825,7 @@ def check_loan_stratum(
         proto_state = snap.node_proto_lexicons.get(anc_id)
         if proto_state is not None and concept_id in proto_state.proto_forms_by_concept:
             anc_segs = _phonetic(proto_state.proto_forms_by_concept[concept_id])
-            sub_rules: list[OrderedSoundRule] = []
-            for s_idx in range(idx, len(rec_path) - 1):
-                sub_rules.extend(
-                    snap.branch_rules.get(f"{rec_path[s_idx]}->{rec_path[s_idx + 1]}", ())
-                )
-            sub_compiled = _compile_rules(engine, sub_rules)
+            sub_compiled = _compiled_path_rules(rec_path[idx:], compiled_by_edge)
             trace = engine.apply_cascade(sub_compiled, anc_segs, concept_id=concept_id)
             exp_phon = _phonetic(trace.predicted_segments)
             anc_cascades[idx] = (
@@ -772,27 +883,23 @@ def check_loan_stratum(
         inherited_anc_idx = idx
         break
 
-    # Exotic segment signals via MarginalSegmentProfile
-    cons_reports = compute_child_conservatism_reports(
-        {tid: [segs for _cid, segs in entries] for tid, entries in forms_by_taxon_for_marginal.items()}
-    )
-    all_marginals = compute_marginal_segment_profiles(
-        forms_by_taxon_for_marginal,
-        conservatism_reports=cons_reports,
-    )
+    # Exotic segment signals via revision-cached MarginalSegmentProfile
     obs_seg_set = set(observed_phon)
     exotic_signals = tuple(
-        mp for mp in all_marginals if mp.segment in obs_seg_set
+        mp for mp in ctx.all_marginals if mp.segment in obs_seg_set
     )
 
-    # Evaluate every candidate donor across donor stages (p) and recipient entry points (q)
-    candidates_scored: list[tuple[tuple[float, int, int, str], LoanStratumCandidate]] = []
+    def _get_donor_dedup_stages(
+        did: str,
+    ) -> dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool]]:
+        cache_slot = (did, concept_id)
+        if use_ctx_engine and cache_slot in ctx.donor_stages_cache:
+            return ctx.donor_stages_cache[cache_slot]
 
-    for did in donors:
         donor_lineage = _lineage_rules(snap, did)
         donor_rule_objs = tuple(r for _, r in donor_lineage)
-        compiled_donor = _compile_rules(engine, donor_rule_objs)
         donor_path = _lineage_path_from_root(snap, did)
+        compiled_donor = _compiled_path_rules(donor_path, compiled_by_edge)
 
         # Build donor stages: (stage_segments, donor_form_id, baked_in_donor_rule_ids, is_cascade_verified)
         stages: list[tuple[tuple[str, ...], str | None, tuple[str, ...], bool]] = []
@@ -801,25 +908,42 @@ def check_loan_stratum(
         # so vacuous donor rules (e.g. E2 q>χ on *pita) are NOT blindly reported as baked in.
         verified_full_donor_applied: tuple[str, ...] | None = None
         root_proto = snap.node_proto_lexicons.get("Root")
-        if compiled_donor and root_proto is not None and concept_id in root_proto.proto_forms_by_concept:
+        if (
+            compiled_donor
+            and root_proto is not None
+            and concept_id in root_proto.proto_forms_by_concept
+        ):
             r_segs = _phonetic(root_proto.proto_forms_by_concept[concept_id])
             dt_full = engine.apply_cascade(compiled_donor, r_segs, concept_id=concept_id)
-            verified_full_donor_applied = tuple(st.rule_id for st in dt_full.steps if st.applied)
+            verified_full_donor_applied = tuple(
+                st.rule_id for st in dt_full.steps if st.applied
+            )
 
         # 1. Surface / committed forms of donor node itself
-        d_forms_map, _ = resolve_node_forms(
-            workspace,
-            did,
-            concept_ids=(concept_id,),
-            exclude_borrowed=True,
-            apply_morpheme_patterns=True,
-        )
-        d_forms: list[ResolvedNodeForm] = list(d_forms_map.get(concept_id, []))
-        if not d_forms and snap.nodes[did].is_leaf:
-            d_forms_all, _ = resolve_leaf_active_forms(
-                workspace, did, concept_ids=(concept_id,), exclude_borrowed=False, apply_morpheme_patterns=True
+        if snap.nodes[did].is_leaf:
+            if did not in ctx.leaf_forms_excl:
+                excl_map, _ = resolve_leaf_active_forms(
+                    workspace, did, exclude_borrowed=True, apply_morpheme_patterns=True
+                )
+                ctx.leaf_forms_excl[did] = excl_map
+            d_forms: list[ResolvedNodeForm] = list(
+                ctx.leaf_forms_excl[did].get(concept_id, ())
             )
-            d_forms = list(d_forms_all.get(concept_id, []))
+            if not d_forms:
+                d_forms = list(ctx.leaf_forms_all.get(did, {}).get(concept_id, ()))
+        else:
+            if cache_slot not in ctx.internal_node_forms_excl:
+                d_forms_map, _ = resolve_node_forms(
+                    workspace,
+                    did,
+                    concept_ids=(concept_id,),
+                    exclude_borrowed=True,
+                    apply_morpheme_patterns=True,
+                )
+                ctx.internal_node_forms_excl[cache_slot] = list(
+                    d_forms_map.get(concept_id, ())
+                )
+            d_forms = ctx.internal_node_forms_excl[cache_slot]
 
         baked_all = tuple(r.rule_id for r in donor_rule_objs)
         for df in d_forms:
@@ -837,13 +961,7 @@ def check_loan_stratum(
             if proto_state is None or concept_id not in proto_state.proto_forms_by_concept:
                 continue
             anc_segs = _phonetic(proto_state.proto_forms_by_concept[concept_id])
-            # Rules from anc_id down to did
-            sub_d_rules: list[OrderedSoundRule] = []
-            for s_idx in range(anc_idx, len(donor_path) - 1):
-                sub_d_rules.extend(
-                    snap.branch_rules.get(f"{donor_path[s_idx]}->{donor_path[s_idx + 1]}", ())
-                )
-            sub_compiled_d = _compile_rules(engine, sub_d_rules)
+            sub_compiled_d = _compiled_path_rules(donor_path[anc_idx:], compiled_by_edge)
             # Evaluate every prefix p = 0..len(sub_compiled_d)
             for p in range(len(sub_compiled_d) + 1):
                 d_trace = engine.apply_cascade(
@@ -853,9 +971,6 @@ def check_loan_stratum(
                 baked = tuple(st.rule_id for st in d_trace.steps if st.applied)
                 stages.append((stage_phon, f"{anc_id}:{concept_id}:p{p}", baked, True))
             break
-
-        if not stages:
-            continue
 
         # Deduplicate identical donor stages: strictly prefer cascade-verified applied rules
         # over blind baked_all, and prefer observed donor form IDs when equally verified!
@@ -868,57 +983,114 @@ def check_loan_stratum(
             prev_fid, prev_baked, prev_verified = prev
             cand_rank = (
                 1 if s_verified else 0,
-                1 if (s_fid in workspace.forms_by_id or (s_fid is not None and not s_fid.endswith(":p0"))) else 0,
+                1
+                if (
+                    s_fid in workspace.forms_by_id
+                    or (s_fid is not None and not s_fid.endswith(":p0"))
+                )
+                else 0,
                 1 if s_fid in workspace.forms_by_id else 0,
                 len(s_baked),
             )
             prev_rank = (
                 1 if prev_verified else 0,
-                1 if (prev_fid in workspace.forms_by_id or (prev_fid is not None and not prev_fid.endswith(":p0"))) else 0,
+                1
+                if (
+                    prev_fid in workspace.forms_by_id
+                    or (prev_fid is not None and not prev_fid.endswith(":p0"))
+                )
+                else 0,
                 1 if prev_fid in workspace.forms_by_id else 0,
                 len(prev_baked),
             )
             if cand_rank > prev_rank:
                 dedup_stages[s_phon] = (s_fid, s_baked, s_verified)
 
+        if use_ctx_engine:
+            ctx.donor_stages_cache[cache_slot] = dedup_stages
+        return dedup_stages
+
+    # Evaluate every candidate donor across donor stages (p) and recipient entry points (q),
+    # memoizing the recipient q=0..m sweep per unique stage_phon across donors.
+    candidates_scored: list[tuple[tuple[float, int, int, str], LoanStratumCandidate]] = []
+    stage_sweep_cache: dict[
+        tuple[str, ...],
+        tuple[
+            float,
+            bool,
+            tuple[str, ...],
+            tuple[str, ...],
+            str | None,
+            str | None,
+            tuple[str, ...],
+        ],
+    ] = {}
+
+    for did in donors:
+        dedup_stages = _get_donor_dedup_stages(did)
+        if not dedup_stages:
+            continue
+
         # For each donor stage, sweep ALL recipient entry points q = 0..m
         best_for_donor: tuple[tuple[float, int, int], LoanStratumCandidate] | None = None
         for stage_phon, (stage_fid, stage_baked, _stage_verified) in dedup_stages.items():
-            q_results: list[tuple[int, float, bool, tuple[str, ...], tuple[str, ...]]] = []
-            for q in range(m + 1):
-                # Loan enters recipient AFTER compiled_rec[:q] and BEFORE compiled_rec[q:]
-                r_trace = engine.apply_cascade(
-                    compiled_rec[q:], stage_phon, concept_id=concept_id
+            cached_sweep = stage_sweep_cache.get(stage_phon)
+            if cached_sweep is None:
+                q_results: list[tuple[int, float, bool, tuple[str, ...], tuple[str, ...]]] = []
+                for q in range(m + 1):
+                    # Loan enters recipient AFTER compiled_rec[:q] and BEFORE compiled_rec[q:]
+                    r_trace = engine.apply_cascade(
+                        compiled_rec[q:], stage_phon, concept_id=concept_id
+                    )
+                    pred_phon = _phonetic(r_trace.predicted_segments)
+                    ned = round(sequence_feature_ned(pred_phon, observed_phon), 6)
+                    exact = pred_phon == observed_phon
+                    undergone = tuple(st.rule_id for st in r_trace.steps if st.applied)
+                    q_results.append((q, ned, exact, pred_phon, undergone))
+
+                best_ned = min(item[1] for item in q_results)
+                optimal = [item for item in q_results if item[1] <= best_ned + 1e-9]
+                q_earliest = min(item[0] for item in optimal)
+                q_latest = max(item[0] for item in optimal)
+
+                # Tightest proven bracket:
+                # - after_rule: last rule before q_earliest (entering before it worsens fit -> PROVEN skipped)
+                # - before_rule: first rule at q_latest (entering after it worsens fit -> PROVEN undergone)
+                suggested_after = rec_rule_ids[q_earliest - 1] if q_earliest > 0 else None
+                suggested_before = rec_rule_ids[q_latest] if q_latest < m else None
+
+                # Also list every recipient rule before q_earliest that would have mutated stage_phon
+                skipped_proven_list: list[str] = []
+                for r_idx in range(q_earliest):
+                    step = engine.apply_rule(compiled_rec[r_idx], stage_phon, form_id=form_id)
+                    if step.applied:
+                        skipped_proven_list.append(compiled_rec[r_idx].rule_id)
+                if suggested_after and suggested_after not in skipped_proven_list:
+                    skipped_proven_list.append(suggested_after)
+
+                # Representative optimal entry point (q_earliest gives undergone rules)
+                rep = next(item for item in optimal if item[0] == q_earliest)
+                _, rep_ned, rep_exact, rep_pred, rep_undergone = rep
+                cached_sweep = (
+                    rep_ned,
+                    rep_exact,
+                    rep_pred,
+                    rep_undergone,
+                    suggested_after,
+                    suggested_before,
+                    tuple(skipped_proven_list),
                 )
-                pred_phon = _phonetic(r_trace.predicted_segments)
-                ned = round(sequence_feature_ned(pred_phon, observed_phon), 6)
-                exact = pred_phon == observed_phon
-                undergone = tuple(st.rule_id for st in r_trace.steps if st.applied)
-                q_results.append((q, ned, exact, pred_phon, undergone))
+                stage_sweep_cache[stage_phon] = cached_sweep
 
-            best_ned = min(item[1] for item in q_results)
-            optimal = [item for item in q_results if item[1] <= best_ned + 1e-9]
-            q_earliest = min(item[0] for item in optimal)
-            q_latest = max(item[0] for item in optimal)
-
-            # Tightest proven bracket:
-            # - after_rule: last rule before q_earliest (entering before it worsens fit -> PROVEN skipped)
-            # - before_rule: first rule at q_latest (entering after it worsens fit -> PROVEN undergone)
-            suggested_after = rec_rule_ids[q_earliest - 1] if q_earliest > 0 else None
-            suggested_before = rec_rule_ids[q_latest] if q_latest < m else None
-
-            # Also list every recipient rule before q_earliest that would have mutated stage_phon
-            skipped_proven: list[str] = []
-            for r_idx in range(q_earliest):
-                step = engine.apply_rule(compiled_rec[r_idx], stage_phon, form_id=form_id)
-                if step.applied:
-                    skipped_proven.append(compiled_rec[r_idx].rule_id)
-            if suggested_after and suggested_after not in skipped_proven:
-                skipped_proven.append(suggested_after)
-
-            # Representative optimal entry point (q_earliest gives undergone rules)
-            rep = next(item for item in optimal if item[0] == q_earliest)
-            _, rep_ned, rep_exact, rep_pred, rep_undergone = rep
+            (
+                rep_ned,
+                rep_exact,
+                rep_pred,
+                rep_undergone,
+                suggested_after,
+                suggested_before,
+                skipped_proven,
+            ) = cached_sweep
 
             baked_report = stage_baked
 
@@ -928,7 +1100,7 @@ def check_loan_stratum(
                 + (", EXACT" if rep_exact else "")
                 + ")"
                 + (f"; donor rules baked in={list(baked_report)}" if baked_report else "")
-                + (f"; skipped recipient rules={skipped_proven}" if skipped_proven else "")
+                + (f"; skipped recipient rules={list(skipped_proven)}" if skipped_proven else "")
                 + (f"; undergone recipient rules={list(rep_undergone)}" if rep_undergone else "")
                 + f"; stratum bracket=({suggested_after or 'start'}, {suggested_before or 'end'})."
             )
@@ -940,7 +1112,7 @@ def check_loan_stratum(
                 feature_ned=rep_ned,
                 exact_match=rep_exact,
                 donor_rules_baked_in=baked_report,
-                recipient_rules_skipped=tuple(skipped_proven),
+                recipient_rules_skipped=skipped_proven,
                 recipient_rules_undergone=rep_undergone,
                 suggested_after_rule=suggested_after,
                 suggested_before_rule=suggested_before,
@@ -999,29 +1171,19 @@ def check_loan_stratum(
             sub_proto_phon = _phonetic(sub_proto)
             co_fids: list[str] = []
             for lid in sorted(sub_leaves):
-                lf_map, _ = resolve_leaf_active_forms(
-                    workspace,
-                    lid,
-                    concept_ids=(concept_id,),
-                    exclude_borrowed=False,
-                    apply_morpheme_patterns=True,
-                )
                 l_path = _lineage_path_from_root(snap, lid)
                 if sub_anc in l_path:
                     s_pos = l_path.index(sub_anc)
-                    l_rules: list[OrderedSoundRule] = []
-                    for r_i in range(s_pos, len(l_path) - 1):
-                        l_rules.extend(
-                            snap.branch_rules.get(f"{l_path[r_i]}->{l_path[r_i + 1]}", ())
-                        )
                     l_pred = _phonetic(
                         engine.apply_cascade(
-                            _compile_rules(engine, l_rules), sub_proto_phon, concept_id=concept_id
+                            _compiled_path_rules(l_path[s_pos:], compiled_by_edge),
+                            sub_proto_phon,
+                            concept_id=concept_id,
                         ).predicted_segments
                     )
                 else:
                     l_pred = sub_proto_phon
-                for rf in lf_map.get(concept_id, ()):
+                for rf in ctx.leaf_forms_all.get(lid, {}).get(concept_id, ()):
                     if rf.form_id == form_id:
                         co_fids.append(rf.form_id)
                         continue

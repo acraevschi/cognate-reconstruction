@@ -327,6 +327,17 @@ def inspect_cognate_candidates(
         phoneme_classes=phoneme_classes,
         candidate_inventory=all_tokens,
     )
+    compiled_by_edge: dict[str, tuple[Any, ...]] = {
+        edge_key: _compile_rules_safe(engine, edge_rules)
+        for edge_key, edge_rules in snap.branch_rules.items()
+    }
+
+    def _compiled_path_rules(path: Sequence[str]) -> tuple[Any, ...]:
+        out: list[Any] = []
+        for idx in range(len(path) - 1):
+            out.extend(compiled_by_edge.get(f"{path[idx]}->{path[idx + 1]}", ()))
+        return tuple(out)
+
     proto_by_node: dict[str, dict[str, tuple[str, ...]]] = {
         nid: _draft_or_committed_proto_forms(workspace, nid)
         for nid, node in snap.nodes.items()
@@ -385,6 +396,60 @@ def inspect_cognate_candidates(
     for ds in pair_cognate_neds.values():
         ds.sort()
 
+    nearest_proj_cache: dict[
+        tuple[str, str, str | None],
+        tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None,
+    ] = {}
+    all_anc_proj_cache: dict[
+        tuple[str, str, str | None],
+        tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...],
+    ] = {}
+
+    def _project_from_all_ancestors(
+        leaf_id: str,
+        concept_id: str,
+        *,
+        strictly_above_node: str | None = None,
+    ) -> tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...]:
+        """Return ``((anc_id, proto_segs, predicted_segs, applied_rule_ids), ...)``
+        from nearest committed/drafted ancestor strictly above ``strictly_above_node`` up to ``Root``."""
+        cache_key = (leaf_id, concept_id, strictly_above_node)
+        cached = all_anc_proj_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        start_node = strictly_above_node if strictly_above_node is not None else leaf_id
+        cur = snap.nodes[start_node].parent_id if start_node in snap.nodes else None
+        results: list[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = []
+        while cur is not None:
+            p_segs = proto_by_node.get(cur, {}).get(concept_id)
+            if p_segs:
+                p_phon = tuple(
+                    t for t in p_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                # Witness-relative stub filter: skip degenerate 1-segment reconstructed proto
+                # stubs (e.g. ['l'] from lahuji) only when attesting witnesses have median
+                # length >= 2.5, preserving genuine monosegmental roots (*o, *i, *a).
+                if not p_phon or (len(p_phon) < 2 and _median_witness_len(cur, concept_id) >= 2.5):
+                    cur = snap.nodes[cur].parent_id
+                    continue
+                path = _lineage_path(snap, cur, leaf_id)
+                if path is not None:
+                    compiled = _compiled_path_rules(path)
+                    trace = engine.apply_cascade(compiled, p_segs, concept_id=concept_id)
+                    applied = tuple(st.rule_id for st in trace.steps if st.applied)
+                    pred_phon = tuple(
+                        t for t in trace.predicted_segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    )
+                    results.append((cur, p_segs, pred_phon, applied))
+            cur = snap.nodes[cur].parent_id
+
+        res_tuple = tuple(results)
+        all_anc_proj_cache[cache_key] = res_tuple
+        if cache_key not in nearest_proj_cache:
+            nearest_proj_cache[cache_key] = res_tuple[0] if res_tuple else None
+        return res_tuple
+
     def _project_from_nearest_ancestor(
         leaf_id: str,
         concept_id: str,
@@ -392,6 +457,9 @@ def inspect_cognate_candidates(
         strictly_above_node: str | None = None,
     ) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None:
         """Return ``(anc_id, proto_segs, predicted_segs, applied_rule_ids)`` from nearest ancestor with proto."""
+        cache_key = (leaf_id, concept_id, strictly_above_node)
+        if cache_key in nearest_proj_cache:
+            return nearest_proj_cache[cache_key]
         start_node = strictly_above_node if strictly_above_node is not None else leaf_id
         cur = snap.nodes[start_node].parent_id if start_node in snap.nodes else None
         while cur is not None:
@@ -408,14 +476,17 @@ def inspect_cognate_candidates(
                     continue
                 path = _lineage_path(snap, cur, leaf_id)
                 if path is not None:
-                    compiled = _compile_rules_safe(engine, _path_ordered_rules(snap, path))
+                    compiled = _compiled_path_rules(path)
                     trace = engine.apply_cascade(compiled, p_segs, concept_id=concept_id)
                     applied = tuple(st.rule_id for st in trace.steps if st.applied)
                     pred_phon = tuple(
                         t for t in trace.predicted_segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
                     )
-                    return cur, p_segs, pred_phon, applied
+                    res = (cur, p_segs, pred_phon, applied)
+                    nearest_proj_cache[cache_key] = res
+                    return res
             cur = snap.nodes[cur].parent_id
+        nearest_proj_cache[cache_key] = None
         return None
 
     def _is_direct_sister(taxon_a: str, taxon_b: str) -> bool:
@@ -632,7 +703,9 @@ def inspect_cognate_candidates(
         concept_id: str,
     ) -> bool:
         """Return True iff target_node's closer sisters inside parent(target_node) share a
-        different native cognate cluster with outgroups outside parent(target_node)."""
+        different native cognate cluster with outgroups outside parent(target_node),
+        without target_node sharing target_cg_id with sisters or strictly outnumbering
+        sister independent outgroup lineages."""
         t_node = snap.nodes.get(target_node)
         if t_node is None or t_node.parent_id is None:
             return False
@@ -643,22 +716,76 @@ def inspect_cognate_candidates(
         outgroup_leaves = all_leaf_set - parent_leaves
         if not sister_leaves or not outgroup_leaves:
             return False
-        sister_other_cgs = {
+
+        sister_all_cgs = {
             form_to_cluster[rf.form_id].cluster_id
             for tid in sister_leaves
             for rf in by_taxon_concept.get(tid, {}).get(concept_id, ())
             if rf.form_id in form_to_cluster
-            and form_to_cluster[rf.form_id].cluster_id != target_cg_id
         }
+        # Guard 1 (partial-sister retention): if any sister leaf inside parent(target_node)
+        # retains target_cg_id, target_node did NOT replace parent(target_node).
+        if target_cg_id is not None and target_cg_id in sister_all_cgs:
+            return False
+
+        sister_other_cgs = (
+            sister_all_cgs - {target_cg_id}
+            if target_cg_id is not None
+            else sister_all_cgs
+        )
         if not sister_other_cgs:
             return False
-        outgroup_cgs = {
-            form_to_cluster[rf.form_id].cluster_id
-            for tid in outgroup_leaves
-            for rf in by_taxon_concept.get(tid, {}).get(concept_id, ())
-            if rf.form_id in form_to_cluster
-        }
-        return bool(sister_other_cgs & outgroup_cgs)
+
+        # Partition outgroup_leaves into independent top-level outgroup lineages (highest
+        # ancestor of each outgroup leaf that is not an ancestor of parent_id).
+        parent_ancestors: set[str] = set()
+        cur_a: str | None = parent_id
+        while cur_a is not None and cur_a not in parent_ancestors:
+            parent_ancestors.add(cur_a)
+            a_node = snap.nodes.get(cur_a)
+            cur_a = a_node.parent_id if a_node is not None else None
+
+        outgroup_clades_by_cg: dict[str, set[str]] = defaultdict(set)
+        for tid in outgroup_leaves:
+            clade_rep = tid
+            cur_o: str | None = tid
+            seen_o: set[str] = set()
+            while cur_o is not None and cur_o not in seen_o:
+                seen_o.add(cur_o)
+                o_node = snap.nodes.get(cur_o)
+                if (
+                    o_node is None
+                    or o_node.parent_id is None
+                    or o_node.parent_id in parent_ancestors
+                ):
+                    clade_rep = cur_o
+                    break
+                cur_o = o_node.parent_id
+            for rf in by_taxon_concept.get(tid, {}).get(concept_id, ()):
+                if rf.form_id in form_to_cluster:
+                    outgroup_clades_by_cg[form_to_cluster[rf.form_id].cluster_id].add(
+                        clade_rep
+                    )
+
+        shared_sister_cgs = sister_other_cgs & set(outgroup_clades_by_cg)
+        if not shared_sister_cgs:
+            return False
+
+        # Guard 2 (independent outgroup-lineage count, strictly no raw leaf-count tiebreak):
+        # if target_cg_id spans >= 2 independent outgroup lineages and strictly more than
+        # every shared sister cluster, target_cg_id is ancestral (the sister replaced parent_id).
+        if target_cg_id is not None:
+            target_outgroup_clades = len(outgroup_clades_by_cg.get(target_cg_id, ()))
+            max_sister_outgroup_clades = max(
+                len(outgroup_clades_by_cg[cg_id]) for cg_id in shared_sister_cgs
+            )
+            if (
+                target_outgroup_clades >= 2
+                and target_outgroup_clades > max_sister_outgroup_clades
+            ):
+                return False
+
+        return True
 
     if candidate_subclades:
         for cid in sorted(target_set):
@@ -695,29 +822,108 @@ def inspect_cognate_candidates(
                 if not stem_coherent:
                     continue
 
-                # Project C's forms from committed ancestor STRICTLY ABOVE clade_id.
-                c_projs: list[tuple[ResolvedNodeForm, str, tuple[str, ...], float]] = []
+                # Project C's forms from ALL committed/drafted ancestors STRICTLY ABOVE clade_id.
+                anc_order_above: list[str] = []
+                anc_projs_by_anc: dict[
+                    str, list[tuple[ResolvedNodeForm, str, tuple[str, ...], float]]
+                ] = defaultdict(list)
                 for rf in c_forms:
-                    proj = _project_from_nearest_ancestor(
+                    for anc_id, _, pred_phon, _ in _project_from_all_ancestors(
                         rf.taxon_id, cid, strictly_above_node=clade_id
-                    )
-                    if proj is not None:
-                        anc_id, _, pred_phon, _ = proj
+                    ):
+                        if anc_id not in anc_projs_by_anc:
+                            anc_order_above.append(anc_id)
                         f_ned = round(
                             sequence_feature_ned(pred_phon, rf.phonetic_segments), 6
                         )
-                        c_projs.append((rf, anc_id, pred_phon, f_ned))
+                        anc_projs_by_anc[anc_id].append((rf, anc_id, pred_phon, f_ned))
 
-                c_fails_above = bool(c_projs) and (
-                    min(item[3] for item in c_projs) >= OUTLIER_FORWARD_NED_THRESHOLD
+                # Native-retention guard: if EVERY committed ancestor strictly above clade_id
+                # derives clade_id regularly (e.g. NED=0.00 from both Proto_LongV and Root),
+                # clade_id is natively inherited and must never be accused as a subclade loan.
+                c_regular_all_above = bool(anc_order_above) and all(
+                    min(item[3] for item in anc_projs_by_anc[anc_id]) < 0.15
+                    and max(item[3] for item in anc_projs_by_anc[anc_id])
+                    < OUTLIER_FORWARD_NED_THRESHOLD
+                    for anc_id in anc_order_above
                 )
+                if c_regular_all_above:
+                    continue
+
+                # Detect failure from ANY committed ancestor strictly above clade_id (so a true
+                # subclade loan stays detected even when an immediate superclade was corrupted
+                # from the loan while Root/higher superclade retains the native form).
+                failing_anc_id = next(
+                    (
+                        anc_id
+                        for anc_id in anc_order_above
+                        if min(item[3] for item in anc_projs_by_anc[anc_id])
+                        >= OUTLIER_FORWARD_NED_THRESHOLD
+                    ),
+                    None,
+                )
+                # Track the highest committed ancestor strictly below failing_anc_id that
+                # derives clade_id regularly. If clade_id derives regularly from an
+                # intermediate superclade reg_anc (e.g. Proto_LongV) and only fails a higher
+                # ancestor (e.g. Root), then:
+                #   (1) if a sister inside reg_anc shares the exact same cluster/stem, the
+                #       trait belongs to reg_anc as a whole rather than clade_id alone; and
+                #   (2) any corroborating external donor must lie strictly outside reg_anc
+                #       (never a co-descendant sister inside reg_anc!).
+                donor_exclude_leaves = c_leaves
+                if failing_anc_id is not None and anc_order_above:
+                    fail_pos = anc_order_above.index(failing_anc_id)
+                    highest_reg_below_fail: str | None = None
+                    for reg_cand in anc_order_above[:fail_pos]:
+                        if (
+                            min(item[3] for item in anc_projs_by_anc[reg_cand]) < 0.15
+                            and max(item[3] for item in anc_projs_by_anc[reg_cand])
+                            < OUTLIER_FORWARD_NED_THRESHOLD
+                        ):
+                            highest_reg_below_fail = reg_cand
+                    if highest_reg_below_fail is not None:
+                        reg_leaves = workspace.descendant_leaves(highest_reg_below_fail)
+                        reg_sister_leaves = reg_leaves - c_leaves
+                        sister_shares_trait = False
+                        for sid in reg_sister_leaves:
+                            for srf in by_taxon_concept.get(sid, {}).get(cid, ()):
+                                s_cg = form_to_cluster.get(srf.form_id)
+                                if (
+                                    shared_cg_id is not None
+                                    and s_cg is not None
+                                    and s_cg.cluster_id == shared_cg_id
+                                ):
+                                    sister_shares_trait = True
+                                    break
+                                if srf.phonetic_segments and any(
+                                    sequence_feature_ned(
+                                        cf.phonetic_segments, srf.phonetic_segments
+                                    )
+                                    <= 0.20
+                                    for cf in c_forms
+                                ):
+                                    sister_shares_trait = True
+                                    break
+                            if sister_shares_trait:
+                                break
+                        if sister_shares_trait:
+                            continue
+                        donor_exclude_leaves = reg_leaves
+
+                c_projs: list[tuple[ResolvedNodeForm, str, tuple[str, ...], float]] = (
+                    anc_projs_by_anc[failing_anc_id]
+                    if failing_anc_id is not None
+                    else (anc_projs_by_anc[anc_order_above[0]] if anc_order_above else [])
+                )
+                c_fails_above = failing_anc_id is not None
                 c_replaced = _lineage_replaced_superclade(clade_id, shared_cg_id, cid)
 
-                # Evaluate external donor candidates strictly outside clade_id.
+                # Evaluate external donor candidates strictly outside clade_id (and outside
+                # any regular intermediate superclade below failing_anc_id).
                 ext_forms = [
                     rf
                     for rf in c_all_forms
-                    if rf.taxon_id not in c_leaves and rf.phonetic_segments
+                    if rf.taxon_id not in donor_exclude_leaves and rf.phonetic_segments
                 ]
                 if not ext_forms:
                     continue
@@ -831,7 +1037,11 @@ def inspect_cognate_candidates(
                     f"monophyletic subclade loan candidate on {clade_id} "
                     f"(co_recipients={list(co_fids)})"
                 ]
-                if rep_pred is not None and rep_fwd_ned is not None:
+                if (
+                    rep_pred is not None
+                    and rep_fwd_ned is not None
+                    and rep_fwd_ned >= OUTLIER_FORWARD_NED_THRESHOLD
+                ):
                     reason_parts.append(
                         f"failed derivation from {rep_anc} above {clade_id} "
                         f"(predicted '{''.join(rep_pred)}' vs observed "
@@ -1420,7 +1630,7 @@ def inspect_cognate_candidates(
                     path = _lineage_path(snap, anc_id, probe_tid)
                     if path is None:
                         continue
-                    compiled = _compile_rules_safe(engine, _path_ordered_rules(snap, path))
+                    compiled = _compiled_path_rules(path)
                     trace = engine.apply_cascade(compiled, p_segs, concept_id=src_cid)
                     pred_phon = tuple(
                         t for t in trace.predicted_segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
@@ -1446,10 +1656,7 @@ def inspect_cognate_candidates(
                         snap.nodes[probe_tid].parent_id if probe_tid in snap.nodes else None
                     )
                     leaf_edge_rules = (
-                        _compile_rules_safe(
-                            engine,
-                            snap.branch_rules.get(f"{parent_of_probe}->{probe_tid}", ()),
-                        )
+                        compiled_by_edge.get(f"{parent_of_probe}->{probe_tid}", ())
                         if parent_of_probe is not None
                         else ()
                     )

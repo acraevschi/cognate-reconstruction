@@ -1947,6 +1947,14 @@ def _rules_empirically_interact(
     engine: ForwardRuleEngine | None = None,
     syllable_grammar: SyllableGrammar | None = None,
     tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+    tone_constraint_config: Mapping[str, Any] | None = None,
+    active_stress_policy: str | None = None,
+    syllable_grammar_b: SyllableGrammar | None = None,
+    tone_inventory_b: Sequence[str] | Mapping[str, str] | None = None,
+    tone_constraint_config_b: Mapping[str, Any] | None = None,
+    active_stress_policy_b: str | None = None,
+    parsed_a: ParsedForwardRule | None = None,
+    parsed_b: ParsedForwardRule | None = None,
 ) -> bool:
     """Decide whether ordered true rule pair ``(r_a, r_b)`` is empirically order-identifiable."""
     ta, oa, ca = alpha_a
@@ -1961,34 +1969,79 @@ def _rules_empirically_interact(
         "tonogenesis_coda",
     }
 
-    alphabet_interaction = bool(
+    alphabet_overlap = bool(
         (oa & (tb | cb))
         or (ta & (tb | ob | cb))
         or (ob & (ta | ca))
         or (tb & ca)
-        or (
-            (r_a.operation in structural_ops or r_b.operation in structural_ops)
-            and bool(concepts_a & concepts_b)
-        )
     )
-    if not alphabet_interaction:
-        return False
-
-    # Empirically order-identifiable if they co-affect at least one concept OR swapping order alters output
-    if concepts_a & concepts_b:
-        return True
+    has_structural_op = (
+        r_a.operation in structural_ops or r_b.operation in structural_ops
+    )
+    alphabet_interaction = bool(
+        alphabet_overlap or (has_structural_op and bool(concepts_a & concepts_b))
+    )
 
     eng = engine if engine is not None else _build_forward_engine_for_catalog(catalog)
-    parsed_a, _ = _parse_dsl_with_forward_engine(
-        eng, r_a.dsl_projection, r_a.operation, explicit_mapping=r_a.explicit_mapping, rule_id=r_a.rule_id
-    )
-    parsed_b, _ = _parse_dsl_with_forward_engine(
-        eng, r_b.dsl_projection, r_b.operation, explicit_mapping=r_b.explicit_mapping, rule_id=r_b.rule_id
-    )
-    if parsed_a is None or parsed_b is None:
+    p_a = parsed_a
+    if p_a is None:
+        p_a, _ = _parse_dsl_with_forward_engine(
+            eng,
+            r_a.dsl_projection,
+            r_a.operation,
+            explicit_mapping=r_a.explicit_mapping,
+            rule_id=r_a.rule_id,
+        )
+    p_b = parsed_b
+    if p_b is None:
+        p_b, _ = _parse_dsl_with_forward_engine(
+            eng,
+            r_b.dsl_projection,
+            r_b.operation,
+            explicit_mapping=r_b.explicit_mapping,
+            rule_id=r_b.rule_id,
+        )
+
+    # Fallback for non-DSL / abstract prosodic rules that cannot be parsed into ForwardRuleEngine.
+    if p_a is None or p_b is None:
+        return bool(alphabet_interaction and (concepts_a & concepts_b))
+
+    def _is_prosody_or_tone_coupled(pr: ParsedForwardRule) -> bool:
+        return bool(
+            pr.coupled_tone_value
+            or pr.tone_split_high
+            or pr.tone_split_low
+            or pr.coupled_register_value
+            or pr.environment_prosodic_anchor
+            or pr.syllable_grammar_overrides
+        )
+
+    if not (
+        alphabet_overlap
+        or has_structural_op
+        or _is_prosody_or_tone_coupled(p_a)
+        or _is_prosody_or_tone_coupled(p_b)
+    ):
         return False
 
-    for concept_id, toks in parent_forms.items():
+    # Fallback when a synthetic fixture supplies no parent/stage forms at all.
+    if not parent_forms:
+        return bool(alphabet_interaction and (concepts_a & concepts_b))
+
+    gram_b = syllable_grammar_b if syllable_grammar_b is not None else syllable_grammar
+    tone_inv_b = tone_inventory_b if tone_inventory_b is not None else tone_inventory
+    tone_cfg_b = (
+        tone_constraint_config_b
+        if tone_constraint_config_b is not None
+        else tone_constraint_config
+    )
+    stress_b = (
+        active_stress_policy_b
+        if active_stress_policy_b is not None
+        else active_stress_policy
+    )
+
+    for _concept_id, toks in parent_forms.items():
         ab_mid, _ = _apply_dsl_rule_to_tokens(
             toks,
             r_a.dsl_projection,
@@ -1996,20 +2049,11 @@ def _rules_empirically_interact(
             catalog,
             explicit_mapping=r_a.explicit_mapping,
             engine=eng,
-            parsed_rule=parsed_a,
+            parsed_rule=p_a,
             syllable_grammar=syllable_grammar,
             tone_inventory=tone_inventory,
-        )
-        ab_out, _ = _apply_dsl_rule_to_tokens(
-            ab_mid,
-            r_b.dsl_projection,
-            r_b.operation,
-            catalog,
-            explicit_mapping=r_b.explicit_mapping,
-            engine=eng,
-            parsed_rule=parsed_b,
-            syllable_grammar=syllable_grammar,
-            tone_inventory=tone_inventory,
+            tone_constraint_config=tone_constraint_config,
+            active_stress_policy=active_stress_policy,
         )
         ba_mid, _ = _apply_dsl_rule_to_tokens(
             toks,
@@ -2018,20 +2062,47 @@ def _rules_empirically_interact(
             catalog,
             explicit_mapping=r_b.explicit_mapping,
             engine=eng,
-            parsed_rule=parsed_b,
-            syllable_grammar=syllable_grammar,
-            tone_inventory=tone_inventory,
+            parsed_rule=p_b,
+            syllable_grammar=gram_b,
+            tone_inventory=tone_inv_b,
+            tone_constraint_config=tone_cfg_b,
+            active_stress_policy=stress_b,
         )
-        ba_out, _ = _apply_dsl_rule_to_tokens(
-            ba_mid,
-            r_a.dsl_projection,
-            r_a.operation,
-            catalog,
-            explicit_mapping=r_a.explicit_mapping,
-            engine=eng,
-            parsed_rule=parsed_a,
-            syllable_grammar=syllable_grammar,
-            tone_inventory=tone_inventory,
+        if ab_mid == toks and ba_mid == toks:
+            continue
+        ab_out = (
+            ba_mid
+            if ab_mid == toks
+            else _apply_dsl_rule_to_tokens(
+                ab_mid,
+                r_b.dsl_projection,
+                r_b.operation,
+                catalog,
+                explicit_mapping=r_b.explicit_mapping,
+                engine=eng,
+                parsed_rule=p_b,
+                syllable_grammar=gram_b,
+                tone_inventory=tone_inv_b,
+                tone_constraint_config=tone_cfg_b,
+                active_stress_policy=stress_b,
+            )[0]
+        )
+        ba_out = (
+            ab_mid
+            if ba_mid == toks
+            else _apply_dsl_rule_to_tokens(
+                ba_mid,
+                r_a.dsl_projection,
+                r_a.operation,
+                catalog,
+                explicit_mapping=r_a.explicit_mapping,
+                engine=eng,
+                parsed_rule=p_a,
+                syllable_grammar=syllable_grammar,
+                tone_inventory=tone_inventory,
+                tone_constraint_config=tone_constraint_config,
+                active_stress_policy=active_stress_policy,
+            )[0]
         )
         if ab_out != ba_out:
             return True
@@ -2303,7 +2374,21 @@ def evaluate_branch_rules_axis(
         true_exts: list[frozenset[tuple[str, str, str]]] = []
         true_concepts_list: list[frozenset[str]] = []
         true_alphas: list[tuple[frozenset[str], frozenset[str], frozenset[str]]] = []
+        track_interact_stages = len(path_true_rules) >= 2
+        stage_forms_before_rule: list[dict[str, tuple[str, ...]]] = []
+        true_rule_eval_ctx: list[
+            tuple[
+                SyllableGrammar,
+                Sequence[str] | Mapping[str, str] | None,
+                Mapping[str, Any] | None,
+                str | None,
+                ParsedForwardRule | None,
+            ]
+        ] = []
         cur_true_forms = dict(base_true_forms)
+        interact_forms: dict[str, tuple[str, ...]] = (
+            dict(base_true_forms) if track_interact_stages else {}
+        )
         cur_true_branch_id: str | None = None
         cur_true_grammar: SyllableGrammar = (
             branch_default_grammar
@@ -2313,11 +2398,11 @@ def evaluate_branch_rules_axis(
         cur_true_stress_policy: str | None = _resolve_node_stress_policy(truth, true_parent)
         cur_true_prosody_cursor = 0
         if (
-            has_missing_ext
-            and cur_true_stress_policy in _DETERMINISTIC_STRESS_POLICIES
-            and cur_true_forms
+            cur_true_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+            and base_true_forms
+            and (has_missing_ext or track_interact_stages)
         ):
-            cur_true_forms = {
+            seeded_initial_forms = {
                 cid: (
                     fwd_engine._apply_stress_policy_to_segments(
                         toks,
@@ -2327,8 +2412,12 @@ def evaluate_branch_rules_axis(
                     if toks and not any(has_stress_mark(t) for t in toks)
                     else toks
                 )
-                for cid, toks in cur_true_forms.items()
+                for cid, toks in base_true_forms.items()
             }
+            if has_missing_ext:
+                cur_true_forms = dict(seeded_initial_forms)
+            if track_interact_stages:
+                interact_forms = dict(seeded_initial_forms)
 
         for tr in path_true_rules:
             if tr.branch_id != cur_true_branch_id:
@@ -2349,23 +2438,35 @@ def evaluate_branch_rules_axis(
                     truth, tb_parent or true_parent
                 )
                 cur_true_prosody_cursor = 0
-                if (
-                    has_missing_ext
-                    and cur_true_stress_policy in _DETERMINISTIC_STRESS_POLICIES
-                    and cur_true_forms
-                ):
-                    cur_true_forms = {
-                        cid: (
-                            fwd_engine._apply_stress_policy_to_segments(
-                                toks,
-                                cur_true_stress_policy,
-                                syllable_grammar=cur_true_grammar,
+                if track_interact_stages and tb_parent and true_proto_by_node.get(tb_parent):
+                    interact_forms = dict(true_proto_by_node[tb_parent])
+                if cur_true_stress_policy in _DETERMINISTIC_STRESS_POLICIES:
+                    if has_missing_ext and cur_true_forms:
+                        cur_true_forms = {
+                            cid: (
+                                fwd_engine._apply_stress_policy_to_segments(
+                                    toks,
+                                    cur_true_stress_policy,
+                                    syllable_grammar=cur_true_grammar,
+                                )
+                                if toks and not any(has_stress_mark(t) for t in toks)
+                                else toks
                             )
-                            if toks and not any(has_stress_mark(t) for t in toks)
-                            else toks
-                        )
-                        for cid, toks in cur_true_forms.items()
-                    }
+                            for cid, toks in cur_true_forms.items()
+                        }
+                    if track_interact_stages and interact_forms:
+                        interact_forms = {
+                            cid: (
+                                fwd_engine._apply_stress_policy_to_segments(
+                                    toks,
+                                    cur_true_stress_policy,
+                                    syllable_grammar=cur_true_grammar,
+                                )
+                                if toks and not any(has_stress_mark(t) for t in toks)
+                                else toks
+                            )
+                            for cid, toks in interact_forms.items()
+                        }
 
             # Chronologically replay any mid-branch prosody_shift / tone_loss events up to tr.step_order.
             tb_prosody_evs = truth_prosody_timeline_by_branch.get(tr.branch_id, ())
@@ -2381,11 +2482,11 @@ def evaluate_branch_rules_axis(
                         pev_t, cur_true_grammar, cur_true_stress_policy
                     )
                 )
-                if has_missing_ext and cur_true_forms:
-                    if raw_new_stress is not None and raw_new_stress in (
-                        *_DETERMINISTIC_STRESS_POLICIES,
-                        "none",
-                    ):
+                if raw_new_stress is not None and raw_new_stress in (
+                    *_DETERMINISTIC_STRESS_POLICIES,
+                    "none",
+                ):
+                    if has_missing_ext and cur_true_forms:
                         cur_true_forms = {
                             cid: fwd_engine._apply_stress_policy_to_segments(
                                 toks,
@@ -2394,10 +2495,20 @@ def evaluate_branch_rules_axis(
                             )
                             for cid, toks in cur_true_forms.items()
                         }
-                    elif (
-                        cur_true_grammar != prev_gram
-                        and cur_true_stress_policy in _DETERMINISTIC_STRESS_POLICIES
-                    ):
+                    if track_interact_stages and interact_forms:
+                        interact_forms = {
+                            cid: fwd_engine._apply_stress_policy_to_segments(
+                                toks,
+                                raw_new_stress,
+                                syllable_grammar=cur_true_grammar,
+                            )
+                            for cid, toks in interact_forms.items()
+                        }
+                elif (
+                    cur_true_grammar != prev_gram
+                    and cur_true_stress_policy in _DETERMINISTIC_STRESS_POLICIES
+                ):
+                    if has_missing_ext and cur_true_forms:
                         cur_true_forms = {
                             cid: (
                                 fwd_engine._apply_stress_policy_to_segments(
@@ -2409,6 +2520,19 @@ def evaluate_branch_rules_axis(
                                 else toks
                             )
                             for cid, toks in cur_true_forms.items()
+                        }
+                    if track_interact_stages and interact_forms:
+                        interact_forms = {
+                            cid: (
+                                fwd_engine._apply_stress_policy_to_segments(
+                                    toks,
+                                    cur_true_stress_policy,
+                                    syllable_grammar=cur_true_grammar,
+                                )
+                                if toks and any(has_stress_mark(t) for t in toks)
+                                else toks
+                            )
+                            for cid, toks in interact_forms.items()
                         }
 
             tr_grammar = cur_true_grammar
@@ -2429,6 +2553,54 @@ def evaluate_branch_rules_axis(
                 fallback_node_id=true_parent,
             )
             ext_rec = rule_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
+            parsed_tr_stage: ParsedForwardRule | None = None
+            parsed_tr_err: str | None = None
+            need_parse = (
+                track_interact_stages
+                or (ext_rec is not None and has_missing_ext)
+                or (
+                    ext_rec is None
+                    and not (truth.rule_extensions is not None and tr.affected_form_count == 0)
+                )
+            )
+            if need_parse:
+                parsed_tr_stage, parsed_tr_err = _parse_dsl_with_forward_engine(
+                    fwd_engine,
+                    tr.dsl_projection,
+                    tr.operation,
+                    explicit_mapping=tr.explicit_mapping,
+                    rule_id=tr.rule_id,
+                )
+
+            if track_interact_stages:
+                stage_forms_before_rule.append(dict(interact_forms))
+                true_rule_eval_ctx.append(
+                    (
+                        tr_grammar,
+                        tr_tone_inv,
+                        tr_tone_cfg,
+                        cur_true_stress_policy,
+                        parsed_tr_stage,
+                    )
+                )
+                if parsed_tr_stage is not None and interact_forms:
+                    interact_forms = {
+                        cid: _apply_dsl_rule_to_tokens(
+                            toks,
+                            tr.dsl_projection,
+                            tr.operation,
+                            catalog,
+                            explicit_mapping=tr.explicit_mapping,
+                            engine=fwd_engine,
+                            parsed_rule=parsed_tr_stage,
+                            syllable_grammar=tr_grammar,
+                            tone_inventory=tr_tone_inv,
+                            tone_constraint_config=tr_tone_cfg,
+                            active_stress_policy=cur_true_stress_policy,
+                        )[0]
+                        for cid, toks in interact_forms.items()
+                    }
+
             if ext_rec is not None:
                 if ext_rec.citation_extension_triples is not None:
                     ext = frozenset(
@@ -2460,31 +2632,23 @@ def evaluate_branch_rules_axis(
                         | {cid for cid, _, _ in ext}
                         | set(event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ()))
                     )
-                if has_missing_ext:
-                    parsed_tr, _ = _parse_dsl_with_forward_engine(
-                        fwd_engine,
-                        tr.dsl_projection,
-                        tr.operation,
-                        explicit_mapping=tr.explicit_mapping,
-                        rule_id=tr.rule_id,
-                    )
-                    if parsed_tr is not None:
-                        cur_true_forms = {
-                            cid: _apply_dsl_rule_to_tokens(
-                                toks,
-                                tr.dsl_projection,
-                                tr.operation,
-                                catalog,
-                                explicit_mapping=tr.explicit_mapping,
-                                engine=fwd_engine,
-                                parsed_rule=parsed_tr,
-                                syllable_grammar=tr_grammar,
-                                tone_inventory=tr_tone_inv,
-                                tone_constraint_config=tr_tone_cfg,
-                                active_stress_policy=cur_true_stress_policy,
-                            )[0]
-                            for cid, toks in cur_true_forms.items()
-                        }
+                if has_missing_ext and parsed_tr_stage is not None:
+                    cur_true_forms = {
+                        cid: _apply_dsl_rule_to_tokens(
+                            toks,
+                            tr.dsl_projection,
+                            tr.operation,
+                            catalog,
+                            explicit_mapping=tr.explicit_mapping,
+                            engine=fwd_engine,
+                            parsed_rule=parsed_tr_stage,
+                            syllable_grammar=tr_grammar,
+                            tone_inventory=tr_tone_inv,
+                            tone_constraint_config=tr_tone_cfg,
+                            active_stress_policy=cur_true_stress_policy,
+                        )[0]
+                        for cid, toks in cur_true_forms.items()
+                    }
                 true_exts.append(ext)
                 true_concepts_list.append(frozenset(ev_cids))
                 true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
@@ -2500,13 +2664,8 @@ def evaluate_branch_rules_axis(
 
             ext = set()
             ev_cids = set(event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ()))
-            parsed_tr, tr_err = _parse_dsl_with_forward_engine(
-                fwd_engine,
-                tr.dsl_projection,
-                tr.operation,
-                explicit_mapping=tr.explicit_mapping,
-                rule_id=tr.rule_id,
-            )
+            parsed_tr = parsed_tr_stage
+            tr_err = parsed_tr_err
             if parsed_tr is None:
                 if tr_err:
                     unparseable_rule_errors[f"truth:{tr.branch_id}:{tr.rule_id}"] = tr_err
@@ -2831,12 +2990,15 @@ def evaluate_branch_rules_axis(
         branch_interacting_inf_ranks: list[int] = []
         branch_matched_interacting_indices: set[int] = set()
         coalesced_branch_matched_interacting_indices: set[int] = set()
-        for a in range(len(path_true_rules)):
+        for a in range(len(path_true_rules) - 1):
             if (path_true_rules[a].branch_id, path_true_rules[a].rule_id) in unobservable_true_keys:
                 continue
+            gram_a, tone_inv_a, tone_cfg_a, stress_a, p_a = true_rule_eval_ctx[a]
+            stage_a_forms = stage_forms_before_rule[a]
             for b in range(a + 1, len(path_true_rules)):
                 if (path_true_rules[b].branch_id, path_true_rules[b].rule_id) in unobservable_true_keys:
                     continue
+                gram_b, tone_inv_b, tone_cfg_b, stress_b, p_b = true_rule_eval_ctx[b]
                 if not _rules_empirically_interact(
                     path_true_rules[a],
                     path_true_rules[b],
@@ -2844,11 +3006,19 @@ def evaluate_branch_rules_axis(
                     true_alphas[b],
                     true_concepts_list[a],
                     true_concepts_list[b],
-                    base_true_forms,
+                    stage_a_forms,
                     catalog,
                     engine=fwd_engine,
-                    syllable_grammar=branch_default_grammar,
-                    tone_inventory=branch_default_tone_inv,
+                    syllable_grammar=gram_a,
+                    tone_inventory=tone_inv_a,
+                    tone_constraint_config=tone_cfg_a,
+                    active_stress_policy=stress_a,
+                    syllable_grammar_b=gram_b,
+                    tone_inventory_b=tone_inv_b,
+                    tone_constraint_config_b=tone_cfg_b,
+                    active_stress_policy_b=stress_b,
+                    parsed_a=p_a,
+                    parsed_b=p_b,
                 ):
                     continue
                 interacting_pair_count += 1
