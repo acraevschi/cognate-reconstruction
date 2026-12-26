@@ -37,6 +37,8 @@ from cognate_reconstruction.ingestion.cldf import (
     load_cldf_wordlist_input,
 )
 from cognate_reconstruction.ingestion.synthphylo import (
+    SynthPhyloOracleNodeConceptSummary,
+    SynthPhyloOracleSummary,
     compute_cldf_directory_sha256,
     load_synthphylo_solver_input,
     load_synthphylo_truth_bundle,
@@ -1888,3 +1890,407 @@ def test_synthphylo_eval_v2_polytomy_rf_chronology_and_loans(tmp_path: Path) -> 
     assert rep_fp_loan.borrowing.by_stratum["early_cryptic"].false_positives == 0
 
     assert out_json_path.is_file()
+
+
+def _enrich_bundle_with_multi_regime_oracle(bundle_root: Path) -> None:
+    """Populate proto_lexicons.json & identifiability_oracle.json with 3 regimes x 3 views.
+
+    Specifically:
+    - ``N_West:CONCEPT_001`` has a subtree-only false tie alternative ``["b", "a", "t", "a"]``
+      with ``bayes_tie_expectation = 0.25`` under ``blind_observed__subtree_only``, which
+      outgroups refute under ``blind_observed__with_outgroups`` (``validated_target``,
+      ``bayes_tie_expectation = 1.0``, no tie alternative).
+    - ``N_Root:CONCEPT_004`` stays partially merged under ``blind_observed__with_outgroups``
+      (``bayes_tie_expectation = 0.5``, ``consistent_tie_upper_bound = 0.8``,
+      ``tie_alternatives = [["b", "a", "k", "u"]]``) while ``oracle_cognacy`` raises it to ``1.0``.
+    - ``N_East:CONCEPT_002`` stays partially merged under ``blind_observed__with_outgroups``
+      (``bayes_tie_expectation = 0.5``, ``consistent_tie_upper_bound = 0.75``) so every clade
+      carries non-trivial ceilings and dropping ``N_East`` clearly separates full-tree vs.
+      matched-clade ceilings and efficiencies.
+    """
+    truth_dir = bundle_root / "truth"
+    proto_path = truth_dir / "proto_lexicons.json"
+    oracle_path = truth_dir / "identifiability_oracle.json"
+
+    proto_raw = json.loads(proto_path.read_text(encoding="utf-8"))
+    for pf in proto_raw["proto_forms"]:
+        nid = pf["node_id"]
+        cid = pf["concept_id"]
+        vbv: list[dict[str, object]] = []
+        for view in ("raw_tokens", "segmental_only", "boundary_stripped_relabel"):
+            for regime in (
+                "blind_observed__subtree_only",
+                "blind_observed__with_outgroups",
+                "oracle_cognacy",
+            ):
+                if nid == "N_West" and cid == "CONCEPT_001" and regime == "blind_observed__subtree_only":
+                    vbv.append(
+                        {
+                            "regime": regime,
+                            "view": view,
+                            "validity": "underdetermined",
+                            "note": "subtree-only false tie refuted by outgroup",
+                            "tie_alternatives": [["b", "a", "t", "a"]],
+                        }
+                    )
+                elif nid == "N_Root" and cid == "CONCEPT_004" and regime != "oracle_cognacy":
+                    vbv.append(
+                        {
+                            "regime": regime,
+                            "view": view,
+                            "validity": "underdetermined",
+                            "note": "partially merged under blind regimes",
+                            "tie_alternatives": [["b", "a", "k", "u"]],
+                        }
+                    )
+                elif nid == "N_East" and cid == "CONCEPT_002" and regime != "oracle_cognacy":
+                    vbv.append(
+                        {
+                            "regime": regime,
+                            "view": view,
+                            "validity": "underdetermined",
+                            "note": "partially merged subclade slot",
+                            "tie_alternatives": [],
+                        }
+                    )
+                else:
+                    vbv.append(
+                        {
+                            "regime": regime,
+                            "view": view,
+                            "validity": "validated_target",
+                            "note": None,
+                            "tie_alternatives": [],
+                        }
+                    )
+        pf["validity_by_view"] = vbv
+    proto_path.write_text(json.dumps(proto_raw, indent=2, sort_keys=True), encoding="utf-8")
+
+    oracle_raw = json.loads(oracle_path.read_text(encoding="utf-8"))
+    for rec in oracle_raw["records"]:
+        nid = rec["node_id"]
+        cid = rec["concept_id"]
+        l1_entries: list[dict[str, object]] = []
+        l2_entries: list[dict[str, object]] = []
+        for view in ("raw_tokens", "segmental_only", "boundary_stripped_relabel"):
+            view_bonus = 0.0 if view == "raw_tokens" else (-0.05 if view == "segmental_only" else -0.10)
+            for regime in (
+                "blind_observed__subtree_only",
+                "blind_observed__with_outgroups",
+                "oracle_cognacy",
+            ):
+                if regime == "blind_observed__subtree_only":
+                    if nid == "N_West" and cid == "CONCEPT_001":
+                        bayes, cons, val = 0.25, 0.50, "underdetermined"
+                    elif nid == "N_Root" and cid == "CONCEPT_004":
+                        bayes, cons, val = 0.25, 0.60, "underdetermined"
+                    elif nid == "N_East" and cid == "CONCEPT_002":
+                        bayes, cons, val = 0.40, 0.70, "underdetermined"
+                    else:
+                        bayes, cons, val = 0.60, 0.80, "validated_target"
+                elif regime == "blind_observed__with_outgroups":
+                    if nid == "N_Root" and cid == "CONCEPT_004":
+                        bayes, cons, val = 0.50, 0.80, "underdetermined"
+                    elif nid == "N_East" and cid == "CONCEPT_002":
+                        bayes, cons, val = 0.50, 0.75, "underdetermined"
+                    elif nid == "N_East":
+                        bayes, cons, val = 0.80, 0.90, "validated_target"
+                    else:
+                        bayes, cons, val = 1.00, 1.00, "validated_target"
+                else:  # oracle_cognacy
+                    bayes, cons, val = 1.00, 1.00, "validated_target"
+
+                bayes_v = max(0.10, round(bayes + view_bonus, 6))
+                cons_v = max(bayes_v, min(1.0, round(cons + view_bonus, 6)))
+                l1_entries.append(
+                    {
+                        "regime": regime,
+                        "view": view,
+                        "candidate_inventory_size": 15,
+                        "exact_fiber_size": 1 if val == "validated_target" else 2,
+                        "consistent_tie_upper_bound": cons_v,
+                        "bayes_tie_expectation": bayes_v,
+                        "dominant_failure_modes": (
+                            ["identifiable"] if val == "validated_target" else ["pan_clade_merger"]
+                        ),
+                        "recommended_validity": val,
+                    }
+                )
+                l2_entries.append(
+                    {
+                        "regime": regime,
+                        "view": view,
+                        "sankoff_exact_match": False,
+                        "sankoff_ned": 0.25,
+                        "loo_ctmc_exact_match": False,
+                        "loo_ctmc_ned": 0.20,
+                        "loo_ctmc_posterior_of_truth": 0.60,
+                        "bcubed_f1": 0.90,
+                    }
+                )
+        rec["level_i_by_view"] = l1_entries
+        rec["level_ii_by_view"] = l2_entries
+    oracle_path.write_text(json.dumps(oracle_raw, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def test_outgroup_oracle_efficiency_no_survivorship_bias_on_dropped_clade(tmp_path: Path) -> None:
+    """Dropping a true subclade into a polytomy strictly penalizes full-tree outgroup oracle efficiency."""
+    bundle_root = _build_synthetic_blind_bundle_for_eval(tmp_path / "SYNTH_OUTGROUP_BIAS")
+    _enrich_bundle_with_multi_regime_oracle(bundle_root)
+    truth = load_synthphylo_truth_bundle(bundle_root)  # default regime = blind_observed__subtree_only
+
+    node_alias = {"N_Root": "Root", "N_West": "Proto_West", "N_East": "Proto_East"}
+    full_proto: dict[str, dict[str, tuple[str, ...]]] = {
+        "Root": {},
+        "Proto_West": {},
+        "Proto_East": {},
+    }
+    for pf in truth.proto_lexicons.proto_forms:
+        full_proto[node_alias[pf.node_id]][pf.concept_id] = pf.tokens
+
+    full_sub = SynthPhyloRunSubmission(
+        dataset_id="SYNTH_EVAL_V2",
+        inferred_newick="((L03,L01)Proto_West,(L04,L02)Proto_East)Root;",
+        node_proto_forms=full_proto,
+    )
+    # Drop Proto_East into a polytomy while keeping Root & Proto_West predictions 100% exact.
+    poly_sub = SynthPhyloRunSubmission(
+        dataset_id="SYNTH_EVAL_V2",
+        inferred_newick="((L03,L01)Proto_West,L04,L02)Root;",
+        node_proto_forms={
+            "Root": dict(full_proto["Root"]),
+            "Proto_West": dict(full_proto["Proto_West"]),
+        },
+    )
+
+    rep_full = evaluate_synthphylo_reconstruction(truth, full_sub)
+    rep_poly = evaluate_synthphylo_reconstruction(truth, poly_sub)
+
+    pr_full = rep_full.proto_reconstruction
+    pr_poly = rep_poly.proto_reconstruction
+
+    # Hand-compute exact expected denominators across all 36 (node, concept) targets:
+    # - N_Root (12): 11 * 1.0 + 1 * 0.5 = 11.5  (cons: 11 * 1.0 + 1 * 0.8 = 11.8)
+    # - N_West (12): 12 * 1.0 = 12.0            (cons: 12 * 1.0 = 12.0)
+    # - N_East (12): 11 * 0.8 + 1 * 0.5 = 9.3   (cons: 11 * 0.9 + 1 * 0.75 = 10.65)
+    # Full-tree total bayes = 32.8 / 36, total cons = 34.45 / 36
+    # Matched (Root + West) total bayes = 23.5 / 24
+    expected_ft_ceiling = (11.5 + 12.0 + 9.3) / 36.0
+    expected_ft_cons_ub = (11.8 + 12.0 + 10.65) / 36.0
+    expected_mc_poly_ceiling = (11.5 + 12.0) / 24.0
+
+    # Full-tree ceiling is invariant to dropping a clade (unmatched N_East stays in denominator!)
+    assert pr_full.full_tree_outgroup_oracle_ceiling == pytest.approx(expected_ft_ceiling)
+    assert pr_poly.full_tree_outgroup_oracle_ceiling == pytest.approx(expected_ft_ceiling)
+
+    # Full-tree efficiency drops sharply when N_East is dropped (unmatched clade scores 0.0 in numerator)
+    assert pr_full.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        (36.0 / 36.0) / expected_ft_ceiling
+    )
+    assert pr_poly.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        (24.0 / 36.0) / expected_ft_ceiling
+    )
+    assert pr_poly.full_tree_outgroup_oracle_efficiency < pr_full.full_tree_outgroup_oracle_efficiency
+
+    # Full-tree consistent-tie efficiency also strictly penalizes dropping N_East
+    assert pr_full.full_tree_outgroup_consistent_tie_efficiency == pytest.approx(
+        (36.0 / 36.0) / expected_ft_cons_ub
+    )
+    assert pr_poly.full_tree_outgroup_consistent_tie_efficiency == pytest.approx(
+        (24.0 / 36.0) / expected_ft_cons_ub
+    )
+    assert (
+        pr_poly.full_tree_outgroup_consistent_tie_efficiency
+        < pr_full.full_tree_outgroup_consistent_tie_efficiency
+    )
+
+    # Matched-clade outgroup efficiency isolates accuracy inside the recovered clades (Root + West)
+    assert pr_full.matched_clade_outgroup_oracle_ceiling == pytest.approx(expected_ft_ceiling)
+    assert pr_poly.matched_clade_outgroup_oracle_ceiling == pytest.approx(expected_mc_poly_ceiling)
+    assert pr_poly.matched_clade_outgroup_oracle_efficiency == pytest.approx(
+        (24.0 / 24.0) / expected_mc_poly_ceiling
+    )
+    assert (
+        pr_poly.matched_clade_outgroup_oracle_efficiency
+        > pr_poly.full_tree_outgroup_oracle_efficiency
+    )
+
+    # Legacy level_i_efficiency_ratio remains populated for backward compatibility
+    assert pr_full.level_i_efficiency_ratio is not None
+    assert pr_poly.level_i_efficiency_ratio is not None
+
+
+def test_outgroup_oracle_efficiency_regime_invariance_views_and_in_memory_fallback(
+    tmp_path: Path,
+) -> None:
+    """All 5 *_outgroup_* metrics are strictly invariant to --regime and work across views & fixtures."""
+    bundle_root = _build_synthetic_blind_bundle_for_eval(tmp_path / "SYNTH_OUTGROUP_INV")
+    _enrich_bundle_with_multi_regime_oracle(bundle_root)
+
+    truth_default = load_synthphylo_truth_bundle(bundle_root)
+    truth_outgroup = load_synthphylo_truth_bundle(
+        bundle_root, regime="blind_observed__with_outgroups"
+    )
+    truth_oracle_cog = load_synthphylo_truth_bundle(bundle_root, regime="oracle_cognacy")
+
+    assert truth_default.oracle_summary is not None
+    assert truth_default.oracle_summary.regime == "blind_observed__subtree_only"
+    assert len(truth_default.oracle_summary.all_regime_view_records) == 36 * 9
+
+    node_alias = {"N_Root": "Root", "N_West": "Proto_West", "N_East": "Proto_East"}
+    proto_by_node: dict[str, dict[str, tuple[str, ...]]] = {
+        "Root": {},
+        "Proto_West": {},
+        "Proto_East": {},
+    }
+    for pf in truth_default.proto_lexicons.proto_forms:
+        proto_by_node[node_alias[pf.node_id]][pf.concept_id] = pf.tokens
+
+    # Predict the subtree-only false tie ["b", "a", "t", "a"] on Proto_West:CONCEPT_001
+    # (valid under subtree_only, refuted by outgroups under blind_observed__with_outgroups!).
+    # Also predict a genuine miss on Proto_East:CONCEPT_003, while keeping partially merged
+    # Root:CONCEPT_004 exact via its outgroup-valid tie alternative ["b", "a", "k", "u"] and
+    # Proto_East:CONCEPT_002 exact via its gold tokens.
+    proto_by_node["Proto_West"]["CONCEPT_001"] = ("b", "a", "t", "a")
+    proto_by_node["Root"]["CONCEPT_004"] = ("b", "a", "k", "u")
+    proto_by_node["Proto_East"]["CONCEPT_003"] = ("x", "x", "x")
+
+    sub = SynthPhyloRunSubmission(
+        dataset_id="SYNTH_EVAL_V2",
+        inferred_newick="((L03,L01)Proto_West,(L04,L02)Proto_East)Root;",
+        node_proto_forms=proto_by_node,
+    )
+
+    rep_default = evaluate_synthphylo_reconstruction(truth_default, sub)
+    rep_outgroup = evaluate_synthphylo_reconstruction(
+        truth_outgroup, sub, regime="blind_observed__with_outgroups"
+    )
+    rep_oracle_cog = evaluate_synthphylo_reconstruction(
+        truth_oracle_cog, sub, regime="oracle_cognacy"
+    )
+    rep_mixed = evaluate_synthphylo_reconstruction(
+        truth_default, sub, regime="oracle_cognacy"
+    )
+
+    # Expected outgroup numerator = 34/36:
+    # - Proto_West:CONCEPT_001 scores 0.0 (subtree false tie refuted by outgroups!)
+    # - Proto_East:CONCEPT_003 scores 0.0 (miss)
+    # - Root:CONCEPT_004 scores 1.0 (partially merged slot kept in play; outgroup tie alt valid)
+    # - Proto_East:CONCEPT_002 scores 1.0 (partially merged slot kept in play; exact gold tokens)
+    expected_out_ceiling = (11.5 + 12.0 + 9.3) / 36.0
+    expected_out_cons_ub = (11.8 + 12.0 + 10.65) / 36.0
+    expected_out_eff = (34.0 / 36.0) / expected_out_ceiling
+    expected_out_cons_eff = (34.0 / 36.0) / expected_out_cons_ub
+
+    # Confirm the legacy subtree_only score DID credit the false tie (35/36) and used lower ceiling
+    assert rep_default.proto_reconstruction.overall.raw_exact_rate == pytest.approx(35.0 / 36.0)
+    assert rep_default.proto_reconstruction.level_i_efficiency_ratio != pytest.approx(
+        expected_out_eff
+    )
+
+    for rep in (rep_default, rep_outgroup, rep_oracle_cog, rep_mixed):
+        pr = rep.proto_reconstruction
+        assert pr.full_tree_outgroup_oracle_ceiling == pytest.approx(expected_out_ceiling)
+        assert pr.full_tree_outgroup_oracle_efficiency == pytest.approx(expected_out_eff)
+        assert pr.full_tree_outgroup_consistent_tie_efficiency == pytest.approx(
+            expected_out_cons_eff
+        )
+        assert pr.matched_clade_outgroup_oracle_ceiling == pytest.approx(expected_out_ceiling)
+        assert pr.matched_clade_outgroup_oracle_efficiency == pytest.approx(expected_out_eff)
+
+    # Non-raw views (segmental_only strips tone; boundary_stripped_relabel strips tone + boundaries)
+    # CONCEPT_012 has tone ⁵⁵ (*p a k a ⁵⁵) and CONCEPT_010 has explicit boundary '-' (*f a n - t a).
+    proto_stripped = {k: dict(v) for k, v in proto_by_node.items()}
+    proto_stripped["Root"]["CONCEPT_012"] = ("p", "a", "k", "a")
+    proto_stripped["Root"]["CONCEPT_010"] = ("f", "a", "n", "t", "a")
+    sub_stripped = sub.model_copy(update={"node_proto_forms": proto_stripped})
+
+    rep_raw = evaluate_synthphylo_reconstruction(truth_default, sub_stripped, view="raw_tokens")
+    rep_seg = evaluate_synthphylo_reconstruction(truth_default, sub_stripped, view="segmental_only")
+    rep_bnd = evaluate_synthphylo_reconstruction(
+        truth_default, sub_stripped, view="boundary_stripped_relabel"
+    )
+    # raw_tokens misses both CONCEPT_012 & CONCEPT_010 (32/36);
+    # segmental_only recovers CONCEPT_012 (tone stripped) but still requires '-' on CONCEPT_010 (33/36);
+    # boundary_stripped_relabel recovers both (34/36).
+    assert rep_raw.proto_reconstruction.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        (32.0 / 36.0) / rep_raw.proto_reconstruction.full_tree_outgroup_oracle_ceiling
+    )
+    assert rep_seg.proto_reconstruction.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        (33.0 / 36.0) / rep_seg.proto_reconstruction.full_tree_outgroup_oracle_ceiling
+    )
+    assert rep_bnd.proto_reconstruction.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        (34.0 / 36.0) / rep_bnd.proto_reconstruction.full_tree_outgroup_oracle_ceiling
+    )
+    assert (
+        rep_seg.proto_reconstruction.full_tree_outgroup_oracle_ceiling
+        != pytest.approx(rep_raw.proto_reconstruction.full_tree_outgroup_oracle_ceiling)
+    )
+
+    # Synthetic in-memory SynthPhyloOracleSummary fixture fallback:
+    # 1) Directly constructed with regime="blind_observed__with_outgroups" & empty all_regime_view_records
+    rec_out = SynthPhyloOracleNodeConceptSummary(
+        node_id="FAM:N_Root",
+        raw_node_id="N_Root",
+        concept_id="FAM:CONCEPT_001",
+        raw_concept_id="CONCEPT_001",
+        regime="blind_observed__with_outgroups",
+        view="raw_tokens",
+        etymon_identifiable=True,
+        num_competing_etymons=1,
+        etymon_tie_probability=1.0,
+        fully_cognate_across_children=True,
+        cognate_leaf_fraction=1.0,
+        bayes_tie_expectation=0.85,
+        consistent_tie_upper_bound=0.95,
+    )
+    in_mem_out = SynthPhyloOracleSummary(
+        schema_version="identifiability-oracle-v1",
+        family_id="FAM",
+        dataset_id="FAM",
+        regime="blind_observed__with_outgroups",
+        view="raw_tokens",
+        k_max_alternatives=4,
+        records=(rec_out,),
+    )
+    assert (
+        in_mem_out.record_for(
+            "N_Root",
+            "CONCEPT_001",
+            regime="blind_observed__with_outgroups",
+            view="raw_tokens",
+        )
+        == rec_out
+    )
+    assert (
+        in_mem_out.record_for(
+            "N_Root",
+            "CONCEPT_001",
+            regime="blind_observed__subtree_only",
+            view="raw_tokens",
+        )
+        is None
+    )
+
+    # 2) Directly constructed with regime="blind_observed__subtree_only" MUST NOT return subtree record
+    #    when caller asks for regime="blind_observed__with_outgroups".
+    rec_sub = rec_out.model_copy(update={"regime": "blind_observed__subtree_only", "bayes_tie_expectation": 0.4})
+    in_mem_sub = SynthPhyloOracleSummary(
+        schema_version="identifiability-oracle-v1",
+        family_id="FAM",
+        dataset_id="FAM",
+        regime="blind_observed__subtree_only",
+        view="raw_tokens",
+        k_max_alternatives=4,
+        records=(rec_sub,),
+    )
+    assert in_mem_sub.record_for("N_Root", "CONCEPT_001") == rec_sub
+    assert (
+        in_mem_sub.record_for(
+            "N_Root",
+            "CONCEPT_001",
+            regime="blind_observed__with_outgroups",
+            view="raw_tokens",
+        )
+        is None
+    )

@@ -70,6 +70,7 @@ SYNTHPHYLO_EVAL_SCHEMA_VERSION: Literal["synthphylo-eval-v2.1"] = "synthphylo-ev
 SYNTHPHYLO_SUBMISSION_SCHEMA_VERSION: Literal["synthphylo-submission-v1"] = (
     "synthphylo-submission-v1"
 )
+OUTGROUP_ORACLE_REGIME: str = "blind_observed__with_outgroups"
 
 BORROWING_STRATA: tuple[str, ...] = (
     "late_internal",
@@ -299,6 +300,19 @@ class ProtoReconstructionEvaluation(WorkbenchModel):
     )
     level_i_efficiency_ratio: float | None = Field(default=None, ge=0.0)
     level_i_consistent_tie_efficiency_ratio: float | None = Field(default=None, ge=0.0)
+    full_tree_outgroup_oracle_ceiling: float | None = Field(
+        default=None, ge=0.0, le=1.0
+    )
+    full_tree_outgroup_oracle_efficiency: float | None = Field(default=None, ge=0.0)
+    full_tree_outgroup_consistent_tie_efficiency: float | None = Field(
+        default=None, ge=0.0
+    )
+    matched_clade_outgroup_oracle_ceiling: float | None = Field(
+        default=None, ge=0.0, le=1.0
+    )
+    matched_clade_outgroup_oracle_efficiency: float | None = Field(
+        default=None, ge=0.0
+    )
     delta_ned_vs_sankoff: float | None = None
     delta_ned_vs_loo_ctmc: float | None = None
     delta_exact_vs_sankoff: float | None = None
@@ -2032,6 +2046,12 @@ def _evaluate_proto_reconstruction_axis(
     l1_obs_exacts: list[float] = []
     l1_bayes_exps: list[float] = []
     l1_cons_ubs: list[float] = []
+    ft_out_bayes_obs: list[float] = []
+    ft_out_bayes_exps: list[float] = []
+    ft_out_cons_obs: list[float] = []
+    ft_out_cons_ubs: list[float] = []
+    mc_out_bayes_obs: list[float] = []
+    mc_out_bayes_exps: list[float] = []
     sankoff_ned_deltas: list[float] = []
     ctmc_ned_deltas: list[float] = []
     sankoff_exact_deltas: list[float] = []
@@ -2047,19 +2067,91 @@ def _evaluate_proto_reconstruction_axis(
             for a in gold_alts
             if (cleaned := strip_stress_from_segments(a))
         ) or gold_alts
-        if pf.node_id not in matched_true_nodes:
-            missed_entry = (item_key, None, seg_gold_alts)
-            full_tree_all_items.append(missed_entry)
-            if validity is TargetValidity.VALIDATED:
-                full_tree_validated_items.append(missed_entry)
-            continue
-        pred_map = true_to_inf_forms.get(pf.node_id, {})
-        raw_pred_toks = pred_map.get(pf.concept_id)
+
+        is_matched_node = pf.node_id in matched_true_nodes
+        pred_map = true_to_inf_forms.get(pf.node_id, {}) if is_matched_node else {}
+        raw_pred_toks = pred_map.get(pf.concept_id) if is_matched_node else None
         pred_toks = (
             strip_stress_from_segments(raw_pred_toks)
             if raw_pred_toks is not None
             else None
         )
+
+        # Regime-invariant outgroup-oracle efficiency across ALL full-tree (node, concept)
+        # targets (including unmatched clades with numerator 0.0 and partially merged slots).
+        if oracle is not None:
+            out_orec = oracle.record_for(
+                pf.node_id,
+                pf.concept_id,
+                regime=OUTGROUP_ORACLE_REGIME,
+                view=view,
+            )
+            if out_orec is not None:
+                if not is_matched_node or pred_toks is None:
+                    out_obs_exact = 0.0
+                else:
+                    _, out_gold_alts = _select_proto_alternatives(
+                        pf, OUTGROUP_ORACLE_REGIME, view
+                    )
+                    out_seg_gold_alts = tuple(
+                        cleaned
+                        for a in out_gold_alts
+                        if (cleaned := strip_stress_from_segments(a))
+                    ) or out_gold_alts
+                    if view in {"segmental_only", "boundary_stripped_relabel"}:
+                        strip_bounds = view == "boundary_stripped_relabel"
+                        out_pred_cmp = strip_suprasegmental_tokens(
+                            pred_toks, strip_boundaries=strip_bounds
+                        )
+                        out_gold_cmp = tuple(
+                            s
+                            for s in (
+                                strip_suprasegmental_tokens(
+                                    a, strip_boundaries=strip_bounds
+                                )
+                                for a in out_seg_gold_alts
+                            )
+                            if s
+                        )
+                        out_obs_exact = (
+                            1.0
+                            if (
+                                out_pred_cmp
+                                and out_gold_cmp
+                                and compare_to_nearest(
+                                    out_pred_cmp, out_gold_cmp
+                                ).exact
+                            )
+                            else 0.0
+                        )
+                    else:
+                        out_obs_exact = (
+                            1.0
+                            if (
+                                pred_toks
+                                and compare_to_nearest(
+                                    pred_toks, out_seg_gold_alts
+                                ).exact
+                            )
+                            else 0.0
+                        )
+
+                if out_orec.bayes_tie_expectation is not None:
+                    ft_out_bayes_obs.append(out_obs_exact)
+                    ft_out_bayes_exps.append(out_orec.bayes_tie_expectation)
+                    if is_matched_node:
+                        mc_out_bayes_obs.append(out_obs_exact)
+                        mc_out_bayes_exps.append(out_orec.bayes_tie_expectation)
+                if out_orec.consistent_tie_upper_bound is not None:
+                    ft_out_cons_obs.append(out_obs_exact)
+                    ft_out_cons_ubs.append(out_orec.consistent_tie_upper_bound)
+
+        if not is_matched_node:
+            missed_entry = (item_key, None, seg_gold_alts)
+            full_tree_all_items.append(missed_entry)
+            if validity is TargetValidity.VALIDATED:
+                full_tree_validated_items.append(missed_entry)
+            continue
         entry = (item_key, pred_toks, seg_gold_alts)
 
         if (
@@ -2172,6 +2264,26 @@ def _evaluate_proto_reconstruction_axis(
         if mean_ub > 0.0:
             l1_cons_eff = statistics.fmean(l1_obs_exacts) / mean_ub
 
+    ft_out_ceiling: float | None = None
+    ft_out_eff: float | None = None
+    if ft_out_bayes_obs and ft_out_bayes_exps:
+        ft_out_ceiling = min(1.0, max(0.0, statistics.fmean(ft_out_bayes_exps)))
+        if ft_out_ceiling > 0.0:
+            ft_out_eff = statistics.fmean(ft_out_bayes_obs) / ft_out_ceiling
+
+    ft_out_cons_eff: float | None = None
+    if ft_out_cons_obs and ft_out_cons_ubs:
+        mean_ft_cons_ub = statistics.fmean(ft_out_cons_ubs)
+        if mean_ft_cons_ub > 0.0:
+            ft_out_cons_eff = statistics.fmean(ft_out_cons_obs) / mean_ft_cons_ub
+
+    mc_out_ceiling: float | None = None
+    mc_out_eff: float | None = None
+    if mc_out_bayes_obs and mc_out_bayes_exps:
+        mc_out_ceiling = min(1.0, max(0.0, statistics.fmean(mc_out_bayes_exps)))
+        if mc_out_ceiling > 0.0:
+            mc_out_eff = statistics.fmean(mc_out_bayes_obs) / mc_out_ceiling
+
     return ProtoReconstructionEvaluation(
         overall=overall,
         full_tree_overall=_aggregate_proto_slice(full_tree_all_items),
@@ -2187,6 +2299,11 @@ def _evaluate_proto_reconstruction_axis(
         },
         level_i_efficiency_ratio=l1_eff,
         level_i_consistent_tie_efficiency_ratio=l1_cons_eff,
+        full_tree_outgroup_oracle_ceiling=ft_out_ceiling,
+        full_tree_outgroup_oracle_efficiency=ft_out_eff,
+        full_tree_outgroup_consistent_tie_efficiency=ft_out_cons_eff,
+        matched_clade_outgroup_oracle_ceiling=mc_out_ceiling,
+        matched_clade_outgroup_oracle_efficiency=mc_out_eff,
         delta_ned_vs_sankoff=(
             statistics.fmean(sankoff_ned_deltas) if sankoff_ned_deltas else None
         ),
@@ -2948,6 +3065,7 @@ def workspace_to_synthphylo_submission(
 
 __all__ = [
     "BORROWING_STRATA",
+    "OUTGROUP_ORACLE_REGIME",
     "SYNTHPHYLO_EVAL_SCHEMA_VERSION",
     "SYNTHPHYLO_SUBMISSION_SCHEMA_VERSION",
     "BorrowingEvaluation",

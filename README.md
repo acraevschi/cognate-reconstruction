@@ -50,26 +50,33 @@ explicit identity fallback, which must be distinguished from a model commitment.
 ## Highlight evaluation metric (blind joint reconstruction)
 
 For blind joint phylogeny + comparative reconstruction runs (scored by
-`synthphylo-eval-v2`), we report one primary headline metric paired with one
-phonetic-distance diagnostic:
+`synthphylo-eval-v2.1`), we report one primary Oracle-normalized headline
+metric paired with two complementary diagnostics:
 
-- **Primary highlight metric — `Full-Tree Validated-Target Exact Proto Accuracy`**
-  (`proto_reconstruction.full_tree_validated_target.raw_exact_rate`): exact
-  proto-form match rate across all comparative-method-recoverable
-  (`validated_target`) `(node_id, concept_id)` slots on **every** ground-truth
-  internal node (`Root` and all true subclades `N01..N_k`), where any
-  unrecovered ground-truth subclade (`node_id not in matched_true_nodes`) scores
-  `Exact = 0.0` on all of its `validated_target` slots. Filtering to
-  `validated_target` avoids penalizing honest abstention on 1-witness
-  unrecoverable losses, while keeping all true clades in the denominator
-  prevents a wrong tree from hiding behind an easy matched subclade or invariant
-  stem padding.
-- **Companion diagnostic metric — `Full-Tree Validated-Target Feature NED`**
-  (`proto_reconstruction.full_tree_validated_target.raw_mean_feature_ned`): mean
-  28-feature BIPA normalized edit distance across the exact same full-tree
-  `validated_target` denominator (with `Feature NED = 1.0` on unrecovered clades
-  or omitted predictions), separating 1-feature phonetic near-misses (e.g.
-  `*top` vs `*tɒp`) from structural/tree failures.
+- **Primary Oracle-normalized headline metric — `Full-Tree Outgroup Oracle Efficiency`**
+  (`proto_reconstruction.full_tree_outgroup_oracle_efficiency`): full-tree exact
+  proto-form accuracy normalized by `full_tree_outgroup_oracle_ceiling`
+  (mean `bayes_tie_expectation` under `blind_observed__with_outgroups`) across
+  **all** ground-truth `(node_id, concept_id)` targets — including partially
+  merged slots (`0 < bayes_tie_expectation < 1`) and every true internal node
+  (`Root` and all true subclades `N01..N_k`). Any unrecovered ground-truth
+  clade (`node_id not in matched_true_nodes`) scores `0.0` in the numerator
+  while its oracle expectation remains in the denominator, eliminating
+  survivorship bias while keeping the score invariant to `--regime`.
+- **Clade-conditioned companion — `Matched-Clade Outgroup Oracle Efficiency`**
+  (`proto_reconstruction.matched_clade_outgroup_oracle_efficiency`, normalized
+  by `matched_clade_outgroup_oracle_ceiling`): restricts the same
+  `blind_observed__with_outgroups` Bayes-tie normalization to recovered clades
+  (`node_id in matched_true_nodes`) to isolate phonological and cognacy
+  reconstruction quality from phylogenetic clade recall.
+- **Unnormalized exact & phonetic-distance diagnostics — `Full-Tree Validated-Target Exact & Feature NED`**
+  (`proto_reconstruction.full_tree_validated_target.raw_exact_rate` and
+  `raw_mean_feature_ned`): unnormalized exact match rate and mean 28-feature
+  BIPA normalized edit distance across all comparative-method-recoverable
+  (`validated_target`) full-tree slots (scoring `Exact = 0.0` and
+  `Feature NED = 1.0` on unrecovered clades or omitted predictions), separating
+  1-feature phonetic near-misses (e.g. `*top` vs `*tɒp`) from structural/tree
+  failures.
 
 ## Documentation map
 

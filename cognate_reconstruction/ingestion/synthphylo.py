@@ -16,7 +16,7 @@ import re
 from typing import Any, Literal
 import unicodedata
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 from pycldf import Dataset
 
 from cognate_reconstruction.ingestion.cldf import (
@@ -378,6 +378,14 @@ class SynthPhyloOracleSummary(_SynthPhyloSidecarModel):
     level_i_scope_note: NonEmptyStr | None = None
     summaries: tuple[SynthPhyloOracleViewSummary, ...] = ()
     records: tuple[SynthPhyloOracleNodeConceptSummary, ...] = ()
+    all_regime_view_records: tuple[SynthPhyloOracleNodeConceptSummary, ...] = ()
+    _record_index_cache: tuple[
+        tuple[SynthPhyloOracleNodeConceptSummary, ...],
+        tuple[SynthPhyloOracleNodeConceptSummary, ...],
+        dict[tuple[str, str], SynthPhyloOracleNodeConceptSummary],
+        dict[tuple[str, str, str, str], SynthPhyloOracleNodeConceptSummary],
+        dict[tuple[str, str, str, str], SynthPhyloOracleNodeConceptSummary],
+    ] | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def _validate_family_dataset_match(self) -> SynthPhyloOracleSummary:
@@ -388,18 +396,86 @@ class SynthPhyloOracleSummary(_SynthPhyloSidecarModel):
             )
         return self
 
+    def _get_record_indices(
+        self,
+    ) -> tuple[
+        dict[tuple[str, str], SynthPhyloOracleNodeConceptSummary],
+        dict[tuple[str, str, str, str], SynthPhyloOracleNodeConceptSummary],
+        dict[tuple[str, str, str, str], SynthPhyloOracleNodeConceptSummary],
+    ]:
+        cache = self._record_index_cache
+        if (
+            cache is not None
+            and cache[0] is self.records
+            and cache[1] is self.all_regime_view_records
+        ):
+            return cache[2], cache[3], cache[4]
+
+        primary_index: dict[tuple[str, str], SynthPhyloOracleNodeConceptSummary] = {}
+        primary_rv_index: dict[
+            tuple[str, str, str, str], SynthPhyloOracleNodeConceptSummary
+        ] = {}
+        for record in self.records:
+            for nid in (record.node_id, record.raw_node_id):
+                for cid in (record.concept_id, record.raw_concept_id):
+                    primary_index.setdefault((nid, cid), record)
+                    primary_rv_index.setdefault(
+                        (nid, cid, record.regime, record.view), record
+                    )
+
+        all_rv_index: dict[
+            tuple[str, str, str, str], SynthPhyloOracleNodeConceptSummary
+        ] = {}
+        for record in self.all_regime_view_records:
+            for nid in (record.node_id, record.raw_node_id):
+                for cid in (record.concept_id, record.raw_concept_id):
+                    all_rv_index.setdefault(
+                        (nid, cid, record.regime, record.view), record
+                    )
+
+        self._record_index_cache = (
+            self.records,
+            self.all_regime_view_records,
+            primary_index,
+            primary_rv_index,
+            all_rv_index,
+        )
+        return primary_index, primary_rv_index, all_rv_index
+
     def record_for(
         self,
         node_id: str,
         concept_id: str,
+        *,
+        regime: str | None = None,
+        view: str | None = None,
     ) -> SynthPhyloOracleNodeConceptSummary | None:
         """Look up one ``(node_id, concept_id)`` ceiling using scoped or raw IDs."""
-        for record in self.records:
-            node_matches = node_id in (record.node_id, record.raw_node_id)
-            concept_matches = concept_id in (record.concept_id, record.raw_concept_id)
-            if node_matches and concept_matches:
-                return record
-        return None
+        primary_index, primary_rv_index, all_rv_index = self._get_record_indices()
+        if regime is None and view is None:
+            return primary_index.get((node_id, concept_id))
+
+        target_regime = regime or self.regime
+        target_view = view or self.view
+        if target_regime == self.regime and target_view == self.view:
+            primary_hit = primary_index.get((node_id, concept_id))
+            if (
+                primary_hit is not None
+                and primary_hit.regime == target_regime
+                and primary_hit.view == target_view
+            ):
+                return primary_hit
+            rv_hit = primary_rv_index.get(
+                (node_id, concept_id, target_regime, target_view)
+            )
+            if rv_hit is not None:
+                return rv_hit
+            return all_rv_index.get((node_id, concept_id, target_regime, target_view))
+
+        all_hit = all_rv_index.get((node_id, concept_id, target_regime, target_view))
+        if all_hit is not None:
+            return all_hit
+        return primary_rv_index.get((node_id, concept_id, target_regime, target_view))
 
     def summary_for(
         self,
@@ -661,6 +737,128 @@ def _read_flagged_loan_form_ids(
     return tuple(dict.fromkeys(flagged))
 
 
+def _build_oracle_node_concept_summary(
+    *,
+    entry: Mapping[str, Any],
+    expected_family_id: str,
+    raw_node_id: str,
+    raw_concept_id: str,
+    level_0: Mapping[str, Any],
+    regime: str,
+    view: str,
+    l1_match: Mapping[str, Any] | None,
+    l2_match: Mapping[str, Any] | None,
+) -> SynthPhyloOracleNodeConceptSummary:
+    return SynthPhyloOracleNodeConceptSummary(
+        node_id=f"{expected_family_id}:{raw_node_id}",
+        raw_node_id=raw_node_id,
+        concept_id=f"{expected_family_id}:{raw_concept_id}",
+        raw_concept_id=raw_concept_id,
+        regime=regime,
+        view=view,
+        etymon_identifiable=bool(level_0["etymon_identifiable"]),
+        num_competing_etymons=int(level_0["num_competing_etymons"]),
+        etymon_tie_probability=float(level_0["etymon_tie_probability"]),
+        parallel_semantic_shift_homoplasy=bool(
+            level_0.get("parallel_semantic_shift_homoplasy", False)
+        ),
+        fully_cognate_across_children=bool(
+            level_0["fully_cognate_across_children"]
+        ),
+        cognate_leaf_fraction=float(level_0["cognate_leaf_fraction"]),
+        recommended_validity=(
+            TargetValidity(l1_match["recommended_validity"])
+            if l1_match is not None
+            and l1_match.get("recommended_validity") is not None
+            else None
+        ),
+        exact_fiber_size=(
+            int(l1_match["exact_fiber_size"])
+            if l1_match is not None
+            and l1_match.get("exact_fiber_size") is not None
+            else None
+        ),
+        consistent_tie_upper_bound=(
+            float(l1_match["consistent_tie_upper_bound"])
+            if l1_match is not None
+            and l1_match.get("consistent_tie_upper_bound") is not None
+            else None
+        ),
+        bayes_tie_expectation=(
+            float(l1_match["bayes_tie_expectation"])
+            if l1_match is not None
+            and l1_match.get("bayes_tie_expectation") is not None
+            else None
+        ),
+        sankoff_parsimony_exact=(
+            bool(l2_match["sankoff_exact_match"])
+            if l2_match is not None
+            and l2_match.get("sankoff_exact_match") is not None
+            else None
+        ),
+        sankoff_ned=(
+            float(l2_match["sankoff_ned"])
+            if l2_match is not None
+            and l2_match.get("sankoff_ned") is not None
+            else None
+        ),
+        sankoff_predicted_tokens=tuple(
+            unicodedata.normalize("NFC", str(t))
+            for t in (
+                l2_match.get("sankoff_predicted_tokens", ())
+                if l2_match is not None
+                else ()
+            )
+        ),
+        loo_ctmc_posterior_exact=(
+            bool(l2_match["loo_ctmc_exact_match"])
+            if l2_match is not None
+            and l2_match.get("loo_ctmc_exact_match") is not None
+            else None
+        ),
+        loo_ctmc_ned=(
+            float(l2_match["loo_ctmc_ned"])
+            if l2_match is not None
+            and l2_match.get("loo_ctmc_ned") is not None
+            else None
+        ),
+        loo_ctmc_posterior_of_truth=(
+            float(l2_match["loo_ctmc_posterior_of_truth"])
+            if l2_match is not None
+            and l2_match.get("loo_ctmc_posterior_of_truth") is not None
+            else None
+        ),
+        loo_ctmc_map_tokens=tuple(
+            unicodedata.normalize("NFC", str(t))
+            for t in (
+                l2_match.get("loo_ctmc_map_tokens", ())
+                if l2_match is not None
+                else ()
+            )
+        ),
+        bcubed_f1=(
+            float(l2_match["bcubed_f1"])
+            if l2_match is not None
+            and l2_match.get("bcubed_f1") is not None
+            else None
+        ),
+        failure_modes=tuple(
+            str(mode)
+            for mode in (l1_match.get("dominant_failure_modes", ()) if l1_match else ())
+        ),
+        validity_note=(
+            l1_match.get("validity_note") if l1_match is not None else None
+        ),
+        paradigm_comparison=(
+            SynthPhyloParadigmComparison.model_validate(
+                entry["paradigm_comparison"]
+            )
+            if isinstance(entry.get("paradigm_comparison"), Mapping)
+            else None
+        ),
+    )
+
+
 def _parse_oracle_summary(
     oracle_path: Path,
     *,
@@ -693,6 +891,8 @@ def _parse_oracle_summary(
         )
 
     projected_records: list[SynthPhyloOracleNodeConceptSummary] = []
+    all_regime_view_records: list[SynthPhyloOracleNodeConceptSummary] = []
+    primary_rv = (regime, view)
     for entry in raw.get("records", ()):
         if not isinstance(entry, dict):
             raise CLDFIngestionError(
@@ -701,137 +901,55 @@ def _parse_oracle_summary(
         raw_node_id = str(entry["node_id"])
         raw_concept_id = str(entry["concept_id"])
         level_0 = entry.get("level_0") or {}
-        l1_match = next(
-            (
-                item
-                for item in entry.get("level_i_by_view", ())
-                if isinstance(item, dict)
-                and item.get("regime") == regime
-                and item.get("view") == view
-            ),
-            None,
-        )
-        l2_match = next(
-            (
-                item
-                for item in entry.get("level_ii_by_view", ())
-                if isinstance(item, dict)
-                and item.get("regime") == regime
-                and item.get("view") == view
-            ),
-            None,
-        )
+        l1_by_rv: dict[tuple[str, str], Mapping[str, Any]] = {}
+        for item in entry.get("level_i_by_view", ()):
+            if (
+                isinstance(item, Mapping)
+                and item.get("regime") is not None
+                and item.get("view") is not None
+            ):
+                l1_by_rv.setdefault((str(item["regime"]), str(item["view"])), item)
+        l2_by_rv: dict[tuple[str, str], Mapping[str, Any]] = {}
+        for item in entry.get("level_ii_by_view", ()):
+            if (
+                isinstance(item, Mapping)
+                and item.get("regime") is not None
+                and item.get("view") is not None
+            ):
+                l2_by_rv.setdefault((str(item["regime"]), str(item["view"])), item)
+
+        l1_match = l1_by_rv.get(primary_rv)
+        l2_match = l2_by_rv.get(primary_rv)
         try:
-            projected_records.append(
-                SynthPhyloOracleNodeConceptSummary(
-                    node_id=f"{expected_family_id}:{raw_node_id}",
-                    raw_node_id=raw_node_id,
-                    concept_id=f"{expected_family_id}:{raw_concept_id}",
-                    raw_concept_id=raw_concept_id,
-                    regime=regime,
-                    view=view,
-                    etymon_identifiable=bool(level_0["etymon_identifiable"]),
-                    num_competing_etymons=int(level_0["num_competing_etymons"]),
-                    etymon_tie_probability=float(level_0["etymon_tie_probability"]),
-                    parallel_semantic_shift_homoplasy=bool(
-                        level_0.get("parallel_semantic_shift_homoplasy", False)
-                    ),
-                    fully_cognate_across_children=bool(
-                        level_0["fully_cognate_across_children"]
-                    ),
-                    cognate_leaf_fraction=float(level_0["cognate_leaf_fraction"]),
-                    recommended_validity=(
-                        TargetValidity(l1_match["recommended_validity"])
-                        if l1_match is not None
-                        and l1_match.get("recommended_validity") is not None
-                        else None
-                    ),
-                    exact_fiber_size=(
-                        int(l1_match["exact_fiber_size"])
-                        if l1_match is not None
-                        and l1_match.get("exact_fiber_size") is not None
-                        else None
-                    ),
-                    consistent_tie_upper_bound=(
-                        float(l1_match["consistent_tie_upper_bound"])
-                        if l1_match is not None
-                        and l1_match.get("consistent_tie_upper_bound") is not None
-                        else None
-                    ),
-                    bayes_tie_expectation=(
-                        float(l1_match["bayes_tie_expectation"])
-                        if l1_match is not None
-                        and l1_match.get("bayes_tie_expectation") is not None
-                        else None
-                    ),
-                    sankoff_parsimony_exact=(
-                        bool(l2_match["sankoff_exact_match"])
-                        if l2_match is not None
-                        and l2_match.get("sankoff_exact_match") is not None
-                        else None
-                    ),
-                    sankoff_ned=(
-                        float(l2_match["sankoff_ned"])
-                        if l2_match is not None
-                        and l2_match.get("sankoff_ned") is not None
-                        else None
-                    ),
-                    sankoff_predicted_tokens=tuple(
-                        unicodedata.normalize("NFC", str(t))
-                        for t in (
-                            l2_match.get("sankoff_predicted_tokens", ())
-                            if l2_match is not None
-                            else ()
-                        )
-                    ),
-                    loo_ctmc_posterior_exact=(
-                        bool(l2_match["loo_ctmc_exact_match"])
-                        if l2_match is not None
-                        and l2_match.get("loo_ctmc_exact_match") is not None
-                        else None
-                    ),
-                    loo_ctmc_ned=(
-                        float(l2_match["loo_ctmc_ned"])
-                        if l2_match is not None
-                        and l2_match.get("loo_ctmc_ned") is not None
-                        else None
-                    ),
-                    loo_ctmc_posterior_of_truth=(
-                        float(l2_match["loo_ctmc_posterior_of_truth"])
-                        if l2_match is not None
-                        and l2_match.get("loo_ctmc_posterior_of_truth") is not None
-                        else None
-                    ),
-                    loo_ctmc_map_tokens=tuple(
-                        unicodedata.normalize("NFC", str(t))
-                        for t in (
-                            l2_match.get("loo_ctmc_map_tokens", ())
-                            if l2_match is not None
-                            else ()
-                        )
-                    ),
-                    bcubed_f1=(
-                        float(l2_match["bcubed_f1"])
-                        if l2_match is not None
-                        and l2_match.get("bcubed_f1") is not None
-                        else None
-                    ),
-                    failure_modes=tuple(
-                        str(mode)
-                        for mode in (l1_match.get("dominant_failure_modes", ()) if l1_match else ())
-                    ),
-                    validity_note=(
-                        l1_match.get("validity_note") if l1_match is not None else None
-                    ),
-                    paradigm_comparison=(
-                        SynthPhyloParadigmComparison.model_validate(
-                            entry["paradigm_comparison"]
-                        )
-                        if isinstance(entry.get("paradigm_comparison"), Mapping)
-                        else None
-                    ),
-                )
+            primary_rec = _build_oracle_node_concept_summary(
+                entry=entry,
+                expected_family_id=expected_family_id,
+                raw_node_id=raw_node_id,
+                raw_concept_id=raw_concept_id,
+                level_0=level_0,
+                regime=regime,
+                view=view,
+                l1_match=l1_match,
+                l2_match=l2_match,
             )
+            projected_records.append(primary_rec)
+            for rv_key, rv_l1 in l1_by_rv.items():
+                if rv_key == primary_rv:
+                    all_regime_view_records.append(primary_rec)
+                else:
+                    all_regime_view_records.append(
+                        _build_oracle_node_concept_summary(
+                            entry=entry,
+                            expected_family_id=expected_family_id,
+                            raw_node_id=raw_node_id,
+                            raw_concept_id=raw_concept_id,
+                            level_0=level_0,
+                            regime=rv_key[0],
+                            view=rv_key[1],
+                            l1_match=rv_l1,
+                            l2_match=l2_by_rv.get(rv_key),
+                        )
+                    )
         except Exception as error:
             raise CLDFIngestionError(
                 f"invalid oracle record for ({raw_node_id!r}, {raw_concept_id!r}) "
@@ -855,6 +973,7 @@ def _parse_oracle_summary(
             level_i_scope_note=raw.get("level_i_scope_note"),
             summaries=summaries,
             records=tuple(projected_records),
+            all_regime_view_records=tuple(all_regime_view_records),
         )
     except Exception as error:
         raise CLDFIngestionError(
