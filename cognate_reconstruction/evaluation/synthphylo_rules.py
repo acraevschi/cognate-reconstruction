@@ -623,6 +623,23 @@ class MatchedRulePair(WorkbenchModel):
     natural_class_f1: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
+class CoalescedRuleMatch(WorkbenchModel):
+    """One post-Hungarian coalesced truth-rule match (1-to-1, expanded, or rescued composite)."""
+
+    true_rule_id: NonEmptyStr
+    true_branch: NonEmptyStr
+    inferred_branch: NonEmptyStr
+    true_operation: NonEmptyStr
+    constituent_rule_ids: tuple[NonEmptyStr, ...] = Field(min_length=1)
+    constituent_branches: tuple[NonEmptyStr, ...] = Field(min_length=1)
+    constituent_orders: tuple[int, ...] = Field(min_length=1)
+    similarity: float = Field(ge=0.0, le=1.0)
+    true_order: int = Field(ge=0)
+    true_time_from_root_ky: float = Field(ge=0.0)
+    was_rescued: bool = False
+    was_expanded: bool = False
+
+
 class RuleChronologyEvaluation(WorkbenchModel):
     """Axis 2 evaluation report: rule extension matching, chronology & forward derivation."""
 
@@ -642,6 +659,21 @@ class RuleChronologyEvaluation(WorkbenchModel):
     true_rule_time_map: dict[NonEmptyStr, float] = Field(default_factory=dict)
     unparseable_rule_errors: dict[NonEmptyStr, str] = Field(default_factory=dict)
     n_truth_rules_unobservable_in_scope: int = Field(default=0, ge=0)
+    # Additive post-Hungarian residual-absorption series-coalescing metrics
+    coalesced_matched_truth_count: int = Field(default=0, ge=0)
+    coalesced_inferred_unit_count: int = Field(default=0, ge=0)
+    coalesced_extensional_precision: float = Field(default=0.0, ge=0.0, le=1.0)
+    coalesced_extensional_recall: float = Field(default=0.0, ge=0.0, le=1.0)
+    coalesced_extensional_f1: float = Field(default=0.0, ge=0.0, le=1.0)
+    series_generalization_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    coalesced_ordering_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
+    coalesced_ordering_kendall_tau_b: float | None = Field(default=None, ge=-1.0, le=1.0)
+    coalesced_matched_interacting_pair_count: int = Field(default=0, ge=0)
+    coalesced_concordant_interacting_pair_count: int = Field(default=0, ge=0)
+    coalesced_matches: tuple[CoalescedRuleMatch, ...] = ()
+    coalesced_inferred_to_true_rule_map: dict[NonEmptyStr, NonEmptyStr] = Field(
+        default_factory=dict
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1742,6 +1774,145 @@ def _extract_inferred_rule_target_class(
     return frozenset()
 
 
+def _extension_dice(
+    ext_a: frozenset[tuple[str, str, str]],
+    ext_b: frozenset[tuple[str, str, str]],
+) -> float:
+    """Compute Dice/F1 similarity strictly over ``(concept_id, before, after)`` extensions."""
+    if not ext_a or not ext_b:
+        return 0.0
+    inter = len(ext_a & ext_b)
+    if inter == 0:
+        return 0.0
+    return (2.0 * inter) / (len(ext_a) + len(ext_b))
+
+
+def _residual_absorption_pass(
+    *,
+    true_exts: Sequence[frozenset[tuple[str, str, str]]],
+    inf_exts: Sequence[frozenset[tuple[str, str, str]]],
+    observable_true_indices: set[int],
+    hungarian_true_to_inf: Mapping[int, int],
+    hungarian_true_to_sim: Mapping[int, float],
+    match_threshold: float = 0.50,
+    subset_precision_threshold: float = 0.70,
+) -> dict[int, tuple[tuple[int, ...], float]]:
+    """Run deterministic post-Hungarian residual absorption for split series rules.
+
+    1. Seeds each 1-to-1 Hungarian matched truth rule ``T`` with ``{r_0}`` (and
+       each unmatched observable ``T`` with ``∅``).
+    2. Greedily absorbs leftover unmatched inferred rules ``r_u`` having
+       ``|ext(r_u)| >= 1``, subset precision ``|ext(r_u) ∩ ext(T)| / |ext(r_u)| >= 0.70``,
+       extension-disjointness ``ext(r_u) ∩ E == ∅``, and strict Dice gain
+       ``Dice(E ∪ ext(r_u), ext(T)) > Dice(E, ext(T))`` (ordered by highest subset
+       precision, then Dice gain, then deterministic rule index).
+    3. Accepts a rescued composite for a previously unmatched ``T`` iff it contains
+       ``>= 2`` constituent inferred rules and achieves ``Dice(E_final, ext(T)) >= match_threshold``.
+    """
+    available_unmatched: set[int] = set(range(len(inf_exts))) - set(
+        hungarian_true_to_inf.values()
+    )
+    matched_groups: dict[int, list[int]] = {}
+    matched_ext: dict[int, frozenset[tuple[str, str, str]]] = {}
+    matched_sim: dict[int, float] = {}
+
+    for t_idx, i_idx in sorted(hungarian_true_to_inf.items()):
+        matched_groups[t_idx] = [i_idx]
+        matched_ext[t_idx] = inf_exts[i_idx]
+        matched_sim[t_idx] = float(hungarian_true_to_sim[t_idx])
+
+    # Pass 1: Expand already 1-to-1 matched truth rules with disjoint high-precision residuals.
+    while available_unmatched and matched_groups:
+        best_expand: tuple[float, float, int, int, float] | None = None
+        for t_idx in sorted(matched_groups):
+            if t_idx not in observable_true_indices:
+                continue
+            ext_t = true_exts[t_idx]
+            if not ext_t:
+                continue
+            cur_ext = matched_ext[t_idx]
+            cur_dice = max(_extension_dice(cur_ext, ext_t), matched_sim[t_idx])
+            for i_idx in sorted(available_unmatched):
+                ext_u = inf_exts[i_idx]
+                if not ext_u or not ext_u.isdisjoint(cur_ext):
+                    continue
+                subset_prec = len(ext_u & ext_t) / len(ext_u)
+                if subset_prec + 1e-12 < subset_precision_threshold:
+                    continue
+                new_dice = _extension_dice(cur_ext | ext_u, ext_t)
+                dice_gain = new_dice - cur_dice
+                if dice_gain <= 1e-12:
+                    continue
+                cand = (-subset_prec, -dice_gain, i_idx, t_idx, new_dice)
+                if best_expand is None or cand[:4] < best_expand[:4]:
+                    best_expand = cand
+        if best_expand is None:
+            break
+        _, _, best_i, best_t, best_new_dice = best_expand
+        matched_groups[best_t].append(best_i)
+        matched_ext[best_t] = matched_ext[best_t] | inf_exts[best_i]
+        matched_sim[best_t] = best_new_dice
+        available_unmatched.remove(best_i)
+
+    # Pass 2: Rescue previously unmatched observable truth rules with >= 2 constituents & Dice >= match_threshold.
+    unmatched_obs_true = sorted(
+        t_idx
+        for t_idx in observable_true_indices
+        if t_idx not in matched_groups and len(true_exts[t_idx]) >= 1
+    )
+    while len(available_unmatched) >= 2 and unmatched_obs_true:
+        best_rescue: tuple[float, float, int, list[int]] | None = None
+        for t_idx in unmatched_obs_true:
+            if t_idx in matched_groups:
+                continue
+            ext_t = true_exts[t_idx]
+            cur_ext: frozenset[tuple[str, str, str]] = frozenset()
+            cur_dice = 0.0
+            group: list[int] = []
+            prec_sum = 0.0
+            pool = set(available_unmatched)
+            while pool:
+                best_step: tuple[float, float, int, float, float] | None = None
+                for i_idx in sorted(pool):
+                    ext_u = inf_exts[i_idx]
+                    if not ext_u or not ext_u.isdisjoint(cur_ext):
+                        continue
+                    subset_prec = len(ext_u & ext_t) / len(ext_u)
+                    if subset_prec + 1e-12 < subset_precision_threshold:
+                        continue
+                    new_dice = _extension_dice(cur_ext | ext_u, ext_t)
+                    dice_gain = new_dice - cur_dice
+                    if dice_gain <= 1e-12:
+                        continue
+                    step = (-subset_prec, -dice_gain, i_idx, subset_prec, new_dice)
+                    if best_step is None or step[:3] < best_step[:3]:
+                        best_step = step
+                if best_step is None:
+                    break
+                _, _, chosen_i, chosen_prec, chosen_dice = best_step
+                group.append(chosen_i)
+                cur_ext = cur_ext | inf_exts[chosen_i]
+                cur_dice = chosen_dice
+                prec_sum += chosen_prec
+                pool.remove(chosen_i)
+            if len(group) >= 2 and cur_dice + 1e-12 >= match_threshold:
+                rescue_cand = (cur_dice, prec_sum / len(group), -t_idx, group)
+                if best_rescue is None or rescue_cand[:3] > best_rescue[:3]:
+                    best_rescue = rescue_cand
+        if best_rescue is None:
+            break
+        rescue_dice, _, neg_t, rescue_group = best_rescue
+        rescue_t = -neg_t
+        matched_groups[rescue_t] = rescue_group
+        matched_sim[rescue_t] = rescue_dice
+        available_unmatched.difference_update(rescue_group)
+
+    return {
+        t_idx: (tuple(sorted(group)), matched_sim[t_idx])
+        for t_idx, group in sorted(matched_groups.items())
+    }
+
+
 def _rule_extension_similarity(
     inferred_ext: frozenset[tuple[str, str, str]],
     true_ext: frozenset[tuple[str, str, str]],
@@ -2069,10 +2240,21 @@ def evaluate_branch_rules_axis(
     matched_inferred_by_op: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
     nat_class_f1s: list[float] = []
 
+    coalesced_matches: list[CoalescedRuleMatch] = []
+    coalesced_inferred_to_true_rule_map: dict[str, str] = {}
+    coalesced_matched_true_keys: set[tuple[str, str]] = set()
+    coalesced_matched_inferred_keys: set[tuple[str, str, str]] = set()
+    coalesced_matched_unit_groups: set[frozenset[tuple[str, str, str]]] = set()
+    visited_true_keys: set[tuple[str, str]] = set()
+    multi_target_true_keys: set[tuple[str, str]] = set()
+
     interacting_pair_count = 0
     matched_interacting_pair_count = 0
     concordant_interacting_pair_count = 0
     tau_values: list[float] = []
+    coalesced_matched_interacting_pair_count = 0
+    coalesced_concordant_interacting_pair_count = 0
+    coalesced_tau_values: list[float] = []
 
     for inf_branch, true_path in sorted(branch_to_true_path.items()):
         inf_parent, inf_child = inf_branch
@@ -2455,6 +2637,10 @@ def evaluate_branch_rules_axis(
                     true_rule_time_map.setdefault(pev.event_id, pev.time_from_root_ky)
                     inferred_to_true_rule_map[ir.rule_id] = pev_key
                     inferred_to_true_rule_map[f"{inf_parent}->{inf_child}:{ir.rule_id}"] = pev_key
+                    coalesced_inferred_to_true_rule_map[ir.rule_id] = pev_key
+                    coalesced_inferred_to_true_rule_map[
+                        f"{inf_parent}->{inf_child}:{ir.rule_id}"
+                    ] = pev_key
                 continue
 
             seg_inf_rules.append(ir)
@@ -2512,8 +2698,19 @@ def evaluate_branch_rules_axis(
             inf_exts.append(frozenset(ext))
             inf_concepts_list.append(frozenset(cids))
 
+        # Track observable multi-target truth rules with non-empty extension for series_generalization_rate
+        observable_true_indices: set[int] = set()
+        for t_idx, tr in enumerate(path_true_rules):
+            t_key = (tr.branch_id, tr.rule_id)
+            visited_true_keys.add(t_key)
+            if t_key not in unobservable_true_keys:
+                observable_true_indices.add(t_idx)
+                if len(true_alphas[t_idx][0]) >= 2 and len(true_exts[t_idx]) > 0:
+                    multi_target_true_keys.add(t_key)
+
         # Build threshold-gated similarity matrix & run pure-Python Hungarian matching
         true_idx_to_inf_idx: dict[int, int] = {}
+        true_idx_to_sim: dict[int, float] = {}
         if seg_inf_rules and path_true_rules:
             sim_matrix: list[list[float]] = []
             for i_idx, ir in enumerate(seg_inf_rules):
@@ -2542,6 +2739,7 @@ def evaluate_branch_rules_axis(
                 ir = seg_inf_rules[i_idx]
                 tr = path_true_rules[t_idx]
                 true_idx_to_inf_idx[t_idx] = i_idx
+                true_idx_to_sim[t_idx] = sim
                 matched_true_keys.add((tr.branch_id, tr.rule_id))
                 matched_inferred_keys.add((inf_parent, inf_child, ir.rule_id))
                 matched_true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
@@ -2576,10 +2774,63 @@ def evaluate_branch_rules_axis(
                     )
                 )
 
+        # Post-Hungarian deterministic residual absorption pass (strict 1-to-1 metrics stay unchanged!)
+        coalesced_true_to_inf: dict[int, tuple[tuple[int, ...], float]] = {}
+        if seg_inf_rules and path_true_rules:
+            coalesced_true_to_inf = _residual_absorption_pass(
+                true_exts=true_exts,
+                inf_exts=inf_exts,
+                observable_true_indices=observable_true_indices,
+                hungarian_true_to_inf=true_idx_to_inf_idx,
+                hungarian_true_to_sim=true_idx_to_sim,
+                match_threshold=match_threshold,
+            )
+            inf_branch_str = f"{inf_parent}->{inf_child}"
+            for t_idx, (inf_indices, c_sim) in sorted(coalesced_true_to_inf.items()):
+                tr = path_true_rules[t_idx]
+                t_key = (tr.branch_id, tr.rule_id)
+                t_target_str = f"{tr.branch_id}:{tr.rule_id}"
+                coalesced_matched_true_keys.add(t_key)
+                unit_keys = frozenset(
+                    (inf_parent, inf_child, seg_inf_rules[i].rule_id)
+                    for i in inf_indices
+                )
+                coalesced_matched_inferred_keys.update(unit_keys)
+                coalesced_matched_unit_groups.add(unit_keys)
+                for i_c in inf_indices:
+                    ir_c = seg_inf_rules[i_c]
+                    coalesced_inferred_to_true_rule_map[ir_c.rule_id] = t_target_str
+                    coalesced_inferred_to_true_rule_map[
+                        f"{inf_branch_str}:{ir_c.rule_id}"
+                    ] = t_target_str
+                coalesced_matches.append(
+                    CoalescedRuleMatch(
+                        true_rule_id=tr.rule_id,
+                        true_branch=tr.branch_id,
+                        inferred_branch=inf_branch_str,
+                        true_operation=tr.operation,
+                        constituent_rule_ids=tuple(
+                            seg_inf_rules[i].rule_id for i in inf_indices
+                        ),
+                        constituent_branches=tuple(
+                            inf_branch_str for _ in inf_indices
+                        ),
+                        constituent_orders=inf_indices,
+                        similarity=min(1.0, max(0.0, float(c_sim))),
+                        true_order=t_idx,
+                        true_time_from_root_ky=tr.time_from_root_ky,
+                        was_rescued=(t_idx not in true_idx_to_inf_idx),
+                        was_expanded=(
+                            t_idx in true_idx_to_inf_idx and len(inf_indices) > 1
+                        ),
+                    )
+                )
+
         # Evaluate relative chronology strictly over empirically order-identifiable interacting pairs
         branch_interacting_true_ranks: list[int] = []
         branch_interacting_inf_ranks: list[int] = []
         branch_matched_interacting_indices: set[int] = set()
+        coalesced_branch_matched_interacting_indices: set[int] = set()
         for a in range(len(path_true_rules)):
             if (path_true_rules[a].branch_id, path_true_rules[a].rule_id) in unobservable_true_keys:
                 continue
@@ -2609,6 +2860,14 @@ def evaluate_branch_rules_axis(
                         concordant_interacting_pair_count += 1
                     branch_matched_interacting_indices.add(a)
                     branch_matched_interacting_indices.add(b)
+                if a in coalesced_true_to_inf and b in coalesced_true_to_inf:
+                    coalesced_matched_interacting_pair_count += 1
+                    idxs_a = coalesced_true_to_inf[a][0]
+                    idxs_b = coalesced_true_to_inf[b][0]
+                    if max(idxs_a) < min(idxs_b):
+                        coalesced_concordant_interacting_pair_count += 1
+                    coalesced_branch_matched_interacting_indices.add(a)
+                    coalesced_branch_matched_interacting_indices.add(b)
 
         if len(branch_matched_interacting_indices) >= 2:
             for t_idx in sorted(branch_matched_interacting_indices):
@@ -2619,6 +2878,74 @@ def evaluate_branch_rules_axis(
             )
             if tau is not None:
                 tau_values.append(tau)
+
+        if len(coalesced_branch_matched_interacting_indices) >= 2:
+            sorted_c_t = sorted(coalesced_branch_matched_interacting_indices)
+            # Median constituent index, tie-broken conservatively (against truth order) when equal
+            ranked_c_t = sorted(
+                sorted_c_t,
+                key=lambda t_i: (
+                    float(statistics.median(coalesced_true_to_inf[t_i][0])),
+                    -t_i,
+                ),
+            )
+            c_rank_lookup = {t_i: rank for rank, t_i in enumerate(ranked_c_t)}
+            c_tau = kendall_tau_b(
+                sorted_c_t,
+                [c_rank_lookup[t_i] for t_i in sorted_c_t],
+            )
+            if c_tau is not None:
+                coalesced_tau_values.append(c_tau)
+
+    # Include multi-target observable truth rules on any unaligned true branches in series_generalization_rate
+    for tr in truth.branch_rules.rules:
+        t_key = (tr.branch_id, tr.rule_id)
+        if t_key in visited_true_keys or t_key in unobservable_true_keys:
+            continue
+        t_targets = _extract_true_rule_alphabets(tr, catalog, family_seg_set)[0]
+        if len(t_targets) < 2:
+            continue
+        ext_rec = rule_ext_by_branch_rule.get(t_key)
+        if ext_rec is not None:
+            triples = (
+                ext_rec.citation_extension_triples
+                if ext_rec.citation_extension_triples is not None
+                else ext_rec.extension_triples
+            )
+            has_nonempty_ext = len(triples) > 0
+        elif truth.rule_extensions is not None and tr.affected_form_count == 0:
+            has_nonempty_ext = False
+        elif tr.affected_form_count > 0 or bool(event_concepts_by_branch_rule.get(t_key)):
+            has_nonempty_ext = True
+        else:
+            has_nonempty_ext = False
+            if "->" in tr.branch_id:
+                p_node = tr.branch_id.split("->", 1)[0].strip()
+                p_forms = true_proto_by_node.get(p_node, {})
+                if p_forms:
+                    parsed_tr, _ = _parse_dsl_with_forward_engine(
+                        fwd_engine,
+                        tr.dsl_projection,
+                        tr.operation,
+                        explicit_mapping=tr.explicit_mapping,
+                        rule_id=tr.rule_id,
+                    )
+                    if parsed_tr is not None:
+                        for toks in p_forms.values():
+                            _, ch = _apply_dsl_rule_to_tokens(
+                                toks,
+                                tr.dsl_projection,
+                                tr.operation,
+                                catalog,
+                                explicit_mapping=tr.explicit_mapping,
+                                engine=fwd_engine,
+                                parsed_rule=parsed_tr,
+                            )
+                            if ch:
+                                has_nonempty_ext = True
+                                break
+        if has_nonempty_ext:
+            multi_target_true_keys.add(t_key)
 
     # Compute overall & per-operation P/R/F1 safely under polytomy path compression
     # (excluding non-segmental syllable-tier STRESS > ... bookkeepers from segmental FP counts
@@ -2696,6 +3023,31 @@ def evaluate_branch_rules_axis(
     rel_tau = statistics.fmean(tau_values) if tau_values else None
     nat_f1_mean = statistics.fmean(nat_class_f1s) if nat_class_f1s else None
 
+    coalesced_unmatched_inf_count = len(all_inf_keys - coalesced_matched_inferred_keys)
+    coalesced_inferred_unit_count = (
+        len(coalesced_matched_unit_groups) + coalesced_unmatched_inf_count
+    )
+    coalesced_prf = _safe_set_prf(
+        len(coalesced_matched_unit_groups),
+        coalesced_inferred_unit_count,
+        len(coalesced_matched_true_keys),
+        len(all_true_keys),
+    )
+    series_generalization_rate = (
+        len(multi_target_true_keys & matched_true_keys) / len(multi_target_true_keys)
+        if multi_target_true_keys
+        else None
+    )
+    coalesced_rel_acc = (
+        coalesced_concordant_interacting_pair_count
+        / coalesced_matched_interacting_pair_count
+        if coalesced_matched_interacting_pair_count > 0
+        else None
+    )
+    coalesced_rel_tau = (
+        statistics.fmean(coalesced_tau_values) if coalesced_tau_values else None
+    )
+
     # Forward leaf exact rate & token/28-feature NED
     fwd_exact_hits = 0
     fwd_total = 0
@@ -2763,11 +3115,24 @@ def evaluate_branch_rules_axis(
         true_rule_time_map=true_rule_time_map,
         unparseable_rule_errors=unparseable_rule_errors,
         n_truth_rules_unobservable_in_scope=len(unobservable_true_keys),
+        coalesced_matched_truth_count=len(coalesced_matched_true_keys),
+        coalesced_inferred_unit_count=coalesced_inferred_unit_count,
+        coalesced_extensional_precision=coalesced_prf.precision,
+        coalesced_extensional_recall=coalesced_prf.recall,
+        coalesced_extensional_f1=coalesced_prf.f1,
+        series_generalization_rate=series_generalization_rate,
+        coalesced_ordering_accuracy=coalesced_rel_acc,
+        coalesced_ordering_kendall_tau_b=coalesced_rel_tau,
+        coalesced_matched_interacting_pair_count=coalesced_matched_interacting_pair_count,
+        coalesced_concordant_interacting_pair_count=coalesced_concordant_interacting_pair_count,
+        coalesced_matches=tuple(coalesced_matches),
+        coalesced_inferred_to_true_rule_map=coalesced_inferred_to_true_rule_map,
     )
 
 
 __all__ = [
     "ALL_RULE_OPERATIONS",
+    "CoalescedRuleMatch",
     "InferredBranchRule",
     "MatchedRulePair",
     "PrecisionRecallF1",

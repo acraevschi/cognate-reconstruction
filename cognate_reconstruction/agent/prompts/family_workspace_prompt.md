@@ -97,11 +97,14 @@ With all child subclade proto-lexicons committed, repeat the dossier -> assembly
 
 ### Phase 5 — Ordered Branch Sound Rules, Forward Verification & Post-Rule Contact/Shift Re-Scan
 1. Install ordered sound-change cascades on **every** innovative directed branch — explicitly including **`Root -> Outgroup`** as well as `Root -> Subclade` and `Subclade -> Daughters` — in parallel via `edit_branch_rules(rationale=..., parent_id=..., child_id=..., action="batch_set", rules=[{"rationale": "...", "dsl": "t > ts"}, ...])`.
-   - Prefer crisp individual-phoneme `ForwardRule` DSL rules over `$CLASS > {...}` set mappings whenever class size might differ from the target set:
-     - Unconditioned shifts: `"t > ts"`, `"s > ts"`, `"j > dʒ"`, `"e > a"`, `"o > ɒ"`
-     - Conditioned shifts: `"s > ʃ / _ $FRONT_VOWEL"`, `"a > aː / _ $CONSONANT"`, `"f > v / _ #"`
-     - Deletion: `"h > ∅ / _ #"`
-     - Epenthesis: `"∅ > ə / $CONSONANT _ $CONSONANT"`
+   - Choose the right `ForwardRule` DSL granularity for each shift:
+     - **Natural-class & series shifts:** When multiple segments undergo a parallel shift in the **same conditioning environment and chronological stratum** (e.g., series voicing, devoicing, spirantization, or parallel vowel shifts), group them into a single **paired brace-set rule** (`"{p, t, k} > {b, d, g} / V _ V"`, `"{b, d, g} > {p, t, k} / # _"`) or **`$NATURAL_CLASS > [+feature]` rule** (`"$VOICELESS_STOP > [+voice] / V _ V"`).
+     - **Valid syntax rule:** Never mix a `$CLASS` token on the LHS with a `{...}` brace list on the RHS (`"$STOP > {b, d, g}"` is invalid — `{...} > {...}` requires explicit paired brace lists of equal length on both sides, while `$CLASS` targets take feature deltas `[+feat]` or a single target segment/zero `Ø`).
+     - **Individual-phoneme rules:** Use crisp individual-phoneme rules (`"s > ʃ / _ $FRONT_VOWEL"`, `"h > Ø / # _"`) when only one segment shifts or when series members have genuinely different conditioning environments or relative ordering:
+       - Unconditioned shifts: `"t > ts"`, `"s > ts"`, `"j > dʒ"`, `"e > a"`, `"o > ɒ"`
+       - Conditioned shifts: `"s > ʃ / _ $FRONT_VOWEL"`, `"a > aː / _ $CONSONANT"`, `"f > v / _ #"`
+       - Deletion: `"h > Ø / # _"` or `"h > ∅ / _ #"`
+       - Epenthesis: `"∅ > ə / $CONSONANT _ $CONSONANT"`
 2. Run `verify_branch_derivation(parent_id=..., child_id=...)` (or `verify_family_derivation()`):
    - Remove or fix any 0-application vacuous rule reported in `rule_stats`.
    - Apply any beneficial `ordering_diagnostics` swap (`exact_match_delta > 0`) via `edit_branch_rules(rationale=..., parent_id=..., child_id=..., action="reorder", new_rule_order=[...])`.

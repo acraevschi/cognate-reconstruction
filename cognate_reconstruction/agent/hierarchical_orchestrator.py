@@ -58,6 +58,7 @@ from cognate_reconstruction.agent.providers.protocol import LLMProvider
 from cognate_reconstruction.agent.schemas import (
     LLMMessage,
     MessageRole,
+    SessionUsageTotals,
 )
 from cognate_reconstruction.agent.tools.ask_linguist import (
     DEFAULT_MAX_ASK_LINGUIST_CALLS,
@@ -592,6 +593,7 @@ class HierarchicalSessionResult(WorkbenchModel):
     total_tool_call_count: int = Field(default=0, ge=0)
     total_cost_usd: float = Field(default=0.0, ge=0.0)
     elapsed_seconds: float = Field(default=0.0, ge=0.0)
+    usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)
     manifest_path: str | None = None
     triage_manifest_path: str | None = None
     checkpoint_path: str | None = None
@@ -614,6 +616,9 @@ def _save_workspace_v4_checkpoint(
     configuration_sha256: str | None = None,
     configuration_components: Mapping[str, str] | None = None,
     operational_settings: Mapping[str, Any] | None = None,
+    cumulative_cost_usd: float = 0.0,
+    cumulative_elapsed_seconds: float = 0.0,
+    usage_totals: SessionUsageTotals | None = None,
 ) -> FamilyCheckpoint:
     """Persist a v4.0 ``FamilyCheckpoint`` for either an orchestrated session or stitched workspace."""
     if orchestrator is not None:
@@ -652,6 +657,13 @@ def _save_workspace_v4_checkpoint(
             last_event_id=workspace.last_event_id,
             stored_node_hypotheses=stored_hyps,
             units_v3_id_maps=units_maps,
+            cumulative_cost_usd=round(max(0.0, float(cumulative_cost_usd)), 6),
+            cumulative_elapsed_seconds=round(
+                max(0.0, float(cumulative_elapsed_seconds)), 4
+            ),
+            usage_totals=(
+                usage_totals if usage_totals is not None else SessionUsageTotals()
+            ),
         )
 
     resolved_input_sha = (
@@ -896,7 +908,7 @@ class HierarchicalFamilyOrchestrator:
     def _run_stage1_macro_triage(
         self,
         diagnostics: MacroTriageDiagnostics,
-    ) -> tuple[MacroTriagePartition, int, int, float]:
+    ) -> tuple[MacroTriagePartition, int, int, float, SessionUsageTotals]:
         """Run Stage-1 Macro-Triage (bounded fresh LLM session or deterministic UPGMA)."""
         sub_prefix = "s" if self.recursion_depth == 0 else f"d{self.recursion_depth + 1}_s"
         clade_prefix = (
@@ -912,7 +924,7 @@ class HierarchicalFamilyOrchestrator:
                 subsession_prefix=sub_prefix,
                 clade_prefix=clade_prefix,
             )
-            return part, 0, 0, 0.0
+            return part, 0, 0, 0.0, SessionUsageTotals()
 
         triage_provider = self._resolve_provider(
             "stage1", "stage1", "Root", self.wordlist_input
@@ -932,12 +944,14 @@ class HierarchicalFamilyOrchestrator:
         turns = 0
         tool_calls = 0
         cost = 0.0
+        stage1_usage = SessionUsageTotals()
         max_stage1_turns = 4
 
         for _ in range(max_stage1_turns):
             turns += 1
             response = triage_provider.complete(messages, definitions, tool_choice="auto")
             usage = getattr(getattr(response, "metadata", None), "usage", None)
+            stage1_usage = stage1_usage.record_turn(usage)
             if usage is not None and getattr(usage, "cost_usd", None) is not None:
                 cost += float(usage.cost_usd)
             reply = response.message
@@ -956,7 +970,7 @@ class HierarchicalFamilyOrchestrator:
                     )
                 )
             if ctx.committed_partition is not None:
-                return ctx.committed_partition, turns, tool_calls, cost
+                return ctx.committed_partition, turns, tool_calls, cost, stage1_usage
 
         if self.triage_mode == "llm":
             raise RuntimeError(
@@ -972,7 +986,7 @@ class HierarchicalFamilyOrchestrator:
             subsession_prefix=sub_prefix,
             clade_prefix=clade_prefix,
         )
-        return part, turns, tool_calls, cost
+        return part, turns, tool_calls, cost, stage1_usage
 
     def _run_stage2_clade_subsession(
         self,
@@ -986,6 +1000,7 @@ class HierarchicalFamilyOrchestrator:
         int,
         int,
         float,
+        SessionUsageTotals,
     ]:
         """Execute one isolated Stage-2 Fat Clade Sub-Session (fresh 0-token context, rev=0)."""
         sub_input = slice_wordlist_input_for_taxa(
@@ -1028,11 +1043,13 @@ class HierarchicalFamilyOrchestrator:
             sub_turns = sub_result.turn_count
             sub_calls = sub_result.tool_call_count
             sub_cost = sub_result.total_cost_usd
+            sub_usage = sub_result.usage_totals
         except (AgentLoopLimitError, RunBudgetExceeded):
             sub_finalized = False
             sub_turns = sub_orch._turn_count
             sub_calls = sub_orch._tool_call_count
             sub_cost = sub_orch._total_cost_usd
+            sub_usage = sub_orch.usage_totals
 
         # Budget-stop resilience: materialize deterministic draft Root fallback if uncommitted
         if _ensure_stage2_draft_root_lexicon(sub_orch.workspace):
@@ -1089,6 +1106,7 @@ class HierarchicalFamilyOrchestrator:
             sub_turns,
             sub_calls,
             sub_cost,
+            sub_usage,
         )
 
     def run(self) -> HierarchicalSessionResult:
@@ -1165,6 +1183,7 @@ class HierarchicalFamilyOrchestrator:
                 total_tool_call_count=single_res.tool_call_count,
                 total_cost_usd=single_res.total_cost_usd,
                 elapsed_seconds=round(time.monotonic() - started, 4),
+                usage_totals=single_res.usage_totals,
                 checkpoint_path=cp_path_str,
                 submission_path=sub_path_str,
                 audit_report_path=audit_path_str,
@@ -1178,10 +1197,11 @@ class HierarchicalFamilyOrchestrator:
         total_turns = 0
         total_tool_calls = 0
         total_cost = 0.0
+        total_usage = SessionUsageTotals()
 
         # Stage 1: Macro-Triage
         diagnostics = compute_macro_triage_diagnostics(self.wordlist_input)
-        partition, s1_turns, s1_calls, s1_cost = self._run_stage1_macro_triage(
+        partition, s1_turns, s1_calls, s1_cost, s1_usage = self._run_stage1_macro_triage(
             diagnostics
         )
         partition.validate_covers_taxa(self.wordlist_input.taxon_ids)
@@ -1189,6 +1209,7 @@ class HierarchicalFamilyOrchestrator:
         total_turns += s1_turns
         total_tool_calls += s1_calls
         total_cost += s1_cost
+        total_usage = total_usage.merge(s1_usage)
 
         triage_path_str: str | None = None
         if out_dir is not None:
@@ -1218,7 +1239,7 @@ class HierarchicalFamilyOrchestrator:
                     for clade in partition.fat_clades
                 ]
                 for clade, fut in futures:
-                    s_ws, dos, rec, t_cnt, c_cnt, c_usd = fut.result()
+                    s_ws, dos, rec, t_cnt, c_cnt, c_usd, sub_usage = fut.result()
                     sub_workspaces[clade.clade_id] = s_ws
                     dossiers_by_id[clade.clade_id] = dos
                     dossiers_ordered.append(dos)
@@ -1226,10 +1247,11 @@ class HierarchicalFamilyOrchestrator:
                     total_turns += t_cnt
                     total_tool_calls += c_cnt
                     total_cost += c_usd
+                    total_usage = total_usage.merge(sub_usage)
         else:
             for clade in partition.fat_clades:
-                s_ws, dos, rec, t_cnt, c_cnt, c_usd = self._run_stage2_clade_subsession(
-                    clade, out_dir=out_dir
+                s_ws, dos, rec, t_cnt, c_cnt, c_usd, sub_usage = (
+                    self._run_stage2_clade_subsession(clade, out_dir=out_dir)
                 )
                 sub_workspaces[clade.clade_id] = s_ws
                 dossiers_by_id[clade.clade_id] = dos
@@ -1238,6 +1260,7 @@ class HierarchicalFamilyOrchestrator:
                 total_turns += t_cnt
                 total_tool_calls += c_cnt
                 total_cost += c_usd
+                total_usage = total_usage.merge(sub_usage)
 
         self.subsession_workspaces = dict(sub_workspaces)
         self.promoted_dossiers = dict(dossiers_by_id)
@@ -1291,6 +1314,7 @@ class HierarchicalFamilyOrchestrator:
             total_turns += rec_res.total_turn_count
             total_tool_calls += rec_res.total_tool_call_count
             total_cost += rec_res.total_cost_usd
+            total_usage = total_usage.merge(rec_res.usage_totals)
         else:
             stage3_ws = FamilyWorkspace(stage3_input)
             stage3_ws.attach_promoted_clade_dossiers(dossiers_ordered)
@@ -1326,11 +1350,13 @@ class HierarchicalFamilyOrchestrator:
                 total_turns += s3_res.turn_count
                 total_tool_calls += s3_res.tool_call_count
                 total_cost += s3_res.total_cost_usd
+                total_usage = total_usage.merge(s3_res.usage_totals)
             except (AgentLoopLimitError, RunBudgetExceeded):
                 stage3_finalized = False
                 total_turns += stage3_orch._turn_count
                 total_tool_calls += stage3_orch._tool_call_count
                 total_cost += stage3_orch._total_cost_usd
+                total_usage = total_usage.merge(stage3_orch.usage_totals)
             stage3_ws = stage3_orch.workspace
             if stage3_dir is not None:
                 _save_workspace_v4_checkpoint(
@@ -1372,6 +1398,7 @@ class HierarchicalFamilyOrchestrator:
         audit_path_str: str | None = None
         manifest_path_str: str | None = None
 
+        elapsed_total = round(max(0.0, time.monotonic() - started), 4)
         if out_dir is not None:
             cp_path = out_dir / "checkpoint.json"
             _save_workspace_v4_checkpoint(
@@ -1383,6 +1410,9 @@ class HierarchicalFamilyOrchestrator:
                 configuration_sha256=self.configuration_sha256,
                 configuration_components=self.configuration_components,
                 operational_settings=self.operational_settings,
+                cumulative_cost_usd=total_cost,
+                cumulative_elapsed_seconds=elapsed_total,
+                usage_totals=total_usage,
             )
             checkpoint_path_str = str(cp_path)
 
@@ -1443,7 +1473,8 @@ class HierarchicalFamilyOrchestrator:
             total_turn_count=total_turns,
             total_tool_call_count=total_tool_calls,
             total_cost_usd=round(total_cost, 6),
-            elapsed_seconds=round(time.monotonic() - started, 4),
+            elapsed_seconds=elapsed_total,
+            usage_totals=total_usage,
             manifest_path=manifest_path_str,
             triage_manifest_path=triage_path_str,
             checkpoint_path=checkpoint_path_str,

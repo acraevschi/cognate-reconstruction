@@ -57,12 +57,19 @@ from cognate_reconstruction.agent.providers.errors import ProviderError
 from cognate_reconstruction.agent.providers.litellm_provider import (
     strip_model_control_markup,
 )
+from cognate_reconstruction.agent.request_journal import (
+    USAGE_RECORDED_EVENT,
+    RequestJournal,
+    reconcile_resume_usage,
+)
 from cognate_reconstruction.agent.schemas import (
     LLMMessage,
     LLMToolCall,
     LLMToolDefinition,
     MessageRole,
     ProviderResponse,
+    ProviderUsage,
+    SessionUsageTotals,
     ToolExecutionResult,
 )
 from cognate_reconstruction.agent.tools.ask_linguist import (
@@ -592,6 +599,115 @@ class FamilySessionContext:
         )
 
 
+def _reconcile_workspace_resume_usage(
+    *,
+    base_cost_usd: float,
+    base_elapsed_seconds: float,
+    base_usage_totals: SessionUsageTotals,
+    turn_count: int,
+    tool_call_count: int,
+    journal_records: Sequence[Mapping[str, Any]] | None,
+) -> tuple[float, float, SessionUsageTotals, int]:
+    """Reconcile checkpointed totals with any unrecorded request-journal tail.
+
+    Delegates cost and wall-time recovery to ``request_journal.reconcile_resume_usage``
+    while filtering out any tail attempts whose ``provider_turn_index`` is already
+    persisted in ``base_usage_totals.provider_turn_count`` so tokens, cost, and time
+    are neither lost nor double-counted across crashes or resumes.
+    """
+    max_seen_attempt = base_usage_totals.provider_turn_count
+    if not journal_records:
+        return base_cost_usd, base_elapsed_seconds, base_usage_totals, max_seen_attempt
+
+    for rec in journal_records:
+        att = rec.get("attempt")
+        if isinstance(att, int) and not isinstance(att, bool) and att > max_seen_attempt:
+            max_seen_attempt = att
+
+    marker_indices = [
+        idx
+        for idx, rec in enumerate(journal_records)
+        if rec.get("event") == USAGE_RECORDED_EVENT
+    ]
+    raw_tail = (
+        journal_records[marker_indices[-1] + 1 :]
+        if marker_indices
+        else journal_records
+    )
+    covered_turns = base_usage_totals.provider_turn_count
+    covered_attempts: set[tuple[Any, Any]] = set()
+    for rec in raw_tail:
+        if rec.get("event") == "request_end":
+            pt_idx = rec.get("provider_turn_index")
+            if (
+                isinstance(pt_idx, int)
+                and not isinstance(pt_idx, bool)
+                and pt_idx <= covered_turns
+            ):
+                covered_attempts.add((rec.get("trajectory_id"), rec.get("attempt")))
+
+    unrecorded_tail = [
+        rec
+        for rec in raw_tail
+        if not (
+            rec.get("event") in {"request_start", "request_end"}
+            and (rec.get("trajectory_id"), rec.get("attempt")) in covered_attempts
+        )
+    ]
+    if not unrecorded_tail:
+        return base_cost_usd, base_elapsed_seconds, base_usage_totals, max_seen_attempt
+
+    saved_usage = {
+        "turns": turn_count,
+        "tool_calls": tool_call_count,
+        "reported_cost_usd": base_cost_usd,
+        "responses_without_cost": 0,
+        "elapsed_seconds": base_elapsed_seconds,
+        "unrecorded_requests": 0,
+        "effort_counts_known": True,
+        "history_complete": True,
+    }
+    reconciled = reconcile_resume_usage(
+        saved_usage=saved_usage,
+        trajectories=(),
+        journal=[{"event": USAGE_RECORDED_EVENT}, *unrecorded_tail],
+        journaled=True,
+        checkpointed_node_ids=(),
+    )
+    reconciled_cost = float(reconciled.usage["reported_cost_usd"])
+    reconciled_elapsed = float(reconciled.usage["elapsed_seconds"])
+
+    seen_response_attempts: dict[tuple[Any, Any], Mapping[str, Any]] = {}
+    for rec in unrecorded_tail:
+        if rec.get("event") == "request_end" and rec.get("outcome") == "response":
+            seen_response_attempts[(rec.get("trajectory_id"), rec.get("attempt"))] = rec
+
+    def _opt_nonneg_int(val: Any) -> int | None:
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+        return None
+
+    reconciled_usage = base_usage_totals
+    for rec in seen_response_attempts.values():
+        reconciled_usage = reconciled_usage.record_turn(
+            ProviderUsage(
+                input_tokens=_opt_nonneg_int(rec.get("input_tokens")),
+                cached_input_tokens=_opt_nonneg_int(rec.get("cached_input_tokens")),
+                output_tokens=_opt_nonneg_int(rec.get("output_tokens")),
+                reasoning_output_tokens=_opt_nonneg_int(
+                    rec.get("reasoning_output_tokens")
+                ),
+                total_tokens=_opt_nonneg_int(rec.get("total_tokens")),
+            )
+        )
+    return (
+        reconciled_cost,
+        reconciled_elapsed,
+        reconciled_usage,
+        max(max_seen_attempt, reconciled_usage.provider_turn_count),
+    )
+
+
 class FamilySessionResult(WorkbenchModel):
     """Structured summary returned when a continuous family session finishes."""
 
@@ -610,6 +726,7 @@ class FamilySessionResult(WorkbenchModel):
     audit_messages: tuple[LLMMessage, ...] = ()
     total_cost_usd: float = Field(default=0.0, ge=0.0)
     elapsed_seconds: float = Field(default=0.0, ge=0.0)
+    usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)
 
 
 class FamilySessionOrchestrator:
@@ -656,6 +773,7 @@ class FamilySessionOrchestrator:
         ask_linguist_responder: AskLinguistResponder | None = None,
         max_ask_linguist_calls: int = DEFAULT_MAX_ASK_LINGUIST_CALLS,
         min_turns_between_asks: int = DEFAULT_MIN_TURNS_BETWEEN_ASKS,
+        request_journal: RequestJournal | None = None,
         run_dir: str | Path | None = None,
         run_id: str | None = None,
     ) -> None:
@@ -698,6 +816,7 @@ class FamilySessionOrchestrator:
         self.intervention_queue = intervention_queue
         self.event_bus = event_bus
         self.checkpoint_callback = checkpoint_callback
+        self.request_journal = request_journal
         self.run_dir: Path | None = (
             Path(run_dir).expanduser() if run_dir is not None else None
         )
@@ -746,7 +865,10 @@ class FamilySessionOrchestrator:
         self._turn_count: int = 0
         self._tool_call_count: int = 0
         self._total_cost_usd: float = 0.0
+        self._prior_elapsed_seconds: float = 0.0
         self._started_monotonic: float = time.monotonic()
+        self._usage_totals: SessionUsageTotals = SessionUsageTotals()
+        self._journal_attempt: int = 0
         self._latest_prompt_tokens: int = _estimate_prompt_tokens(self._messages.prompt)
         self._last_observed_input_tokens: int | None = None
         self._pending_tool_bytes_since_last_request: int = 0
@@ -774,6 +896,15 @@ class FamilySessionOrchestrator:
     def human_reply_shield_active(self) -> bool:
         return self._human_reply_shield_active
 
+    @property
+    def usage_totals(self) -> SessionUsageTotals:
+        return self._usage_totals
+
+    def _elapsed_seconds(self) -> float:
+        return self._prior_elapsed_seconds + max(
+            0.0, time.monotonic() - self._started_monotonic
+        )
+
     def _sync_context_telemetry(self) -> None:
         self.session_context.context_tokens_used = self._latest_prompt_tokens
         self.session_context.compaction_count = self.telemetry.total_compactions
@@ -782,7 +913,7 @@ class FamilySessionOrchestrator:
 
     def _check_run_budget(self) -> None:
         if self.max_run_seconds is not None:
-            elapsed = time.monotonic() - self._started_monotonic
+            elapsed = self._elapsed_seconds()
             if elapsed >= self.max_run_seconds:
                 raise RunBudgetExceeded(
                     f"Family session exceeded max_run_seconds ({elapsed:.1f}s >= {self.max_run_seconds}s)"
@@ -917,6 +1048,16 @@ class FamilySessionOrchestrator:
             if (tool_choice == "none" and self._tool_choice_none_refused)
             else tool_choice
         )
+        self._journal_attempt += 1
+        attempt_num = self._journal_attempt
+        req_started = time.monotonic()
+        if self.request_journal is not None:
+            self.request_journal.record(
+                "request_start",
+                node_id="Root",
+                trajectory_id=self.run_id,
+                attempt=attempt_num,
+            )
         try:
             response = self.provider.complete(
                 list(self._messages.prompt),
@@ -935,15 +1076,42 @@ class FamilySessionOrchestrator:
                 )
             ):
                 self._tool_choice_none_refused = True
-                response = self.provider.complete(
-                    list(self._messages.prompt),
-                    definitions,
-                    tool_choice="auto",
-                )
+                try:
+                    response = self.provider.complete(
+                        list(self._messages.prompt),
+                        definitions,
+                        tool_choice="auto",
+                    )
+                except Exception:
+                    if self.request_journal is not None:
+                        self.request_journal.record(
+                            "request_end",
+                            node_id="Root",
+                            trajectory_id=self.run_id,
+                            attempt=attempt_num,
+                            outcome="error",
+                            duration_seconds=max(0.0, time.monotonic() - req_started),
+                            response_state="unknown",
+                            retryable=False,
+                        )
+                    raise
             else:
+                if self.request_journal is not None:
+                    self.request_journal.record(
+                        "request_end",
+                        node_id="Root",
+                        trajectory_id=self.run_id,
+                        attempt=attempt_num,
+                        outcome="error",
+                        duration_seconds=max(0.0, time.monotonic() - req_started),
+                        response_state="unknown",
+                        retryable=False,
+                    )
                 raise
 
+        req_duration = max(0.0, time.monotonic() - req_started)
         usage = response.metadata.usage
+        self._usage_totals = self._usage_totals.record_turn(usage)
         if usage is not None:
             if usage.cost_usd is not None:
                 self._total_cost_usd += float(usage.cost_usd)
@@ -965,6 +1133,30 @@ class FamilySessionOrchestrator:
                 self._latest_prompt_tokens = _estimate_prompt_tokens(self._messages.prompt)
         else:
             self._latest_prompt_tokens = _estimate_prompt_tokens(self._messages.prompt)
+        if self.request_journal is not None:
+            self.request_journal.record(
+                "request_end",
+                node_id="Root",
+                trajectory_id=self.run_id,
+                attempt=attempt_num,
+                outcome="response",
+                duration_seconds=req_duration,
+                cost_usd=(
+                    float(usage.cost_usd)
+                    if (usage is not None and usage.cost_usd is not None)
+                    else None
+                ),
+                provider_turn_index=self._usage_totals.provider_turn_count,
+                input_tokens=(usage.input_tokens if usage is not None else None),
+                cached_input_tokens=(
+                    usage.cached_input_tokens if usage is not None else None
+                ),
+                output_tokens=(usage.output_tokens if usage is not None else None),
+                reasoning_output_tokens=(
+                    usage.reasoning_output_tokens if usage is not None else None
+                ),
+                total_tokens=(usage.total_tokens if usage is not None else None),
+            )
         self._sync_context_telemetry()
         return response
 
@@ -1823,7 +2015,8 @@ class FamilySessionOrchestrator:
             prompt_messages=tuple(self._messages.prompt),
             audit_messages=tuple(self._messages.audit),
             total_cost_usd=round(self._total_cost_usd, 6),
-            elapsed_seconds=round(max(0.0, time.monotonic() - self._started_monotonic), 4),
+            elapsed_seconds=round(self._elapsed_seconds(), 4),
+            usage_totals=self._usage_totals,
         )
 
     def export_workspace_checkpoint_state(self) -> Any:
@@ -1865,6 +2058,9 @@ class FamilySessionOrchestrator:
             ),
             stored_node_hypotheses=stored_hyps,
             units_v3_id_maps=units_v3_maps,
+            cumulative_cost_usd=round(self._total_cost_usd, 6),
+            cumulative_elapsed_seconds=round(self._elapsed_seconds(), 4),
+            usage_totals=self._usage_totals,
         )
 
     @classmethod
@@ -1893,6 +2089,8 @@ class FamilySessionOrchestrator:
         ask_linguist_responder: AskLinguistResponder | None = None,
         max_ask_linguist_calls: int = DEFAULT_MAX_ASK_LINGUIST_CALLS,
         min_turns_between_asks: int = DEFAULT_MIN_TURNS_BETWEEN_ASKS,
+        request_journal: RequestJournal | None = None,
+        resumed_journal_records: Sequence[Mapping[str, Any]] | None = None,
         run_dir: str | Path | None = None,
         run_id: str | None = None,
     ) -> FamilySessionOrchestrator:
@@ -1936,6 +2134,7 @@ class FamilySessionOrchestrator:
             ask_linguist_responder=ask_linguist_responder,
             max_ask_linguist_calls=max_ask_linguist_calls,
             min_turns_between_asks=min_turns_between_asks,
+            request_journal=request_journal,
             run_dir=run_dir,
             run_id=run_id,
         )
@@ -2001,6 +2200,33 @@ class FamilySessionOrchestrator:
             orch._messages = _MessageLog(audit=audit_msgs, prompt=seed_prompt)
         orch._turn_count = int(session_state.turn_count)
         orch._tool_call_count = int(session_state.tool_call_count)
+        base_cost = float(getattr(session_state, "cumulative_cost_usd", 0.0) or 0.0)
+        base_elapsed = float(
+            getattr(session_state, "cumulative_elapsed_seconds", 0.0) or 0.0
+        )
+        raw_usage = getattr(session_state, "usage_totals", None)
+        base_usage = (
+            raw_usage
+            if isinstance(raw_usage, SessionUsageTotals)
+            else SessionUsageTotals()
+        )
+        (
+            reconciled_cost,
+            reconciled_elapsed,
+            reconciled_usage,
+            max_attempt,
+        ) = _reconcile_workspace_resume_usage(
+            base_cost_usd=base_cost,
+            base_elapsed_seconds=base_elapsed,
+            base_usage_totals=base_usage,
+            turn_count=orch._turn_count,
+            tool_call_count=orch._tool_call_count,
+            journal_records=resumed_journal_records,
+        )
+        orch._total_cost_usd = reconciled_cost
+        orch._prior_elapsed_seconds = reconciled_elapsed
+        orch._usage_totals = reconciled_usage
+        orch._journal_attempt = max_attempt
         orch._human_reply_shield_active = bool(session_state.human_reply_shield_active)
         orch._latest_prompt_tokens = _estimate_prompt_tokens(orch._messages.prompt)
         orch._sync_context_telemetry()

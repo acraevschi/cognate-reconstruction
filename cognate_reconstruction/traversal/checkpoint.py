@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field, model_serializer, model_validator
+from pydantic import Field, NonNegativeFloat, model_serializer, model_validator
 
 from cognate_reconstruction.agent.compaction import (
     DEFAULT_CLOUD_COMPACTION_WATERMARK_TOKENS,
@@ -16,7 +16,7 @@ from cognate_reconstruction.agent.compaction import (
     CompactionTelemetry,
     ToolBptState,
 )
-from cognate_reconstruction.agent.schemas import LLMMessage
+from cognate_reconstruction.agent.schemas import LLMMessage, SessionUsageTotals
 from cognate_reconstruction.alignment.short_ids import WorkspaceIdCounters
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.traversal import ReconstructionStep
@@ -76,6 +76,9 @@ class WorkspaceSessionCheckpoint(WorkbenchModel):
     units_v3_id_maps: dict[NonEmptyStr, PersistedUnitsV3IdMap] = Field(
         default_factory=dict
     )
+    cumulative_cost_usd: NonNegativeFloat = 0.0
+    cumulative_elapsed_seconds: NonNegativeFloat = 0.0
+    usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)
 
 
 class FamilyCheckpoint(WorkbenchModel):

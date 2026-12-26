@@ -74,7 +74,10 @@ from cognate_reconstruction.agent.request_journal import (
     request_journal_path,
 )
 from cognate_reconstruction.agent.providers.pricing import load_price_table, price_for, price_setting
-from cognate_reconstruction.agent.schemas import COMMIT_REQUIREMENT_NOTES
+from cognate_reconstruction.agent.schemas import (
+    COMMIT_REQUIREMENT_NOTES,
+    SessionUsageTotals,
+)
 from cognate_reconstruction.alignment.lingpy_adapter import LingPyAligner
 from cognate_reconstruction.alignment.units import alignment_identity
 from cognate_reconstruction.benchmarks import (
@@ -2353,6 +2356,11 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             if dashboard is not None:
                 dashboard.stop()
 
+        hier_usage_totals = getattr(hier_result, "usage_totals", None)
+        if hier_usage_totals is None:
+            hier_usage_totals = SessionUsageTotals()
+        hier_total_cost = float(getattr(hier_result, "total_cost_usd", 0.0))
+        hier_elapsed = float(getattr(hier_result, "elapsed_seconds", 0.0))
         if checkpoint_store is not None and hier_orch.stitched_workspace is not None:
             _save_workspace_v4_checkpoint(
                 checkpoint_store.path,
@@ -2363,6 +2371,9 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 configuration_sha256=configuration_sha256,
                 configuration_components=components,
                 operational_settings=op_settings,
+                cumulative_cost_usd=hier_total_cost,
+                cumulative_elapsed_seconds=hier_elapsed,
+                usage_totals=hier_usage_totals,
             )
 
         _write_json(args.output, hier_result.model_dump_json(indent=2))
@@ -2378,6 +2389,9 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             "turn_count": hier_result.total_turn_count,
             "tool_call_count": hier_result.total_tool_call_count,
             "finalized": hier_result.finalized,
+            "total_cost_usd": hier_total_cost,
+            "elapsed_seconds": hier_elapsed,
+            "usage_totals": hier_usage_totals.model_dump(mode="json"),
             "subsession_count": len(hier_result.subsession_records),
             "untouched_isolate_count": (
                 len(hier_result.triage_partition.untouched_isolates)
@@ -2401,6 +2415,23 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
         _write_json(str(summary_path), json.dumps(summary_payload, indent=2))
         return
 
+    ws_request_journal: JsonlRequestJournal | None = None
+
+    def _record_checkpoint_usage_marker(saved_cp: FamilyCheckpoint) -> None:
+        if ws_request_journal is None or saved_cp.workspace_session is None:
+            return
+        ws_sess = saved_cp.workspace_session
+        ws_request_journal.record(
+            USAGE_RECORDED_EVENT,
+            usage={
+                "turns": ws_sess.turn_count,
+                "tool_calls": ws_sess.tool_call_count,
+                "reported_cost_usd": ws_sess.cumulative_cost_usd,
+                "elapsed_seconds": ws_sess.cumulative_elapsed_seconds,
+                "provider_turn_count": ws_sess.usage_totals.provider_turn_count,
+            },
+        )
+
     def _save_pause_checkpoint(active_orch: FamilySessionOrchestrator) -> None:
         nonlocal checkpoint
         if checkpoint_store is not None and checkpoint is not None:
@@ -2408,6 +2439,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 active_orch.export_workspace_checkpoint_state()
             )
             checkpoint_store.save(checkpoint)
+            _record_checkpoint_usage_marker(checkpoint)
 
     if args.resume and checkpoint is not None:
         mismatches = _resume_mismatches(
@@ -2428,6 +2460,20 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 "use --mode fixed-tree for v3 fixed-tree checkpoints"
             )
         run_id = checkpoint.run_id
+        resumed_journal_records: list[dict[str, Any]] | None = None
+        if checkpoint_store is not None:
+            journal_path = request_journal_path(checkpoint_store.path)
+            resumed_journal_records = read_request_journal(
+                journal_path,
+                run_id,
+                checkpoint.configuration_sha256,
+            )
+            ws_request_journal = JsonlRequestJournal(
+                journal_path,
+                run_id=run_id,
+                configuration_sha256=checkpoint.configuration_sha256,
+            )
+            ws_request_journal.record("journal_opened", resumed=True)
         orch = FamilySessionOrchestrator.from_workspace_checkpoint_state(
             provider,
             checkpoint.workspace_session,
@@ -2445,6 +2491,8 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             enable_ask_linguist=enable_ask_linguist,
             max_ask_linguist_calls=max_ask_linguist_calls,
             min_turns_between_asks=min_turns_between_asks,
+            request_journal=ws_request_journal,
+            resumed_journal_records=resumed_journal_records,
             run_dir=output_dir,
             run_id=run_id,
         )
@@ -2455,6 +2503,13 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 "--resume or choose a new checkpoint path"
             )
         run_id = args.run_id or f"run-{uuid.uuid4()}"
+        if checkpoint_store is not None:
+            ws_request_journal = JsonlRequestJournal(
+                request_journal_path(checkpoint_store.path),
+                run_id=run_id,
+                configuration_sha256=configuration_sha256,
+            )
+            ws_request_journal.record("journal_opened", resumed=False)
         workspace = FamilyWorkspace(wordlist_input)
         orch = FamilySessionOrchestrator(
             provider,
@@ -2473,6 +2528,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             enable_ask_linguist=enable_ask_linguist,
             max_ask_linguist_calls=max_ask_linguist_calls,
             min_turns_between_asks=min_turns_between_asks,
+            request_journal=ws_request_journal,
             run_dir=output_dir,
             run_id=run_id,
         )
@@ -2497,6 +2553,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 workspace_session=orch.export_workspace_checkpoint_state(),
             )
             checkpoint_store.save(checkpoint)
+            _record_checkpoint_usage_marker(checkpoint)
 
     dashboard: CliLiveDashboard | None = None
     if live_board_enabled:
@@ -2513,6 +2570,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 orch.export_workspace_checkpoint_state()
             )
             checkpoint_store.save(checkpoint)
+            _record_checkpoint_usage_marker(checkpoint)
 
     if session_result.finalized:
         sub_path = output_dir / "synthphylo_submission.json"
@@ -2522,6 +2580,9 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
 
     _write_json(args.output, session_result.model_dump_json(indent=2))
     summary_path = Path(args.output).expanduser().with_name("run_summary.json")
+    session_usage_totals = getattr(session_result, "usage_totals", None)
+    if session_usage_totals is None:
+        session_usage_totals = SessionUsageTotals()
     summary_payload = {
         "mode": "blind-workspace",
         "run_id": run_id,
@@ -2531,6 +2592,9 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
         "turn_count": session_result.turn_count,
         "tool_call_count": session_result.tool_call_count,
         "finalized": session_result.finalized,
+        "total_cost_usd": float(getattr(session_result, "total_cost_usd", 0.0)),
+        "elapsed_seconds": float(getattr(session_result, "elapsed_seconds", 0.0)),
+        "usage_totals": session_usage_totals.model_dump(mode="json"),
         "compaction_watermark_tokens": effective_watermark,
         "compaction": session_result.compaction_telemetry.model_dump(mode="json"),
         "tool_bpt_state": session_result.tool_bpt_state.model_dump(mode="json"),

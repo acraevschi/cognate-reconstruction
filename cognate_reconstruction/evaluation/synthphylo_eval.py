@@ -28,6 +28,7 @@ from cognate_reconstruction.evaluation.metrics import (
 )
 from cognate_reconstruction.evaluation.synthphylo_rules import (
     ALL_RULE_OPERATIONS,
+    CoalescedRuleMatch,
     InferredBranchRule,
     MatchedRulePair,
     PrecisionRecallF1,
@@ -1158,6 +1159,78 @@ def _evaluate_branch_rules_with_chains(
 
     nat_f1_mean = statistics.fmean(nat_class_f1s) if nat_class_f1s else None
 
+    # Remap post-Hungarian coalesced matches and constituent rule maps back to original submission edges/IDs
+    remapped_coalesced_matches: list[CoalescedRuleMatch] = []
+    coalesced_matched_true_keys: set[tuple[str, str]] = set()
+    coalesced_matched_orig_inf_keys: set[tuple[str, str, str]] = set()
+    coalesced_distinct_units: set[frozenset[tuple[str, str, str]]] = set()
+    best_c_qual_map: dict[str, tuple[float, str]] = {}
+    best_c_bare_map: dict[str, tuple[float, str]] = {}
+
+    for cm in raw_eval.coalesced_matches:
+        mapped_constituents: list[tuple[InferredBranchRule, int]] = []
+        for synth_rid, ord_idx in zip(
+            cm.constituent_rule_ids, cm.constituent_orders, strict=True
+        ):
+            orig_ir = synth_to_orig.get((cm.inferred_branch, synth_rid))
+            if orig_ir is not None:
+                mapped_constituents.append((orig_ir, ord_idx))
+        if not mapped_constituents:
+            continue
+
+        orig_rule_ids = tuple(ir.rule_id for ir, _ in mapped_constituents)
+        orig_branches = tuple(
+            f"{ir.parent_id}->{ir.child_id}" for ir, _ in mapped_constituents
+        )
+        orig_orders = tuple(ord_idx for _, ord_idx in mapped_constituents)
+        remapped_cm = cm.model_copy(
+            update={
+                "constituent_rule_ids": orig_rule_ids,
+                "constituent_branches": orig_branches,
+                "constituent_orders": orig_orders,
+            }
+        )
+        remapped_coalesced_matches.append(remapped_cm)
+        t_key = (cm.true_branch, cm.true_rule_id)
+        coalesced_matched_true_keys.add(t_key)
+        unit_keys = frozenset(
+            (ir.parent_id, ir.child_id, ir.rule_id) for ir, _ in mapped_constituents
+        )
+        coalesced_matched_orig_inf_keys.update(unit_keys)
+        coalesced_distinct_units.add(unit_keys)
+
+        true_target_str = f"{cm.true_branch}:{cm.true_rule_id}"
+        for orig_ir, _ in mapped_constituents:
+            orig_branch_str = f"{orig_ir.parent_id}->{orig_ir.child_id}"
+            qual_key = f"{orig_branch_str}:{orig_ir.rule_id}"
+            prev_q = best_c_qual_map.get(qual_key)
+            if prev_q is None or cm.similarity >= prev_q[0]:
+                best_c_qual_map[qual_key] = (cm.similarity, true_target_str)
+            prev_b = best_c_bare_map.get(orig_ir.rule_id)
+            if prev_b is None or cm.similarity >= prev_b[0]:
+                best_c_bare_map[orig_ir.rule_id] = (cm.similarity, true_target_str)
+
+    coalesced_inferred_to_true_rule_map: dict[str, str] = {}
+    for bare_id, (_, t_str) in best_c_bare_map.items():
+        coalesced_inferred_to_true_rule_map[bare_id] = t_str
+    for qual_key, (_, t_str) in best_c_qual_map.items():
+        coalesced_inferred_to_true_rule_map[qual_key] = t_str
+    for k, v in inferred_to_true_rule_map.items():
+        coalesced_inferred_to_true_rule_map.setdefault(k, v)
+
+    coalesced_unmatched_orig_count = len(
+        all_orig_inf_keys - coalesced_matched_orig_inf_keys
+    )
+    coalesced_inferred_unit_count = (
+        len(coalesced_distinct_units) + coalesced_unmatched_orig_count
+    )
+    coalesced_prf = _safe_set_prf(
+        len(coalesced_distinct_units),
+        coalesced_inferred_unit_count,
+        len(coalesced_matched_true_keys),
+        len(all_true_keys),
+    )
+
     remapped_unparseable: dict[str, str] = {}
     for err_key, err_msg in raw_eval.unparseable_rule_errors.items():
         if ":" in err_key:
@@ -1178,6 +1251,13 @@ def _evaluate_branch_rules_with_chains(
             "matched_rules": tuple(remapped_matched_pairs),
             "inferred_to_true_rule_map": inferred_to_true_rule_map,
             "unparseable_rule_errors": remapped_unparseable,
+            "coalesced_matched_truth_count": len(coalesced_matched_true_keys),
+            "coalesced_inferred_unit_count": coalesced_inferred_unit_count,
+            "coalesced_extensional_precision": coalesced_prf.precision,
+            "coalesced_extensional_recall": coalesced_prf.recall,
+            "coalesced_extensional_f1": coalesced_prf.f1,
+            "coalesced_matches": tuple(remapped_coalesced_matches),
+            "coalesced_inferred_to_true_rule_map": coalesced_inferred_to_true_rule_map,
         }
     )
 
@@ -1265,21 +1345,26 @@ def _evaluate_borrowing_axis(
         recipient_true_leaf: str,
         donor_raw: str,
     ) -> float | None:
+        def _lookup_rule_map(key: str) -> str | None:
+            if key in rules_eval.inferred_to_true_rule_map:
+                return rules_eval.inferred_to_true_rule_map[key]
+            return rules_eval.coalesced_inferred_to_true_rule_map.get(key)
+
         # 1. Explicit branch-qualified reference "Parent->Child:RuleId"
         if ":" in rule_ref and "->" in rule_ref:
             edge_part, rid_part = rule_ref.rsplit(":", 1)
             p_raw, c_raw = edge_part.split("->", 1)
             norm_qual = f"{_norm_node_id(p_raw)}->{_norm_node_id(c_raw)}:{rid_part}"
-            if norm_qual in rules_eval.inferred_to_true_rule_map:
-                mk = rules_eval.inferred_to_true_rule_map[norm_qual]
+            mk = _lookup_rule_map(norm_qual)
+            if mk is not None:
                 return rules_eval.true_rule_time_map.get(mk)
 
         # 2. Walk recipient leaf's root-to-leaf lineage edges (most specific child edge first)
         rec_inf_leaf = true_leaf_to_inf_leaf.get(recipient_true_leaf)
         for p_id, c_id in _ancestor_edges(rec_inf_leaf):
             qual_key = f"{p_id}->{c_id}:{rule_ref}"
-            if qual_key in rules_eval.inferred_to_true_rule_map:
-                mk = rules_eval.inferred_to_true_rule_map[qual_key]
+            mk = _lookup_rule_map(qual_key)
+            if mk is not None:
                 return rules_eval.true_rule_time_map.get(mk)
 
         # 3. Check donor lineage edges when donor is a resolved node in the inferred tree
@@ -1288,12 +1373,14 @@ def _evaluate_borrowing_axis(
             if donor_norm in inf_parent_map or donor_norm in inf_leaf_ids:
                 for p_id, c_id in _ancestor_edges(donor_norm):
                     qual_key = f"{p_id}->{c_id}:{rule_ref}"
-                    if qual_key in rules_eval.inferred_to_true_rule_map:
-                        mk = rules_eval.inferred_to_true_rule_map[qual_key]
+                    mk = _lookup_rule_map(qual_key)
+                    if mk is not None:
                         return rules_eval.true_rule_time_map.get(mk)
 
-        # 4. Fallback to bare rule_id mapping
-        matched_key = rules_eval.inferred_to_true_rule_map.get(rule_ref, rule_ref)
+        # 4. Fallback to bare rule_id mapping (strict 1-to-1 first, then coalesced)
+        matched_key = _lookup_rule_map(rule_ref)
+        if matched_key is None:
+            matched_key = rule_ref
         return rules_eval.true_rule_time_map.get(matched_key)
 
     # Build lookup of borrowing events by event_id & raw_form_id
