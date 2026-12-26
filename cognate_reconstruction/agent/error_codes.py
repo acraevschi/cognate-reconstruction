@@ -203,6 +203,8 @@ TOOL_ERROR_CODES: Mapping[str, ToolErrorCategory] = MappingProxyType(
         "unknown-promoted-candidate": ToolErrorCategory.PROTOCOL,
         "missing-subsession-checkpoint": ToolErrorCategory.PROTOCOL,
         "invalid-macro-triage": ToolErrorCategory.PROTOCOL,
+        # Synthetic tool closure emitted when a turn's parallel batch is interrupted.
+        "batch-aborted": ToolErrorCategory.PROTOCOL,
         # The model called a tool that is not registered.
         "unknown-tool": ToolErrorCategory.PROTOCOL,
         # No structural code was attached; see UNCLASSIFIED_ERROR_CODE.

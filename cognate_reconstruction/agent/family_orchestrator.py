@@ -70,6 +70,7 @@ from cognate_reconstruction.agent.schemas import (
     ProviderResponse,
     ProviderUsage,
     SessionUsageTotals,
+    ToolError,
     ToolExecutionResult,
 )
 from cognate_reconstruction.agent.tools.ask_linguist import (
@@ -171,6 +172,85 @@ def resolve_family_session_budgets(
         resolved_calls = DEFAULT_FAMILY_MAX_TOOL_CALLS
 
     return resolved_turns, resolved_calls
+
+
+def _build_batch_aborted_payload(message: str) -> str:
+    """Serialize a standard synthetic ``BatchAbortedError`` tool response payload."""
+    return ToolExecutionResult(
+        ok=False,
+        result=None,
+        error=ToolError(
+            error_type="BatchAbortedError",
+            code="batch-aborted",
+            message=message,
+        ),
+    ).model_dump_json()
+
+
+def _heal_trailing_partial_tool_batch(msg_list: list[LLMMessage]) -> int:
+    """Repair an incomplete trailing ``ASSISTANT(tool_calls) + TOOL*`` turn in place.
+
+    Preserves any existing trailing ``TOOL`` messages that already form a prefix of
+    ``assistant.tool_calls`` (keeping KV-cache prefixes intact) and appends synthetic
+    ``batch-aborted`` ``TOOL`` closures for all missing ``call_id``s.
+    Returns the number of synthetic closures appended (or repaired).
+    """
+    if not msg_list:
+        return 0
+    k = len(msg_list) - 1
+    while k >= 0 and msg_list[k].role is MessageRole.TOOL:
+        k -= 1
+    if k < 0:
+        return 0
+    assistant_msg = msg_list[k]
+    if assistant_msg.role is not MessageRole.ASSISTANT or not assistant_msg.tool_calls:
+        return 0
+
+    expected_calls = assistant_msg.tool_calls
+    expected_ids = [c.call_id for c in expected_calls]
+    tail_tools = msg_list[k + 1 :]
+    existing_by_id: dict[str, LLMMessage] = {}
+    for msg in tail_tools:
+        if msg.tool_call_id and msg.tool_call_id not in existing_by_id:
+            existing_by_id[msg.tool_call_id] = msg
+
+    tail_ids = [m.tool_call_id for m in tail_tools]
+    missing_calls = [c for c in expected_calls if c.call_id not in existing_by_id]
+    if not missing_calls and tail_ids == expected_ids:
+        return 0
+
+    heal_payload = _build_batch_aborted_payload(
+        "Tool call was not executed before session interruption; re-issue on this turn if still needed."
+    )
+    if tail_ids == expected_ids[: len(tail_ids)]:
+        for rem_call in missing_calls:
+            msg_list.append(
+                LLMMessage(
+                    role=MessageRole.TOOL,
+                    content=heal_payload,
+                    tool_call_id=rem_call.call_id,
+                    name=rem_call.name,
+                )
+            )
+        return len(missing_calls)
+
+    # Non-prefix partial/out-of-order tail: rebuild exact tool_calls order preserving existing responses.
+    rebuilt_tail: list[LLMMessage] = []
+    for call in expected_calls:
+        existing = existing_by_id.get(call.call_id)
+        if existing is not None:
+            rebuilt_tail.append(existing)
+        else:
+            rebuilt_tail.append(
+                LLMMessage(
+                    role=MessageRole.TOOL,
+                    content=heal_payload,
+                    tool_call_id=call.call_id,
+                    name=call.name,
+                )
+            )
+    msg_list[k + 1 :] = rebuilt_tail
+    return max(len(missing_calls), 1)
 
 
 def _estimate_inline_lexicon_tokens(text: str) -> int:
@@ -877,11 +957,14 @@ class FamilySessionOrchestrator:
         self._human_shield_min_clear_turn: int | None = None
         self._truncated_count: int = 0
         self._consecutive_no_tool_turns: int = 0
-        self._failure_window: deque[tuple[str, str] | None] = deque(
+        self._failure_window: deque[tuple[str, str, str] | None] = deque(
             maxlen=self.stall_window_calls
         )
-        self._corrected_signatures: set[tuple[str, str]] = set()
-        self._window_corrected: bool = False
+        self._protocol_window: deque[bool] = deque(maxlen=self.stall_window_calls)
+        self._corrected_at_turn: dict[tuple[str, str, str], int] = {}
+        self._window_corrected_at_turn: int | None = None
+        self._turn_seen_failure_sigs: set[tuple[str, str, str]] = set()
+        self._turn_counted_window_failure: bool = False
         self._tool_choice_none_refused: bool = False
 
     @property
@@ -1210,40 +1293,73 @@ class FamilySessionOrchestrator:
         self,
         call: LLMToolCall,
         outcome: ToolExecutionResult,
-    ) -> str | None:
+    ) -> tuple[str | None, ProtocolStallError | None]:
         if outcome.ok:
             self._failure_window.append(None)
-            return None
-        code = outcome.error.code if outcome.error else "unclassified"
+            self._protocol_window.append(False)
+            return None, None
+        code = (
+            (outcome.error.code or "unclassified")
+            if outcome.error is not None
+            else "unclassified"
+        )
         category = classify_tool_error_code(code)
         if category is ToolErrorCategory.EXPLORATORY:
             self._failure_window.append(None)
-            return None
-        sig = (call.name, code)
+            self._protocol_window.append(False)
+            return None, None
+
+        subject_key = (
+            (outcome.error.subject or "") if outcome.error is not None else ""
+        )
+        sig = (call.name, code, subject_key)
+        # Deduplicate identical protocol failures within a single parallel turn so
+        # N identical parallel errors count as at most 1 strike in the failure window.
+        if sig in self._turn_seen_failure_sigs:
+            return None, None
+        self._turn_seen_failure_sigs.add(sig)
         self._failure_window.append(sig)
+        if not self._turn_counted_window_failure:
+            self._turn_counted_window_failure = True
+            self._protocol_window.append(True)
+
         same_count = sum(1 for item in self._failure_window if item == sig)
         if same_count >= self.max_repeated_tool_failures:
-            if sig in self._corrected_signatures:
-                raise ProtocolStallError(
-                    f"Repeated tool failure stalled on {call.name} ({code})"
-                )
-            self._corrected_signatures.add(sig)
+            armed_turn = self._corrected_at_turn.get(sig)
+            if armed_turn is not None:
+                if self._turn_count > armed_turn:
+                    return (
+                        None,
+                        ProtocolStallError(
+                            f"Repeated tool failure stalled on {call.name} ({code})"
+                        ),
+                    )
+                return None, None
+            self._corrected_at_turn[sig] = self._turn_count
             return (
                 f"PROTOCOL_CORRECTION: Repeated rejection on `{call.name}` ({code}). "
-                "Inspect the error message and adjust arguments before retrying."
+                "Inspect the error message and adjust arguments before retrying.",
+                None,
             )
-        proto_failures = sum(1 for item in self._failure_window if item is not None)
+
+        proto_failures = sum(1 for item in self._protocol_window if item)
         if proto_failures >= self.max_window_protocol_failures:
-            if self._window_corrected:
-                raise ProtocolStallError(
-                    f"Tool failure window saturated ({proto_failures}/{self.stall_window_calls})"
-                )
-            self._window_corrected = True
+            if self._window_corrected_at_turn is not None:
+                if self._turn_count > self._window_corrected_at_turn:
+                    return (
+                        None,
+                        ProtocolStallError(
+                            f"Tool failure window saturated ({proto_failures}/{self.stall_window_calls})"
+                        ),
+                    )
+                return None, None
+            self._window_corrected_at_turn = self._turn_count
             return (
                 "PROTOCOL_CORRECTION: Multiple consecutive protocol rejections detected. "
-                "Re-read tool schemas and verify valid workspace IDs before continuing."
+                "Re-read tool schemas and verify valid workspace IDs before continuing.",
+                None,
             )
-        return None
+        return None, None
 
     def _run_compaction(
         self,
@@ -1572,7 +1688,18 @@ class FamilySessionOrchestrator:
             ),
         )
 
-        # Resume guard: if resuming an unfinalized session whose prompt ends with an ASSISTANT
+        # Resume guard 1: heal any trailing ASSISTANT(tool_calls) with missing TOOL responses
+        # independently on prompt and audit (preserving KV-cache prefix on already-answered calls).
+        if not self.session_context.finalized:
+            healed_prompt = _heal_trailing_partial_tool_batch(self._messages.prompt)
+            _heal_trailing_partial_tool_batch(self._messages.audit)
+            if healed_prompt > 0:
+                self._latest_prompt_tokens = _estimate_prompt_tokens(
+                    self._messages.prompt
+                )
+                self._sync_context_telemetry()
+
+        # Resume guard 2: if resuming an unfinalized session whose prompt ends with an ASSISTANT
         # message lacking tool_calls (e.g. a leaked-markup or plain-text stop), sanitize raw
         # <|...|> control markup and append a USER continuation message.
         if (
@@ -1617,6 +1744,8 @@ class FamilySessionOrchestrator:
                 )
             self._check_run_budget()
             self._turn_count += 1
+            self._turn_seen_failure_sigs.clear()
+            self._turn_counted_window_failure = False
             prev_rev = self.workspace.rev
             self._sync_context_telemetry()
 
@@ -1687,179 +1816,16 @@ class FamilySessionOrchestrator:
             batch = list(reply.tool_calls)
             saw_a1_milestone = False
             pending_correction: str | None = None
+            pending_stall: ProtocolStallError | None = None
             compacted_this_turn = False
             turn_executed_any_tool = False
+            answered_call_ids: set[str] = set()
             self.session_context.pending_voluntary_compaction = None
 
             idx = 0
-            while idx < len(batch):
-                call = batch[idx]
-                if (
-                    self.max_tool_calls is not None
-                    and self._tool_call_count >= self.max_tool_calls
-                ):
-                    raise AgentLoopLimitError(
-                        f"Family session reached max_tool_calls={self.max_tool_calls}"
-                    )
-
-                cls = classify_tool_interruptibility(call.name, call.arguments)
-                projected_before = self._latest_prompt_tokens + turn_delta_tokens
-
-                # Cutpoint 3: Emergency Stop (>= 390,500 at C=400k) pre-empts any non-terminal call
-                if (
-                    cls is not InterruptibilityClass.B
-                    and self._latest_prompt_tokens >= self.thresholds.min_compaction_floor
-                    and projected_before >= self.thresholds.emergency_stop_watermark
-                ):
-                    self._run_compaction(
-                        reason="emergency",
-                        definitions=definitions,
-                        deferred_calls=batch[idx:],
-                    )
-                    compacted_this_turn = True
-                    break
-
-                # Class A1 / A2: Never pre-interrupt below 390.5k (includes [388k, 390.5k) grace band!)
-                if cls in (InterruptibilityClass.A1, InterruptibilityClass.A2):
-                    self._tool_call_count += 1
-                    turn_executed_any_tool = True
-                    outcome, result_json = self._execute_single_tool(call, staged=False)
-                    self._messages.append(
-                        LLMMessage(
-                            role=MessageRole.TOOL,
-                            content=result_json,
-                            tool_call_id=call.call_id,
-                            name=call.name,
-                        )
-                    )
-                    payload_bytes = len(result_json.encode("utf-8"))
-                    self._pending_tool_bytes_since_last_request += payload_bytes
-                    turn_delta_tokens += self.tool_bpt_tracker.estimate_tokens(payload_bytes)
-                    if cls is InterruptibilityClass.A1 and outcome.ok:
-                        saw_a1_milestone = True
-                    corr = self._record_tool_outcome_for_stall(call, outcome)
-                    if corr is not None:
-                        pending_correction = corr
-                    idx += 1
-                    continue
-
-                # Class B: Terminal (finalize_reconstruction) & HITL (ask_linguist)
-                if cls is InterruptibilityClass.B:
-                    self._tool_call_count += 1
-                    turn_executed_any_tool = True
-                    outcome, result_json = self._execute_single_tool(call, staged=False)
-                    payload_bytes = len(result_json.encode("utf-8"))
-                    est_result_tokens = self.tool_bpt_tracker.estimate_tokens(payload_bytes)
-
-                    if call.name == "finalize_reconstruction":
-                        accepted = bool(
-                            outcome.ok
-                            and isinstance(outcome.result, Mapping)
-                            and outcome.result.get("accepted", True)
-                        )
-                        if accepted:
-                            self.session_context.finalized = True
-                            self.session_context.finalize_payload = (
-                                dict(outcome.result) if isinstance(outcome.result, Mapping) else {}
-                            )
-                            self._messages.append(
-                                LLMMessage(
-                                    role=MessageRole.TOOL,
-                                    content=result_json,
-                                    tool_call_id=call.call_id,
-                                    name=call.name,
-                                )
-                            )
-                            self.workspace.emit_event(
-                                "session_finalized",
-                                tool_name=call.name,
-                                summary=f"Reconstruction finalized at rev={self.workspace.rev}",
-                                board=self.workspace.render_working_board(
-                                    context_tokens_used=self._latest_prompt_tokens,
-                                    context_ceiling_tokens=self.thresholds.ceiling_tokens,
-                                    soft_compaction_watermark_tokens=self.thresholds.opportunistic_soft_watermark,
-                                    hard_reserve_watermark_tokens=self.thresholds.hard_reserve_watermark,
-                                    compaction_count=self.telemetry.total_compactions,
-                                ),
-                            )
-                            break
-                        # Bulky R07 rejection that would spill breaches Cutpoint 2!
-                        if (
-                            self._latest_prompt_tokens >= self.thresholds.min_compaction_floor
-                            and projected_before + est_result_tokens
-                            > self.thresholds.hard_reserve_watermark
-                        ):
-                            self._run_compaction(
-                                reason="prespill",
-                                definitions=definitions,
-                                deferred_calls=batch[idx:],
-                                precomputed_class_c={call.call_id: (outcome, result_json)},
-                            )
-                            compacted_this_turn = True
-                            break
-
-                    self._messages.append(
-                        LLMMessage(
-                            role=MessageRole.TOOL,
-                            content=result_json,
-                            tool_call_id=call.call_id,
-                            name=call.name,
-                        )
-                    )
-                    self._pending_tool_bytes_since_last_request += payload_bytes
-                    turn_delta_tokens += est_result_tokens
-                    if call.name == "ask_linguist" and outcome.ok and isinstance(outcome.result, Mapping):
-                        reply_text = str(
-                            outcome.result.get("human_reply")
-                            or outcome.result.get("answer")
-                            or outcome.result.get("response")
-                            or ""
-                        ).strip()
-                        if reply_text:
-                            raw_hitl_id = outcome.result.get("intervention_id")
-                            hitl_id = (
-                                str(raw_hitl_id)
-                                if isinstance(raw_hitl_id, str) and raw_hitl_id.strip()
-                                else self.workspace.id_allocator.next_intervention_id()
-                            )
-                            self.workspace.id_allocator.observe("intervention", hitl_id)
-                            if self.intervention_queue is not None:
-                                self.intervention_queue.observe_id(hitl_id)
-                            hitl_msg = HumanInterventionMessage(
-                                intervention_id=hitl_id,
-                                timestamp_utc=str(
-                                    outcome.result.get("timestamp_utc") or "1970-01-01T00:00:00Z"
-                                ),
-                                source="ask_linguist",
-                                text=reply_text,
-                                delivered_at_rev=self.workspace.rev,
-                            )
-                            self.session_context.human_interventions_log.append(hitl_msg)
-                        self._human_reply_shield_active = True
-                        self._human_shield_min_clear_turn = self._turn_count + 1
-                    corr = self._record_tool_outcome_for_stall(call, outcome)
-                    if corr is not None:
-                        pending_correction = corr
-                    idx += 1
-                    continue
-
-                # Class C: Whole-Suffix Shadow-Measure Spill Check starting at first Class C call_k!
-                c_run_end = idx
-                while (
-                    c_run_end < len(batch)
-                    and classify_tool_interruptibility(
-                        batch[c_run_end].name, batch[c_run_end].arguments
-                    )
-                    is InterruptibilityClass.C
-                ):
-                    c_run_end += 1
-
-                shadow_results: dict[str, tuple[ToolExecutionResult, str]] = {}
-                cumulative_c_tokens = 0
-                spilled = False
-
-                for j in range(idx, c_run_end):
-                    c_call = batch[j]
+            try:
+                while idx < len(batch):
+                    call = batch[idx]
                     if (
                         self.max_tool_calls is not None
                         and self._tool_call_count >= self.max_tool_calls
@@ -1867,58 +1833,271 @@ class FamilySessionOrchestrator:
                         raise AgentLoopLimitError(
                             f"Family session reached max_tool_calls={self.max_tool_calls}"
                         )
-                    self._tool_call_count += 1
-                    is_staged = c_call.name in STAGED_PREVIEW_CLASS_C_TOOLS
-                    c_outcome, c_json = self._execute_single_tool(
-                        c_call, staged=is_staged
-                    )
-                    c_bytes = len(c_json.encode("utf-8"))
-                    c_est_tokens = self.tool_bpt_tracker.estimate_tokens(c_bytes)
-                    shadow_results[c_call.call_id] = (c_outcome, c_json)
-                    cumulative_c_tokens += c_est_tokens
 
+                    cls = classify_tool_interruptibility(call.name, call.arguments)
+                    projected_before = self._latest_prompt_tokens + turn_delta_tokens
+
+                    # Cutpoint 3: Emergency Stop (>= 390,500 at C=400k) pre-empts any non-terminal call
                     if (
-                        self._latest_prompt_tokens >= self.thresholds.min_compaction_floor
-                        and self._latest_prompt_tokens + turn_delta_tokens + cumulative_c_tokens
-                        > self.thresholds.hard_reserve_watermark
+                        cls is not InterruptibilityClass.B
+                        and self._latest_prompt_tokens >= self.thresholds.min_compaction_floor
+                        and projected_before >= self.thresholds.emergency_stop_watermark
                     ):
-                        # Cutpoint 2 Pre-Spill! Stop executing call_{j+1..n} pre-compaction
-                        # and defer the ENTIRE suffix batch[idx:] together in original order!
-                        self.session_context.discard_staged_previews()
                         self._run_compaction(
-                            reason="prespill",
+                            reason="emergency",
                             definitions=definitions,
                             deferred_calls=batch[idx:],
-                            precomputed_class_c=shadow_results,
                         )
-                        spilled = True
                         compacted_this_turn = True
                         break
 
-                if spilled:
-                    break
-
-                # Whole Class C run fits cleanly <= hard_reserve_watermark: deliver immediately (zero wasted CPU!)
-                self.session_context.commit_staged_previews()
-                for j in range(idx, c_run_end):
-                    c_call = batch[j]
-                    c_outcome, c_json = shadow_results[c_call.call_id]
-                    turn_executed_any_tool = True
-                    self._messages.append(
-                        LLMMessage(
-                            role=MessageRole.TOOL,
-                            content=c_json,
-                            tool_call_id=c_call.call_id,
-                            name=c_call.name,
+                    # Class A1 / A2: Never pre-interrupt below 390.5k (includes [388k, 390.5k) grace band!)
+                    if cls in (InterruptibilityClass.A1, InterruptibilityClass.A2):
+                        self._tool_call_count += 1
+                        turn_executed_any_tool = True
+                        outcome, result_json = self._execute_single_tool(call, staged=False)
+                        self._messages.append(
+                            LLMMessage(
+                                role=MessageRole.TOOL,
+                                content=result_json,
+                                tool_call_id=call.call_id,
+                                name=call.name,
+                            )
                         )
-                    )
-                    c_bytes = len(c_json.encode("utf-8"))
-                    self._pending_tool_bytes_since_last_request += c_bytes
-                    turn_delta_tokens += self.tool_bpt_tracker.estimate_tokens(c_bytes)
-                    corr = self._record_tool_outcome_for_stall(c_call, c_outcome)
-                    if corr is not None:
-                        pending_correction = corr
-                idx = c_run_end
+                        answered_call_ids.add(call.call_id)
+                        payload_bytes = len(result_json.encode("utf-8"))
+                        self._pending_tool_bytes_since_last_request += payload_bytes
+                        turn_delta_tokens += self.tool_bpt_tracker.estimate_tokens(payload_bytes)
+                        if cls is InterruptibilityClass.A1 and outcome.ok:
+                            saw_a1_milestone = True
+                        corr, stall_err = self._record_tool_outcome_for_stall(call, outcome)
+                        if corr is not None:
+                            pending_correction = corr
+                        if stall_err is not None and pending_stall is None:
+                            pending_stall = stall_err
+                        idx += 1
+                        continue
+
+                    # Class B: Terminal (finalize_reconstruction) & HITL (ask_linguist)
+                    if cls is InterruptibilityClass.B:
+                        self._tool_call_count += 1
+                        turn_executed_any_tool = True
+                        outcome, result_json = self._execute_single_tool(call, staged=False)
+                        payload_bytes = len(result_json.encode("utf-8"))
+                        est_result_tokens = self.tool_bpt_tracker.estimate_tokens(payload_bytes)
+
+                        if call.name == "finalize_reconstruction":
+                            accepted = bool(
+                                outcome.ok
+                                and isinstance(outcome.result, Mapping)
+                                and outcome.result.get("accepted", True)
+                            )
+                            if accepted:
+                                self.session_context.finalized = True
+                                self.session_context.finalize_payload = (
+                                    dict(outcome.result) if isinstance(outcome.result, Mapping) else {}
+                                )
+                                self._messages.append(
+                                    LLMMessage(
+                                        role=MessageRole.TOOL,
+                                        content=result_json,
+                                        tool_call_id=call.call_id,
+                                        name=call.name,
+                                    )
+                                )
+                                answered_call_ids.add(call.call_id)
+                                self.workspace.emit_event(
+                                    "session_finalized",
+                                    tool_name=call.name,
+                                    summary=f"Reconstruction finalized at rev={self.workspace.rev}",
+                                    board=self.workspace.render_working_board(
+                                        context_tokens_used=self._latest_prompt_tokens,
+                                        context_ceiling_tokens=self.thresholds.ceiling_tokens,
+                                        soft_compaction_watermark_tokens=self.thresholds.opportunistic_soft_watermark,
+                                        hard_reserve_watermark_tokens=self.thresholds.hard_reserve_watermark,
+                                        compaction_count=self.telemetry.total_compactions,
+                                    ),
+                                )
+                                break
+                            # Bulky R07 rejection that would spill breaches Cutpoint 2!
+                            if (
+                                self._latest_prompt_tokens >= self.thresholds.min_compaction_floor
+                                and projected_before + est_result_tokens
+                                > self.thresholds.hard_reserve_watermark
+                            ):
+                                self._run_compaction(
+                                    reason="prespill",
+                                    definitions=definitions,
+                                    deferred_calls=batch[idx:],
+                                    precomputed_class_c={call.call_id: (outcome, result_json)},
+                                )
+                                compacted_this_turn = True
+                                break
+
+                        self._messages.append(
+                            LLMMessage(
+                                role=MessageRole.TOOL,
+                                content=result_json,
+                                tool_call_id=call.call_id,
+                                name=call.name,
+                            )
+                        )
+                        answered_call_ids.add(call.call_id)
+                        self._pending_tool_bytes_since_last_request += payload_bytes
+                        turn_delta_tokens += est_result_tokens
+                        if call.name == "ask_linguist" and outcome.ok and isinstance(outcome.result, Mapping):
+                            reply_text = str(
+                                outcome.result.get("human_reply")
+                                or outcome.result.get("answer")
+                                or outcome.result.get("response")
+                                or ""
+                            ).strip()
+                            if reply_text:
+                                raw_hitl_id = outcome.result.get("intervention_id")
+                                hitl_id = (
+                                    str(raw_hitl_id)
+                                    if isinstance(raw_hitl_id, str) and raw_hitl_id.strip()
+                                    else self.workspace.id_allocator.next_intervention_id()
+                                )
+                                self.workspace.id_allocator.observe("intervention", hitl_id)
+                                if self.intervention_queue is not None:
+                                    self.intervention_queue.observe_id(hitl_id)
+                                hitl_msg = HumanInterventionMessage(
+                                    intervention_id=hitl_id,
+                                    timestamp_utc=str(
+                                        outcome.result.get("timestamp_utc") or "1970-01-01T00:00:00Z"
+                                    ),
+                                    source="ask_linguist",
+                                    text=reply_text,
+                                    delivered_at_rev=self.workspace.rev,
+                                )
+                                self.session_context.human_interventions_log.append(hitl_msg)
+                            self._human_reply_shield_active = True
+                            self._human_shield_min_clear_turn = self._turn_count + 1
+                        corr, stall_err = self._record_tool_outcome_for_stall(call, outcome)
+                        if corr is not None:
+                            pending_correction = corr
+                        if stall_err is not None and pending_stall is None:
+                            pending_stall = stall_err
+                        idx += 1
+                        continue
+
+                    # Class C: Whole-Suffix Shadow-Measure Spill Check starting at first Class C call_k!
+                    c_run_end = idx
+                    while (
+                        c_run_end < len(batch)
+                        and classify_tool_interruptibility(
+                            batch[c_run_end].name, batch[c_run_end].arguments
+                        )
+                        is InterruptibilityClass.C
+                    ):
+                        c_run_end += 1
+
+                    shadow_results: dict[str, tuple[ToolExecutionResult, str]] = {}
+                    cumulative_c_tokens = 0
+                    spilled = False
+
+                    for j in range(idx, c_run_end):
+                        c_call = batch[j]
+                        if (
+                            self.max_tool_calls is not None
+                            and self._tool_call_count >= self.max_tool_calls
+                        ):
+                            raise AgentLoopLimitError(
+                                f"Family session reached max_tool_calls={self.max_tool_calls}"
+                            )
+                        self._tool_call_count += 1
+                        is_staged = c_call.name in STAGED_PREVIEW_CLASS_C_TOOLS
+                        c_outcome, c_json = self._execute_single_tool(
+                            c_call, staged=is_staged
+                        )
+                        c_bytes = len(c_json.encode("utf-8"))
+                        c_est_tokens = self.tool_bpt_tracker.estimate_tokens(c_bytes)
+                        shadow_results[c_call.call_id] = (c_outcome, c_json)
+                        cumulative_c_tokens += c_est_tokens
+
+                        if (
+                            self._latest_prompt_tokens >= self.thresholds.min_compaction_floor
+                            and self._latest_prompt_tokens + turn_delta_tokens + cumulative_c_tokens
+                            > self.thresholds.hard_reserve_watermark
+                        ):
+                            # Cutpoint 2 Pre-Spill! Stop executing call_{j+1..n} pre-compaction
+                            # and defer the ENTIRE suffix batch[idx:] together in original order!
+                            self.session_context.discard_staged_previews()
+                            self._run_compaction(
+                                reason="prespill",
+                                definitions=definitions,
+                                deferred_calls=batch[idx:],
+                                precomputed_class_c=shadow_results,
+                            )
+                            spilled = True
+                            compacted_this_turn = True
+                            break
+
+                    if spilled:
+                        break
+
+                    # Whole Class C run fits cleanly <= hard_reserve_watermark: deliver immediately (zero wasted CPU!)
+                    self.session_context.commit_staged_previews()
+                    for j in range(idx, c_run_end):
+                        c_call = batch[j]
+                        c_outcome, c_json = shadow_results[c_call.call_id]
+                        turn_executed_any_tool = True
+                        self._messages.append(
+                            LLMMessage(
+                                role=MessageRole.TOOL,
+                                content=c_json,
+                                tool_call_id=c_call.call_id,
+                                name=c_call.name,
+                            )
+                        )
+                        answered_call_ids.add(c_call.call_id)
+                        c_bytes = len(c_json.encode("utf-8"))
+                        self._pending_tool_bytes_since_last_request += c_bytes
+                        turn_delta_tokens += self.tool_bpt_tracker.estimate_tokens(c_bytes)
+                        corr, stall_err = self._record_tool_outcome_for_stall(c_call, c_outcome)
+                        if corr is not None:
+                            pending_correction = corr
+                        if stall_err is not None and pending_stall is None:
+                            pending_stall = stall_err
+                    idx = c_run_end
+            finally:
+                if not compacted_this_turn:
+                    # Only synthesize closures if this turn's reply+TOOL tail is still at the end
+                    # of prompt (e.g., Phase A.1 of an aborted compaction has not appended
+                    # deferred stubs + COMPACTION_REQUEST).
+                    tail_idx = len(self._messages.prompt) - 1
+                    while (
+                        tail_idx >= 0
+                        and self._messages.prompt[tail_idx].role is MessageRole.TOOL
+                    ):
+                        tail_idx -= 1
+                    if tail_idx >= 0 and self._messages.prompt[tail_idx] is reply:
+                        aborted_payload: str | None = None
+                        appended_closures = 0
+                        for rem_call in batch:
+                            if rem_call.call_id in answered_call_ids:
+                                continue
+                            if aborted_payload is None:
+                                aborted_payload = _build_batch_aborted_payload(
+                                    "Skipped due to earlier turn interruption."
+                                )
+                            self._messages.append(
+                                LLMMessage(
+                                    role=MessageRole.TOOL,
+                                    content=aborted_payload,
+                                    tool_call_id=rem_call.call_id,
+                                    name=rem_call.name,
+                                )
+                            )
+                            answered_call_ids.add(rem_call.call_id)
+                            appended_closures += 1
+                        if appended_closures > 0:
+                            self.session_context.discard_staged_previews()
+                            self._latest_prompt_tokens = _estimate_prompt_tokens(
+                                self._messages.prompt
+                            )
+                            self._sync_context_telemetry()
 
             if self.session_context.finalized:
                 if (
@@ -1928,6 +2107,12 @@ class FamilySessionOrchestrator:
                     self._sync_context_telemetry()
                     self.checkpoint_callback(self)
                 break
+
+            if pending_stall is not None:
+                if not compacted_this_turn:
+                    self._latest_prompt_tokens += turn_delta_tokens
+                    self._sync_context_telemetry()
+                raise pending_stall
 
             # Advance projected prompt tokens if we did not compact this turn
             if not compacted_this_turn:
@@ -2248,6 +2433,9 @@ class FamilySessionOrchestrator:
         orch._usage_totals = reconciled_usage
         orch._journal_attempt = max_attempt
         orch._human_reply_shield_active = bool(session_state.human_reply_shield_active)
+        if not orch.session_context.finalized:
+            _heal_trailing_partial_tool_batch(orch._messages.prompt)
+            _heal_trailing_partial_tool_batch(orch._messages.audit)
         orch._latest_prompt_tokens = _estimate_prompt_tokens(orch._messages.prompt)
         orch._sync_context_telemetry()
         orch.workspace.emit_event(

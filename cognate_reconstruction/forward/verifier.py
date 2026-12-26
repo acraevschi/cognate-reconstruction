@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from cognate_reconstruction.forward.synthesizer import (
@@ -16,7 +17,10 @@ from cognate_reconstruction.forward.synthesizer import (
 )
 from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
+    apply_stress_mark,
+    strip_stress_from_segment,
     strip_stress_from_segments,
+    strip_stress_marks,
 )
 from cognate_reconstruction.phonology.prosody import (
     DEFAULT_SYLLABLE_GRAMMAR,
@@ -28,6 +32,7 @@ from cognate_reconstruction.rules.forward_engine import (
     is_stress_shift_rule,
     is_syllable_grammar_rule,
 )
+from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.forward import (
     BranchDerivationItem,
     FamilyBranchRollup,
@@ -544,6 +549,205 @@ def _detect_ordering_swaps(
 
 
 LEXICAL_REPLACEMENT_MIN_NON_COGNATE_NED: float = 0.35
+LEXICAL_REPLACEMENT_EXPLICIT_MIN_SEG_NED: float = 0.50
+LEXICAL_REPLACEMENT_EXPLICIT_MIN_FEAT_NED: float = 0.09
+LEXICAL_REPLACEMENT_HIGH_FEAT_NED: float = 0.30
+LEXICAL_REPLACEMENT_CLADE_MIN_SEG_NED: float = 0.65
+LEXICAL_REPLACEMENT_CLADE_MIN_FEAT_NED: float = 0.16
+LEXICAL_REPLACEMENT_SINGLETON_LEAF_MIN_SEG_NED: float = 0.50
+LEXICAL_REPLACEMENT_SINGLETON_LEAF_MIN_FEAT_NED: float = 0.14
+
+
+def _stress_aware_segmental_ned(
+    pred_segs: Sequence[str],
+    obs_segs: Sequence[str],
+    *,
+    target_stress_transcribed: bool | None = None,
+    ambiguous_slots_b: Mapping[int, Sequence[str]] | None = None,
+) -> float:
+    """Compute stress-, boundary-, and ambiguous-slot-aware segmental token NED in ``[0.0, 1.0]``."""
+    if target_stress_transcribed is True:
+        pred_norm = normalize_stress_to_nucleus(pred_segs)
+        obs_norm = normalize_stress_to_nucleus(obs_segs)
+        a = [
+            unicodedata.normalize("NFC", t)
+            for t in pred_norm
+            if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ]
+        b_indexed = [
+            (idx, unicodedata.normalize("NFC", t))
+            for idx, t in enumerate(obs_norm)
+            if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        ]
+        ambig_norm: dict[int, tuple[str, ...]] | None = None
+        if ambiguous_slots_b and len(obs_norm) == len(obs_segs):
+            ambig_norm = {}
+            for idx, opts in ambiguous_slots_b.items():
+                _, o_stress = (
+                    strip_stress_from_segment(obs_norm[idx])
+                    if 0 <= idx < len(obs_norm)
+                    else ("", "")
+                )
+                expanded: list[str] = []
+                for x in opts:
+                    xn = unicodedata.normalize("NFC", x)
+                    expanded.append(xn)
+                    if o_stress:
+                        expanded.append(apply_stress_mark(xn, o_stress))
+                ambig_norm[idx] = tuple(dict.fromkeys(expanded))
+        elif ambiguous_slots_b:
+            ambig_norm = {
+                idx: tuple(unicodedata.normalize("NFC", x) for x in opts)
+                for idx, opts in ambiguous_slots_b.items()
+            }
+    else:
+        a = [
+            cleaned
+            for t in pred_segs
+            if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            and (cleaned := strip_stress_marks(unicodedata.normalize("NFC", t)))
+        ]
+        b_indexed = [
+            (idx, cleaned)
+            for idx, t in enumerate(obs_segs)
+            if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            and (cleaned := strip_stress_marks(unicodedata.normalize("NFC", t)))
+        ]
+        ambig_norm = (
+            {
+                idx: tuple(
+                    cleaned
+                    for x in opts
+                    if (cleaned := strip_stress_marks(unicodedata.normalize("NFC", x)))
+                )
+                for idx, opts in ambiguous_slots_b.items()
+            }
+            if ambiguous_slots_b
+            else None
+        )
+
+    m = len(a)
+    n = len(b_indexed)
+    if m == 0 and n == 0:
+        return 0.0
+    if m == 0 or n == 0:
+        return 1.0
+
+    # Unit-cost Levenshtein DP honoring ambiguous_slots_b (cost 0 when a[i] matches any option).
+    # Implemented inline to avoid importing cognate_reconstruction.evaluation (which cycles back
+    # through evaluation/__init__.py -> agent -> forward.verifier on standalone module imports).
+    prev = list(range(n + 1))
+    for i in range(1, m + 1):
+        curr = [i] + [0] * n
+        tok_a = a[i - 1]
+        for j in range(1, n + 1):
+            orig_j, tok_b = b_indexed[j - 1]
+            opts = ambig_norm.get(orig_j) if ambig_norm else None
+            sub_cost = 0 if (tok_a == tok_b or (opts and tok_a in opts)) else 1
+            curr[j] = min(
+                prev[j] + 1,
+                curr[j - 1] + 1,
+                prev[j - 1] + sub_cost,
+            )
+        prev = curr
+    return prev[n] / float(max(m, n))
+
+
+def _lexical_replacement_distances(
+    parent_segments: tuple[str, ...],
+    predicted_segments: tuple[str, ...],
+    child_forms: Sequence[ResolvedNodeForm],
+    *,
+    target_stress_transcribed: bool | None = None,
+) -> tuple[float, float]:
+    """Compute ``(min_feat_ned, min_seg_ned)`` across projected and raw parent->child forms."""
+    proj_feat_ned = min(
+        stress_aware_feature_ned(
+            predicted_segments,
+            cf.segments,
+            target_stress_transcribed=target_stress_transcribed,
+            ambiguous_slots_b=cf.ambiguous_slots,
+        )
+        for cf in child_forms
+    )
+    raw_feat_ned = min(
+        stress_aware_feature_ned(
+            parent_segments,
+            cf.segments,
+            target_stress_transcribed=target_stress_transcribed,
+            ambiguous_slots_b=cf.ambiguous_slots,
+        )
+        for cf in child_forms
+    )
+    proj_seg_ned = min(
+        _stress_aware_segmental_ned(
+            predicted_segments,
+            cf.segments,
+            target_stress_transcribed=target_stress_transcribed,
+            ambiguous_slots_b=cf.ambiguous_slots,
+        )
+        for cf in child_forms
+    )
+    raw_seg_ned = min(
+        _stress_aware_segmental_ned(
+            parent_segments,
+            cf.segments,
+            target_stress_transcribed=target_stress_transcribed,
+            ambiguous_slots_b=cf.ambiguous_slots,
+        )
+        for cf in child_forms
+    )
+    return min(proj_feat_ned, raw_feat_ned), min(proj_seg_ned, raw_seg_ned)
+
+
+def _passes_explicit_child_replacement_threshold(
+    min_feat_ned: float,
+    min_seg_ned: float,
+) -> bool:
+    """Path A threshold for child clusters with explicit non-bootstrap provenance."""
+    return min_feat_ned > LEXICAL_REPLACEMENT_HIGH_FEAT_NED or (
+        min_seg_ned >= LEXICAL_REPLACEMENT_EXPLICIT_MIN_SEG_NED
+        and min_feat_ned >= LEXICAL_REPLACEMENT_EXPLICIT_MIN_FEAT_NED
+    )
+
+
+def _passes_clade_replacement_threshold(
+    min_feat_ned: float,
+    min_seg_ned: float,
+) -> bool:
+    """Path B threshold for internal-clade bootstrap retention replacements."""
+    return min_feat_ned > LEXICAL_REPLACEMENT_HIGH_FEAT_NED or (
+        min_seg_ned >= LEXICAL_REPLACEMENT_CLADE_MIN_SEG_NED
+        and min_feat_ned >= LEXICAL_REPLACEMENT_CLADE_MIN_FEAT_NED
+    )
+
+
+def _passes_singleton_leaf_replacement_threshold(
+    min_feat_ned: float,
+    min_seg_ned: float,
+) -> bool:
+    """Path C threshold for 1-taxon family-wide singleton leaf replacements."""
+    return (
+        min_seg_ned >= LEXICAL_REPLACEMENT_SINGLETON_LEAF_MIN_SEG_NED
+        and min_feat_ned >= LEXICAL_REPLACEMENT_SINGLETON_LEAF_MIN_FEAT_NED
+    )
+
+
+def _passes_confirmed_clade_leaf_replacement_threshold(
+    workspace: FamilyWorkspace,
+    leaf_cgs: set[str],
+    min_feat_ned: float,
+    min_seg_ned: float,
+) -> bool:
+    """Shared threshold check for leaves inheriting a confirmed clade replacement."""
+    snap = workspace.current_snapshot
+    if any(
+        snap.cognate_clusters[cg_id].origin != "bootstrap"
+        for cg_id in leaf_cgs
+        if cg_id in snap.cognate_clusters
+    ):
+        return _passes_explicit_child_replacement_threshold(min_feat_ned, min_seg_ned)
+    return _passes_clade_replacement_threshold(min_feat_ned, min_seg_ned)
 
 
 def _is_confirmed_lexical_replacement(
@@ -555,24 +759,27 @@ def _is_confirmed_lexical_replacement(
     predicted_segments: tuple[str, ...],
     target_stress_transcribed: bool | None = None,
 ) -> bool:
-    """Return True ONLY when ``(parent_form, child_forms)`` passes all 3 lexical-replacement gates.
+    """Return True ONLY when ``(parent_form, child_forms)`` passes Gate 1 + a calibrated Path A/B/C.
 
     Gate 1 — Disjoint active ``cognate_set_id``s:
         ``parent_cg`` and all non-None ``child_cgs`` are non-empty, present in
         ``snap.cognate_clusters``, and disjoint (``parent_cg not in child_cgs``).
-    Gate 2 — Phonological Non-Cognacy Guard (forward projection evaluated first):
-        Compute both ``proj_ned`` (from ``predicted_segments`` to ``child_forms``) and
-        ``raw_ned`` (from ``parent_form.segments`` to ``child_forms``) via
-        ``stress_aware_feature_ned``. NEVER exclude if ``min(proj_ned, raw_ned) <= 0.35``:
-        exact derivations (e.g. ``*widi -> *widi``) and near-cognates MUST remain in
-        sound-law verification even when bootstrap clustering split them.
-    Gate 3 — Non-Bootstrap Provenance OR Cross-Subtree Retention Provenance (internal & leaf):
-        Require EITHER:
-        - At least one cluster in ``{parent_cg} | child_cgs`` has explicit non-bootstrap
-          provenance (``cg.origin != "bootstrap"``), OR
-        - ``child_id`` is an internal clade (``not snap.nodes[child_id].is_leaf``) whose
-          ``child_cg`` is attested across ``>= 2`` distinct descendant leaves inside
-          ``child_id`` AND ``parent_cg`` is attested in ``>= 1`` leaf outside ``child_id``.
+    Calibrated Two-Tier Paths (evaluating both ``min_feat_ned`` and ``min_seg_ned``):
+    - **Path A (Explicit non-bootstrap provenance):**
+        When ``any(snap.cognate_clusters[c].origin != "bootstrap" for c in child_cgs)``:
+        ``(min_seg_ned >= 0.50 and min_feat_ned >= 0.09) or min_feat_ned > 0.30``.
+        When ONLY ``parent_cg.origin != "bootstrap"`` while all ``child_cgs`` remain
+        ``"bootstrap"`` (e.g. a ``semantic_shift`` parent), require ``min_feat_ned > 0.35``
+        and otherwise fall through to Path B / Path C.
+    - **Path B (Internal clade ``not child_node.is_leaf``):**
+        ``parent_cg`` attested in ``>= 1`` leaf outside ``child_id``, every ``child_cg``
+        attested across ``>= 2`` distinct descendant leaves inside ``child_id``, AND
+        ``min_feat_ned > 0.30 or (min_seg_ned >= 0.65 and min_feat_ned >= 0.16)``.
+    - **Path C (1-taxon family-wide singleton leaf replacement):**
+        ``child_node.is_leaf``, ``parent_cg`` attested across ``>= 3`` distinct taxa outside
+        ``child_id`` (requiring genuine pan-family/multi-taxon retention rather than a 3-taxon
+        2-vs-1 split), every ``child_cg`` attested ONLY in ``{child_id}`` across the entire
+        workspace, AND ``min_seg_ned >= 0.50 and min_feat_ned >= 0.14``.
     """
     snap = workspace.current_snapshot
     parent_cg = parent_form.cognate_set_id
@@ -584,37 +791,30 @@ def _is_confirmed_lexical_replacement(
     if any(cg_id not in snap.cognate_clusters for cg_id in child_cgs):
         return False
 
-    # Gate 2: Phonological Non-Cognacy Guard (NEVER exclude if min(proj_ned, raw_ned) <= 0.35).
-    proj_ned = min(
-        stress_aware_feature_ned(
-            predicted_segments,
-            cf.segments,
-            target_stress_transcribed=target_stress_transcribed,
-            ambiguous_slots_b=cf.ambiguous_slots,
-        )
-        for cf in child_forms
+    min_feat_ned, min_seg_ned = _lexical_replacement_distances(
+        parent_form.segments,
+        predicted_segments,
+        child_forms,
+        target_stress_transcribed=target_stress_transcribed,
     )
-    raw_ned = min(
-        stress_aware_feature_ned(
-            parent_form.segments,
-            cf.segments,
-            target_stress_transcribed=target_stress_transcribed,
-            ambiguous_slots_b=cf.ambiguous_slots,
-        )
-        for cf in child_forms
-    )
-    if min(proj_ned, raw_ned) <= LEXICAL_REPLACEMENT_MIN_NON_COGNATE_NED:
-        return False
 
-    # Gate 3: Non-bootstrap provenance OR cross-subtree clade retention provenance.
-    if any(
-        snap.cognate_clusters[cg_id].origin != "bootstrap"
-        for cg_id in ({parent_cg} | child_cgs)
+    # Path A: Explicit non-bootstrap provenance on child clusters (or strict > 0.35 parent-only).
+    if any(snap.cognate_clusters[cg_id].origin != "bootstrap" for cg_id in child_cgs):
+        return _passes_explicit_child_replacement_threshold(min_feat_ned, min_seg_ned)
+    if (
+        snap.cognate_clusters[parent_cg].origin != "bootstrap"
+        and min_feat_ned > LEXICAL_REPLACEMENT_MIN_NON_COGNATE_NED
     ):
         return True
 
     child_node = snap.nodes.get(child_id)
-    if child_node is not None and not child_node.is_leaf:
+    if child_node is None:
+        return False
+
+    # Path B: Internal clade cross-subtree retention replacement.
+    if not child_node.is_leaf:
+        if not _passes_clade_replacement_threshold(min_feat_ned, min_seg_ned):
+            return False
         child_leaves = workspace.descendant_leaves(child_id)
         parent_attested_outside = any(
             (form := workspace.forms_by_id.get(fid)) is not None
@@ -634,7 +834,29 @@ def _is_confirmed_lexical_replacement(
                 return False
         return True
 
-    return False
+    # Path C: 1-taxon family-wide singleton leaf replacement (e.g. isolate leaf Root -> L05).
+    # Require >= 3 distinct outside taxa attesting parent_cg so 3-taxon star families (where
+    # 2 outside taxa is trivial) cannot auto-exclude unmodeled high-NED leaf residuals without
+    # explicit non-bootstrap provenance (Path A via edit_cognate_clusters).
+    if not _passes_singleton_leaf_replacement_threshold(min_feat_ned, min_seg_ned):
+        return False
+    parent_outside_taxa = {
+        form.taxon_id
+        for fid in snap.cognate_clusters[parent_cg].form_ids
+        if (form := workspace.forms_by_id.get(fid)) is not None
+        and form.taxon_id != child_id
+    }
+    if len(parent_outside_taxa) < 3:
+        return False
+    for cg_id in child_cgs:
+        cg_taxa = {
+            form.taxon_id
+            for fid in snap.cognate_clusters[cg_id].form_ids
+            if (form := workspace.forms_by_id.get(fid)) is not None
+        }
+        if cg_taxa != {child_id}:
+            return False
+    return True
 
 
 def verify_branch_derivation(
@@ -1202,27 +1424,17 @@ def verify_family_derivation(
                     and root_cg not in leaf_cgs
                     and leaf_cgs <= confirmed_clade_repl_cgs
                 ):
-                    leaf_proj_ned = min(
-                        stress_aware_feature_ned(
-                            cur_segs,
-                            cf.segments,
-                            target_stress_transcribed=leaf_stress,
-                            ambiguous_slots_b=cf.ambiguous_slots,
-                        )
-                        for cf in l_forms[cid]
+                    leaf_min_feat_ned, leaf_min_seg_ned = _lexical_replacement_distances(
+                        root_segs,
+                        cur_segs,
+                        l_forms[cid],
+                        target_stress_transcribed=leaf_stress,
                     )
-                    leaf_raw_ned = min(
-                        stress_aware_feature_ned(
-                            root_segs,
-                            cf.segments,
-                            target_stress_transcribed=leaf_stress,
-                            ambiguous_slots_b=cf.ambiguous_slots,
-                        )
-                        for cf in l_forms[cid]
-                    )
-                    if (
-                        min(leaf_proj_ned, leaf_raw_ned)
-                        > LEXICAL_REPLACEMENT_MIN_NON_COGNATE_NED
+                    if _passes_confirmed_clade_leaf_replacement_threshold(
+                        workspace,
+                        leaf_cgs,
+                        leaf_min_feat_ned,
+                        leaf_min_seg_ned,
                     ):
                         is_lex_repl = True
 

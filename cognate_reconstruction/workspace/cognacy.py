@@ -443,9 +443,52 @@ def inspect_cognate_candidates(
             return round(max(0.14, min(0.25, 0.14 + 0.30 * q25 + 0.25 * q75)), 4)
         return round(max(0.18, min(0.34, 0.18 + 0.40 * q25 + 0.35 * q75)), 4)
 
+    def _should_skip_semantic_shift_sister(
+        m: ResolvedNodeForm,
+        m_cluster: CognateClusterState | None,
+        *,
+        other_taxon_id: str,
+        other_form: ResolvedNodeForm | None = None,
+    ) -> bool:
+        """Skip direct clade sisters of ``m`` ONLY inside ``semantic_shift`` clusters.
+
+        Cross-clade and ``bootstrap`` same-cluster donor corroboration stays intact.
+        """
+        if (
+            m_cluster is None
+            or m_cluster.origin != "semantic_shift"
+            or not _is_direct_sister(m.taxon_id, other_taxon_id)
+        ):
+            return False
+        if other_form is not None:
+            if other_form.form_id in m_cluster.form_ids:
+                return True
+            return bool(
+                other_form.concept_id == m.concept_id
+                and other_form.phonetic_segments
+                and sequence_feature_ned(
+                    m.phonetic_segments, other_form.phonetic_segments
+                )
+                <= 0.15
+            )
+        for fid in m_cluster.form_ids:
+            rf = by_fid.get(fid)
+            if rf is not None and rf.taxon_id == other_taxon_id:
+                return True
+        for rf in by_taxon_concept.get(other_taxon_id, {}).get(m.concept_id, ()):
+            if (
+                rf.phonetic_segments
+                and sequence_feature_ned(m.phonetic_segments, rf.phonetic_segments)
+                <= 0.15
+            ):
+                return True
+        return False
+
     def _evaluate_donor_corroboration(
         m: ResolvedNodeForm,
         fwd_ned: float,
+        *,
+        m_cluster: CognateClusterState | None = None,
     ) -> tuple[bool, float, float, list[str]]:
         """Check whether divergent form ``m`` has plausible external donor corroboration.
 
@@ -455,7 +498,11 @@ def inspect_cognate_candidates(
         same_concept_others = [
             other
             for other in by_concept.get(m.concept_id, [])
-            if other.taxon_id != m.taxon_id and other.phonetic_segments
+            if other.taxon_id != m.taxon_id
+            and other.phonetic_segments
+            and not _should_skip_semantic_shift_sister(
+                m, m_cluster, other_taxon_id=other.taxon_id, other_form=other
+            )
         ]
         best_external_ned = 1.0
         best_direct: tuple[float, float, ResolvedNodeForm, float] | None = None
@@ -495,7 +542,19 @@ def inspect_cognate_candidates(
         is_loan = False
         rank_ned = best_external_ned
 
-        best_cand = stratum.candidates[0] if stratum.candidates else None
+        filtered_cands = [
+            cand
+            for cand in stratum.candidates
+            if not _should_skip_semantic_shift_sister(
+                m,
+                m_cluster,
+                other_taxon_id=cand.donor_id,
+                other_form=(
+                    by_fid.get(cand.donor_form_id) if cand.donor_form_id else None
+                ),
+            )
+        ]
+        best_cand = filtered_cands[0] if filtered_cands else None
         if (
             best_cand is not None
             and best_cand.feature_ned <= 0.18
@@ -964,6 +1023,30 @@ def inspect_cognate_candidates(
         emitted_outlier_fids.add(m.form_id)
 
     # (b.2) Cognate-cluster forward-derivation & PMI outlier scan (Tiers 1, 2, 3)
+    def _best_member_projection(
+        m: ResolvedNodeForm,
+        cluster_concept_id: str,
+    ) -> tuple[tuple[str, ...], float] | None:
+        """Project ``m`` on ``m.concept_id`` (and ``cluster_concept_id`` when different),
+        picking whichever projection yields the smaller ``sequence_feature_ned``."""
+        concept_candidates = (
+            (m.concept_id,)
+            if m.concept_id == cluster_concept_id
+            else (m.concept_id, cluster_concept_id)
+        )
+        best: tuple[tuple[str, ...], float] | None = None
+        for proj_cid in concept_candidates:
+            proj = _project_from_nearest_ancestor(m.taxon_id, proj_cid)
+            if proj is None:
+                continue
+            _, _, pred_phon_cand, _ = proj
+            f_ned_cand = round(
+                sequence_feature_ned(pred_phon_cand, m.phonetic_segments), 6
+            )
+            if best is None or f_ned_cand < best[1]:
+                best = (pred_phon_cand, f_ned_cand)
+        return best
+
     for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
         if cg.concept_id not in target_set:
             continue
@@ -974,16 +1057,15 @@ def inspect_cognate_candidates(
             m = members[0]
             if m.form_id in emitted_outlier_fids or m.form_id in protected_donor_fids:
                 continue
-            proj = _project_from_nearest_ancestor(m.taxon_id, cg.concept_id)
-            if proj is None:
+            best_proj = _best_member_projection(m, cg.concept_id)
+            if best_proj is None:
                 continue
-            _, _, pred_phon, _ = proj
-            fwd_ned = round(sequence_feature_ned(pred_phon, m.phonetic_segments), 6)
+            pred_phon, fwd_ned = best_proj
             if fwd_ned < OUTLIER_FORWARD_NED_THRESHOLD:
                 continue
 
             is_loan_candidate, donor_rank_ned, best_ext_ned, donor_reasons = (
-                _evaluate_donor_corroboration(m, fwd_ned)
+                _evaluate_donor_corroboration(m, fwd_ned, m_cluster=cg)
             )
             other_concept_forms = [
                 o for o in by_concept.get(cg.concept_id, []) if o.form_id != m.form_id
@@ -1050,11 +1132,9 @@ def inspect_cognate_candidates(
 
         fwd_by_fid: dict[str, tuple[tuple[str, ...], float]] = {}
         for m in members:
-            proj = _project_from_nearest_ancestor(m.taxon_id, cg.concept_id)
-            if proj is not None:
-                _, _, pred_phon, _ = proj
-                f_ned = round(sequence_feature_ned(pred_phon, m.phonetic_segments), 6)
-                fwd_by_fid[m.form_id] = (pred_phon, f_ned)
+            best_proj = _best_member_projection(m, cg.concept_id)
+            if best_proj is not None:
+                fwd_by_fid[m.form_id] = best_proj
         min_other_fwd_ned = (
             min(val[1] for val in fwd_by_fid.values()) if fwd_by_fid else None
         )
@@ -1088,7 +1168,7 @@ def inspect_cognate_candidates(
             donor_reasons: list[str] = []
             if bad_forward and fwd_ned is not None:
                 is_loan_candidate, donor_rank_ned, _, donor_reasons = (
-                    _evaluate_donor_corroboration(m, fwd_ned)
+                    _evaluate_donor_corroboration(m, fwd_ned, m_cluster=cg)
                 )
 
             rec_action: Literal["eject_false_cognate", "check_loan_stratum"] = (
@@ -1589,19 +1669,6 @@ def edit_cognate_clusters(
                     code="invalid-cognate-edit",
                     remediation="Select a subset of a multi-member cluster to split out.",
                 )
-    elif action == "eject_false_cognate":
-        in_multi = any(
-            fid in cg.form_ids and len(cg.form_ids) > 1
-            for fid in ordered_fids
-            for cg in snap.cognate_clusters.values()
-        )
-        if not in_multi:
-            _raise_tool_error(
-                f"eject_false_cognate requires at least one form currently inside a multi-member cluster: "
-                f"{list(ordered_fids)}.",
-                code="invalid-cognate-edit",
-                remediation="Check current cluster membership via query_workspace_ledger(kind='cognate_clusters').",
-            )
 
     # Also include taxa of cluster peers and any affected semantic-shift links so all ancestors rebind cleanly.
     fid_set = set(ordered_fids)
@@ -1761,19 +1828,54 @@ def edit_cognate_clusters(
                     affected_ids.append(new_cg_id)
 
         elif action == "eject_false_cognate":
-            _remove_fids_from_all(fid_set)
+            # Partition ordered_fids into:
+            # (a) forms already sole member of an existing singleton cluster -> promote in place
+            #     (keeping cluster_id, idempotent even if already origin='agent_edited');
+            # (b) forms in multi-member clusters (or unclustered) -> pull and mint fresh singletons.
+            clusters_by_fid: dict[str, list[CognateClusterState]] = defaultdict(list)
+            for cg_id_cand, cg_cand in sorted(next_clusters.items()):
+                for member_fid in cg_cand.form_ids:
+                    if member_fid in fid_set:
+                        clusters_by_fid[member_fid].append(cg_cand)
+
+            singleton_cg_by_fid: dict[str, CognateClusterState] = {}
+            multi_or_unclustered_fids: list[str] = []
             for fid in ordered_fids:
+                cgs_for_fid = clusters_by_fid.get(fid, ())
+                if len(cgs_for_fid) == 1 and cgs_for_fid[0].form_ids == (fid,):
+                    singleton_cg_by_fid[fid] = cgs_for_fid[0]
+                else:
+                    multi_or_unclustered_fids.append(fid)
+
+            for fid in ordered_fids:
+                existing_singleton = singleton_cg_by_fid.get(fid)
+                if existing_singleton is None:
+                    continue
                 native_cid = workspace.forms_by_id[fid].concept_id
-                new_cg_id = alloc.next_cognate_cluster_id()
-                next_clusters[new_cg_id] = CognateClusterState(
-                    cluster_id=new_cg_id,
-                    concept_id=native_cid,
-                    form_ids=(fid,),
-                    origin="agent_edited",
-                    rationale=rationale,
-                    updated_at_rev=next_rev,
+                next_clusters[existing_singleton.cluster_id] = existing_singleton.model_copy(
+                    update={
+                        "concept_id": native_cid,
+                        "origin": "agent_edited",
+                        "rationale": rationale,
+                        "updated_at_rev": next_rev,
+                    }
                 )
-                affected_ids.append(new_cg_id)
+                affected_ids.append(existing_singleton.cluster_id)
+
+            if multi_or_unclustered_fids:
+                _remove_fids_from_all(set(multi_or_unclustered_fids))
+                for fid in multi_or_unclustered_fids:
+                    native_cid = workspace.forms_by_id[fid].concept_id
+                    new_cg_id = alloc.next_cognate_cluster_id()
+                    next_clusters[new_cg_id] = CognateClusterState(
+                        cluster_id=new_cg_id,
+                        concept_id=native_cid,
+                        form_ids=(fid,),
+                        origin="agent_edited",
+                        rationale=rationale,
+                        updated_at_rev=next_rev,
+                    )
+                    affected_ids.append(new_cg_id)
 
         # Synchronize semantic_shifts against updated cognate_clusters:
         # update linked_form_ids or retract links that no longer span both concepts & >= 2 taxa.
