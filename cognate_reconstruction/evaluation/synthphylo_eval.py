@@ -15,10 +15,10 @@ import itertools
 import math
 import random
 import statistics
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 import unicodedata
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from cognate_reconstruction.evaluation.diagnostics import strip_suprasegmental_tokens
 from cognate_reconstruction.evaluation.forward import compute_corpus_contrast_equivalence
@@ -300,6 +300,15 @@ class ProtoReconstructionEvaluation(WorkbenchModel):
     )
     level_i_efficiency_ratio: float | None = Field(default=None, ge=0.0)
     level_i_consistent_tie_efficiency_ratio: float | None = Field(default=None, ge=0.0)
+    # Canonical whole-family Oracle-normalized metrics (`blind_observed__with_outgroups`, regime-invariant)
+    full_tree_oracle_normalized_accuracy: float | None = Field(default=None, ge=0.0)
+    full_tree_oracle_ceiling: float | None = Field(default=None, ge=0.0, le=1.0)
+    matched_clade_oracle_normalized_accuracy: float | None = Field(default=None, ge=0.0)
+    matched_clade_oracle_ceiling: float | None = Field(default=None, ge=0.0, le=1.0)
+    full_tree_consistent_tie_normalized_accuracy: float | None = Field(
+        default=None, ge=0.0
+    )
+    # Deprecated backward-compatible aliases (populated identically to canonical fields above)
     full_tree_outgroup_oracle_ceiling: float | None = Field(
         default=None, ge=0.0, le=1.0
     )
@@ -319,6 +328,40 @@ class ProtoReconstructionEvaluation(WorkbenchModel):
     delta_exact_vs_loo_ctmc: float | None = None
     lexical_stress_exact_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
     item_scores: dict[NonEmptyStr, ProtoItemScore] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_oracle_normalized_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        updated: dict[str, Any] | None = None
+        for canonical, legacy in (
+            (
+                "full_tree_oracle_normalized_accuracy",
+                "full_tree_outgroup_oracle_efficiency",
+            ),
+            ("full_tree_oracle_ceiling", "full_tree_outgroup_oracle_ceiling"),
+            (
+                "matched_clade_oracle_normalized_accuracy",
+                "matched_clade_outgroup_oracle_efficiency",
+            ),
+            ("matched_clade_oracle_ceiling", "matched_clade_outgroup_oracle_ceiling"),
+            (
+                "full_tree_consistent_tie_normalized_accuracy",
+                "full_tree_outgroup_consistent_tie_efficiency",
+            ),
+        ):
+            c_val = data.get(canonical)
+            l_val = data.get(legacy)
+            if c_val is None and l_val is not None:
+                if updated is None:
+                    updated = dict(data)
+                updated[canonical] = l_val
+            elif l_val is None and c_val is not None:
+                if updated is None:
+                    updated = dict(data)
+                updated[legacy] = c_val
+        return updated if updated is not None else data
 
 
 class MacroPromotionEvaluation(WorkbenchModel):
@@ -2299,6 +2342,11 @@ def _evaluate_proto_reconstruction_axis(
         },
         level_i_efficiency_ratio=l1_eff,
         level_i_consistent_tie_efficiency_ratio=l1_cons_eff,
+        full_tree_oracle_normalized_accuracy=ft_out_eff,
+        full_tree_oracle_ceiling=ft_out_ceiling,
+        matched_clade_oracle_normalized_accuracy=mc_out_eff,
+        matched_clade_oracle_ceiling=mc_out_ceiling,
+        full_tree_consistent_tie_normalized_accuracy=ft_out_cons_eff,
         full_tree_outgroup_oracle_ceiling=ft_out_ceiling,
         full_tree_outgroup_oracle_efficiency=ft_out_eff,
         full_tree_outgroup_consistent_tie_efficiency=ft_out_cons_eff,

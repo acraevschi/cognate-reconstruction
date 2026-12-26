@@ -2080,39 +2080,65 @@ def test_outgroup_oracle_efficiency_no_survivorship_bias_on_dropped_clade(tmp_pa
     expected_mc_poly_ceiling = (11.5 + 12.0) / 24.0
 
     # Full-tree ceiling is invariant to dropping a clade (unmatched N_East stays in denominator!)
-    assert pr_full.full_tree_outgroup_oracle_ceiling == pytest.approx(expected_ft_ceiling)
-    assert pr_poly.full_tree_outgroup_oracle_ceiling == pytest.approx(expected_ft_ceiling)
+    assert pr_full.full_tree_oracle_ceiling == pytest.approx(expected_ft_ceiling)
+    assert pr_poly.full_tree_oracle_ceiling == pytest.approx(expected_ft_ceiling)
+    assert pr_full.full_tree_outgroup_oracle_ceiling == pytest.approx(pr_full.full_tree_oracle_ceiling)
+    assert pr_poly.full_tree_outgroup_oracle_ceiling == pytest.approx(pr_poly.full_tree_oracle_ceiling)
 
-    # Full-tree efficiency drops sharply when N_East is dropped (unmatched clade scores 0.0 in numerator)
-    assert pr_full.full_tree_outgroup_oracle_efficiency == pytest.approx(
+    # Full-tree Oracle-Normalized Accuracy drops sharply when N_East is dropped (unmatched clade scores 0.0)
+    assert pr_full.full_tree_oracle_normalized_accuracy == pytest.approx(
         (36.0 / 36.0) / expected_ft_ceiling
     )
-    assert pr_poly.full_tree_outgroup_oracle_efficiency == pytest.approx(
+    assert pr_poly.full_tree_oracle_normalized_accuracy == pytest.approx(
         (24.0 / 36.0) / expected_ft_ceiling
     )
-    assert pr_poly.full_tree_outgroup_oracle_efficiency < pr_full.full_tree_outgroup_oracle_efficiency
+    assert pr_poly.full_tree_oracle_normalized_accuracy < pr_full.full_tree_oracle_normalized_accuracy
+    assert pr_full.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        pr_full.full_tree_oracle_normalized_accuracy
+    )
+    assert pr_poly.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        pr_poly.full_tree_oracle_normalized_accuracy
+    )
 
-    # Full-tree consistent-tie efficiency also strictly penalizes dropping N_East
-    assert pr_full.full_tree_outgroup_consistent_tie_efficiency == pytest.approx(
+    # Full-tree Consistent-Tie Normalized Accuracy also strictly penalizes dropping N_East
+    assert pr_full.full_tree_consistent_tie_normalized_accuracy == pytest.approx(
         (36.0 / 36.0) / expected_ft_cons_ub
     )
-    assert pr_poly.full_tree_outgroup_consistent_tie_efficiency == pytest.approx(
+    assert pr_poly.full_tree_consistent_tie_normalized_accuracy == pytest.approx(
         (24.0 / 36.0) / expected_ft_cons_ub
     )
     assert (
-        pr_poly.full_tree_outgroup_consistent_tie_efficiency
-        < pr_full.full_tree_outgroup_consistent_tie_efficiency
+        pr_poly.full_tree_consistent_tie_normalized_accuracy
+        < pr_full.full_tree_consistent_tie_normalized_accuracy
+    )
+    assert pr_full.full_tree_outgroup_consistent_tie_efficiency == pytest.approx(
+        pr_full.full_tree_consistent_tie_normalized_accuracy
+    )
+    assert pr_poly.full_tree_outgroup_consistent_tie_efficiency == pytest.approx(
+        pr_poly.full_tree_consistent_tie_normalized_accuracy
     )
 
-    # Matched-clade outgroup efficiency isolates accuracy inside the recovered clades (Root + West)
-    assert pr_full.matched_clade_outgroup_oracle_ceiling == pytest.approx(expected_ft_ceiling)
-    assert pr_poly.matched_clade_outgroup_oracle_ceiling == pytest.approx(expected_mc_poly_ceiling)
-    assert pr_poly.matched_clade_outgroup_oracle_efficiency == pytest.approx(
+    # Matched-clade Oracle-Normalized Accuracy isolates accuracy inside recovered clades (Root + West)
+    assert pr_full.matched_clade_oracle_ceiling == pytest.approx(expected_ft_ceiling)
+    assert pr_poly.matched_clade_oracle_ceiling == pytest.approx(expected_mc_poly_ceiling)
+    assert pr_poly.matched_clade_oracle_normalized_accuracy == pytest.approx(
         (24.0 / 24.0) / expected_mc_poly_ceiling
     )
     assert (
-        pr_poly.matched_clade_outgroup_oracle_efficiency
-        > pr_poly.full_tree_outgroup_oracle_efficiency
+        pr_poly.matched_clade_oracle_normalized_accuracy
+        > pr_poly.full_tree_oracle_normalized_accuracy
+    )
+    assert pr_full.matched_clade_outgroup_oracle_ceiling == pytest.approx(
+        pr_full.matched_clade_oracle_ceiling
+    )
+    assert pr_poly.matched_clade_outgroup_oracle_ceiling == pytest.approx(
+        pr_poly.matched_clade_oracle_ceiling
+    )
+    assert pr_full.matched_clade_outgroup_oracle_efficiency == pytest.approx(
+        pr_full.matched_clade_oracle_normalized_accuracy
+    )
+    assert pr_poly.matched_clade_outgroup_oracle_efficiency == pytest.approx(
+        pr_poly.matched_clade_oracle_normalized_accuracy
     )
 
     # Legacy level_i_efficiency_ratio remains populated for backward compatibility
@@ -2190,6 +2216,15 @@ def test_outgroup_oracle_efficiency_regime_invariance_views_and_in_memory_fallba
 
     for rep in (rep_default, rep_outgroup, rep_oracle_cog, rep_mixed):
         pr = rep.proto_reconstruction
+        # Canonical Oracle-normalized fields
+        assert pr.full_tree_oracle_ceiling == pytest.approx(expected_out_ceiling)
+        assert pr.full_tree_oracle_normalized_accuracy == pytest.approx(expected_out_eff)
+        assert pr.full_tree_consistent_tie_normalized_accuracy == pytest.approx(
+            expected_out_cons_eff
+        )
+        assert pr.matched_clade_oracle_ceiling == pytest.approx(expected_out_ceiling)
+        assert pr.matched_clade_oracle_normalized_accuracy == pytest.approx(expected_out_eff)
+        # Deprecated backward-compatible aliases match identically
         assert pr.full_tree_outgroup_oracle_ceiling == pytest.approx(expected_out_ceiling)
         assert pr.full_tree_outgroup_oracle_efficiency == pytest.approx(expected_out_eff)
         assert pr.full_tree_outgroup_consistent_tie_efficiency == pytest.approx(
@@ -2213,19 +2248,90 @@ def test_outgroup_oracle_efficiency_regime_invariance_views_and_in_memory_fallba
     # raw_tokens misses both CONCEPT_012 & CONCEPT_010 (32/36);
     # segmental_only recovers CONCEPT_012 (tone stripped) but still requires '-' on CONCEPT_010 (33/36);
     # boundary_stripped_relabel recovers both (34/36).
-    assert rep_raw.proto_reconstruction.full_tree_outgroup_oracle_efficiency == pytest.approx(
-        (32.0 / 36.0) / rep_raw.proto_reconstruction.full_tree_outgroup_oracle_ceiling
+    assert rep_raw.proto_reconstruction.full_tree_oracle_normalized_accuracy == pytest.approx(
+        (32.0 / 36.0) / rep_raw.proto_reconstruction.full_tree_oracle_ceiling
     )
-    assert rep_seg.proto_reconstruction.full_tree_outgroup_oracle_efficiency == pytest.approx(
-        (33.0 / 36.0) / rep_seg.proto_reconstruction.full_tree_outgroup_oracle_ceiling
+    assert rep_seg.proto_reconstruction.full_tree_oracle_normalized_accuracy == pytest.approx(
+        (33.0 / 36.0) / rep_seg.proto_reconstruction.full_tree_oracle_ceiling
     )
-    assert rep_bnd.proto_reconstruction.full_tree_outgroup_oracle_efficiency == pytest.approx(
-        (34.0 / 36.0) / rep_bnd.proto_reconstruction.full_tree_outgroup_oracle_ceiling
+    assert rep_bnd.proto_reconstruction.full_tree_oracle_normalized_accuracy == pytest.approx(
+        (34.0 / 36.0) / rep_bnd.proto_reconstruction.full_tree_oracle_ceiling
     )
     assert (
-        rep_seg.proto_reconstruction.full_tree_outgroup_oracle_ceiling
-        != pytest.approx(rep_raw.proto_reconstruction.full_tree_outgroup_oracle_ceiling)
+        rep_seg.proto_reconstruction.full_tree_oracle_ceiling
+        != pytest.approx(rep_raw.proto_reconstruction.full_tree_oracle_ceiling)
     )
+    assert rep_raw.proto_reconstruction.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        rep_raw.proto_reconstruction.full_tree_oracle_normalized_accuracy
+    )
+    assert rep_seg.proto_reconstruction.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        rep_seg.proto_reconstruction.full_tree_oracle_normalized_accuracy
+    )
+    assert rep_bnd.proto_reconstruction.full_tree_outgroup_oracle_efficiency == pytest.approx(
+        rep_bnd.proto_reconstruction.full_tree_oracle_normalized_accuracy
+    )
+
+    # Round-trip deserialization of legacy-only and canonical-only payloads synchronizes aliases cleanly
+    from cognate_reconstruction.evaluation.synthphylo_eval import (
+        ProtoReconstructionEvaluation,
+    )
+
+    full_proto_dump = rep_default.proto_reconstruction.model_dump(mode="json")
+    canonical_keys = (
+        "full_tree_oracle_normalized_accuracy",
+        "full_tree_oracle_ceiling",
+        "matched_clade_oracle_normalized_accuracy",
+        "matched_clade_oracle_ceiling",
+        "full_tree_consistent_tie_normalized_accuracy",
+    )
+    legacy_keys = (
+        "full_tree_outgroup_oracle_efficiency",
+        "full_tree_outgroup_oracle_ceiling",
+        "matched_clade_outgroup_oracle_efficiency",
+        "matched_clade_outgroup_oracle_ceiling",
+        "full_tree_outgroup_consistent_tie_efficiency",
+    )
+    legacy_only_dump = {k: v for k, v in full_proto_dump.items() if k not in canonical_keys}
+    reloaded_from_legacy = ProtoReconstructionEvaluation.model_validate_json(
+        json.dumps(legacy_only_dump)
+    )
+    assert reloaded_from_legacy.full_tree_oracle_normalized_accuracy == pytest.approx(expected_out_eff)
+    assert reloaded_from_legacy.full_tree_oracle_ceiling == pytest.approx(expected_out_ceiling)
+    assert reloaded_from_legacy.matched_clade_oracle_normalized_accuracy == pytest.approx(expected_out_eff)
+    assert reloaded_from_legacy.matched_clade_oracle_ceiling == pytest.approx(expected_out_ceiling)
+    assert reloaded_from_legacy.full_tree_consistent_tie_normalized_accuracy == pytest.approx(expected_out_cons_eff)
+
+    canonical_only_dump = {k: v for k, v in full_proto_dump.items() if k not in legacy_keys}
+    reloaded_from_canonical = ProtoReconstructionEvaluation.model_validate_json(
+        json.dumps(canonical_only_dump)
+    )
+    assert reloaded_from_canonical.full_tree_outgroup_oracle_efficiency == pytest.approx(expected_out_eff)
+    assert reloaded_from_canonical.full_tree_outgroup_oracle_ceiling == pytest.approx(expected_out_ceiling)
+    assert reloaded_from_canonical.matched_clade_outgroup_oracle_efficiency == pytest.approx(expected_out_eff)
+    assert reloaded_from_canonical.matched_clade_outgroup_oracle_ceiling == pytest.approx(expected_out_ceiling)
+    assert reloaded_from_canonical.full_tree_outgroup_consistent_tie_efficiency == pytest.approx(expected_out_cons_eff)
+
+    # CLI summary printer surfaces Full-Tree Oracle-Normalized Accuracy & Matched Oracle-Norm Acc
+    sub_path = tmp_path / "sub_cli_oracle.json"
+    sub_path.write_text(sub.model_dump_json(indent=2), encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[2]
+    cli_res = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "tools" / "evaluate_synthphylo_run.py"),
+            "--bundle",
+            str(bundle_root),
+            "--submission",
+            str(sub_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Full-Tree Oracle-Normalized Accuracy" in cli_res.stdout
+    assert "Oracle-Norm Acc=" in cli_res.stdout
+    assert "Matched Oracle-Norm Acc=" in cli_res.stdout
+    assert "Consistent-Tie Norm Acc=" in cli_res.stdout
 
     # Synthetic in-memory SynthPhyloOracleSummary fixture fallback:
     # 1) Directly constructed with regime="blind_observed__with_outgroups" & empty all_regime_view_records

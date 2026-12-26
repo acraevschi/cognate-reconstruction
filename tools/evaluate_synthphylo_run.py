@@ -192,6 +192,33 @@ def main(argv: list[str] | None = None) -> int:
         summary_lines = [
             f"[{report.schema_version}] {report.family_id} (regime={report.regime}, view={report.view})",
         ]
+        if pr.full_tree_oracle_normalized_accuracy is not None:
+            oracle_parts = [
+                f"Oracle-Norm Acc={pr.full_tree_oracle_normalized_accuracy:.3f} "
+                f"({pr.full_tree_oracle_normalized_accuracy * 100:.1f}%)"
+            ]
+            if pr.full_tree_oracle_ceiling is not None:
+                oracle_parts.append(
+                    f"Ceiling={pr.full_tree_oracle_ceiling:.3f} "
+                    f"({pr.full_tree_oracle_ceiling * 100:.1f}%)"
+                )
+            if pr.matched_clade_oracle_normalized_accuracy is not None:
+                matched_str = (
+                    f"Matched Oracle-Norm Acc={pr.matched_clade_oracle_normalized_accuracy:.3f} "
+                    f"({pr.matched_clade_oracle_normalized_accuracy * 100:.1f}%)"
+                )
+                if pr.matched_clade_oracle_ceiling is not None:
+                    matched_str += f" (Ceil={pr.matched_clade_oracle_ceiling:.3f})"
+                oracle_parts.append(matched_str)
+            if pr.full_tree_consistent_tie_normalized_accuracy is not None:
+                oracle_parts.append(
+                    f"Consistent-Tie Norm Acc={pr.full_tree_consistent_tie_normalized_accuracy:.3f} "
+                    f"({pr.full_tree_consistent_tie_normalized_accuracy * 100:.1f}%)"
+                )
+            summary_lines.append(
+                "  ★ Highlight (Full-Tree Oracle-Normalized Accuracy): "
+                + ", ".join(oracle_parts)
+            )
         if pr.full_tree_validated_target is not None:
             ft_vt = pr.full_tree_validated_target
             summary_lines.append(

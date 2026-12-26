@@ -50,22 +50,32 @@ explicit identity fallback, which must be distinguished from a model commitment.
 ## Highlight evaluation metric (blind joint reconstruction)
 
 For blind joint phylogeny + comparative reconstruction runs (scored by
-`synthphylo-eval-v2.1`), we report one primary Oracle-normalized headline
-metric paired with two complementary diagnostics:
+`synthphylo-eval-v2.1`), we report one canonical Oracle-normalized headline
+metric paired with complementary diagnostics (all normalized against the
+canonical whole-family `blind_observed__with_outgroups` oracle regime,
+invariant to CLI `--regime`):
 
-- **Primary Oracle-normalized headline metric — `Full-Tree Outgroup Oracle Efficiency`**
-  (`proto_reconstruction.full_tree_outgroup_oracle_efficiency`): full-tree exact
-  proto-form accuracy normalized by `full_tree_outgroup_oracle_ceiling`
-  (mean `bayes_tie_expectation` under `blind_observed__with_outgroups`) across
+- **Primary Oracle-normalized headline metric — Full-Tree Oracle-Normalized Accuracy**
+  (short badge `Oracle-Norm Acc`;
+  `proto_reconstruction.full_tree_oracle_normalized_accuracy`): full-tree exact
+  proto-form accuracy normalized by **Full-Tree Oracle Ceiling**
+  (`proto_reconstruction.full_tree_oracle_ceiling`, the mean
+  `bayes_tie_expectation` under `blind_observed__with_outgroups`) across
   **all** ground-truth `(node_id, concept_id)` targets — including partially
   merged slots (`0 < bayes_tie_expectation < 1`) and every true internal node
   (`Root` and all true subclades `N01..N_k`). Any unrecovered ground-truth
-  clade (`node_id not in matched_true_nodes`) scores `0.0` in the numerator
-  while its oracle expectation remains in the denominator, eliminating
-  survivorship bias while keeping the score invariant to `--regime`.
-- **Clade-conditioned companion — `Matched-Clade Outgroup Oracle Efficiency`**
-  (`proto_reconstruction.matched_clade_outgroup_oracle_efficiency`, normalized
-  by `matched_clade_outgroup_oracle_ceiling`): restricts the same
+  clade (`node_id not in matched_true_nodes`) or missing prediction scores
+  `0.0` in the numerator while its true `bayes_tie_expectation` remains in the
+  denominator, eliminating survivorship bias while keeping the score invariant
+  to `--regime`. The companion **Consistent-Tie Normalized Accuracy**
+  (`proto_reconstruction.full_tree_consistent_tie_normalized_accuracy`) divides
+  the same full-tree numerator by mean `consistent_tie_upper_bound` under
+  `blind_observed__with_outgroups`.
+- **Clade-conditioned companion — Matched-Clade Oracle-Normalized Accuracy**
+  (short badge `Matched Oracle-Norm Acc`;
+  `proto_reconstruction.matched_clade_oracle_normalized_accuracy`, normalized
+  by **Matched-Clade Oracle Ceiling**,
+  `proto_reconstruction.matched_clade_oracle_ceiling`): restricts the same
   `blind_observed__with_outgroups` Bayes-tie normalization to recovered clades
   (`node_id in matched_true_nodes`) to isolate phonological and cognacy
   reconstruction quality from phylogenetic clade recall.
@@ -77,6 +87,12 @@ metric paired with two complementary diagnostics:
   `Feature NED = 1.0` on unrecovered clades or omitted predictions), separating
   1-feature phonetic near-misses (e.g. `*top` vs `*tɒp`) from structural/tree
   failures.
+
+*(Deprecated backward-compatible aliases `full_tree_outgroup_oracle_efficiency`,
+`full_tree_outgroup_oracle_ceiling`, `matched_clade_outgroup_oracle_efficiency`,
+`matched_clade_outgroup_oracle_ceiling`, and
+`full_tree_outgroup_consistent_tie_efficiency` remain populated with identical
+values.)*
 
 ## Documentation map
 
