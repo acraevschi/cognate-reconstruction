@@ -110,6 +110,7 @@ from cognate_reconstruction.agent.provider_config import (
     api_key_from_environment,
     load_provider_options,
     load_provider_options_and_harness,
+    lookup_env_or_dotenv,
 )
 from cognate_reconstruction.ingestion import (
     DEFAULT_SYNTHPHYLO_REGIME,
@@ -346,13 +347,19 @@ def _write_json(path: str | Path, content: str) -> None:
         raise
 
 
-def _resolve_unsloth_studio_api_key(api_key_env: str | None) -> str | None:
+def _resolve_unsloth_studio_api_key(
+    api_key_env: str | None,
+    *,
+    dotenv_paths: Sequence[Path] | None = None,
+) -> str | None:
     if api_key_env is not None:
-        return api_key_from_environment(api_key_env)
-    for candidate in UNSLOTH_STUDIO_KEY_ENV_CANDIDATES:
-        value = os.environ.get(candidate)
-        if value is not None and value.strip():
-            return value.strip()
+        return api_key_from_environment(api_key_env, dotenv_paths=dotenv_paths)
+    value = lookup_env_or_dotenv(
+        UNSLOTH_STUDIO_KEY_ENV_CANDIDATES,
+        dotenv_paths=dotenv_paths,
+    )
+    if value is not None and value.strip():
+        return value.strip()
     return None
 
 

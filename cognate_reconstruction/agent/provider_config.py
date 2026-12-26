@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -183,10 +184,177 @@ def load_provider_options(path: str | Path | None) -> dict[str, Any]:
     return options
 
 
-def api_key_from_environment(variable_name: str | None) -> str | None:
+_DOTENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Optional monkeypatchable override for tests; when None, default discovery
+# searches CWD/.env, project-root/.env, and ~/.env (disabled automatically
+# under PYTEST_CURRENT_TEST so real host .env files never leak into unit tests).
+_DEFAULT_DOTENV_PATHS: Sequence[Path] | None = None
+
+
+def _parse_double_quoted_dotenv_value(raw_value: str) -> str | None:
+    chars: list[str] = []
+    index = 1
+    length = len(raw_value)
+    while index < length:
+        char = raw_value[index]
+        if char == "\\" and index + 1 < length:
+            nxt = raw_value[index + 1]
+            if nxt == '"':
+                chars.append('"')
+            elif nxt == "\\":
+                chars.append("\\")
+            elif nxt == "n":
+                chars.append("\n")
+            elif nxt == "r":
+                chars.append("\r")
+            elif nxt == "t":
+                chars.append("\t")
+            else:
+                chars.append("\\")
+                chars.append(nxt)
+            index += 2
+            continue
+        if char == '"':
+            trailing = raw_value[index + 1 :].lstrip()
+            if not trailing or trailing.startswith("#"):
+                return "".join(chars)
+            return None
+        chars.append(char)
+        index += 1
+    return None
+
+
+def _parse_dotenv_value(raw_value: str) -> str:
+    value = raw_value.lstrip()
+    if not value:
+        return ""
+    if value.startswith('"'):
+        parsed = _parse_double_quoted_dotenv_value(value)
+        if parsed is not None:
+            return parsed
+    elif value.startswith("'"):
+        closing = value.find("'", 1)
+        if closing != -1:
+            trailing = value[closing + 1 :].lstrip()
+            if not trailing or trailing.startswith("#"):
+                return value[1:closing]
+    if value.startswith("#"):
+        return ""
+    return re.split(r"\s+#", value, maxsplit=1)[0].strip()
+
+
+def parse_dotenv_text(text: str) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` entries from dotenv text without logging secrets."""
+    entries: dict[str, str] = {}
+    for raw_line in text.lstrip("\ufeff").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export") and len(line) > 6 and line[6].isspace():
+            line = line[6:].lstrip()
+        if "=" not in line:
+            continue
+        raw_key, raw_value = line.split("=", 1)
+        key = raw_key.strip()
+        if not _DOTENV_KEY_RE.fullmatch(key):
+            continue
+        entries[key] = _parse_dotenv_value(raw_value)
+    return entries
+
+
+def _read_dotenv_file(path: Path) -> dict[str, str]:
+    """Safely read and parse one ``.env`` file, skipping missing/unreadable files."""
+    try:
+        resolved = Path(path).expanduser()
+        if not resolved.is_file():
+            return {}
+        text = resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {}
+    return parse_dotenv_text(text)
+
+
+def _default_dotenv_paths() -> tuple[Path, ...]:
+    """Return default ``.env`` search paths in precedence order.
+
+    Precedence:
+      1. ``Path.cwd() / ".env"``
+      2. Project root (``Path(__file__).resolve().parents[2] / ".env"``)
+      3. ``Path.home() / ".env"``
+
+    When running under pytest (``PYTEST_CURRENT_TEST`` set) and no explicit
+    override is configured via ``_DEFAULT_DOTENV_PATHS``, returns an empty
+    tuple so real host ``.env`` files never leak into tests.
+    """
+    if _DEFAULT_DOTENV_PATHS is not None:
+        return tuple(Path(path) for path in _DEFAULT_DOTENV_PATHS)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return ()
+    candidates: list[Path] = []
+    try:
+        candidates.append(Path.cwd() / ".env")
+    except OSError:
+        pass
+    try:
+        candidates.append(Path(__file__).resolve().parents[2] / ".env")
+    except (OSError, IndexError):
+        pass
+    try:
+        candidates.append(Path.home() / ".env")
+    except (OSError, RuntimeError):
+        pass
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            key = candidate.resolve()
+        except OSError:
+            key = candidate
+        if key not in seen:
+            seen.add(key)
+            deduped.append(candidate)
+    return tuple(deduped)
+
+
+def lookup_env_or_dotenv(
+    variable_names: str | Sequence[str],
+    *,
+    dotenv_paths: Sequence[Path] | None = None,
+) -> str | None:
+    """Resolve the first non-empty value from ``os.environ`` or fallback ``.env`` files."""
+    names: tuple[str, ...] = (
+        (variable_names,)
+        if isinstance(variable_names, str)
+        else tuple(variable_names)
+    )
+    if not names:
+        return None
+    for name in names:
+        value = os.environ.get(name)
+        if value is not None and value.strip():
+            return value
+    paths = (
+        tuple(Path(path) for path in dotenv_paths)
+        if dotenv_paths is not None
+        else _default_dotenv_paths()
+    )
+    for path in paths:
+        entries = _read_dotenv_file(path)
+        for name in names:
+            value = entries.get(name)
+            if value is not None and value.strip():
+                return value
+    return None
+
+
+def api_key_from_environment(
+    variable_name: str | None,
+    *,
+    dotenv_paths: Sequence[Path] | None = None,
+) -> str | None:
     if variable_name is None:
         return None
-    value = os.environ.get(variable_name)
+    value = lookup_env_or_dotenv(variable_name, dotenv_paths=dotenv_paths)
     if value is None or not value.strip():
         raise ValueError(
             f"API-key environment variable {variable_name!r} is unset or empty"
