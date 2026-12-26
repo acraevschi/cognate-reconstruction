@@ -754,6 +754,7 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
                 "form_id",
                 "status",
                 "donor",
+                "recipient_node_id",
                 "after_rule",
                 "before_rule",
                 "stratum_label",

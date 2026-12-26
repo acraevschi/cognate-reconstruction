@@ -54,6 +54,7 @@ def mark_borrowing_tool(
         form_id=args.form_id,
         status=args.status,
         donor=args.donor,
+        recipient_node_id=args.recipient_node_id,
         after_rule=args.after_rule,
         before_rule=args.before_rule,
         stratum_label=args.stratum_label,

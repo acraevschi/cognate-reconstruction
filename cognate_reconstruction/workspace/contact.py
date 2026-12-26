@@ -156,6 +156,7 @@ def mark_borrowing(
     form_id: str,
     status: BorrowingStatus = "borrowed",
     donor: str = "?",
+    recipient_node_id: str | None = None,
     after_rule: str | None = None,
     before_rule: str | None = None,
     stratum_label: str | None = None,
@@ -167,6 +168,45 @@ def mark_borrowing(
 
     recipient_taxon = form.taxon_id
     concept_id = form.concept_id
+
+    # Normalize & validate optional clade-level recipient_node_id
+    effective_recipient_node_id: str | None = None
+    if recipient_node_id is not None:
+        if recipient_node_id == recipient_taxon:
+            effective_recipient_node_id = None
+        else:
+            if recipient_node_id not in snap.nodes:
+                _raise_tool_error(
+                    f"Unknown recipient_node_id {recipient_node_id!r} in mark_borrowing.",
+                    code="unknown-node",
+                    remediation=(
+                        f"Specify an internal ancestor clade of {recipient_taxon!r} "
+                        f"from {sorted(snap.nodes)} or omit recipient_node_id."
+                    ),
+                )
+            if recipient_node_id == "Root":
+                _raise_tool_error(
+                    "recipient_node_id cannot be 'Root'; a borrowing must enter a non-Root clade or leaf.",
+                    code="invalid-borrowing-argument",
+                    remediation=(
+                        f"Specify a non-Root internal ancestor clade of {recipient_taxon!r} "
+                        "or omit recipient_node_id for a leaf-level borrowing."
+                    ),
+                )
+            rec_clade_node = snap.nodes[recipient_node_id]
+            if rec_clade_node.is_leaf or recipient_taxon not in workspace.descendant_leaves(
+                recipient_node_id
+            ):
+                _raise_tool_error(
+                    f"Form {form_id!r} (taxon {recipient_taxon!r}) does not descend from "
+                    f"recipient_node_id={recipient_node_id!r}.",
+                    code="invalid-borrowing-argument",
+                    remediation=(
+                        f"Specify an internal clade ancestor of {recipient_taxon!r} "
+                        "or omit recipient_node_id."
+                    ),
+                )
+            effective_recipient_node_id = recipient_node_id
 
     # Validate donor lineage
     if donor not in {"?", "EXT_SUBSTRATE"}:
@@ -195,6 +235,27 @@ def mark_borrowing(
                 code="invalid-borrowing-argument",
                 remediation="Specify a non-ancestor donor node_id, 'EXT_SUBSTRATE', or '?'.",
             )
+        if effective_recipient_node_id is not None:
+            clade_leaves = workspace.descendant_leaves(effective_recipient_node_id)
+            donor_leaves = workspace.descendant_leaves(donor)
+            if donor == effective_recipient_node_id:
+                _raise_tool_error(
+                    f"recipient_node_id={effective_recipient_node_id!r} cannot equal donor={donor!r}.",
+                    code="invalid-borrowing-argument",
+                    remediation="Specify a donor outside recipient_node_id, 'EXT_SUBSTRATE', or '?'.",
+                )
+            if clade_leaves <= donor_leaves:
+                _raise_tool_error(
+                    f"Donor {donor!r} is an ancestor of recipient_node_id={effective_recipient_node_id!r}.",
+                    code="invalid-borrowing-argument",
+                    remediation="Specify a non-ancestor donor outside recipient_node_id.",
+                )
+            if donor_leaves <= clade_leaves:
+                _raise_tool_error(
+                    f"Donor {donor!r} is a descendant of recipient_node_id={effective_recipient_node_id!r}.",
+                    code="invalid-borrowing-argument",
+                    remediation="Specify a donor outside recipient_node_id.",
+                )
 
     # Validate after_rule / before_rule against recipient (and donor) rule lineages.
     rec_lineage = _lineage_rules(snap, recipient_taxon)
@@ -240,12 +301,39 @@ def mark_borrowing(
     prev_status: BorrowingStatus | None = existing.status if existing is not None else None
     prev_donor: str | None = existing.donor if existing is not None else None
 
+    # Identify co-inherited clade sister forms in the same cognate cluster for auto-propagation
+    sister_fids: list[str] = []
+    if status == "borrowed" and effective_recipient_node_id is not None:
+        clade_leaves_prop = workspace.descendant_leaves(effective_recipient_node_id)
+        same_cluster_fids: set[str] = set()
+        for cg in snap.cognate_clusters.values():
+            if form_id in cg.form_ids:
+                same_cluster_fids.update(cg.form_ids)
+        for other_fid in sorted(same_cluster_fids):
+            if other_fid == form_id:
+                continue
+            other_form = workspace.forms_by_id.get(other_fid)
+            if other_form is None:
+                continue
+            if (
+                other_form.concept_id == concept_id
+                and other_form.taxon_id in clade_leaves_prop
+                and other_form.witness_role != "relic_archaism"
+            ):
+                sister_fids.append(other_fid)
+
+    rebind_taxa: set[str] = {recipient_taxon}
+    if effective_recipient_node_id is not None:
+        rebind_taxa.update(workspace.descendant_leaves(effective_recipient_node_id))
+    for sfid in sister_fids:
+        rebind_taxa.add(workspace.forms_by_id[sfid].taxon_id)
+
     from cognate_reconstruction.agent.tools.node_assembly_tools import (
         rebind_affected_units_v3_maps,
         snapshot_affected_units_v3_maps,
     )
 
-    pre_maps = snapshot_affected_units_v3_maps(workspace, {recipient_taxon})
+    pre_maps = snapshot_affected_units_v3_maps(workspace, rebind_taxa)
 
     action_holder: list[Literal["created", "updated_in_place", "reverted_to_inherited"]] = []
     borrowing_id_holder: list[str | None] = []
@@ -255,9 +343,12 @@ def mark_borrowing(
         next_borrowings = dict(prev_snap.borrowings)
         prev_ann = next_borrowings.get(form_id)
         next_rev = prev_snap.rev + 1
+        any_borrowed_status_changed = False
 
         if status == "inherited":
             if prev_ann is not None:
+                if prev_ann.status == "borrowed":
+                    any_borrowed_status_changed = True
                 del next_borrowings[form_id]
                 borrowing_id_holder.clear()
                 borrowing_id_holder.append(prev_ann.borrowing_id)
@@ -269,6 +360,8 @@ def mark_borrowing(
             annotation_holder.clear()
             annotation_holder.append(None)
         elif prev_ann is not None:
+            if (prev_ann.status == "borrowed") != (status == "borrowed"):
+                any_borrowed_status_changed = True
             # In-place update preserving compact b* ID and original created_at_rev!
             updated = BorrowingAnnotation(
                 borrowing_id=prev_ann.borrowing_id,
@@ -277,6 +370,7 @@ def mark_borrowing(
                 concept_id=concept_id,
                 status=status,
                 donor=donor,
+                recipient_node_id=effective_recipient_node_id,
                 after_rule=after_rule,
                 before_rule=before_rule,
                 stratum_label=stratum_label,
@@ -292,6 +386,8 @@ def mark_borrowing(
             annotation_holder.clear()
             annotation_holder.append(updated)
         else:
+            if status == "borrowed":
+                any_borrowed_status_changed = True
             b_id = alloc.next_borrowing_id()
             created = BorrowingAnnotation(
                 borrowing_id=b_id,
@@ -300,6 +396,7 @@ def mark_borrowing(
                 concept_id=concept_id,
                 status=status,
                 donor=donor,
+                recipient_node_id=effective_recipient_node_id,
                 after_rule=after_rule,
                 before_rule=before_rule,
                 stratum_label=stratum_label,
@@ -315,11 +412,33 @@ def mark_borrowing(
             annotation_holder.clear()
             annotation_holder.append(created)
 
+        # Auto-propagate clade-level loan annotation to co-inherited sister forms under C
+        for other_fid in sister_fids:
+            other_form = workspace.forms_by_id[other_fid]
+            prev_other = next_borrowings.get(other_fid)
+            if prev_other is None or prev_other.status != "borrowed":
+                any_borrowed_status_changed = True
+            other_bid = prev_other.borrowing_id if prev_other is not None else alloc.next_borrowing_id()
+            other_created_rev = prev_other.created_at_rev if prev_other is not None else next_rev
+            next_borrowings[other_fid] = BorrowingAnnotation(
+                borrowing_id=other_bid,
+                form_id=other_fid,
+                taxon_id=other_form.taxon_id,
+                concept_id=concept_id,
+                status="borrowed",
+                donor=donor,
+                recipient_node_id=effective_recipient_node_id,
+                after_rule=after_rule,
+                before_rule=before_rule,
+                stratum_label=stratum_label,
+                rationale=rationale,
+                created_at_rev=other_created_rev,
+                updated_at_rev=next_rev,
+            )
+
         updates: dict[str, Any] = {"borrowings": next_borrowings}
-        prev_was_borrowed = prev_ann is not None and prev_ann.status == "borrowed"
-        now_is_borrowed = status == "borrowed"
-        if prev_was_borrowed != now_is_borrowed and any(
-            mp.language_id == recipient_taxon for mp in prev_snap.morpheme_patterns
+        if any_borrowed_status_changed and any(
+            mp.language_id in rebind_taxa for mp in prev_snap.morpheme_patterns
         ):
             from cognate_reconstruction.workspace.lexical_repairs import (
                 synchronize_morpheme_patterns_and_overlays,
@@ -394,6 +513,8 @@ def mark_borrowing(
         previous_status=prev_status,
         donor=donor,
         previous_donor=prev_donor,
+        recipient_node_id=effective_recipient_node_id,
+        propagated_sister_form_ids=tuple(sister_fids),
         after_rule=after_rule,
         before_rule=before_rule,
         stratum_label=stratum_label,
@@ -404,7 +525,18 @@ def mark_borrowing(
         rebind_summary=rebind_summary,
         summary=(
             f"{b_id_out or form_id} ({act_out}): {form_id} status={status}, "
-            f"donor={donor}, stratum={stratum_desc}; "
+            f"donor={donor}"
+            + (
+                f", recipient_node_id={effective_recipient_node_id}"
+                if effective_recipient_node_id is not None
+                else ""
+            )
+            + (
+                f", propagated_sisters={sister_fids}"
+                if sister_fids
+                else ""
+            )
+            + f", stratum={stratum_desc}; "
             f"taxon_quarantined={taxon_q}, unresolved_donors={total_u}."
         ),
         board_delta=commit.board_delta,
@@ -524,10 +656,15 @@ def check_loan_stratum(
     compiled_rec = _compile_rules(engine, rec_rule_objs)
     m = len(compiled_rec)
 
-    # Inherited baseline: cascade nearest committed ancestor proto-form (Root or parent) down recipient rules
-    inherited_expected: tuple[str, ...] | None = None
-    inherited_ned: float | None = None
+    # Inherited baseline: cascade every committed ancestor along rec_path down to recipient_taxon,
+    # walking past intermediate ancestors that are quarantined, cluster-exclusive without outgroup
+    # witness, or discontinuous with a higher committed ancestor (so inherited_ned reflects true
+    # inheritance from above a suspect recipient subclade).
     rec_path = _lineage_path_from_root(snap, recipient_taxon)
+    form_cg_ids: set[str] = {
+        cg_id for cg_id, cg in snap.cognate_clusters.items() if form_id in cg.form_ids
+    }
+    anc_cascades: dict[int, tuple[tuple[str, ...], float]] = {}
     for idx in range(len(rec_path) - 2, -1, -1):
         anc_id = rec_path[idx]
         proto_state = snap.node_proto_lexicons.get(anc_id)
@@ -535,12 +672,66 @@ def check_loan_stratum(
             anc_segs = _phonetic(proto_state.proto_forms_by_concept[concept_id])
             sub_rules: list[OrderedSoundRule] = []
             for s_idx in range(idx, len(rec_path) - 1):
-                sub_rules.extend(snap.branch_rules.get(f"{rec_path[s_idx]}->{rec_path[s_idx + 1]}", ()))
+                sub_rules.extend(
+                    snap.branch_rules.get(f"{rec_path[s_idx]}->{rec_path[s_idx + 1]}", ())
+                )
             sub_compiled = _compile_rules(engine, sub_rules)
             trace = engine.apply_cascade(sub_compiled, anc_segs, concept_id=concept_id)
-            inherited_expected = _phonetic(trace.predicted_segments)
-            inherited_ned = round(sequence_feature_ned(inherited_expected, observed_phon), 6)
-            break
+            exp_phon = _phonetic(trace.predicted_segments)
+            anc_cascades[idx] = (
+                exp_phon,
+                round(sequence_feature_ned(exp_phon, observed_phon), 6),
+            )
+
+    def _is_suspect_recipient_ancestor(idx: int) -> bool:
+        anc_id = rec_path[idx]
+        if anc_id == "Root":
+            return False
+        desc_leaves = workspace.descendant_leaves(anc_id)
+        desc_forms = [
+            f
+            for f in workspace.wordlist_input.forms
+            if f.concept_id == concept_id
+            and f.taxon_id in desc_leaves
+            and f.witness_role != "relic_archaism"
+        ]
+        # 1. All attested descendant leaf forms under anc_id are quarantined in snap.borrowings.
+        if desc_forms and all(f.form_id in snap.borrowings for f in desc_forms):
+            return True
+        # 2. All attested descendant leaves under anc_id share form_id's cluster with no outgroup witness.
+        if form_cg_ids and desc_forms:
+            for cg_id in form_cg_ids:
+                cg = snap.cognate_clusters[cg_id]
+                cg_fset = set(cg.form_ids)
+                if all(f.form_id in cg_fset for f in desc_forms):
+                    has_outgroup = any(
+                        workspace.forms_by_id[fid].taxon_id not in desc_leaves
+                        for fid in cg.form_ids
+                        if fid in workspace.forms_by_id
+                        and workspace.forms_by_id[fid].concept_id == concept_id
+                    )
+                    if not has_outgroup:
+                        return True
+        # 3. Intermediate anc_id derives form cleanly (<= 0.12) while a higher committed ancestor fails (>= 0.25).
+        anc_fit = anc_cascades.get(idx)
+        if anc_fit is not None and anc_fit[1] <= 0.12:
+            for h_idx in range(idx - 1, -1, -1):
+                h_fit = anc_cascades.get(h_idx)
+                if h_fit is not None and h_fit[1] >= 0.25:
+                    return True
+        return False
+
+    inherited_expected: tuple[str, ...] | None = None
+    inherited_ned: float | None = None
+    inherited_anc_idx: int | None = None
+    for idx in range(len(rec_path) - 2, -1, -1):
+        if idx not in anc_cascades:
+            continue
+        if _is_suspect_recipient_ancestor(idx):
+            continue
+        inherited_expected, inherited_ned = anc_cascades[idx]
+        inherited_anc_idx = idx
+        break
 
     # Exotic segment signals via MarginalSegmentProfile
     cons_reports = compute_child_conservatism_reports(
@@ -732,6 +923,84 @@ def check_loan_stratum(
     candidates_scored.sort(key=lambda item: item[0])
     ranked_candidates = tuple(item[1] for item in candidates_scored[:10])
 
+    # Infer clade-level recipient ONLY when:
+    # (1) an intermediate subclade sub_anc != "Root" derives form cleanly (sub_ned <= 0.12) while
+    #     inheritance from strictly above sub_anc fails (inherited_ned >= 0.25), AND
+    # (2) the best external donor strictly outside sub_anc scores strictly better than above-sub_anc
+    #     inheritance (best_donor_ned + 0.08 < inherited_ned and best_donor_ned <= 0.25),
+    # preventing native subclade lexical replacements from ever being mislabelled as loans!
+    inferred_recipient_clade: str | None = None
+    co_recipient_form_ids: tuple[str, ...] = ()
+    best_external_for_clade: LoanStratumCandidate | None = None
+
+    if inherited_ned is not None and inherited_ned >= 0.25 and inherited_anc_idx is not None:
+        # Walk top-down strictly below inherited_anc_idx so we identify the entry clade C.
+        for sub_idx in range(inherited_anc_idx + 1, len(rec_path) - 1):
+            sub_anc = rec_path[sub_idx]
+            if sub_anc == "Root":
+                continue
+            sub_fit = anc_cascades.get(sub_idx)
+            if sub_fit is None or sub_fit[1] > 0.12:
+                continue
+            sub_leaves = workspace.descendant_leaves(sub_anc)
+            ext_cands = [
+                cand
+                for _sk, cand in candidates_scored
+                if cand.donor_id != sub_anc
+                and not (workspace.descendant_leaves(cand.donor_id) & sub_leaves)
+            ]
+            if not ext_cands:
+                continue
+            best_ext = ext_cands[0]
+            if not (best_ext.feature_ned <= 0.25 and best_ext.feature_ned + 0.08 < inherited_ned):
+                continue
+
+            # Collect co-recipient descendant leaf forms under sub_anc matching the clade proto / cluster.
+            sub_proto = snap.node_proto_lexicons[sub_anc].proto_forms_by_concept[concept_id]
+            sub_proto_phon = _phonetic(sub_proto)
+            co_fids: list[str] = []
+            for lid in sorted(sub_leaves):
+                lf_map, _ = resolve_leaf_active_forms(
+                    workspace,
+                    lid,
+                    concept_ids=(concept_id,),
+                    exclude_borrowed=False,
+                    apply_morpheme_patterns=True,
+                )
+                l_path = _lineage_path_from_root(snap, lid)
+                if sub_anc in l_path:
+                    s_pos = l_path.index(sub_anc)
+                    l_rules: list[OrderedSoundRule] = []
+                    for r_i in range(s_pos, len(l_path) - 1):
+                        l_rules.extend(
+                            snap.branch_rules.get(f"{l_path[r_i]}->{l_path[r_i + 1]}", ())
+                        )
+                    l_pred = _phonetic(
+                        engine.apply_cascade(
+                            _compile_rules(engine, l_rules), sub_proto_phon, concept_id=concept_id
+                        ).predicted_segments
+                    )
+                else:
+                    l_pred = sub_proto_phon
+                for rf in lf_map.get(concept_id, ()):
+                    if rf.form_id == form_id:
+                        co_fids.append(rf.form_id)
+                        continue
+                    same_cg = any(
+                        rf.form_id in snap.cognate_clusters[cg_id].form_ids
+                        for cg_id in form_cg_ids
+                    )
+                    fits_sub = sequence_feature_ned(l_pred, rf.phonetic_segments) <= 0.15
+                    if same_cg or fits_sub:
+                        co_fids.append(rf.form_id)
+
+            co_fids_sorted = tuple(sorted(dict.fromkeys(co_fids)))
+            if len(co_fids_sorted) >= 2:
+                inferred_recipient_clade = sub_anc
+                co_recipient_form_ids = co_fids_sorted
+                best_external_for_clade = best_ext
+                break
+
     # Determine top suggestion (checking substrate hints when no internal donor fits well)
     has_substrate_hint = any(
         mp.classification == "loan_or_substrate_hint" for mp in exotic_signals
@@ -739,7 +1008,11 @@ def check_loan_stratum(
     suggested_donor = "?"
     suggested_after: str | None = None
     suggested_before: str | None = None
-    if ranked_candidates:
+    if best_external_for_clade is not None:
+        suggested_donor = best_external_for_clade.donor_id
+        suggested_after = best_external_for_clade.suggested_after_rule
+        suggested_before = best_external_for_clade.suggested_before_rule
+    elif ranked_candidates:
         top = ranked_candidates[0]
         if top.feature_ned <= 0.20 or (
             inherited_ned is not None and top.feature_ned + 0.05 < inherited_ned
@@ -756,7 +1029,13 @@ def check_loan_stratum(
         f"check_loan_stratum({form_id}='{''.join(observed_phon)}'): "
         f"suggested_donor={suggested_donor}, "
         f"after_rule={suggested_after}, before_rule={suggested_before}, "
-        f"candidates={len(ranked_candidates)}, exotic_signals={len(exotic_signals)}."
+        + (
+            f"inferred_recipient_clade={inferred_recipient_clade} "
+            f"(co_recipients={list(co_recipient_form_ids)}), "
+            if inferred_recipient_clade is not None
+            else ""
+        )
+        + f"candidates={len(ranked_candidates)}, exotic_signals={len(exotic_signals)}."
     )
     return CheckLoanStratumResult(
         rev=workspace.rev,
@@ -772,6 +1051,8 @@ def check_loan_stratum(
         suggested_donor=suggested_donor,
         suggested_after_rule=suggested_after,
         suggested_before_rule=suggested_before,
+        inferred_recipient_clade=inferred_recipient_clade,
+        co_recipient_form_ids=co_recipient_form_ids,
         summary=summary,
     )
 

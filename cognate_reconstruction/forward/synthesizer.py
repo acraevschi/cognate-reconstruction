@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from cognate_reconstruction.phonology.features import (
     PRIMARY_STRESS_MARK,
+    STRESS_MARKS,
     apply_stress_mark,
     expand_stress_for_display,
     sequence_feature_ned,
@@ -20,7 +22,11 @@ from cognate_reconstruction.phonology.features import (
 from cognate_reconstruction.phonology.prosody import normalize_stress_to_nucleus
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.wordlist_input import InputForm, TaxonOrigin
-from cognate_reconstruction.schemas.workspace import MorphemePatternRule, WorkspaceSnapshot
+from cognate_reconstruction.schemas.workspace import (
+    BorrowingAnnotation,
+    MorphemePatternRule,
+    WorkspaceSnapshot,
+)
 
 if TYPE_CHECKING:
     from cognate_reconstruction.workspace.state import FamilyWorkspace
@@ -42,10 +48,126 @@ class ResolvedNodeForm:
     confidence: float | None = None
     is_node_proto: bool = False
     pos: str | None = None
+    cognate_set_id: str | None = None
 
     @property
     def phonetic_segments(self) -> tuple[str, ...]:
         return tuple(t for t in self.segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
+
+
+def is_node_within_subtree(
+    workspace: FamilyWorkspace,
+    node_id: str,
+    subtree_root_id: str,
+) -> bool:
+    """Return True iff ``node_id`` equals ``subtree_root_id`` or descends from it."""
+    snap = workspace.current_snapshot
+    if node_id not in snap.nodes or subtree_root_id not in snap.nodes:
+        return False
+    cur: str | None = node_id
+    seen: set[str] = set()
+    while cur is not None and cur not in seen:
+        if cur == subtree_root_id:
+            return True
+        seen.add(cur)
+        node = snap.nodes.get(cur)
+        cur = node.parent_id if node is not None else None
+    return False
+
+
+def is_borrowing_excluded_for_observer(
+    workspace: FamilyWorkspace,
+    b_ann: BorrowingAnnotation | None,
+    *,
+    observer_node_id: str | None = None,
+) -> bool:
+    """Return True when a ``status == 'borrowed'`` annotation excludes the form at ``observer_node_id``.
+
+    - Leaf-level borrowings (``recipient_node_id`` is ``None`` or a leaf): always excluded.
+    - Clade-level borrowings (``recipient_node_id == C``, an internal clade):
+      - Included (returns ``False``) when ``observer_node_id`` is inside ``C``'s subtree
+        (``observer_node_id == C`` or a descendant of ``C``), because the loan was spoken in Proto-``C``.
+      - Excluded (returns ``True``) when ``observer_node_id`` is ``None`` or strictly above/outside ``C``.
+    """
+    if b_ann is None or b_ann.status != "borrowed":
+        return False
+    rec_node = b_ann.recipient_node_id
+    if rec_node is None:
+        return True
+    snap = workspace.current_snapshot
+    c_node = snap.nodes.get(rec_node)
+    if c_node is None or c_node.is_leaf:
+        return True
+    if observer_node_id is None:
+        return True
+    return not is_node_within_subtree(workspace, observer_node_id, rec_node)
+
+
+def is_internal_proto_concept_clade_loan(
+    workspace: FamilyWorkspace,
+    node_id: str,
+    concept_id: str,
+    *,
+    observer_node_id: str | None = None,
+) -> bool:
+    """Return True if internal node ``node_id``'s proto-form for ``concept_id`` comes from a clade loan
+    that is excluded when viewed from ``observer_node_id``."""
+    snap = workspace.current_snapshot
+    if node_id not in snap.nodes or snap.nodes[node_id].is_leaf:
+        return False
+    clade_loan_anns = [
+        b_ann
+        for b_ann in snap.borrowings.values()
+        if b_ann.status == "borrowed"
+        and b_ann.concept_id == concept_id
+        and b_ann.recipient_node_id is not None
+        and b_ann.recipient_node_id in snap.nodes
+        and not snap.nodes[b_ann.recipient_node_id].is_leaf
+        and is_node_within_subtree(workspace, node_id, b_ann.recipient_node_id)
+        and is_borrowing_excluded_for_observer(
+            workspace, b_ann, observer_node_id=observer_node_id
+        )
+    ]
+    if not clade_loan_anns:
+        return False
+
+    loan_fids = {b.form_id for b in clade_loan_anns}
+    loan_cgs = {
+        cg_id
+        for cg_id, cg in snap.cognate_clusters.items()
+        if any(fid in loan_fids for fid in cg.form_ids)
+    }
+    proto_state = snap.node_proto_lexicons.get(node_id)
+    if proto_state is not None:
+        prov_cg = proto_state.source_cluster_by_concept.get(concept_id)
+        if prov_cg is not None and prov_cg in snap.cognate_clusters:
+            return prov_cg in loan_cgs
+
+    desc_leaves = workspace.descendant_leaves(node_id)
+    desc_forms = [
+        f
+        for f in workspace.wordlist_input.forms
+        if f.concept_id == concept_id
+        and f.taxon_id in desc_leaves
+        and f.witness_role != "relic_archaism"
+    ]
+    if not desc_forms:
+        return False
+    if all(
+        f.form_id in loan_fids
+        or (
+            f.form_id in snap.borrowings
+            and snap.borrowings[f.form_id].status == "borrowed"
+        )
+        for f in desc_forms
+    ):
+        return True
+    from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        _dominant_cluster_for_internal_child,
+    )
+
+    dom_cg = _dominant_cluster_for_internal_child(workspace, node_id, concept_id)
+    return dom_cg is not None and dom_cg in loan_cgs
 
 
 def _apply_morpheme_patterns_to_segments(
@@ -75,6 +197,7 @@ def resolve_leaf_active_forms(
     apply_morpheme_patterns: bool = True,
     include_relic_archaisms: bool = False,
     apply_semantic_shifts: bool = False,
+    observer_node_id: str | None = None,
 ) -> tuple[dict[str, list[ResolvedNodeForm]], int]:
     """Resolve active forms for leaf taxon ``taxon_id`` applying all non-destructive overlays.
 
@@ -82,6 +205,11 @@ def resolve_leaf_active_forms(
     """
     snap: WorkspaceSnapshot = workspace.current_snapshot
     c_filter = set(concept_ids)
+
+    form_to_cluster_id: dict[str, str] = {}
+    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+        for fid in cg.form_ids:
+            form_to_cluster_id[fid] = cg.cluster_id
 
     # Map form_id -> anchor_concept_id for explicit cross-concept semantic shift clusters.
     shift_anchor_by_fid: dict[str, str] = {}
@@ -122,7 +250,9 @@ def resolve_leaf_active_forms(
         if not include_relic_archaisms and form.witness_role == "relic_archaism":
             continue
         b_ann = snap.borrowings.get(form.form_id)
-        if exclude_borrowed and b_ann is not None and b_ann.status == "borrowed":
+        if exclude_borrowed and is_borrowing_excluded_for_observer(
+            workspace, b_ann, observer_node_id=observer_node_id
+        ):
             excluded_borrowed += 1
             continue
 
@@ -189,6 +319,7 @@ def resolve_leaf_active_forms(
                 confidence=form.confidence,
                 is_node_proto=False,
                 pos=form.pos,
+                cognate_set_id=form_to_cluster_id.get(form.form_id),
             )
         )
 
@@ -220,6 +351,7 @@ def resolve_node_forms(
     apply_morpheme_patterns: bool = True,
     include_relic_archaisms: bool = False,
     apply_semantic_shifts: bool = False,
+    observer_node_id: str | None = None,
 ) -> tuple[dict[str, list[ResolvedNodeForm]], int]:
     """Resolve active forms for ANY node (leaf taxon OR internal clade/Root with proto-lexicon)."""
     snap = workspace.current_snapshot
@@ -235,6 +367,7 @@ def resolve_node_forms(
             apply_morpheme_patterns=apply_morpheme_patterns,
             include_relic_archaisms=include_relic_archaisms,
             apply_semantic_shifts=apply_semantic_shifts,
+            observer_node_id=observer_node_id,
         )
 
     c_filter = set(concept_ids)
@@ -243,6 +376,7 @@ def resolve_node_forms(
         return {}, 0
 
     by_concept: dict[str, list[ResolvedNodeForm]] = {}
+    excluded_borrowed = 0
     # Prefer checkpoint-persisted adaptive beam runner-ups on NodeProtoLexiconState.
     beam_candidates: Mapping[str, Mapping[str, Sequence[tuple[tuple[str, ...], float]]]] = getattr(
         workspace, "_node_beam_candidates", {}
@@ -253,9 +387,21 @@ def resolve_node_forms(
         else beam_candidates.get(node_id, {})
     )
 
+    from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        _dominant_cluster_for_internal_child,
+    )
+
     for cid, segs in sorted(proto_state.proto_forms_by_concept.items()):
         if c_filter and cid not in c_filter:
             continue
+        if exclude_borrowed and is_internal_proto_concept_clade_loan(
+            workspace, node_id, cid, observer_node_id=observer_node_id
+        ):
+            excluded_borrowed += 1
+            continue
+        prov_cg = proto_state.source_cluster_by_concept.get(cid)
+        if prov_cg is None or prov_cg not in snap.cognate_clusters:
+            prov_cg = _dominant_cluster_for_internal_child(workspace, node_id, cid)
         norm_segs = tuple(unicodedata.normalize("NFC", t) for t in segs)
         entries = [
             ResolvedNodeForm(
@@ -270,6 +416,7 @@ def resolve_node_forms(
                 candidate_rank=1,
                 confidence=1.0,
                 is_node_proto=True,
+                cognate_set_id=prov_cg,
             )
         ]
         # Preserve top-1 primary proto form cleanly (beam runner-ups available via node_beam).
@@ -288,17 +435,18 @@ def resolve_node_forms(
                         candidate_rank=1,
                         confidence=min(1.0, max(1e-6, float(prob))),
                         is_node_proto=True,
+                        cognate_set_id=prov_cg,
                     )
                     break
         by_concept[cid] = entries
-    return by_concept, 0
+    return by_concept, excluded_borrowed
 
 
 def taxon_has_explicit_stress(
     workspace: FamilyWorkspace,
     node_id: str,
 ) -> bool:
-    """Return True iff ``node_id`` carries explicit primary stress ``ˈ`` in its active forms.
+    """Return True iff ``node_id`` carries explicit stress marks (``ˈ`` or ``ˌ``) in its active forms.
 
     - For leaf doculects: checks all non-borrowed active forms (with any active
       orthography emendations / promoted revisions applied).
@@ -313,9 +461,10 @@ def taxon_has_explicit_stress(
         if proto is None:
             return False
         return any(
-            PRIMARY_STRESS_MARK in tok
+            ch in tok
             for segs in proto.proto_forms_by_concept.values()
             for tok in segs
+            for ch in STRESS_MARKS
         )
 
     for form in workspace.wordlist_input.forms:
@@ -335,8 +484,95 @@ def taxon_has_explicit_stress(
             segs = snap.promoted_proto_revisions[pr_key].revised_segments
         elif form.origin == "attested" and form.form_id in snap.orthography_emendations:
             segs = snap.orthography_emendations[form.form_id].emended_segments
-        if any(PRIMARY_STRESS_MARK in tok for tok in segs):
+        if any(ch in tok for tok in segs for ch in STRESS_MARKS):
             return True
+    return False
+
+
+_RULE_OP_PREFIX_RE = re.compile(r"^[A-Z_]+\s*:\s*")
+_STRESS_CONDITION_RE = re.compile(
+    r"ˈ|ˌ|@?(?:un)?stressed|\[\s*[+-]\s*stress\s*\]|\bstress\b",
+    re.IGNORECASE,
+)
+
+
+def _rule_dsl_references_ancestral_stress(dsl: str) -> bool:
+    """Return True iff a branch rule's LHS or '/' environment depends on ancestral stress.
+
+    Excludes pure RHS stress-assignment rules (e.g. ``STRESS > final`` / ``STRESS > initial``)
+    while accepting stress-conditioned changes and explicit stress loss (``STRESS > none``).
+    """
+    body = _RULE_OP_PREFIX_RE.sub("", dsl.strip())
+    if ">" not in body:
+        return False
+    lhs_raw, rhs_and_env = body.split(">", 1)
+    lhs = lhs_raw.strip()
+    if lhs.upper() == "STRESS":
+        rhs_part = rhs_and_env.split("/", 1)[0]
+        rhs_clean = re.sub(
+            r"\[\s*tier\s*=[^\]]*\]", "", rhs_part, flags=re.IGNORECASE
+        ).strip().lower()
+        return rhs_clean == "none"
+    if "/" in rhs_and_env:
+        _rhs, env = rhs_and_env.split("/", 1)
+    else:
+        env = ""
+    return bool(_STRESS_CONDITION_RE.search(lhs) or _STRESS_CONDITION_RE.search(env))
+
+
+def node_supports_proto_stress(
+    workspace: FamilyWorkspace,
+    node_id: str,
+) -> bool:
+    """Non-circular ancestral stress support gate using ONLY leaf stress + stress-conditioned rules.
+
+    Returns True iff:
+    (a) >= 2 distinct immediate children of ``node_id`` each contain >= 1 stressed descendant leaf, OR
+    (b) >= 1 immediate child of ``node_id`` contains >= 1 stressed descendant leaf AND at least one
+        outgroup leaf outside ``node_id`` carries explicit leaf stress, OR
+    (c) any committed branch rule on an edge below ``node_id`` references ancestral stress on its
+        LHS target or '/' conditioning environment (excluding pure positional RHS stress assignment).
+    """
+    snap = workspace.current_snapshot
+    node = snap.nodes.get(node_id)
+    if node is None:
+        return False
+    if node.is_leaf:
+        return taxon_has_explicit_stress(workspace, node_id)
+
+    all_leaves = set(workspace.leaf_ids)
+    stressed_leaves = {
+        lid for lid in all_leaves if taxon_has_explicit_stress(workspace, lid)
+    }
+
+    stressed_child_count = 0
+    for child_id in node.children:
+        if workspace.descendant_leaves(child_id) & stressed_leaves:
+            stressed_child_count += 1
+    if stressed_child_count >= 2:
+        return True
+
+    node_desc_leaves = workspace.descendant_leaves(node_id)
+    if stressed_child_count >= 1 and bool((all_leaves - node_desc_leaves) & stressed_leaves):
+        return True
+
+    stack = [node_id]
+    visited: set[str] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        cur_node = snap.nodes.get(cur)
+        if cur_node is None or cur_node.is_leaf:
+            continue
+        for ch in cur_node.children:
+            edge_key = f"{cur}->{ch}"
+            for rule in snap.branch_rules.get(edge_key, ()):
+                if _rule_dsl_references_ancestral_stress(rule.dsl):
+                    return True
+            if ch in snap.nodes and not snap.nodes[ch].is_leaf:
+                stack.append(ch)
     return False
 
 
@@ -576,6 +812,10 @@ def render_form_with_ambiguous_slots(form: InputForm | ResolvedNodeForm) -> str:
 __all__ = [
     "ResolvedNodeForm",
     "format_taxon_badge",
+    "is_borrowing_excluded_for_observer",
+    "is_internal_proto_concept_clade_loan",
+    "is_node_within_subtree",
+    "node_supports_proto_stress",
     "render_form_with_ambiguous_slots",
     "resolve_leaf_active_forms",
     "resolve_node_forms",

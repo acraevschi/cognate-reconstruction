@@ -77,6 +77,8 @@ class ClusterOutlierCandidate(WorkbenchModel):
     forward_predicted_segments: tuple[str, ...] | None = None
     forward_feature_ned: float | None = Field(default=None, ge=0.0, le=1.0)
     recommended_action: Literal["eject_false_cognate", "check_loan_stratum"]
+    inferred_recipient_clade: NonEmptyStr | None = None
+    co_recipient_form_ids: tuple[NonEmptyStr, ...] = ()
     reason: NonEmptyStr
 
 

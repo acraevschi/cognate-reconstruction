@@ -779,18 +779,55 @@ def finalize_reconstruction(
             effective_findings.append(f)
 
     effective_report = report
-    if downgraded_count > 0:
+    root_lex = snap.node_proto_lexicons.get("Root")
+    missing_root_concepts: tuple[str, ...] = ()
+    if root_lex is not None:
+        missing_root_concepts = tuple(
+            cid
+            for cid in workspace.wordlist_input.concept_ids
+            if cid not in root_lex.proto_forms_by_concept
+        )
+        if missing_root_concepts:
+            effective_findings.append(
+                SubstanceV2Finding(
+                    check_kind="forward_cascade_residual_mismatch",
+                    severity="advisory",
+                    node_id="Root",
+                    subject_id="missing_root_concepts",
+                    summary=(
+                        f"Root proto-lexicon is missing {len(missing_root_concepts)}/"
+                        f"{len(workspace.wordlist_input.concept_ids)} target concept(s): "
+                        f"{list(missing_root_concepts[:20])}"
+                    ),
+                    evidence={
+                        "missing_concept_ids": list(missing_root_concepts),
+                        "missing_count": len(missing_root_concepts),
+                        "target_concept_count": len(workspace.wordlist_input.concept_ids),
+                    },
+                    remediation=(
+                        "Inspect missing_concept_ids via get_alignments/inspect_cognate_candidates "
+                        "to verify whether they reflect true unrecoverable suppletion or missed cognates."
+                    ),
+                )
+            )
+    if downgraded_count > 0 or missing_root_concepts:
         new_blocking_count = sum(
             1 for f in effective_findings if f.severity == "blocking"
         )
         new_advisory_count = sum(
             1 for f in effective_findings if f.severity == "advisory"
         )
+        new_counts = dict(report.counts_by_check)
+        if missing_root_concepts:
+            new_counts["forward_cascade_residual_mismatch"] = (
+                new_counts.get("forward_cascade_residual_mismatch", 0) + 1
+            )
         effective_report = report.model_copy(
             update={
                 "findings": tuple(effective_findings),
                 "blocking_count": new_blocking_count,
                 "advisory_count": new_advisory_count,
+                "counts_by_check": new_counts,
                 "passed": (new_blocking_count == 0),
             }
         )

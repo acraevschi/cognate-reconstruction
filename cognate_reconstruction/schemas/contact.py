@@ -42,6 +42,7 @@ class MarkBorrowingArgs(WorkbenchModel):
                 "form_id",
                 "status",
                 "donor",
+                "recipient_node_id",
                 "after_rule",
                 "before_rule",
                 "stratum_label",
@@ -73,6 +74,13 @@ class MarkBorrowingArgs(WorkbenchModel):
             "or an active workspace node_id (leaf or internal clade != recipient)."
         ),
     )
+    recipient_node_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional recipient clade node_id for clade-level borrowings (loan entered parent(C)->C "
+            "and was co-inherited by C's daughters); omit or pass leaf taxon for leaf-level loans."
+        ),
+    )
     after_rule: NonEmptyStr | None = Field(
         default=None,
         description="Optional rule_id on recipient/donor lineage that occurred BEFORE borrowing.",
@@ -101,6 +109,8 @@ class MarkBorrowingResult(WorkbenchModel):
     previous_status: BorrowingStatus | None = None
     donor: NonEmptyStr
     previous_donor: NonEmptyStr | None = None
+    recipient_node_id: NonEmptyStr | None = None
+    propagated_sister_form_ids: tuple[NonEmptyStr, ...] = ()
     after_rule: NonEmptyStr | None = None
     before_rule: NonEmptyStr | None = None
     stratum_label: str | None = None
@@ -161,6 +171,8 @@ class CheckLoanStratumResult(WorkbenchModel):
     suggested_donor: NonEmptyStr = "?"
     suggested_after_rule: NonEmptyStr | None = None
     suggested_before_rule: NonEmptyStr | None = None
+    inferred_recipient_clade: NonEmptyStr | None = None
+    co_recipient_form_ids: tuple[NonEmptyStr, ...] = ()
     summary: NonEmptyStr
 
 

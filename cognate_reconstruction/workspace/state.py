@@ -615,6 +615,15 @@ class FamilyWorkspace:
     def root_ambiguity_declared(self) -> bool:
         return self.current_snapshot.root_ambiguity_declared
 
+    @property
+    def leaf_ids(self) -> tuple[str, ...]:
+        """Return sorted leaf taxon IDs in the current workspace snapshot."""
+        return tuple(
+            sorted(
+                nid for nid, node in self.current_snapshot.nodes.items() if node.is_leaf
+            )
+        )
+
     def get_snapshot(self, rev: int) -> WorkspaceSnapshot:
         return self._snapshots.get(rev)
 
@@ -1124,6 +1133,16 @@ class FamilyWorkspace:
                 str(cid): tuple(segs)
                 for cid, segs in sorted(raw_protos.items())
             }
+            raw_displayed = rec.get("displayed_proto_forms_by_concept", {})
+            dumped_displayed = {
+                str(cid): tuple(segs)
+                for cid, segs in sorted(raw_displayed.items())
+            }
+            raw_source_clusters = rec.get("source_cluster_by_concept", {})
+            dumped_source_clusters = {
+                str(cid): str(cg_id)
+                for cid, cg_id in sorted(raw_source_clusters.items())
+            }
             raw_beam = rec.get("beam_by_concept", {})
             dumped_beam = {
                 str(cid): tuple((tuple(segs), float(prob)) for segs, prob in cands)
@@ -1140,6 +1159,8 @@ class FamilyWorkspace:
                 residue_policy=rec.get("residue_policy", "retain_from_witness"),
                 residue_witness_child_id=rec.get("residue_witness_child_id"),
                 proto_forms_by_concept=dumped_protos,
+                displayed_proto_forms_by_concept=dumped_displayed,
+                source_cluster_by_concept=dumped_source_clusters,
                 beam_by_concept=dumped_beam,
                 unaccounted_column_rate=float(rec.get("unaccounted_column_rate", 0.0)),
                 tie_break_policy=str(rec.get("tie_break_policy", "segment-lexicographic")),
@@ -1237,6 +1258,14 @@ class FamilyWorkspace:
                     "proto_forms_by_concept": {
                         cid: tuple(segs)
                         for cid, segs in model.proto_forms_by_concept.items()
+                    },
+                    "displayed_proto_forms_by_concept": {
+                        cid: tuple(segs)
+                        for cid, segs in model.displayed_proto_forms_by_concept.items()
+                    },
+                    "source_cluster_by_concept": {
+                        cid: cg_id
+                        for cid, cg_id in model.source_cluster_by_concept.items()
                     },
                     "beam_by_concept": {
                         cid: [(tuple(segs), float(prob)) for segs, prob in cands]

@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from cognate_reconstruction.forward.synthesizer import (
     ResolvedNodeForm,
+    is_internal_proto_concept_clade_loan,
     resolve_node_forms,
     segments_match_target,
     stress_aware_feature_ned,
     taxon_has_explicit_stress,
 )
-from cognate_reconstruction.phonology.features import strip_stress_from_segments
+from cognate_reconstruction.phonology.features import (
+    STRESS_MARKS,
+    strip_stress_from_segments,
+)
 from cognate_reconstruction.phonology.prosody import (
     DEFAULT_SYLLABLE_GRAMMAR,
     SyllableGrammar,
@@ -150,6 +154,8 @@ def _evaluate_rule_sequence(
     dict[str, int],
     dict[str, int],
     int,
+    int,
+    list[float],
 ]:
     """Run ``parsed_rules`` in order across ``paired_concepts`` and collect full metrics."""
     app_counts: dict[str, int] = {r.rule_id: 0 for r in parsed_rules}
@@ -157,6 +163,8 @@ def _evaluate_rule_sequence(
     empty_counts: dict[str, int] = {r.rule_id: 0 for r in parsed_rules}
     items: list[BranchDerivationItem] = []
     masked_count = 0
+    stress_only_residual_count = 0
+    segmental_neds: list[float] = []
 
     for cid, parent_form, child_forms in paired_concepts:
         trace = engine.apply_cascade(
@@ -193,6 +201,27 @@ def _evaluate_rule_sequence(
             # Executable MORPHOLOGICAL_LEVELING mask: excluded from sound-law residual fit.
             exact = True
             ned = 0.0
+            seg_ned = 0.0
+        else:
+            seg_ned = ned
+            if (
+                target_stress_transcribed is True
+                and not exact
+                and not any(
+                    ch in tok for tok in trace.predicted_segments for ch in STRESS_MARKS
+                )
+            ):
+                _seg_tf, seg_exact, _seg_ambig, seg_ned_val = _best_target_match(
+                    trace.predicted_segments,
+                    child_forms,
+                    target_stress_transcribed=False,
+                )
+                if seg_exact:
+                    stress_only_residual_count += 1
+                    seg_ned = 0.0
+                else:
+                    seg_ned = seg_ned_val
+        segmental_neds.append(seg_ned)
 
         items.append(
             BranchDerivationItem(
@@ -211,7 +240,15 @@ def _evaluate_rule_sequence(
                 step_trace=tuple(step_trace),
             )
         )
-    return items, app_counts, elig_counts, empty_counts, masked_count
+    return (
+        items,
+        app_counts,
+        elig_counts,
+        empty_counts,
+        masked_count,
+        stress_only_residual_count,
+        segmental_neds,
+    )
 
 
 def _build_residual_clusters(
@@ -407,7 +444,7 @@ def _detect_ordering_swaps(
                 + list(parsed_rules[i:j])
                 + list(parsed_rules[j + 1 :])
             )
-            swap_all_items, swap_apps, _, _, _ = _evaluate_rule_sequence(
+            swap_all_items, swap_apps, _, _, _, _, _ = _evaluate_rule_sequence(
                 engine,
                 swapped,
                 paired_concepts,
@@ -506,6 +543,38 @@ def _detect_ordering_swaps(
     return tuple(diag for _key, diag in diagnostics[:10])
 
 
+def _is_confirmed_lexical_replacement(
+    snap: Any,
+    child_id: str,
+    parent_cg: str | None,
+    child_forms: Sequence[ResolvedNodeForm],
+) -> bool:
+    """Return True when ``parent_cg`` and ``child_forms`` belong to genuinely disjoint cognate clusters.
+
+    - For internal-clade children (``not is_leaf``), any disjoint committed cluster is a
+      genuine clade-level lexical replacement (e.g. ``Root *cg1 -> N02 *cg2``).
+    - For leaf children, requires every disjoint child cluster to be confirmed non-cognate
+      (multi-taxon cluster, ``agent_edited`` via ``edit_cognate_clusters``, or ``human_steered``
+      prior) — never silently hiding uninspected ``bootstrap`` singletons, which may be
+      unmodeled heavily-shifted cognates or genuine derivation residuals that Check 4 must flag.
+    """
+    if parent_cg is None:
+        return False
+    child_cgs = {cf.cognate_set_id for cf in child_forms if cf.cognate_set_id is not None}
+    if not child_cgs or parent_cg in child_cgs:
+        return False
+    child_node = snap.nodes.get(child_id)
+    if child_node is not None and not child_node.is_leaf:
+        return True
+    for cg_id in child_cgs:
+        cg = snap.cognate_clusters.get(cg_id)
+        if cg is None:
+            return False
+        if cg.origin == "bootstrap" and len(cg.form_ids) <= 1:
+            return False
+    return True
+
+
 def verify_branch_derivation(
     workspace: FamilyWorkspace,
     parent_id: str,
@@ -541,7 +610,12 @@ def verify_branch_derivation(
             remediation="Pass an active directed (parent_id, child_id) edge from the WorkingBoard.",
         )
 
-    parent_forms, _ = resolve_node_forms(workspace, parent_id, concept_ids=concept_ids)
+    parent_forms, _ = resolve_node_forms(
+        workspace,
+        parent_id,
+        concept_ids=concept_ids,
+        observer_node_id=parent_id,
+    )
     if not parent_forms:
         _raise_tool_error(
             f"Parent node {parent_id!r} has no committed/drafted proto-lexicon yet.",
@@ -555,20 +629,36 @@ def verify_branch_derivation(
         exclude_borrowed=True,
         apply_morpheme_patterns=True,
         apply_semantic_shifts=True,
+        observer_node_id=parent_id,
     )
 
     shared_cids = sorted(set(parent_forms) & set(child_forms))
-    paired = [
+    all_paired = [
         (cid, parent_forms[cid][0], child_forms[cid])
         for cid in shared_cids
         if parent_forms[cid] and child_forms[cid]
     ]
-    if not paired:
+    if not all_paired:
         _raise_tool_error(
             f"No shared inherited concepts between {parent_id!r} and {child_id!r}.",
             code="empty-scope",
             remediation="Check concept_ids or ensure both nodes carry active non-borrowed forms.",
         )
+
+    # Exclude confirmed branch lexical replacements (disjoint cognate_set_id between parent and child)
+    # guarded by >= 3 surviving shared-cognate concepts to prevent gaming.
+    cognate_paired: list[tuple[str, ResolvedNodeForm, list[ResolvedNodeForm]]] = []
+    excluded_lex_repl = 0
+    for cid, pf, cfs in all_paired:
+        if _is_confirmed_lexical_replacement(snap, child_id, pf.cognate_set_id, cfs):
+            excluded_lex_repl += 1
+        else:
+            cognate_paired.append((cid, pf, cfs))
+    if len(cognate_paired) >= 3:
+        paired = cognate_paired
+    else:
+        paired = all_paired
+        excluded_lex_repl = 0
 
     edge_key = f"{parent_id}->{child_id}"
     branch_rules = snap.branch_rules.get(edge_key, ())
@@ -614,7 +704,15 @@ def verify_branch_derivation(
         if b_ann.status == "suspect" and b_ann.taxon_id == child_id
     }
     child_stress_transcribed = taxon_has_explicit_stress(workspace, child_id)
-    all_items, app_counts, elig_counts, empty_counts, masked_count = _evaluate_rule_sequence(
+    (
+        all_items,
+        app_counts,
+        elig_counts,
+        empty_counts,
+        masked_count,
+        stress_only_resid_n,
+        all_seg_neds,
+    ) = _evaluate_rule_sequence(
         engine,
         parsed_rules,
         paired,
@@ -625,18 +723,35 @@ def verify_branch_derivation(
     )
 
     # Exclude MORPHOLOGICAL_LEVELING masked items from the sound-law fit denominator.
-    unmasked_items = [it for it in all_items if not it.leveling_masked]
+    unmasked_pairs = [
+        (it, sn)
+        for it, sn in zip(all_items, all_seg_neds, strict=True)
+        if not it.leveling_masked
+    ]
+    unmasked_items = [it for it, _sn in unmasked_pairs]
+    unmasked_seg_neds = [sn for _it, sn in unmasked_pairs]
     total_n = len(unmasked_items)
     exact_n = sum(1 for it in unmasked_items if it.exact_match)
     resid_n = total_n - exact_n
     suspect_n = sum(1 for it in unmasked_items if it.suspect_loan)
     exact_rate = round(exact_n / float(total_n), 6) if total_n else 1.0
+    seg_exact_rate = (
+        round((exact_n + stress_only_resid_n) / float(total_n), 6) if total_n else 1.0
+    )
     mean_ned = round(
         sum(it.feature_ned for it in unmasked_items) / float(total_n), 6
     ) if total_n else 0.0
+    seg_mean_ned = (
+        round(sum(unmasked_seg_neds) / float(total_n), 6) if total_n else 0.0
+    )
 
     rule_stats: list[RuleApplicationStats] = []
     advisories: list[str] = []
+    if stress_only_resid_n > 0:
+        advisories.append(
+            f"unassigned_leaf_stress: {stress_only_resid_n}/{total_n} forms on {edge_key} "
+            "match segmentally and differ only by leaf stress transcription"
+        )
     for it in unmasked_items:
         if it.suspect_loan and it.child_form_id is not None:
             b_ann = snap.borrowings.get(it.child_form_id)
@@ -722,12 +837,16 @@ def verify_branch_derivation(
         rule_order=tuple(r.rule_id for r in parsed_rules),
         evaluated_concept_count=total_n,
         excluded_borrowed_count=excluded_borrowed,
+        excluded_lexical_replacement_count=excluded_lex_repl,
         suspect_loan_count=suspect_n,
         masked_leveling_count=masked_count,
         exact_match_count=exact_n,
         residual_count=resid_n,
+        stress_only_residual_count=stress_only_resid_n,
         exact_match_rate=exact_rate,
+        segmental_exact_match_rate=seg_exact_rate,
         mean_feature_ned=mean_ned,
+        segmental_mean_feature_ned=seg_mean_ned,
         failures_only=effective_failures_only,
         omitted_passing_count=omitted_passing,
         truncated_residual_count=truncated_residuals,
@@ -749,7 +868,9 @@ def verify_family_derivation(
 ) -> VerifyFamilyDerivationResult:
     """Cascade ``Root`` proto-forms down every branch to all leaves and pinpoint diverging branches."""
     snap = workspace.current_snapshot
-    root_forms, _ = resolve_node_forms(workspace, "Root", concept_ids=concept_ids)
+    root_forms, _ = resolve_node_forms(
+        workspace, "Root", concept_ids=concept_ids, observer_node_id="Root"
+    )
     if not root_forms:
         _raise_tool_error(
             "Root has no committed/drafted proto-lexicon yet.",
@@ -855,7 +976,11 @@ def verify_family_derivation(
     leaf_forms_map: dict[str, dict[str, list[ResolvedNodeForm]]] = {}
     for lid in leaf_ids:
         l_forms, exc = resolve_node_forms(
-            workspace, lid, concept_ids=concept_ids, apply_semantic_shifts=True
+            workspace,
+            lid,
+            concept_ids=concept_ids,
+            apply_semantic_shifts=True,
+            observer_node_id="Root",
         )
         leaf_forms_map[lid] = l_forms
         total_excluded_borrowed += exc
@@ -886,8 +1011,21 @@ def verify_family_derivation(
         path = _root_to_leaf_path(lid)
         l_forms = leaf_forms_map[lid]
         leaf_stress = node_stress_cache.get(lid, False)
-        for cid in sorted(set(root_forms) & set(l_forms)):
-            root_segs = root_forms[cid][0].segments
+        shared_leaf_cids = sorted(set(root_forms) & set(l_forms))
+        cognate_leaf_cids = [
+            cid
+            for cid in shared_leaf_cids
+            if not _is_confirmed_lexical_replacement(
+                snap, lid, root_forms[cid][0].cognate_set_id, l_forms[cid]
+            )
+        ]
+        eval_leaf_cids = (
+            cognate_leaf_cids if len(cognate_leaf_cids) >= 3 else shared_leaf_cids
+        )
+        for cid in eval_leaf_cids:
+            root_form = root_forms[cid][0]
+            root_segs = root_form.segments
+            root_cg = root_form.cognate_set_id
             cur_segs = root_segs
             trace_parts: list[str] = [f"Root:{''.join(root_segs)}"]
             first_diverging: str | None = None
@@ -914,10 +1052,25 @@ def verify_family_derivation(
                 cur_segs = step_trace.predicted_segments
                 trace_parts.append(f"{c_id}:{''.join(cur_segs)}")
 
-                # Check divergence against intermediate committed proto-lexicon if present.
+                # Check divergence against intermediate committed proto-lexicon if present
+                # (skipping clade-level lexical replacements or clade loans on a disjoint cluster).
                 if first_diverging is None and not snap.nodes[c_id].is_leaf:
                     inter_proto = snap.node_proto_lexicons.get(c_id)
-                    if inter_proto is not None and cid in inter_proto.proto_forms_by_concept:
+                    if (
+                        inter_proto is not None
+                        and cid in inter_proto.proto_forms_by_concept
+                        and not is_internal_proto_concept_clade_loan(
+                            workspace, c_id, cid, observer_node_id="Root"
+                        )
+                    ):
+                        inter_cg = inter_proto.source_cluster_by_concept.get(cid)
+                        if (
+                            inter_cg is not None
+                            and root_cg is not None
+                            and inter_cg in snap.cognate_clusters
+                            and inter_cg != root_cg
+                        ):
+                            continue
                         expected_inter = inter_proto.proto_forms_by_concept[cid]
                         ok_inter, _ = segments_match_target(
                             cur_segs,

@@ -10,6 +10,8 @@ Implements §5.2 and §8.5 contracts:
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import ConfigDict, Field, model_validator
@@ -23,6 +25,11 @@ from cognate_reconstruction.forward.verifier import (
     verify_branch_derivation as run_verify_branch_derivation,
     verify_family_derivation as run_verify_family_derivation,
 )
+from cognate_reconstruction.phonology.features import (
+    BUILTIN_BIPA_NATURAL_CLASSES,
+    is_consonant_segment,
+    segment_matches_features,
+)
 from cognate_reconstruction.rules.forward_engine import (
     ForwardRuleEngine,
     is_chao_tone_token,
@@ -35,6 +42,7 @@ from cognate_reconstruction.schemas.common import (
 )
 from cognate_reconstruction.schemas.forward import (
     ForwardRuleOperation,
+    ParsedForwardRule,
     ProsodicTier,
     VerifyBranchDerivationResult,
     VerifyFamilyDerivationResult,
@@ -131,6 +139,8 @@ class EditBranchRulesResult(WorkbenchModel):
     edge_key: NonEmptyStr
     action: Literal["append", "insert_at", "replace", "remove", "reorder", "batch_set"]
     rule_ids: tuple[NonEmptyStr, ...] = ()
+    reconciled_borrowing_refs: tuple[str, ...] = ()
+    advisories: tuple[str, ...] = ()
     summary: NonEmptyStr
     board_delta: BoardDelta
 
@@ -177,6 +187,7 @@ class WorkspaceTestSoundLawResult(WorkbenchModel):
     applied_count: int = Field(ge=0)
     would_empty_count: int = Field(default=0, ge=0)
     changed_samples: tuple[SoundLawSampleDiff, ...] = ()
+    advisories: tuple[str, ...] = ()
 
 
 class WorkspaceCascadeRulePreviewSpec(WorkbenchModel):
@@ -236,6 +247,345 @@ def _workspace_phoneme_classes(
     }
 
 
+_EXPLICIT_VOWEL_TIER_RE = re.compile(r"\[\s*tier\s*=\s*vowel\s*\]", re.IGNORECASE)
+_EXPLICIT_VH_PREFIX_RE = re.compile(r"^\s*VOWEL_HARMONY\s*:", re.IGNORECASE)
+_CONSONANT_PROBE_SEGMENTS: tuple[str, ...] = (
+    "p",
+    "t",
+    "k",
+    "b",
+    "d",
+    "g",
+    "f",
+    "s",
+    "ʃ",
+    "x",
+    "m",
+    "n",
+    "ŋ",
+    "l",
+    "r",
+    "w",
+    "j",
+    "h",
+    "ʔ",
+)
+
+
+def _environment_has_consonant_matcher(
+    parsed: ParsedForwardRule,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+) -> bool:
+    """Return True iff ``parsed``'s left/right conditioning environment references any consonant token/class."""
+    for matcher in (*parsed.left_context, *parsed.right_context):
+        if matcher.kind == "any_consonant":
+            return True
+        if matcher.kind in {"literal", "disjunction"}:
+            if any(is_consonant_segment(tok) for tok in matcher.literals):
+                return True
+        elif matcher.kind == "class" and matcher.class_id:
+            cid = matcher.class_id
+            if phoneme_classes and cid in phoneme_classes:
+                if any(is_consonant_segment(tok) for tok in phoneme_classes[cid]):
+                    return True
+            elif cid == "TONE":
+                continue
+            elif cid in BUILTIN_BIPA_NATURAL_CLASSES:
+                if "+syllabic" not in BUILTIN_BIPA_NATURAL_CLASSES[cid]:
+                    return True
+            elif "VOWEL" not in cid.upper():
+                return True
+        elif matcher.kind == "feature_predicate" and matcher.feature_predicates:
+            if any(
+                segment_matches_features(seg, matcher.feature_predicates)
+                for seg in _CONSONANT_PROBE_SEGMENTS
+            ):
+                return True
+    return False
+
+
+def _vowel_harmony_consonant_advisory(
+    *,
+    dsl: str,
+    requested_operation: ForwardRuleOperation | str | None,
+    requested_tier: ProsodicTier | str | None,
+    parsed: ParsedForwardRule,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    rule_label: str = "rule",
+) -> str | None:
+    """Return a clear advisory when caller explicitly requested vowel_harmony/vowel tier with consonant env."""
+    op_str = (
+        requested_operation.value
+        if isinstance(requested_operation, ForwardRuleOperation)
+        else (str(requested_operation).lower() if requested_operation is not None else "")
+    )
+    tier_str = (
+        requested_tier.value
+        if isinstance(requested_tier, ProsodicTier)
+        else (str(requested_tier).lower() if requested_tier is not None else "")
+    )
+    explicit_vh_or_vowel = (
+        op_str == "vowel_harmony"
+        or tier_str == "vowel"
+        or bool(_EXPLICIT_VH_PREFIX_RE.search(dsl))
+        or bool(_EXPLICIT_VOWEL_TIER_RE.search(dsl))
+    )
+    if not explicit_vh_or_vowel:
+        return None
+    if not _environment_has_consonant_matcher(parsed, phoneme_classes):
+        return None
+    return (
+        f"vowel_tier_consonant_context ({rule_label}): rule {dsl!r} explicitly requested "
+        f"operation={op_str or 'auto'!r} / tier={tier_str or 'auto'!r} with consonant token(s)/class(es) "
+        "in its conditioning environment; consonant-conditioned vowel shifts execute on the "
+        "'segmental' tier rather than the consonant-skipping 'vowel' harmony tier."
+    )
+
+
+def _normalize_dsl_for_reconcile(dsl: str) -> str:
+    return " ".join(dsl.strip().split())
+
+
+def _lineage_rules_for_node(
+    nodes: Mapping[str, Any],
+    branch_rules: Mapping[str, Sequence[OrderedSoundRule]],
+    node_id: str,
+) -> list[OrderedSoundRule]:
+    """Return ordered rules along ``Root -> ... -> node_id``."""
+    rev_path: list[str] = []
+    cur: str | None = node_id
+    seen: set[str] = set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        rev_path.append(cur)
+        node = nodes.get(cur)
+        if node is None:
+            break
+        cur = node.parent_id
+    rev_path.reverse()
+    out: list[OrderedSoundRule] = []
+    for idx in range(len(rev_path) - 1):
+        out.extend(branch_rules.get(f"{rev_path[idx]}->{rev_path[idx + 1]}", ()))
+    return out
+
+
+def _reconcile_borrowings_for_branch_edit(
+    *,
+    cur_snap: Any,
+    new_nodes: Mapping[str, Any],
+    new_branch_rules: Mapping[str, Sequence[OrderedSoundRule]],
+    edge_key: str,
+    action: str,
+    old_edge_rules: Sequence[OrderedSoundRule],
+    new_edge_rules: Sequence[OrderedSoundRule],
+    target_rule_id: str | None,
+) -> tuple[dict[str, Any] | None, list[str], list[str]]:
+    """Reconcile ``snap.borrowings`` ``after_rule``/``before_rule`` refs after ``replace``/``remove``/``batch_set``."""
+    if action not in {"replace", "remove", "batch_set"} or not cur_snap.borrowings:
+        return None, [], []
+
+    old_edge_ids = [r.rule_id for r in old_edge_rules]
+    old_edge_by_id = {r.rule_id: r for r in old_edge_rules}
+    new_edge_by_id = {r.rule_id: r for r in new_edge_rules}
+    removed_ids = set(old_edge_by_id) - set(new_edge_by_id)
+    reused_ids = set(old_edge_by_id) & set(new_edge_by_id)
+
+    updated_borrowings = dict(cur_snap.borrowings)
+    borrowings_changed = False
+    reconciled_refs: list[str] = []
+    advisories: list[str] = []
+    next_rev = cur_snap.rev + 1
+
+    new_edge_by_dsl: dict[str, str] = {}
+    for r in new_edge_rules:
+        nd = _normalize_dsl_for_reconcile(r.dsl)
+        new_edge_by_dsl.setdefault(nd, r.rule_id)
+
+    for fid, b_ann in sorted(cur_snap.borrowings.items()):
+        if b_ann.after_rule is None and b_ann.before_rule is None:
+            continue
+        new_after = b_ann.after_rule
+        new_before = b_ann.before_rule
+        changes_for_ann: list[str] = []
+
+        old_rec_rules = _lineage_rules_for_node(cur_snap.nodes, cur_snap.branch_rules, b_ann.taxon_id)
+        old_rec_ids = [r.rule_id for r in old_rec_rules]
+        new_rec_rules = _lineage_rules_for_node(new_nodes, new_branch_rules, b_ann.taxon_id)
+        new_rec_ids = [r.rule_id for r in new_rec_rules]
+        new_rec_id_set = set(new_rec_ids)
+        new_rec_idx = {rid: idx for idx, rid in enumerate(new_rec_ids)}
+
+        old_donor_rules = (
+            _lineage_rules_for_node(cur_snap.nodes, cur_snap.branch_rules, b_ann.donor)
+            if b_ann.donor in cur_snap.nodes
+            else []
+        )
+        old_donor_ids = [r.rule_id for r in old_donor_rules]
+        new_donor_rules = (
+            _lineage_rules_for_node(new_nodes, new_branch_rules, b_ann.donor)
+            if b_ann.donor in new_nodes
+            else []
+        )
+        new_donor_id_set = {r.rule_id for r in new_donor_rules}
+
+        if action == "replace" and target_rule_id is not None:
+            old_slot = old_edge_ids.index(target_rule_id)
+            rep_rule = new_edge_rules[old_slot]
+            if new_after == target_rule_id:
+                new_after = rep_rule.rule_id
+                if new_after != b_ann.after_rule:
+                    changes_for_ann.append(f"after_rule:{target_rule_id}->{new_after}")
+            if new_before == target_rule_id:
+                new_before = rep_rule.rule_id
+                if new_before != b_ann.before_rule:
+                    changes_for_ann.append(f"before_rule:{target_rule_id}->{new_before}")
+            if target_rule_id == rep_rule.rule_id and (
+                b_ann.after_rule == target_rule_id or b_ann.before_rule == target_rule_id
+            ):
+                if _normalize_dsl_for_reconcile(
+                    old_edge_by_id[target_rule_id].dsl
+                ) != _normalize_dsl_for_reconcile(rep_rule.dsl):
+                    advisories.append(
+                        f"ref_rule_dsl_changed: borrowing {b_ann.borrowing_id} ({fid}) references "
+                        f"replaced rule {target_rule_id!r} on {edge_key} whose DSL changed "
+                        f"({old_edge_by_id[target_rule_id].dsl!r} -> {rep_rule.dsl!r})."
+                    )
+
+        elif action == "remove" and target_rule_id is not None:
+            old_slot = old_edge_ids.index(target_rule_id)
+            prev_on_edge = old_edge_ids[old_slot - 1] if old_slot > 0 else None
+            next_on_edge = (
+                old_edge_ids[old_slot + 1] if old_slot + 1 < len(old_edge_ids) else None
+            )
+            if new_after == target_rule_id:
+                if prev_on_edge is not None:
+                    widened_after: str | None = prev_on_edge
+                elif target_rule_id in old_rec_ids:
+                    r_idx = old_rec_ids.index(target_rule_id)
+                    widened_after = old_rec_ids[r_idx - 1] if r_idx > 0 else None
+                elif target_rule_id in old_donor_ids:
+                    d_idx = old_donor_ids.index(target_rule_id)
+                    widened_after = old_donor_ids[d_idx - 1] if d_idx > 0 else None
+                else:
+                    widened_after = None
+                new_after = widened_after
+                changes_for_ann.append(f"after_rule:{target_rule_id}->{new_after}")
+            if new_before == target_rule_id:
+                if next_on_edge is not None:
+                    widened_before: str | None = next_on_edge
+                elif target_rule_id in old_rec_ids:
+                    r_idx = old_rec_ids.index(target_rule_id)
+                    widened_before = (
+                        old_rec_ids[r_idx + 1] if r_idx + 1 < len(old_rec_ids) else None
+                    )
+                else:
+                    widened_before = None
+                new_before = widened_before
+                changes_for_ann.append(f"before_rule:{target_rule_id}->{new_before}")
+
+        elif action == "batch_set":
+            for field_name, ref_id in (
+                ("after_rule", b_ann.after_rule),
+                ("before_rule", b_ann.before_rule),
+            ):
+                if ref_id is not None and ref_id in reused_ids:
+                    old_dsl = old_edge_by_id[ref_id].dsl
+                    new_dsl = new_edge_by_id[ref_id].dsl
+                    if _normalize_dsl_for_reconcile(old_dsl) != _normalize_dsl_for_reconcile(
+                        new_dsl
+                    ):
+                        advisories.append(
+                            f"ref_rule_dsl_changed: borrowing {b_ann.borrowing_id} ({fid}) "
+                            f"{field_name}={ref_id!r} was reused on {edge_key} with changed DSL "
+                            f"({old_dsl!r} -> {new_dsl!r}); verify loan stratum."
+                        )
+
+            def _resolve_batch_removed(
+                ref_id: str,
+                *,
+                direction: Literal["backward", "forward"],
+                allow_donor: bool,
+            ) -> str | None:
+                old_norm = _normalize_dsl_for_reconcile(old_edge_by_id[ref_id].dsl)
+                if old_norm in new_edge_by_dsl:
+                    cand = new_edge_by_dsl[old_norm]
+                    if cand in new_rec_id_set or (allow_donor and cand in new_donor_id_set):
+                        return cand
+                for r in new_rec_rules:
+                    if _normalize_dsl_for_reconcile(r.dsl) == old_norm:
+                        return r.rule_id
+                if allow_donor:
+                    for r in new_donor_rules:
+                        if _normalize_dsl_for_reconcile(r.dsl) == old_norm:
+                            return r.rule_id
+
+                search_ids = (
+                    old_rec_ids
+                    if ref_id in old_rec_ids
+                    else (old_donor_ids if allow_donor and ref_id in old_donor_ids else old_edge_ids)
+                )
+                valid_target_set = (
+                    new_rec_id_set
+                    if ref_id in old_rec_ids
+                    else (new_donor_id_set if allow_donor and ref_id in old_donor_ids else set(new_edge_by_id))
+                )
+                if ref_id in search_ids:
+                    pos = search_ids.index(ref_id)
+                    indices = (
+                        range(pos - 1, -1, -1)
+                        if direction == "backward"
+                        else range(pos + 1, len(search_ids))
+                    )
+                    for idx in indices:
+                        cand_old = search_ids[idx]
+                        if cand_old in valid_target_set:
+                            return cand_old
+                        if cand_old in old_edge_by_id:
+                            cand_norm = _normalize_dsl_for_reconcile(old_edge_by_id[cand_old].dsl)
+                            if cand_norm in new_edge_by_dsl and new_edge_by_dsl[cand_norm] in valid_target_set:
+                                return new_edge_by_dsl[cand_norm]
+                return None
+
+            if new_after is not None and new_after in removed_ids:
+                old_a = new_after
+                new_after = _resolve_batch_removed(
+                    old_a, direction="backward", allow_donor=True
+                )
+                changes_for_ann.append(f"after_rule:{old_a}->{new_after}")
+            if new_before is not None and new_before in removed_ids:
+                old_b = new_before
+                new_before = _resolve_batch_removed(
+                    old_b, direction="forward", allow_donor=False
+                )
+                changes_for_ann.append(f"before_rule:{old_b}->{new_before}")
+
+        if (
+            new_after is not None
+            and new_before is not None
+            and new_after in new_rec_idx
+            and new_before in new_rec_idx
+            and new_rec_idx[new_after] >= new_rec_idx[new_before]
+        ):
+            if new_after != b_ann.after_rule:
+                new_after = None
+            else:
+                new_before = None
+
+        if new_after != b_ann.after_rule or new_before != b_ann.before_rule:
+            updated_borrowings[fid] = b_ann.model_copy(
+                update={
+                    "after_rule": new_after,
+                    "before_rule": new_before,
+                    "updated_at_rev": next_rev,
+                }
+            )
+            borrowings_changed = True
+            desc = ", ".join(changes_for_ann) or f"after={new_after}, before={new_before}"
+            reconciled_refs.append(f"{b_ann.borrowing_id}({fid}): {desc}")
+
+    return (updated_borrowings if borrowings_changed else None), reconciled_refs, advisories
+
+
 def edit_branch_rules(
     raw_arguments: WorkbenchModel,
     context: Any,
@@ -269,8 +619,10 @@ def edit_branch_rules(
     edge_key = f"{args.parent_id}->{args.child_id}"
     # Validate every supplied DSL via ForwardRuleEngine BEFORE mutating state,
     # capturing resolved operation/tier so default "substitute" never hides structural DSL ops.
-    engine = ForwardRuleEngine(phoneme_classes=_workspace_phoneme_classes(workspace))
+    phoneme_classes = _workspace_phoneme_classes(workspace)
+    engine = ForwardRuleEngine(phoneme_classes=phoneme_classes)
     parsed_by_idx: dict[int, Any] = {}
+    edit_advisories: list[str] = []
     for idx, spec in enumerate(args.rules):
         if spec.rule_id is not None:
             try:
@@ -282,13 +634,24 @@ def edit_branch_rules(
                     remediation="Use compact IDs matching ^[A-Za-z][A-Za-z0-9_]{0,11}$ or omit rule_id.",
                 ) from err
         try:
-            parsed_by_idx[idx] = engine.parse(
+            parsed_rule = engine.parse(
                 spec.dsl,
                 operation=spec.operation,
                 rule_id=spec.rule_id or f"check{idx}",
                 tier=spec.tier,
                 notes=spec.notes,
             )
+            parsed_by_idx[idx] = parsed_rule
+            vh_adv = _vowel_harmony_consonant_advisory(
+                dsl=spec.dsl,
+                requested_operation=spec.operation,
+                requested_tier=spec.tier,
+                parsed=parsed_rule,
+                phoneme_classes=phoneme_classes,
+                rule_label=spec.rule_id or f"rules[{idx}]",
+            )
+            if vh_adv is not None:
+                edit_advisories.append(vh_adv)
         except ValueError as err:
             raise ToolInputError(
                 f"Invalid forward rule DSL on rules[{idx}] ({spec.dsl!r}): {err}",
@@ -328,6 +691,8 @@ def edit_branch_rules(
             )
 
     refreshed_nodes_holder: list[str] = []
+    reconciled_borrowing_refs_holder: list[str] = []
+    reconcile_advisories_holder: list[str] = []
 
     def _delta(cur_snap: Any, alloc: Any) -> dict[str, Any]:
         # Pre-observe ALL explicit rule_ids in the batch before auto-minting None entries (#58 Note 1).
@@ -417,6 +782,23 @@ def edit_branch_rules(
             "open_diagnostics": new_diags,
         }
 
+        updated_borrowings, rec_refs, rec_advs = _reconcile_borrowings_for_branch_edit(
+            cur_snap=cur_snap,
+            new_nodes=new_nodes,
+            new_branch_rules=new_branch_rules,
+            edge_key=edge_key,
+            action=args.action,
+            old_edge_rules=cur_list,
+            new_edge_rules=cleaned_list,
+            target_rule_id=args.target_rule_id,
+        )
+        reconciled_borrowing_refs_holder.clear()
+        reconciled_borrowing_refs_holder.extend(rec_refs)
+        reconcile_advisories_holder.clear()
+        reconcile_advisories_holder.extend(rec_advs)
+        if updated_borrowings is not None:
+            updates["borrowings"] = updated_borrowings
+
         # Re-evaluate all missing & previously backfilled intermediate proto slots against
         # the updated branch rule cascades (eliminates Phase-4 -> Phase-5 stale unshifted forms!).
         if len(cur_snap.node_proto_lexicons) >= 2:
@@ -471,11 +853,14 @@ def edit_branch_rules(
     final_ids = tuple(
         r.rule_id for r in workspace.current_snapshot.branch_rules.get(edge_key, ())
     )
+    all_advisories = tuple(dict.fromkeys([*edit_advisories, *reconcile_advisories_holder]))
     return EditBranchRulesResult(
         rev=commit.rev,
         edge_key=edge_key,
         action=args.action,
         rule_ids=final_ids,
+        reconciled_borrowing_refs=tuple(reconciled_borrowing_refs_holder),
+        advisories=all_advisories,
         summary=f"Branch {edge_key} updated via {args.action}: rule order = {list(final_ids)}",
         board_delta=commit.board_delta,
     )
@@ -536,7 +921,10 @@ def workspace_test_sound_law(
             remediation=f"Choose a valid node from {sorted(workspace.current_snapshot.nodes)}.",
         )
     forms_by_c, _ = resolve_node_forms(
-        workspace, args.node_id, concept_ids=args.concept_ids
+        workspace,
+        args.node_id,
+        concept_ids=args.concept_ids,
+        observer_node_id=args.node_id,
     )
     if not forms_by_c:
         raise ToolInputError(
@@ -553,8 +941,9 @@ def workspace_test_sound_law(
             if is_chao_tone_token(tok)
         }
     )
+    phoneme_classes = _workspace_phoneme_classes(workspace)
     engine = ForwardRuleEngine(
-        phoneme_classes=_workspace_phoneme_classes(workspace),
+        phoneme_classes=phoneme_classes,
         tone_inventory=attested_tones or None,
     )
     try:
@@ -565,6 +954,18 @@ def workspace_test_sound_law(
             code="dsl-parse-error",
             remediation="Fix the rule syntax and retry.",
         ) from err
+
+    test_advisories: list[str] = []
+    vh_adv = _vowel_harmony_consonant_advisory(
+        dsl=args.dsl,
+        requested_operation=args.operation,
+        requested_tier=args.tier,
+        parsed=parsed,
+        phoneme_classes=phoneme_classes,
+        rule_label="preview",
+    )
+    if vh_adv is not None:
+        test_advisories.append(vh_adv)
 
     applied = 0
     would_empty = 0
@@ -597,6 +998,7 @@ def workspace_test_sound_law(
         applied_count=applied,
         would_empty_count=would_empty,
         changed_samples=tuple(samples),
+        advisories=tuple(test_advisories),
     )
 
 
@@ -616,7 +1018,10 @@ def workspace_test_rule_cascade(
             remediation=f"Choose a valid node from {sorted(workspace.current_snapshot.nodes)}.",
         )
     forms_by_c, _ = resolve_node_forms(
-        workspace, args.node_id, concept_ids=args.concept_ids
+        workspace,
+        args.node_id,
+        concept_ids=args.concept_ids,
+        observer_node_id=args.node_id,
     )
     if not forms_by_c:
         raise ToolInputError(

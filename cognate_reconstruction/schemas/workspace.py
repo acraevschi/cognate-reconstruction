@@ -153,6 +153,7 @@ class BorrowingAnnotation(WorkbenchModel):
     concept_id: NonEmptyStr
     status: Literal["borrowed", "suspect", "inherited"] = "borrowed"
     donor: NonEmptyStr = "?"
+    recipient_node_id: NonEmptyStr | None = None
     after_rule: NonEmptyStr | None = None
     before_rule: NonEmptyStr | None = None
     stratum_label: str | None = None
@@ -299,6 +300,12 @@ class PersistedNodeHypothesis(WorkbenchModel):
     proto_forms_by_concept: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
         default_factory=dict
     )
+    displayed_proto_forms_by_concept: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
+        default_factory=dict
+    )
+    source_cluster_by_concept: dict[NonEmptyStr, NonEmptyStr] = Field(
+        default_factory=dict
+    )
     beam_by_concept: dict[
         NonEmptyStr, tuple[tuple[tuple[NonEmptyStr, ...], float], ...]
     ] = Field(default_factory=dict)
@@ -367,6 +374,9 @@ class NodeProtoLexiconState(WorkbenchModel):
     hypothesis_id: NonEmptyStr | None = None
     committed_at_rev: int = Field(ge=0)
     proto_forms_by_concept: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
+        default_factory=dict
+    )
+    source_cluster_by_concept: dict[NonEmptyStr, NonEmptyStr] = Field(
         default_factory=dict
     )
     beam_candidates_by_concept: dict[

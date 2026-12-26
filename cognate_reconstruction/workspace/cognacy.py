@@ -388,9 +388,12 @@ def inspect_cognate_candidates(
     def _project_from_nearest_ancestor(
         leaf_id: str,
         concept_id: str,
+        *,
+        strictly_above_node: str | None = None,
     ) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None:
         """Return ``(anc_id, proto_segs, predicted_segs, applied_rule_ids)`` from nearest ancestor with proto."""
-        cur = snap.nodes[leaf_id].parent_id if leaf_id in snap.nodes else None
+        start_node = strictly_above_node if strictly_above_node is not None else leaf_id
+        cur = snap.nodes[start_node].parent_id if start_node in snap.nodes else None
         while cur is not None:
             p_segs = proto_by_node.get(cur, {}).get(concept_id)
             if p_segs:
@@ -548,6 +551,264 @@ def inspect_cognate_candidates(
     # ------------------------------------------------------------------
     outliers_raw: list[tuple[tuple[int, float, float, str, str], ClusterOutlierCandidate]] = []
     emitted_outlier_fids: set[str] = set()
+    protected_donor_fids: set[str] = set()
+
+    # (b.0) Monophyletic-subclade loan scanning + genealogical & donor-regularity direction guard
+    all_leaf_set = set(workspace.taxa_by_id)
+    max_subclade_leaves = max(2, len(all_leaf_set) // 3)
+    candidate_subclades = sorted(
+        (
+            nid
+            for nid, node in snap.nodes.items()
+            if not node.is_leaf
+            and nid != "Root"
+            and 2 <= len(workspace.descendant_leaves(nid)) <= max_subclade_leaves
+        ),
+        key=lambda nid: (-len(workspace.descendant_leaves(nid)), nid),
+    )
+
+    def _lineage_replaced_superclade(
+        target_node: str,
+        target_cg_id: str | None,
+        concept_id: str,
+    ) -> bool:
+        """Return True iff target_node's closer sisters inside parent(target_node) share a
+        different native cognate cluster with outgroups outside parent(target_node)."""
+        t_node = snap.nodes.get(target_node)
+        if t_node is None or t_node.parent_id is None:
+            return False
+        parent_id = t_node.parent_id
+        target_leaves = workspace.descendant_leaves(target_node)
+        parent_leaves = workspace.descendant_leaves(parent_id)
+        sister_leaves = parent_leaves - target_leaves
+        outgroup_leaves = all_leaf_set - parent_leaves
+        if not sister_leaves or not outgroup_leaves:
+            return False
+        sister_other_cgs = {
+            form_to_cluster[rf.form_id].cluster_id
+            for tid in sister_leaves
+            for rf in by_taxon_concept.get(tid, {}).get(concept_id, ())
+            if rf.form_id in form_to_cluster
+            and form_to_cluster[rf.form_id].cluster_id != target_cg_id
+        }
+        if not sister_other_cgs:
+            return False
+        outgroup_cgs = {
+            form_to_cluster[rf.form_id].cluster_id
+            for tid in outgroup_leaves
+            for rf in by_taxon_concept.get(tid, {}).get(concept_id, ())
+            if rf.form_id in form_to_cluster
+        }
+        return bool(sister_other_cgs & outgroup_cgs)
+
+    if candidate_subclades:
+        for cid in sorted(target_set):
+            c_all_forms = by_concept.get(cid, ())
+            if len(c_all_forms) < 3:
+                continue
+            for clade_id in candidate_subclades:
+                c_leaves = workspace.descendant_leaves(clade_id)
+                c_forms = [
+                    rf
+                    for rf in c_all_forms
+                    if rf.taxon_id in c_leaves and rf.phonetic_segments
+                ]
+                if len({rf.taxon_id for rf in c_forms}) < 2:
+                    continue
+                if any(rf.form_id in emitted_outlier_fids for rf in c_forms):
+                    continue
+
+                # Require all attested leaves of C to share a cluster or coherent stem (NED <= 0.20).
+                c_cg_ids = {
+                    form_to_cluster[rf.form_id].cluster_id
+                    for rf in c_forms
+                    if rf.form_id in form_to_cluster
+                }
+                shared_cg_id = next(iter(c_cg_ids)) if len(c_cg_ids) == 1 else None
+                stem_coherent = shared_cg_id is not None or all(
+                    sequence_feature_ned(
+                        c_forms[i].phonetic_segments, c_forms[j].phonetic_segments
+                    )
+                    <= 0.20
+                    for i in range(len(c_forms))
+                    for j in range(i + 1, len(c_forms))
+                )
+                if not stem_coherent:
+                    continue
+
+                # Project C's forms from committed ancestor STRICTLY ABOVE clade_id.
+                c_projs: list[tuple[ResolvedNodeForm, str, tuple[str, ...], float]] = []
+                for rf in c_forms:
+                    proj = _project_from_nearest_ancestor(
+                        rf.taxon_id, cid, strictly_above_node=clade_id
+                    )
+                    if proj is not None:
+                        anc_id, _, pred_phon, _ = proj
+                        f_ned = round(
+                            sequence_feature_ned(pred_phon, rf.phonetic_segments), 6
+                        )
+                        c_projs.append((rf, anc_id, pred_phon, f_ned))
+
+                c_fails_above = bool(c_projs) and (
+                    min(item[3] for item in c_projs) >= OUTLIER_FORWARD_NED_THRESHOLD
+                )
+                c_replaced = _lineage_replaced_superclade(clade_id, shared_cg_id, cid)
+
+                # Evaluate external donor candidates strictly outside clade_id.
+                ext_forms = [
+                    rf
+                    for rf in c_all_forms
+                    if rf.taxon_id not in c_leaves and rf.phonetic_segments
+                ]
+                if not ext_forms:
+                    continue
+
+                best_donor_hit: tuple[float, ResolvedNodeForm, float, bool, bool] | None = None
+                for ext_rf in ext_forms:
+                    ext_cg_obj = form_to_cluster.get(ext_rf.form_id)
+                    ext_cg_id = ext_cg_obj.cluster_id if ext_cg_obj is not None else None
+                    same_disjunct_cluster = bool(
+                        shared_cg_id is not None and ext_cg_id == shared_cg_id
+                    )
+                    # Find closest match between ext_rf and C's forms within adaptive ceiling.
+                    best_pair_ned = 1.0
+                    best_pair_cap = 0.0
+                    for cf in c_forms:
+                        d_ned = round(
+                            sequence_feature_ned(
+                                cf.phonetic_segments, ext_rf.phonetic_segments
+                            ),
+                            6,
+                        )
+                        cap = _adaptive_donor_ned_ceiling(cf.taxon_id, ext_rf.taxon_id)
+                        if d_ned < best_pair_ned:
+                            best_pair_ned = d_ned
+                            best_pair_cap = cap
+
+                    if not same_disjunct_cluster:
+                        if best_pair_ned > best_pair_cap:
+                            continue
+                        if not c_fails_above:
+                            continue
+                        if best_pair_ned >= min(item[3] for item in c_projs) - 0.08:
+                            continue
+
+                    # Direction guard on donor ext_rf: check D's own parent derivation & superclade retention.
+                    d_proj = _project_from_nearest_ancestor(ext_rf.taxon_id, cid)
+                    d_fwd_ned = (
+                        round(
+                            sequence_feature_ned(d_proj[2], ext_rf.phonetic_segments), 6
+                        )
+                        if d_proj is not None
+                        else None
+                    )
+                    d_regular = d_fwd_ned is not None and d_fwd_ned < 0.15
+                    d_fails = (
+                        d_fwd_ned is not None
+                        and d_fwd_ned >= OUTLIER_FORWARD_NED_THRESHOLD
+                    )
+                    d_replaced = _lineage_replaced_superclade(
+                        ext_rf.taxon_id, shared_cg_id, cid
+                    )
+
+                    # Do NOT accuse C if D itself is the clear borrower (D replaced its superclade
+                    # and fails parent(D), while C did not replace its superclade).
+                    if d_fails and d_replaced and not c_replaced and not d_regular:
+                        continue
+
+                    if same_disjunct_cluster:
+                        # On disjunct {C, D} cluster, require at least one clear directional signal:
+                        # C fails above OR (C replaced superclade & D did not) OR (D regular & C replaced).
+                        if not (
+                            c_fails_above
+                            or (c_replaced and not d_replaced)
+                            or (c_replaced and d_regular)
+                        ):
+                            continue
+
+                    cand_hit = (best_pair_ned, ext_rf, best_pair_cap, d_regular, same_disjunct_cluster)
+                    if best_donor_hit is None or (
+                        0 if cand_hit[3] else 1,
+                        cand_hit[0],
+                        cand_hit[1].form_id,
+                    ) < (
+                        0 if best_donor_hit[3] else 1,
+                        best_donor_hit[0],
+                        best_donor_hit[1].form_id,
+                    ):
+                        best_donor_hit = cand_hit
+
+                if best_donor_hit is None:
+                    continue
+
+                d_ned, donor_rf, d_cap, d_regular, is_disjunct = best_donor_hit
+                # Protect regular/genealogically-supported donor D from false outlier accusation!
+                if is_disjunct and (d_regular or c_replaced):
+                    for ext_rf in ext_forms:
+                        ext_cg_obj = form_to_cluster.get(ext_rf.form_id)
+                        if (
+                            ext_cg_obj is not None
+                            and ext_cg_obj.cluster_id == shared_cg_id
+                        ):
+                            protected_donor_fids.add(ext_rf.form_id)
+
+                co_fids = tuple(sorted(rf.form_id for rf in c_forms))
+                rep_rf = c_forms[0]
+                rep_proj = next((item for item in c_projs if item[0].form_id == rep_rf.form_id), None)
+                rep_pred = rep_proj[2] if rep_proj is not None else None
+                rep_fwd_ned = rep_proj[3] if rep_proj is not None else None
+                rep_anc = rep_proj[1] if rep_proj is not None else snap.nodes[clade_id].parent_id
+                other_all = [o for o in c_all_forms if o.taxon_id not in c_leaves]
+                mean_pmi = (
+                    round(
+                        sum(scorer.score_forms(rep_rf.form_id, o.form_id) for o in other_all)
+                        / float(len(other_all)),
+                        6,
+                    )
+                    if other_all
+                    else 0.0
+                )
+                reason_parts = [
+                    f"monophyletic subclade loan candidate on {clade_id} "
+                    f"(co_recipients={list(co_fids)})"
+                ]
+                if rep_pred is not None and rep_fwd_ned is not None:
+                    reason_parts.append(
+                        f"failed derivation from {rep_anc} above {clade_id} "
+                        f"(predicted '{''.join(rep_pred)}' vs observed "
+                        f"'{''.join(rep_rf.phonetic_segments)}', NED={rep_fwd_ned:.2f})"
+                    )
+                if c_replaced:
+                    reason_parts.append(
+                        f"{clade_id}'s sisters inside {snap.nodes[clade_id].parent_id} retain a "
+                        "native cluster shared with outgroups"
+                    )
+                reason_parts.append(
+                    f"corroborated by external donor {donor_rf.taxon_id}:{donor_rf.form_id} "
+                    f"'{''.join(donor_rf.phonetic_segments)}' (NED={d_ned:.2f} <= cap={d_cap:.2f}"
+                    + (", regular in donor lineage" if d_regular else "")
+                    + f"); call check_loan_stratum / mark_borrowing(recipient_node_id={clade_id!r}, donor={donor_rf.taxon_id!r})"
+                )
+                outliers_raw.append(
+                    (
+                        (1, d_ned, -(rep_fwd_ned or 0.5), cid, rep_rf.form_id),
+                        ClusterOutlierCandidate(
+                            concept_id=cid,
+                            cluster_id=shared_cg_id or cid,
+                            form_id=rep_rf.form_id,
+                            taxon_id=rep_rf.taxon_id,
+                            segments=rep_rf.phonetic_segments,
+                            mean_cluster_pmi=mean_pmi,
+                            forward_predicted_segments=rep_pred,
+                            forward_feature_ned=rep_fwd_ned,
+                            recommended_action="check_loan_stratum",
+                            inferred_recipient_clade=clade_id,
+                            co_recipient_form_ids=co_fids,
+                            reason="; ".join(reason_parts),
+                        ),
+                    )
+                )
+                emitted_outlier_fids.update(co_fids)
 
     # (b.1) Tier 0 — Corpus-scaled per-taxon asymmetric donor-phoneme loan signal:
     # runs FIRST so Tier-0 donor-phoneme signals are never shadowed by cluster scans.
@@ -570,7 +831,11 @@ def inspect_cognate_candidates(
         taxon_seg_form_counts[rf.taxon_id].update(set(phon))
 
     for m in sorted(by_fid.values(), key=lambda x: x.form_id):
-        if m.concept_id not in target_set or m.form_id in emitted_outlier_fids:
+        if (
+            m.concept_id not in target_set
+            or m.form_id in emitted_outlier_fids
+            or m.form_id in protected_donor_fids
+        ):
             continue
         m_phon = m.phonetic_segments
         rec_total = taxon_total_tokens.get(m.taxon_id, 0)
@@ -707,7 +972,7 @@ def inspect_cognate_candidates(
             continue
         if len(members) == 1:
             m = members[0]
-            if m.form_id in emitted_outlier_fids:
+            if m.form_id in emitted_outlier_fids or m.form_id in protected_donor_fids:
                 continue
             proj = _project_from_nearest_ancestor(m.taxon_id, cg.concept_id)
             if proj is None:
@@ -795,7 +1060,7 @@ def inspect_cognate_candidates(
         )
 
         for m in members:
-            if m.form_id in emitted_outlier_fids:
+            if m.form_id in emitted_outlier_fids or m.form_id in protected_donor_fids:
                 continue
             others = [o for o in members if o.form_id != m.form_id]
             if not others:

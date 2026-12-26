@@ -39,6 +39,7 @@ from cognate_reconstruction.alignment.correspondence_sets import (
     prosodic_context_association_pairs,
 )
 from cognate_reconstruction.forward.synthesizer import (
+    is_node_within_subtree,
     resolve_node_forms,
     segments_match_target,
     taxon_has_explicit_stress,
@@ -773,24 +774,53 @@ def evaluate_real_run_substance_v2(
                     )
 
         # High unexplained branch residual rate -> Check 4 (2D exact_match_rate x mean_feature_ned gate)
+        # When parent has no explicit stress and stress_only_residual_count > 0, gate on segmental-adjusted
+        # exact count & segmental feature NED, emitting at most an advisory note for unassigned leaf stress
+        # while STILL treating wrong-syllable stress or segmental mismatches as real residuals.
+        parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
+        use_segmental_stress_gate = (
+            not parent_has_stress and br_res.stress_only_residual_count > 0
+        )
+        if use_segmental_stress_gate:
+            eff_exact_n = br_res.exact_match_count + br_res.stress_only_residual_count
+            eff_resid_n = max(0, br_res.evaluated_concept_count - eff_exact_n)
+            eff_exact_rate = (
+                br_res.segmental_exact_match_rate
+                if br_res.segmental_exact_match_rate is not None
+                else (
+                    round(eff_exact_n / float(br_res.evaluated_concept_count), 6)
+                    if br_res.evaluated_concept_count
+                    else 1.0
+                )
+            )
+            eff_mean_ned = (
+                br_res.segmental_mean_feature_ned
+                if br_res.segmental_mean_feature_ned is not None
+                else br_res.mean_feature_ned
+            )
+        else:
+            eff_resid_n = br_res.residual_count
+            eff_exact_rate = br_res.exact_match_rate
+            eff_mean_ned = br_res.mean_feature_ned
+
         is_hard_blocking_exact = (
-            br_res.exact_match_rate < hard_blocking_branch_exact_threshold
+            eff_exact_rate < hard_blocking_branch_exact_threshold
         )
         is_moderate_exact_with_high_ned = (
             hard_blocking_branch_exact_threshold
-            <= br_res.exact_match_rate
+            <= eff_exact_rate
             < blocking_branch_exact_threshold
-            and br_res.mean_feature_ned > blocking_branch_mean_feature_ned_threshold
+            and eff_mean_ned > blocking_branch_mean_feature_ned_threshold
         )
         is_moderate_exact_with_low_ned = (
             hard_blocking_branch_exact_threshold
-            <= br_res.exact_match_rate
+            <= eff_exact_rate
             < blocking_branch_exact_threshold
-            and br_res.mean_feature_ned <= blocking_branch_mean_feature_ned_threshold
+            and eff_mean_ned <= blocking_branch_mean_feature_ned_threshold
         )
         if (
             br_res.evaluated_concept_count >= 3
-            and br_res.residual_count >= 2
+            and eff_resid_n >= 2
             and (is_hard_blocking_exact or is_moderate_exact_with_high_ned)
         ):
             findings.append(
@@ -802,15 +832,15 @@ def evaluate_real_run_substance_v2(
                     subject_id=edge_key,
                     summary=(
                         f"Branch {edge_key} has high unexplained residual rate "
-                        f"({br_res.residual_count}/{br_res.evaluated_concept_count} residuals; "
-                        f"exact_match_rate={br_res.exact_match_rate:.3f}, "
-                        f"mean_feature_ned={br_res.mean_feature_ned:.3f})."
+                        f"({eff_resid_n}/{br_res.evaluated_concept_count} residuals; "
+                        f"exact_match_rate={eff_exact_rate:.3f}, "
+                        f"mean_feature_ned={eff_mean_ned:.3f})."
                     ),
                     evidence={
                         "evaluated_concept_count": br_res.evaluated_concept_count,
-                        "residual_count": br_res.residual_count,
-                        "exact_match_rate": br_res.exact_match_rate,
-                        "mean_feature_ned": br_res.mean_feature_ned,
+                        "residual_count": eff_resid_n,
+                        "exact_match_rate": eff_exact_rate,
+                        "mean_feature_ned": eff_mean_ned,
                         "hard_blocking_exact_threshold": hard_blocking_branch_exact_threshold,
                         "blocking_exact_threshold": blocking_branch_exact_threshold,
                         "blocking_mean_feature_ned_threshold": blocking_branch_mean_feature_ned_threshold,
@@ -823,7 +853,7 @@ def evaluate_real_run_substance_v2(
             )
         elif (
             br_res.evaluated_concept_count >= 3
-            and br_res.residual_count >= 2
+            and eff_resid_n >= 2
             and is_moderate_exact_with_low_ned
         ):
             findings.append(
@@ -835,16 +865,16 @@ def evaluate_real_run_substance_v2(
                     subject_id=edge_key,
                     summary=(
                         f"Branch {edge_key} shows moderate exact-match shortfall "
-                        f"({br_res.residual_count}/{br_res.evaluated_concept_count} residuals; "
-                        f"exact_match_rate={br_res.exact_match_rate:.3f}) but low phonetic error "
-                        f"(mean_feature_ned={br_res.mean_feature_ned:.3f} <= "
+                        f"({eff_resid_n}/{br_res.evaluated_concept_count} residuals; "
+                        f"exact_match_rate={eff_exact_rate:.3f}) but low phonetic error "
+                        f"(mean_feature_ned={eff_mean_ned:.3f} <= "
                         f"{blocking_branch_mean_feature_ned_threshold:.2f}); downgraded to advisory."
                     ),
                     evidence={
                         "evaluated_concept_count": br_res.evaluated_concept_count,
-                        "residual_count": br_res.residual_count,
-                        "exact_match_rate": br_res.exact_match_rate,
-                        "mean_feature_ned": br_res.mean_feature_ned,
+                        "residual_count": eff_resid_n,
+                        "exact_match_rate": eff_exact_rate,
+                        "mean_feature_ned": eff_mean_ned,
                         "downgraded_by_low_feature_ned": True,
                         "blocking_mean_feature_ned_threshold": blocking_branch_mean_feature_ned_threshold,
                     },
@@ -855,8 +885,8 @@ def evaluate_real_run_substance_v2(
             )
         elif (
             br_res.evaluated_concept_count >= 3
-            and br_res.residual_count >= 1
-            and br_res.exact_match_rate < advisory_branch_exact_threshold
+            and eff_resid_n >= 1
+            and eff_exact_rate < advisory_branch_exact_threshold
         ):
             findings.append(
                 SubstanceV2Finding(
@@ -867,17 +897,45 @@ def evaluate_real_run_substance_v2(
                     subject_id=edge_key,
                     summary=(
                         f"Branch {edge_key} shows elevated residual rate "
-                        f"({br_res.residual_count}/{br_res.evaluated_concept_count}; "
-                        f"exact_match_rate={br_res.exact_match_rate:.3f} < {advisory_branch_exact_threshold:.2f})."
+                        f"({eff_resid_n}/{br_res.evaluated_concept_count}; "
+                        f"exact_match_rate={eff_exact_rate:.3f} < {advisory_branch_exact_threshold:.2f})."
                     ),
                     evidence={
                         "evaluated_concept_count": br_res.evaluated_concept_count,
-                        "residual_count": br_res.residual_count,
-                        "exact_match_rate": br_res.exact_match_rate,
-                        "mean_feature_ned": br_res.mean_feature_ned,
+                        "residual_count": eff_resid_n,
+                        "exact_match_rate": eff_exact_rate,
+                        "mean_feature_ned": eff_mean_ned,
                     },
                     remediation=(
                         f"Inspect remaining residuals on {edge_key} via verify_branch_derivation."
+                    ),
+                )
+            )
+
+        if use_segmental_stress_gate:
+            findings.append(
+                SubstanceV2Finding(
+                    check_kind="forward_cascade_residual_mismatch",
+                    severity="advisory",
+                    node_id=child_id,
+                    edge_key=edge_key,
+                    subject_id=f"unassigned_leaf_stress:{edge_key}",
+                    summary=(
+                        f"Unassigned leaf stress on {edge_key}: "
+                        f"{br_res.stress_only_residual_count}/{br_res.evaluated_concept_count} form(s) "
+                        f"match segmentally (segmental_exact_match_rate={eff_exact_rate:.3f}) and differ "
+                        f"only because parent {parent_id!r} carries no stress and no stress-assignment rule ran."
+                    ),
+                    evidence={
+                        "evaluated_concept_count": br_res.evaluated_concept_count,
+                        "stress_only_residual_count": br_res.stress_only_residual_count,
+                        "raw_exact_match_rate": br_res.exact_match_rate,
+                        "segmental_exact_match_rate": eff_exact_rate,
+                        "segmental_mean_feature_ned": eff_mean_ned,
+                    },
+                    remediation=(
+                        f"Add a positional STRESS > ... rule on {edge_key} if {child_id!r} has "
+                        "predictable daughter-private stress; otherwise no blocking defect is raised."
                     ),
                 )
             )
@@ -936,16 +994,32 @@ def evaluate_real_run_substance_v2(
             daughter_edge = str(v_map.get("daughter_edge", ""))
             daughter_rule_id = str(v_map.get("daughter_rule_id", "daughter_rule"))
             violation_kind = str(v_map.get("violation_kind", "chronology_prefix_violation"))
+            witness_count = int(v_map.get("witness_count", 0) or 0)
             explanation = str(
                 v_map.get(
                     "explanation",
                     f"Clade rule {clade_rule_id} conflicts with daughter rule {daughter_rule_id}.",
                 )
             )
+            daughter_app_count: int | None = None
+            if witness_count == 0:
+                daughter_br = branch_results.get(daughter_edge)
+                if daughter_br is not None:
+                    matched_st = next(
+                        (st for st in daughter_br.rule_stats if st.rule_id == daughter_rule_id),
+                        None,
+                    )
+                    if matched_st is not None:
+                        daughter_app_count = matched_st.application_count
+                viol_severity: SubstanceV2Severity = (
+                    "blocking" if daughter_app_count == 0 else "advisory"
+                )
+            else:
+                viol_severity = "blocking"
             findings.append(
                 SubstanceV2Finding(
                     check_kind="chronology_ordering_inconsistency",
-                    severity="blocking",
+                    severity=viol_severity,
                     node_id=nid,
                     edge_key=clade_edge,
                     subject_id=f"{clade_rule_id}/{daughter_rule_id}",
@@ -958,6 +1032,8 @@ def evaluate_real_run_substance_v2(
                         "daughter_edge": daughter_edge,
                         "daughter_rule_id": daughter_rule_id,
                         "violation_kind": violation_kind,
+                        "witness_count": witness_count,
+                        "daughter_application_count": daughter_app_count,
                     },
                     remediation=(
                         f"Move shared rule {clade_rule_id} onto daughter branches or dissolve/re-group "
@@ -1376,23 +1452,54 @@ def evaluate_real_run_substance_v2(
         if leaf_id not in snap.nodes:
             continue
 
-        # Walk upward to nearest ancestor with a committed proto-lexicon for this concept.
-        path_edges: list[str] = []
-        ancestor_proto: tuple[str, ...] | None = None
+        rec_node = (
+            b_ann.recipient_node_id
+            if (
+                b_ann.recipient_node_id is not None
+                and b_ann.recipient_node_id in snap.nodes
+                and not snap.nodes[b_ann.recipient_node_id].is_leaf
+            )
+            else None
+        )
+
+        def _all_attested_descendants_borrowed(anc_id: str) -> bool:
+            desc_l = workspace.descendant_leaves(anc_id)
+            desc_f = [
+                f
+                for f in workspace.wordlist_input.forms
+                if f.concept_id == raw_form.concept_id
+                and f.taxon_id in desc_l
+                and f.witness_role != "relic_archaism"
+            ]
+            return bool(desc_f) and all(f.form_id in snap.borrowings for f in desc_f)
+
+        # Walk upward strictly ABOVE b_ann.recipient_node_id (if set) AND skip any intermediate
+        # ancestor where ALL attested descendant leaf forms for concept_id are in snap.borrowings.
+        full_edges_rev: list[tuple[str, str]] = []
         cur = leaf_id
         while cur != "Root":
             parent = snap.nodes[cur].parent_id
             if parent is None:
                 break
-            path_edges.append(f"{parent}->{cur}")
+            full_edges_rev.append((parent, f"{parent}->{cur}"))
+            cur = parent
+
+        nearest_ancestor: str | None = None
+        ancestor_proto: tuple[str, ...] | None = None
+        path_edges: list[str] = []
+        for idx_e, (parent, ek) in enumerate(full_edges_rev):
+            if rec_node is not None and is_node_within_subtree(workspace, parent, rec_node):
+                continue
+            if parent != "Root" and _all_attested_descendants_borrowed(parent):
+                continue
             p_lex = snap.node_proto_lexicons.get(parent)
             if p_lex is not None and raw_form.concept_id in p_lex.proto_forms_by_concept:
+                nearest_ancestor = parent
                 ancestor_proto = p_lex.proto_forms_by_concept[raw_form.concept_id]
+                path_edges = [e_key for _p, e_key in reversed(full_edges_rev[: idx_e + 1])]
                 break
-            cur = parent
-        if ancestor_proto is None:
+        if ancestor_proto is None or nearest_ancestor is None:
             continue
-        path_edges.reverse()
 
         cur_segs = ancestor_proto
         for ek in path_edges:
@@ -1411,6 +1518,26 @@ def evaluate_real_run_substance_v2(
             obs_phon,
             target_stress_transcribed=leaf_stress,
         )
+
+        # If nearest_ancestor != "Root" and Root has a committed proto-form for concept_id,
+        # require full Root -> ... -> leaf_id derivation to fit as well before declaring fits_regular!
+        if fits_regular and nearest_ancestor != "Root":
+            root_lex = snap.node_proto_lexicons.get("Root")
+            if root_lex is not None and raw_form.concept_id in root_lex.proto_forms_by_concept:
+                root_path_edges = [e_key for _p, e_key in reversed(full_edges_rev)]
+                root_cur = root_lex.proto_forms_by_concept[raw_form.concept_id]
+                for ek in root_path_edges:
+                    e_rules = compiled_by_edge.get(ek, ())
+                    root_cur = engine.apply_cascade(
+                        e_rules, root_cur, concept_id=raw_form.concept_id
+                    ).predicted_segments
+                fits_from_root, _ = segments_match_target(
+                    root_cur,
+                    obs_phon,
+                    target_stress_transcribed=leaf_stress,
+                )
+                if not fits_from_root:
+                    fits_regular = False
         if fits_regular and (
             b_ann.donor == "?" and b_ann.after_rule is None and b_ann.before_rule is None
         ):
