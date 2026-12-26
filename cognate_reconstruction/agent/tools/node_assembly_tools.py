@@ -19,7 +19,8 @@ from __future__ import annotations
 import math
 import statistics
 import unicodedata
-from collections import Counter, defaultdict, deque
+import weakref
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -226,6 +227,66 @@ def _is_close_phonetic_cognate(
     return normalized_edit_distance(pa, pb) <= max_token_ned_moderate
 
 
+_WORKSPACE_CACHE_MAXSIZE = 8
+_WORKSPACE_ENGINE_CACHE: OrderedDict[
+    tuple[int, int],
+    tuple[
+        weakref.ReferenceType[Any],
+        weakref.ReferenceType[Any],
+        tuple[ForwardRuleEngine, dict[str, tuple[Any, ...]]],
+    ],
+] = OrderedDict()
+_DOMINANT_CLUSTER_CACHE: OrderedDict[
+    tuple[int, int],
+    tuple[
+        weakref.ReferenceType[Any],
+        weakref.ReferenceType[Any],
+        dict[str, tuple[tuple[str, Any], ...]],
+        dict[tuple[str, str], str | None],
+    ],
+] = OrderedDict()
+
+
+def _get_dominant_cluster_cache_bucket(
+    workspace: FamilyWorkspace,
+    snap: Any,
+) -> tuple[dict[str, tuple[tuple[str, Any], ...]], dict[tuple[str, str], str | None]]:
+    """Return bounded per-(workspace, rev) pre-indexed clusters-by-concept and fallback cache."""
+    key = (id(workspace), snap.rev)
+    entry = _DOMINANT_CLUSTER_CACHE.get(key)
+    if entry is not None:
+        ws_ref, snap_ref, by_concept, results = entry
+        if ws_ref() is workspace and snap_ref() is snap:
+            _DOMINANT_CLUSTER_CACHE.move_to_end(key)
+            return by_concept, results
+        _DOMINANT_CLUSTER_CACHE.pop(key, None)
+
+    raw_by_concept: dict[str, list[tuple[str, Any]]] = defaultdict(list)
+    for cg_id, cg in sorted(snap.cognate_clusters.items()):
+        cids_seen: set[str] = set()
+        for fid in cg.form_ids:
+            form = workspace.forms_by_id.get(fid)
+            if form is not None:
+                cids_seen.add(form.concept_id)
+        if cg.origin == "semantic_shift" and cg.concept_id:
+            cids_seen.add(cg.concept_id)
+        for c_id in cids_seen:
+            raw_by_concept[c_id].append((cg_id, cg))
+    by_concept: dict[str, tuple[tuple[str, Any], ...]] = {
+        c_id: tuple(items) for c_id, items in raw_by_concept.items()
+    }
+    results: dict[tuple[str, str], str | None] = {}
+    _DOMINANT_CLUSTER_CACHE[key] = (
+        weakref.ref(workspace),
+        weakref.ref(snap),
+        by_concept,
+        results,
+    )
+    while len(_DOMINANT_CLUSTER_CACHE) > _WORKSPACE_CACHE_MAXSIZE:
+        _DOMINANT_CLUSTER_CACHE.popitem(last=False)
+    return by_concept, results
+
+
 def _dominant_cluster_for_internal_child(
     workspace: FamilyWorkspace,
     child_node_id: str,
@@ -236,8 +297,9 @@ def _dominant_cluster_for_internal_child(
     1. Provenance-first: if ``child_node_id`` has a committed ``NodeProtoLexiconState``
        (or stored draft hypothesis) with a valid active ``source_cluster_by_concept[concept_id]``,
        return it directly!
-    2. Fallback heuristic: compute ``best_ned = min(proj_ned, raw_ned)`` across active
-       descendant leaves (cascading ``child_node_id -> ... -> leaf`` branch rules when present)
+    2. Fallback heuristic (cached per ``(id(workspace), snap.rev)``): compute
+       ``best_ned = min(proj_ned, raw_ned)`` across active descendant leaves (cascading
+       ``child_node_id -> ... -> leaf`` branch rules via the per-revision cached forward engine)
        and rank by ``(affinity_tier, has_native, -round(best_ned, 2), len(active_fids), len(cg.form_ids))``
        so low-NED minority retentions are never hijacked by divergent majority innovations.
     """
@@ -245,7 +307,7 @@ def _dominant_cluster_for_internal_child(
     if not snap.cognate_clusters:
         return None
 
-    # 1. Direct provenance lookup from committed lexicon or draft hypothesis.
+    # 1. Direct provenance lookup from committed lexicon or draft hypothesis (always live, O(1)).
     proto_state = snap.node_proto_lexicons.get(child_node_id)
     if proto_state is not None:
         prov_cg = proto_state.source_cluster_by_concept.get(concept_id)
@@ -276,6 +338,16 @@ def _dominant_cluster_for_internal_child(
             if draft_cg is not None and draft_cg in snap.cognate_clusters:
                 return draft_cg
 
+    clusters_by_concept, fallback_cache = _get_dominant_cluster_cache_bucket(workspace, snap)
+    cache_slot = (child_node_id, concept_id)
+    if cache_slot in fallback_cache:
+        return fallback_cache[cache_slot]
+
+    candidate_clusters = clusters_by_concept.get(concept_id, ())
+    if not candidate_clusters:
+        fallback_cache[cache_slot] = None
+        return None
+
     desc_leaves = workspace.descendant_leaves(child_node_id)
     proto_phon: tuple[str, ...] | None = (
         _phonetic_tokens(proto_state.proto_forms_by_concept[concept_id])
@@ -283,7 +355,7 @@ def _dominant_cluster_for_internal_child(
         else None
     )
 
-    # Lazily compile branch rules if cascading child_node_id -> ... -> leaf is possible.
+    # Lazily fetch per-revision cached forward engine if cascading child_node_id -> ... -> leaf is possible.
     engine: ForwardRuleEngine | None = None
     compiled_by_edge: dict[str, tuple[Any, ...]] = {}
     proj_by_leaf: dict[str, tuple[str, ...]] = {}
@@ -292,7 +364,7 @@ def _dominant_cluster_for_internal_child(
 
     best_key: tuple[int, int, float, int, int] | None = None
     best_id: str | None = None
-    for cg_id, cg in sorted(snap.cognate_clusters.items()):
+    for cg_id, cg in candidate_clusters:
         native_fids: list[str] = []
         shifted_anchor_fids: list[str] = []
         for fid in cg.form_ids:
@@ -360,6 +432,7 @@ def _dominant_cluster_for_internal_child(
         if best_key is None or key > best_key or (key == best_key and (best_id is None or cg_id < best_id)):
             best_key = key
             best_id = cg_id
+    fallback_cache[cache_slot] = best_id
     return best_id
 
 
@@ -2011,8 +2084,19 @@ def _compile_workspace_forward_engine(
     extra_lexicons: Mapping[str, NodeProtoLexiconState] | None = None,
     branch_rules_override: Mapping[str, Sequence[Any]] | None = None,
 ) -> tuple[ForwardRuleEngine, dict[str, tuple[Any, ...]]]:
-    """Build a ``ForwardRuleEngine`` and compiled edge-rule map for ``workspace``."""
+    """Build (or retrieve cached) ``ForwardRuleEngine`` and compiled edge-rule map for ``workspace``."""
     snap = workspace.current_snapshot
+    use_cache = extra_lexicons is None and branch_rules_override is None
+    cache_key = (id(workspace), snap.rev)
+    if use_cache:
+        entry = _WORKSPACE_ENGINE_CACHE.get(cache_key)
+        if entry is not None:
+            ws_ref, snap_ref, cached_val = entry
+            if ws_ref() is workspace and snap_ref() is snap:
+                _WORKSPACE_ENGINE_CACHE.move_to_end(cache_key)
+                return cached_val
+            _WORKSPACE_ENGINE_CACHE.pop(cache_key, None)
+
     lex_source = extra_lexicons if extra_lexicons is not None else snap.node_proto_lexicons
     rules_source = (
         branch_rules_override
@@ -2057,7 +2141,16 @@ def _compile_workspace_forward_engine(
             except ValueError:
                 continue
         compiled_by_edge[edge_key] = tuple(parsed_list)
-    return engine, compiled_by_edge
+    result = (engine, compiled_by_edge)
+    if use_cache:
+        _WORKSPACE_ENGINE_CACHE[cache_key] = (
+            weakref.ref(workspace),
+            weakref.ref(snap),
+            result,
+        )
+        while len(_WORKSPACE_ENGINE_CACHE) > _WORKSPACE_CACHE_MAXSIZE:
+            _WORKSPACE_ENGINE_CACHE.popitem(last=False)
+    return result
 
 
 def _cascade_edge_path(
@@ -4022,21 +4115,84 @@ def _assemble_node_proto_candidates(
     source_cluster_by_concept: dict[str, str] = {}
     assembly_advisories: list[str] = []
 
+    form_to_cg: dict[str, str] = {
+        fid: cg_id
+        for cg_id, cg in sorted(snap_cur.cognate_clusters.items())
+        for fid in cg.form_ids
+    }
+
+    def _pick_majority_cg(counts: Counter[str]) -> str | None:
+        if not counts:
+            return None
+        return min(
+            counts.items(),
+            key=lambda kv: (
+                -kv[1],
+                -len(snap_cur.cognate_clusters[kv[0]].form_ids),
+                kv[0],
+            ),
+        )[0]
+
     def _winning_component_cluster_id(
         aln_obj: Any,
         members_map: Mapping[str, Any],
         active_children: Sequence[str],
+        concept_id: str,
     ) -> str | None:
+        if not snap_cur.cognate_clusters:
+            return None
+
+        # 1. Direct mapping of the winning component's attesting children/members to snap.cognate_clusters.
         cg_counts: Counter[str] = Counter()
         for ch in active_children:
             m = members_map.get(ch)
             if m is None:
                 continue
-            cg_val = getattr(m, "cognate_set_id", None)
+            cg_val: str | None = getattr(m, "cognate_set_id", None)
+            if cg_val is None or cg_val not in snap_cur.cognate_clusters:
+                cg_val = None
+                raw_fid = str(getattr(m, "form_id", "")).split("@shift:", 1)[0]
+                if raw_fid in form_to_cg:
+                    cg_val = form_to_cg[raw_fid]
+                else:
+                    ch_node = snap_cur.nodes.get(ch)
+                    if ch_node is not None and not ch_node.is_leaf:
+                        ch_proto = snap_cur.node_proto_lexicons.get(ch)
+                        if ch_proto is not None:
+                            prov = ch_proto.source_cluster_by_concept.get(concept_id)
+                            if prov is not None and prov in snap_cur.cognate_clusters:
+                                cg_val = prov
+                        if cg_val is None:
+                            cg_val = _dominant_cluster_for_internal_child(
+                                workspace, ch, concept_id
+                            )
+                    if cg_val is None and resolved_by_child is not None:
+                        for rf in resolved_by_child.get(ch, {}).get(concept_id, ()):
+                            if rf.form_id == raw_fid and rf.cognate_set_id in snap_cur.cognate_clusters:
+                                cg_val = rf.cognate_set_id
+                                break
             if cg_val is not None and cg_val in snap_cur.cognate_clusters:
                 cg_counts[cg_val] += 1
         if cg_counts:
-            return sorted(cg_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            return _pick_majority_cg(cg_counts)
+
+        # 2. Check EvidenceColumn.etymon_id (and column PieceSource.cognate_set_id) on aln.evidence_columns.
+        col_counts: Counter[str] = Counter()
+        src_counts: Counter[str] = Counter()
+        for col in getattr(aln_obj, "evidence_columns", ()) or ():
+            col_etymon = getattr(col, "etymon_id", None)
+            if col_etymon is not None and col_etymon in snap_cur.cognate_clusters:
+                col_counts[str(col_etymon)] += 1
+            for src in getattr(col, "sources", ()) or ():
+                src_cg = getattr(src, "cognate_set_id", None)
+                if src_cg is not None and src_cg in snap_cur.cognate_clusters:
+                    src_counts[str(src_cg)] += 1
+        if col_counts:
+            return _pick_majority_cg(col_counts)
+        if src_counts:
+            return _pick_majority_cg(src_counts)
+
+        # 3. Legacy/synthetic fallback for objects carrying a direct etymon_id attribute.
         etymon = getattr(aln_obj, "etymon_id", None)
         if etymon is not None and etymon in snap_cur.cognate_clusters:
             return str(etymon)
@@ -4065,6 +4221,22 @@ def _assemble_node_proto_candidates(
             unaccounted_by_concept[cid] = 0
             cols_by_concept[cid] = (0, 0)
             support_by_concept[cid] = (len(present_children), 0)
+            ovr_phon = _phonetic_tokens(override_segs)
+            if ovr_phon:
+                close_children = tuple(
+                    ch
+                    for ch in present_children
+                    if (
+                        (ch_phon := _phonetic_tokens(tuple(t for t in by_v[ch] if t is not None)))
+                        and sequence_feature_ned(ovr_phon, ch_phon) <= 0.35
+                    )
+                )
+                if close_children:
+                    ovr_cg = _winning_component_cluster_id(
+                        aln, members_by_v, close_children, cid
+                    )
+                    if ovr_cg is not None:
+                        source_cluster_by_concept[cid] = ovr_cg
             continue
 
         top1, normalized, concept_unacc, width = _assemble_aligned_rows(
@@ -4108,6 +4280,7 @@ def _assemble_node_proto_candidates(
             and (concept_unacc / float(width)) >= 0.65
         )
         effective_median_len = median_len
+        winning_children = present_children
         if severely_truncated or high_unacc_outlier_chaos:
             ned_mat: dict[tuple[str, str], float] = {}
             for i, a in enumerate(present_children):
@@ -4268,6 +4441,7 @@ def _assemble_node_proto_candidates(
 
             if best_sub is not None:
                 _, excluded, drop_ned_by_ch, sub_top1, sub_beam, sub_unacc, sub_width, sub_median_len = best_sub
+                winning_children = tuple(ch for ch in present_children if ch not in excluded)
                 orig_top1_txt = "".join(top1)
                 top1 = sub_top1
                 normalized = sub_beam
@@ -4305,9 +4479,11 @@ def _assemble_node_proto_candidates(
         cols_by_concept[cid] = (width, concept_unacc)
         support_by_concept[cid] = cand_support
         median_len_by_concept[cid] = effective_median_len
-        win_cg = _winning_component_cluster_id(aln, members_by_v, present_children)
+        win_cg = _winning_component_cluster_id(aln, members_by_v, winning_children, cid)
         if win_cg is not None:
             source_cluster_by_concept[cid] = win_cg
+        else:
+            source_cluster_by_concept.pop(cid, None)
 
     # Dollo / outgroup-corroborated single-child recovery for non-Root clades (Fix B1).
     if node_id != "Root":

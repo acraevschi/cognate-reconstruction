@@ -3033,8 +3033,16 @@ def evaluate_branch_rules_axis(
         len(coalesced_matched_true_keys),
         len(all_true_keys),
     )
+    expanded_true_keys: set[tuple[str, str]] = {
+        (cm.true_branch, cm.true_rule_id)
+        for cm in coalesced_matches
+        if cm.was_expanded or len(cm.constituent_rule_ids) > 1
+    }
+    generalized_multi_target_true_keys = (
+        multi_target_true_keys & matched_true_keys
+    ) - expanded_true_keys
     series_generalization_rate = (
-        len(multi_target_true_keys & matched_true_keys) / len(multi_target_true_keys)
+        len(generalized_multi_target_true_keys) / len(multi_target_true_keys)
         if multi_target_true_keys
         else None
     )

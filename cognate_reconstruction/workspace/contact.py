@@ -322,11 +322,40 @@ def mark_borrowing(
             ):
                 sister_fids.append(other_fid)
 
+    # Identify co-propagated clade sister forms to revert when clearing an internal-clade loan.
+    reverted_sister_fids: list[str] = []
+    old_clade_recipient_id: str | None = None
+    if (
+        status == "inherited"
+        and existing is not None
+        and existing.recipient_node_id is not None
+    ):
+        old_rec_node = snap.nodes.get(existing.recipient_node_id)
+        if old_rec_node is not None and not old_rec_node.is_leaf:
+            old_clade_recipient_id = existing.recipient_node_id
+            clade_leaves_revert = workspace.descendant_leaves(old_clade_recipient_id)
+            for other_fid, other_ann in sorted(snap.borrowings.items()):
+                if other_fid == form_id:
+                    continue
+                if other_ann.recipient_node_id != old_clade_recipient_id:
+                    continue
+                other_form = workspace.forms_by_id.get(other_fid)
+                if (
+                    other_form is not None
+                    and other_form.concept_id == concept_id
+                    and other_form.taxon_id in clade_leaves_revert
+                ):
+                    reverted_sister_fids.append(other_fid)
+
     rebind_taxa: set[str] = {recipient_taxon}
     if effective_recipient_node_id is not None:
         rebind_taxa.update(workspace.descendant_leaves(effective_recipient_node_id))
+    if old_clade_recipient_id is not None:
+        rebind_taxa.update(workspace.descendant_leaves(old_clade_recipient_id))
     for sfid in sister_fids:
         rebind_taxa.add(workspace.forms_by_id[sfid].taxon_id)
+    for rfid in reverted_sister_fids:
+        rebind_taxa.add(workspace.forms_by_id[rfid].taxon_id)
 
     from cognate_reconstruction.agent.tools.node_assembly_tools import (
         rebind_affected_units_v3_maps,
@@ -355,6 +384,10 @@ def mark_borrowing(
             else:
                 borrowing_id_holder.clear()
                 borrowing_id_holder.append(None)
+            for other_fid in reverted_sister_fids:
+                prev_other = next_borrowings.pop(other_fid, None)
+                if prev_other is not None and prev_other.status == "borrowed":
+                    any_borrowed_status_changed = True
             action_holder.clear()
             action_holder.append("reverted_to_inherited")
             annotation_holder.clear()
@@ -515,6 +548,7 @@ def mark_borrowing(
         previous_donor=prev_donor,
         recipient_node_id=effective_recipient_node_id,
         propagated_sister_form_ids=tuple(sister_fids),
+        reverted_sister_form_ids=tuple(reverted_sister_fids),
         after_rule=after_rule,
         before_rule=before_rule,
         stratum_label=stratum_label,
@@ -534,6 +568,11 @@ def mark_borrowing(
             + (
                 f", propagated_sisters={sister_fids}"
                 if sister_fids
+                else ""
+            )
+            + (
+                f", reverted_sisters={reverted_sister_fids}"
+                if reverted_sister_fids
                 else ""
             )
             + f", stratum={stratum_desc}; "

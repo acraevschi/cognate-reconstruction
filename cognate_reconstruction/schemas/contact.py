@@ -111,6 +111,7 @@ class MarkBorrowingResult(WorkbenchModel):
     previous_donor: NonEmptyStr | None = None
     recipient_node_id: NonEmptyStr | None = None
     propagated_sister_form_ids: tuple[NonEmptyStr, ...] = ()
+    reverted_sister_form_ids: tuple[NonEmptyStr, ...] = ()
     after_rule: NonEmptyStr | None = None
     before_rule: NonEmptyStr | None = None
     stratum_label: str | None = None

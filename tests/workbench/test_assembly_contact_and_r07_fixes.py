@@ -1029,11 +1029,11 @@ def test_item6_2_and_6_3a_cross_subtree_retention_single_lexeme_root_suppletion_
         },
         "C_CASE_A": {
             "L1": ("f", "a", "t", "a"),
-            "L2": ("k", "u", "m", "o"),
-            "L3": ("k", "u", "m", "o"),
+            "L2": ("k", "u", "m", "o", "r", "i", "n"),
+            "L3": ("k", "u", "m", "o", "r", "i", "n"),
             "L4": ("p", "a", "d", "a"),
-            "L5": ("s", "e", "l", "i"),
-            "L6": ("s", "e", "l", "i"),
+            "L5": ("s", "e", "l", "i", "m", "a", "n"),
+            "L6": ("s", "e", "l", "i", "m", "a", "n"),
         },
         "C_CASE_B": {
             "L1": ("f", "a", "l", "a"),
@@ -1109,7 +1109,7 @@ def test_item6_2_and_6_3a_cross_subtree_retention_single_lexeme_root_suppletion_
                 "C_CORE5": ("r", "o", "m", "a"),
                 "C_CORE6": ("p", "a", "k", "a"),
                 "C_CORE7": ("m", "a", "t", "a"),
-                "C_CASE_A": ("k", "u", "m", "o"),
+                "C_CASE_A": ("k", "u", "m", "o", "r", "i", "n"),
             },
             "N2": {
                 "C_CORE": ("m", "a", "n", "a"),
@@ -1119,7 +1119,7 @@ def test_item6_2_and_6_3a_cross_subtree_retention_single_lexeme_root_suppletion_
                 "C_CORE5": ("r", "o", "m", "a"),
                 "C_CORE6": ("p", "a", "k", "a"),
                 "C_CORE7": ("m", "a", "t", "a"),
-                "C_CASE_A": ("s", "e", "l", "i"),
+                "C_CASE_A": ("s", "e", "l", "i", "m", "a", "n"),
             },
         },
         source_clusters_by_node={"N1": {"C_CASE_A": cg_n1_a}, "N2": {"C_CASE_A": cg_n2_a}},
@@ -1180,8 +1180,16 @@ def test_item6_2_lexical_replacement_antigaming_guard() -> None:
     concept_forms = {
         "C1": {"L1": ("p", "a", "t", "a"), "L2": ("p", "a", "t", "a"), "L3": ("p", "a", "t", "a")},
         "C2": {"L1": ("k", "a", "n", "a"), "L2": ("k", "a", "n", "a"), "L3": ("k", "a", "n", "a")},
-        "C3": {"L1": ("z", "u", "m", "o"), "L2": ("z", "u", "m", "o"), "L3": ("m", "a", "l", "i")},
-        "C4": {"L1": ("q", "o", "r", "u"), "L2": ("q", "o", "r", "u"), "L3": ("s", "e", "r", "i")},
+        "C3": {
+            "L1": ("z", "u", "m", "o", "r", "i", "n"),
+            "L2": ("z", "u", "m", "o", "r", "i", "n"),
+            "L3": ("m", "a", "l", "i"),
+        },
+        "C4": {
+            "L1": ("q", "o", "r", "u", "t", "a", "n"),
+            "L2": ("q", "o", "r", "u", "t", "a", "n"),
+            "L3": ("s", "e", "r", "i"),
+        },
     }
     ws = _make_workspace(
         "item6_antigaming",
@@ -1207,8 +1215,8 @@ def test_item6_2_lexical_replacement_antigaming_guard() -> None:
             "N1": {
                 "C1": ("p", "a", "t", "a"),
                 "C2": ("k", "a", "n", "a"),
-                "C3": ("z", "u", "m", "o"),
-                "C4": ("q", "o", "r", "u"),
+                "C3": ("z", "u", "m", "o", "r", "i", "n"),
+                "C4": ("q", "o", "r", "u", "t", "a", "n"),
             },
         },
         source_clusters_by_node={
@@ -1721,11 +1729,11 @@ def test_item6_2_wanderwort_veto_and_agent_edited_leaf_lexical_replacement() -> 
         # Wanderwort: L1 has UNSHIFTED 'pata' matching L4 'pata' even though N1->L1 has p > f!
         "C_WANDER": {
             "L1": ("p", "a", "t", "a"),
-            "L2": ("k", "u", "m", "o"),
-            "L3": ("k", "u", "m", "o"),
+            "L2": ("k", "u", "m", "o", "r", "i", "n"),
+            "L3": ("k", "u", "m", "o", "r", "i", "n"),
             "L4": ("p", "a", "t", "a"),
-            "L5": ("s", "e", "l", "i"),
-            "L6": ("s", "e", "l", "i"),
+            "L5": ("s", "e", "l", "i", "m", "a", "n"),
+            "L6": ("s", "e", "l", "i", "m", "a", "n"),
         },
     }
     ws = _make_workspace(
@@ -1758,14 +1766,14 @@ def test_item6_2_wanderwort_veto_and_agent_edited_leaf_lexical_replacement() -> 
                 "C2": ("s", "a", "l", "a"),
                 "C3": ("r", "a", "n", "u"),
                 "C4": ("p", "a", "k", "a"),
-                "C_WANDER": ("k", "u", "m", "o"),
+                "C_WANDER": ("k", "u", "m", "o", "r", "i", "n"),
             },
             "N2": {
                 "C1": ("m", "a", "n", "a"),
                 "C2": ("s", "a", "l", "a"),
                 "C3": ("r", "a", "n", "u"),
                 "C4": ("p", "a", "k", "a"),
-                "C_WANDER": ("s", "e", "l", "i"),
+                "C_WANDER": ("s", "e", "l", "i", "m", "a", "n"),
             },
         },
         source_clusters_by_node={"N1": {"C_WANDER": cg_n1_w}, "N2": {"C_WANDER": cg_n2_w}},
@@ -1790,4 +1798,422 @@ def test_item6_2_wanderwort_veto_and_agent_edited_leaf_lexical_replacement() -> 
     br_n1_l1 = verify_branch_derivation(ws, "N1", "L1", failures_only=False)
     assert br_n1_l1.excluded_lexical_replacement_count == 1
     assert br_n1_l1.exact_match_rate == pytest.approx(1.0)
+
+
+# ============================================================================
+# 8. Review-Fix Regressions (B2, B1, Advisory A, Advisory B)
+# ============================================================================
+
+
+def test_b2_normal_assembly_and_commit_populate_source_cluster_by_concept() -> None:
+    """B2: Normal proto assembly & commit populate source_cluster_by_concept with all cg* IDs."""
+    concept_forms = {
+        "C1": {"L1": ("p", "a", "t", "a"), "L2": ("p", "a", "t", "a"), "L3": ("p", "a", "t", "a")},
+        "C2": {"L1": ("k", "a", "n", "a"), "L2": ("k", "a", "n", "a"), "L3": ("k", "a", "n", "a")},
+        "C3": {"L1": ("m", "o", "l", "u"), "L2": ("m", "o", "l", "u"), "L3": ("m", "o", "l", "u")},
+    }
+    ws = _make_workspace(
+        "b2_source_cluster_test",
+        ("L1", "L2", "L3"),
+        concept_forms,
+        newick="((L1,L2)N1,L3)Root;",
+    )
+    snap0 = ws.current_snapshot
+    expected_cg_by_concept = {
+        cid: next(
+            cg_id
+            for cg_id, cg in snap0.cognate_clusters.items()
+            if f"F_L1_{cid}_01" in cg.form_ids
+        )
+        for cid in ("C1", "C2", "C3")
+    }
+    assert len(expected_cg_by_concept) == 3
+
+    # 1. Assemble & commit leaf-parent internal node N1.
+    asm_n1 = workspace_test_proto_assembly(
+        WorkspaceTestProtoAssemblyArgs(node_id="N1", detail=AssemblyDetail.FULL),
+        ws,
+        "b2-asm-n1",
+    )
+    hyp_n1 = ws._node_hypotheses[asm_n1.hypothesis_id]
+    assert len(hyp_n1["source_cluster_by_concept"]) == 3
+    assert hyp_n1["source_cluster_by_concept"] == expected_cg_by_concept
+
+    commit_node_proto_lexicon(
+        CommitNodeProtoLexiconArgs(
+            rationale="Commit N1 proto-lexicon to verify persisted source_cluster_by_concept.",
+            node_id="N1",
+            hypothesis_id=asm_n1.hypothesis_id,
+        ),
+        ws,
+        "b2-commit-n1",
+    )
+    n1_committed = ws.current_snapshot.node_proto_lexicons["N1"]
+    assert len(n1_committed.source_cluster_by_concept) == 3
+    assert n1_committed.source_cluster_by_concept == expected_cg_by_concept
+
+    # 2. Assemble & commit Root (whose children are internal node N1 + leaf L3).
+    asm_root = workspace_test_proto_assembly(
+        WorkspaceTestProtoAssemblyArgs(node_id="Root", detail=AssemblyDetail.FULL),
+        ws,
+        "b2-asm-root",
+    )
+    hyp_root = ws._node_hypotheses[asm_root.hypothesis_id]
+    assert len(hyp_root["source_cluster_by_concept"]) == 3
+    assert hyp_root["source_cluster_by_concept"] == expected_cg_by_concept
+
+    commit_node_proto_lexicon(
+        CommitNodeProtoLexiconArgs(
+            rationale="Commit Root proto-lexicon using internal child N1 + leaf L3.",
+            node_id="Root",
+            hypothesis_id=asm_root.hypothesis_id,
+        ),
+        ws,
+        "b2-commit-root",
+    )
+    root_committed = ws.current_snapshot.node_proto_lexicons["Root"]
+    assert len(root_committed.source_cluster_by_concept) == 3
+    assert root_committed.source_cluster_by_concept == expected_cg_by_concept
+
+
+def test_b1_three_gate_lexical_replacement_guard_blocks_bootstrap_split_cognates_and_keeps_true_suppletion() -> None:
+    """B1: Bootstrap-split exact (*widi->*widi) & unmodeled (*pata->*hoto) cognates stay in Check-4;
+    genuine unrelated cross-clade suppletion (*sinu->*makota, NED > 0.35) is excluded cleanly."""
+    # Tree: ((L1, L2)N1, (L3, L4)N2)Root
+    # - C_ID1..C_ID3: shared exact cognates (keep >= 3 surviving concepts so anti-gaming guard doesn't fire)
+    # - C_WIDI: *widi -> *widi split into disjoint bootstrap clusters cgA != cgB -> MUST NOT exclude!
+    # - C_SHIFT: unmodeled p > h, a > o (*pata -> *hoto, NED = 0.117 <= 0.35) split into two 2-form
+    #            bootstrap clusters -> MUST NOT exclude (residual MUST be caught by Check-4)!
+    # - C_SUPPL: genuine unrelated clade innovation *sinu (L3, L4) -> *makota (L1, L2, NED = 0.458 > 0.35)
+    #            -> MUST be excluded on Root->N1 AND in verify_family_derivation!
+    concept_forms = {
+        "C_ID1": {t: ("m", "a", "n", "a") for t in ("L1", "L2", "L3", "L4")},
+        "C_ID2": {t: ("s", "a", "l", "a") for t in ("L1", "L2", "L3", "L4")},
+        "C_ID3": {t: ("r", "o", "m", "a") for t in ("L1", "L2", "L3", "L4")},
+        "C_WIDI": {t: ("w", "i", "d", "i") for t in ("L1", "L2", "L3", "L4")},
+        "C_SHIFT": {
+            "L1": ("h", "o", "t", "o"),
+            "L2": ("h", "o", "t", "o"),
+            "L3": ("p", "a", "t", "a"),
+            "L4": ("p", "a", "t", "a"),
+        },
+        "C_SUPPL": {
+            "L1": ("m", "a", "k", "o", "t", "a"),
+            "L2": ("m", "a", "k", "o", "t", "a"),
+            "L3": ("s", "i", "n", "u"),
+            "L4": ("s", "i", "n", "u"),
+        },
+    }
+    ws = _make_workspace(
+        "b1_bootstrap_split_test",
+        ("L1", "L2", "L3", "L4"),
+        concept_forms,
+        newick="((L1,L2)N1,(L3,L4)N2)Root;",
+    )
+    # Force disjoint bootstrap clusters for C_WIDI, C_SHIFT, and C_SUPPL (all origin='bootstrap')!
+    from cognate_reconstruction.schemas.workspace import CognateClusterState
+
+    def _force_bootstrap_clusters(snap, alloc):
+        next_cgs = {
+            cg_id: cg
+            for cg_id, cg in snap.cognate_clusters.items()
+            if cg.concept_id not in {"C_WIDI", "C_SHIFT", "C_SUPPL"}
+        }
+        for cid in ("C_WIDI", "C_SHIFT", "C_SUPPL"):
+            cg_n1 = alloc.next_cognate_cluster_id()
+            cg_n2 = alloc.next_cognate_cluster_id()
+            next_cgs[cg_n1] = CognateClusterState(
+                cluster_id=cg_n1,
+                concept_id=cid,
+                form_ids=(f"F_L1_{cid}_01", f"F_L2_{cid}_01"),
+                origin="bootstrap",
+                rationale="Simulated bootstrap split on N1.",
+            )
+            next_cgs[cg_n2] = CognateClusterState(
+                cluster_id=cg_n2,
+                concept_id=cid,
+                form_ids=(f"F_L3_{cid}_01", f"F_L4_{cid}_01"),
+                origin="bootstrap",
+                rationale="Simulated bootstrap split on N2.",
+            )
+        return {"cognate_clusters": next_cgs}
+
+    ws.commit_mutation(
+        "edit_cognate_clusters",
+        "Install deterministic bootstrap-split clusters for B1 regression testing.",
+        _force_bootstrap_clusters,
+    )
+    snap = ws.current_snapshot
+    cg_lookup = {
+        (cid, "N1"): next(
+            cg_id
+            for cg_id, cg in snap.cognate_clusters.items()
+            if cg.concept_id == cid and f"F_L1_{cid}_01" in cg.form_ids
+        )
+        for cid in ("C_WIDI", "C_SHIFT", "C_SUPPL")
+    }
+    cg_lookup.update(
+        {
+            (cid, "Root"): next(
+                cg_id
+                for cg_id, cg in snap.cognate_clusters.items()
+                if cg.concept_id == cid and f"F_L3_{cid}_01" in cg.form_ids
+            )
+            for cid in ("C_WIDI", "C_SHIFT", "C_SUPPL")
+        }
+    )
+
+    _commit_protos(
+        ws,
+        {
+            "Root": {
+                "C_ID1": ("m", "a", "n", "a"),
+                "C_ID2": ("s", "a", "l", "a"),
+                "C_ID3": ("r", "o", "m", "a"),
+                "C_WIDI": ("w", "i", "d", "i"),
+                "C_SHIFT": ("p", "a", "t", "a"),
+                "C_SUPPL": ("s", "i", "n", "u"),
+            },
+            "N1": {
+                "C_ID1": ("m", "a", "n", "a"),
+                "C_ID2": ("s", "a", "l", "a"),
+                "C_ID3": ("r", "o", "m", "a"),
+                "C_WIDI": ("w", "i", "d", "i"),
+                "C_SHIFT": ("h", "o", "t", "o"),
+                "C_SUPPL": ("m", "a", "k", "o", "t", "a"),
+            },
+            "N2": {
+                "C_ID1": ("m", "a", "n", "a"),
+                "C_ID2": ("s", "a", "l", "a"),
+                "C_ID3": ("r", "o", "m", "a"),
+                "C_WIDI": ("w", "i", "d", "i"),
+                "C_SHIFT": ("p", "a", "t", "a"),
+                "C_SUPPL": ("s", "i", "n", "u"),
+            },
+        },
+        source_clusters_by_node={
+            "Root": {
+                "C_WIDI": cg_lookup[("C_WIDI", "Root")],
+                "C_SHIFT": cg_lookup[("C_SHIFT", "Root")],
+                "C_SUPPL": cg_lookup[("C_SUPPL", "Root")],
+            },
+            "N1": {
+                "C_WIDI": cg_lookup[("C_WIDI", "N1")],
+                "C_SHIFT": cg_lookup[("C_SHIFT", "N1")],
+                "C_SUPPL": cg_lookup[("C_SUPPL", "N1")],
+            },
+        },
+    )
+
+    br = verify_branch_derivation(ws, "Root", "N1", failures_only=False)
+    eval_cids = {e.concept_id for e in br.entries}
+    # ONLY C_SUPPL (*sinu -> *makota, NED > 0.35, attested in L1+L2 vs L3+L4) is excluded!
+    assert br.excluded_lexical_replacement_count == 1
+    assert "C_SUPPL" not in eval_cids
+    # C_WIDI (*widi -> *widi, exact) and C_SHIFT (*pata -> *hoto, unmodeled NED <= 0.35) MUST remain!
+    assert "C_WIDI" in eval_cids
+    assert "C_SHIFT" in eval_cids
+    widi_entry = next(e for e in br.entries if e.concept_id == "C_WIDI")
+    shift_entry = next(e for e in br.entries if e.concept_id == "C_SHIFT")
+    assert widi_entry.exact_match is True
+    assert shift_entry.exact_match is False
+
+    # Same 3-gate guard in verify_family_derivation:
+    fam = verify_family_derivation(ws, failures_only=False)
+    l1_attrs = {a.concept_id: a for a in fam.leaf_attributions if a.leaf_id == "L1"}
+    assert "C_SUPPL" not in l1_attrs
+    assert "C_WIDI" in l1_attrs and l1_attrs["C_WIDI"].exact_match is True
+    assert "C_SHIFT" in l1_attrs and l1_attrs["C_SHIFT"].exact_match is False
+    assert l1_attrs["C_SHIFT"].first_diverging_branch == "Root->N1"
+
+    # Leaf branch guard: a bootstrap-only leaf cluster with NED > 0.35 is NOT excluded until
+    # explicitly given non-bootstrap provenance (agent_edited / human_steered / semantic_shift).
+    concept_forms_leaf = {
+        "C1": {t: ("m", "a", "n", "a") for t in ("L1", "L2", "L3")},
+        "C2": {t: ("s", "a", "l", "a") for t in ("L1", "L2", "L3")},
+        "C3": {t: ("r", "o", "m", "a") for t in ("L1", "L2", "L3")},
+        "C4": {
+            "L1": ("m", "a", "k", "o", "t", "a"),
+            "L2": ("s", "i", "n", "u"),
+            "L3": ("m", "a", "k", "o", "t", "a"),
+        },
+    }
+    ws_leaf = _make_workspace(
+        "b1_leaf_bootstrap_test",
+        ("L1", "L2", "L3"),
+        concept_forms_leaf,
+        newick="(L1,L2,L3)Root;",
+    )
+    snap_l = ws_leaf.current_snapshot
+    cg_sinu = next(
+        cg_id for cg_id, cg in snap_l.cognate_clusters.items() if "F_L2_C4_01" in cg.form_ids
+    )
+    cg_makota = next(
+        cg_id for cg_id, cg in snap_l.cognate_clusters.items() if "F_L1_C4_01" in cg.form_ids
+    )
+    assert cg_sinu != cg_makota
+    assert snap_l.cognate_clusters[cg_sinu].origin == "bootstrap"
+    assert snap_l.cognate_clusters[cg_makota].origin == "bootstrap"
+    _commit_protos(
+        ws_leaf,
+        {
+            "Root": {
+                "C1": ("m", "a", "n", "a"),
+                "C2": ("s", "a", "l", "a"),
+                "C3": ("r", "o", "m", "a"),
+                "C4": ("s", "i", "n", "u"),
+            }
+        },
+        source_clusters_by_node={"Root": {"C4": cg_sinu}},
+    )
+    # Multi-form bootstrap cluster on leaf L1 MUST NOT be excluded without non-bootstrap provenance!
+    br_leaf_boot = verify_branch_derivation(ws_leaf, "Root", "L1", failures_only=False)
+    assert br_leaf_boot.excluded_lexical_replacement_count == 0
+    assert any(e.concept_id == "C4" and not e.exact_match for e in br_leaf_boot.entries)
+
+    # Once explicitly marked agent_edited via edit_cognate_clusters, Gate 3 passes and C4 excludes!
+    edit_cognate_clusters(
+        ws_leaf,
+        rationale="Confirm L1 C4 'makota' as non-cognate leaf lexical replacement.",
+        concept_id="C4",
+        action="eject_false_cognate",
+        form_ids=("F_L1_C4_01",),
+    )
+    br_leaf_edited = verify_branch_derivation(ws_leaf, "Root", "L1", failures_only=False)
+    assert br_leaf_edited.excluded_lexical_replacement_count == 1
+    assert all(e.concept_id != "C4" for e in br_leaf_edited.entries)
+
+
+def test_advisory_a_bounded_engine_and_dominant_cluster_caching() -> None:
+    """Advisory A: _compile_workspace_forward_engine and _dominant_cluster_for_internal_child
+    cache per (id(workspace), snap.rev) with bounded size <= 8 and invalidate on rev advance."""
+    from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        _DOMINANT_CLUSTER_CACHE,
+        _WORKSPACE_CACHE_MAXSIZE,
+        _WORKSPACE_ENGINE_CACHE,
+        _compile_workspace_forward_engine,
+    )
+
+    concept_forms = {
+        "C1": {"L1": ("f", "a", "t", "a"), "L2": ("p", "a", "t", "a"), "L3": ("p", "a", "t", "a")},
+        "C2": {"L1": ("k", "a", "n", "a"), "L2": ("k", "a", "n", "a"), "L3": ("k", "a", "n", "a")},
+    }
+    ws = _make_workspace(
+        "advisory_a_cache_test",
+        ("L1", "L2", "L3"),
+        concept_forms,
+        newick="((L1,L2)N1,L3)Root;",
+    )
+    edit_branch_rules(
+        EditBranchRulesArgs(
+            rationale="Install p > f on N1->L1 to test engine caching.",
+            parent_id="N1",
+            child_id="L1",
+            action="batch_set",
+            rules=(
+                OrderedSoundRuleSpec(rationale="Labial spirantization.", rule_id="R1", dsl="p > f / _"),
+            ),
+        ),
+        ws,
+        "adv-a-r1",
+    )
+    # Commit legacy-style proto lexicon WITHOUT source_cluster_by_concept.
+    _commit_protos(ws, {"N1": {"C1": ("p", "a", "t", "a"), "C2": ("k", "a", "n", "a")}})
+
+    eng1, comp1 = _compile_workspace_forward_engine(ws)
+    eng2, comp2 = _compile_workspace_forward_engine(ws)
+    assert eng1 is eng2
+    assert comp1 is comp2
+
+    cg_first = _dominant_cluster_for_internal_child(ws, "N1", "C1")
+    cg_second = _dominant_cluster_for_internal_child(ws, "N1", "C1")
+    assert cg_first is not None and cg_first == cg_second
+    assert (id(ws), ws.current_snapshot.rev) in _DOMINANT_CLUSTER_CACHE
+
+    # Mutating workspace advances snap.rev and invalidates the old cache entry cleanly!
+    old_rev = ws.current_snapshot.rev
+    edit_branch_rules(
+        EditBranchRulesArgs(
+            rationale="Add a second rule on N1->L1 to advance snapshot revision.",
+            parent_id="N1",
+            child_id="L1",
+            action="append",
+            rules=(
+                OrderedSoundRuleSpec(rationale="Dental lenition.", rule_id="R2", dsl="t > d / $VOWEL _ $VOWEL"),
+            ),
+        ),
+        ws,
+        "adv-a-r2",
+    )
+    assert ws.current_snapshot.rev > old_rev
+    eng3, _ = _compile_workspace_forward_engine(ws)
+    assert eng3 is not eng1
+
+    # Bounded LRU/FIFO cap: creating > _WORKSPACE_CACHE_MAXSIZE workspaces never exceeds maxsize.
+    extra_workspaces = []
+    for i in range(_WORKSPACE_CACHE_MAXSIZE + 4):
+        w_i = _make_workspace(
+            f"adv_a_bound_{i}",
+            ("L1", "L2", "L3"),
+            concept_forms,
+            newick="((L1,L2)N1,L3)Root;",
+        )
+        _commit_protos(w_i, {"N1": {"C1": ("p", "a", "t", "a")}})
+        _compile_workspace_forward_engine(w_i)
+        _dominant_cluster_for_internal_child(w_i, "N1", "C1")
+        extra_workspaces.append(w_i)
+    assert len(_WORKSPACE_ENGINE_CACHE) <= _WORKSPACE_CACHE_MAXSIZE
+    assert len(_DOMINANT_CLUSTER_CACHE) <= _WORKSPACE_CACHE_MAXSIZE
+
+
+def test_advisory_b_mark_borrowing_inherited_reverts_propagated_clade_sisters() -> None:
+    """Advisory B: Reverting a clade-level loan to 'inherited' also reverts co-propagated sisters."""
+    ws = _build_clade_loan_workspace()
+
+    # 1. Mark clade-level borrowing on F_L3_C_LOAN_01 -> auto-propagates to F_L4_C_LOAN_01.
+    mb_add = mark_borrowing(
+        ws,
+        rationale="Mark clade-level borrowing on N_Sub for C_LOAN from L1.",
+        form_id="F_L3_C_LOAN_01",
+        status="borrowed",
+        donor="L1",
+        recipient_node_id="N_Sub",
+    )
+    assert mb_add.propagated_sister_form_ids == ("F_L4_C_LOAN_01",)
+    assert mb_add.reverted_sister_form_ids == ()
+    assert "F_L3_C_LOAN_01" in ws.current_snapshot.borrowings
+    assert "F_L4_C_LOAN_01" in ws.current_snapshot.borrowings
+
+    # Also mark an independent leaf-level borrowing on another concept under N_Sub (must NOT be touched!).
+    mark_borrowing(
+        ws,
+        rationale="Mark unrelated leaf-level borrowing on L4 C_REPL to verify scoping.",
+        form_id="F_L4_C_REPL_01",
+        status="borrowed",
+        donor="?",
+        recipient_node_id=None,
+    )
+
+    # 2. Revert F_L3_C_LOAN_01 to status='inherited' -> MUST also revert sister F_L4_C_LOAN_01!
+    mb_rev = mark_borrowing(
+        ws,
+        rationale="Revert clade-level borrowing on F_L3_C_LOAN_01 back to inherited.",
+        form_id="F_L3_C_LOAN_01",
+        status="inherited",
+    )
+    assert mb_rev.action == "reverted_to_inherited"
+    assert mb_rev.reverted_sister_form_ids == ("F_L4_C_LOAN_01",)
+    assert "reverted_sisters=['F_L4_C_LOAN_01']" in mb_rev.summary
+    snap_after = ws.current_snapshot
+    assert "F_L3_C_LOAN_01" not in snap_after.borrowings
+    assert "F_L4_C_LOAN_01" not in snap_after.borrowings
+    # Independent leaf-level borrowing on C_REPL stays intact!
+    assert "F_L4_C_REPL_01" in snap_after.borrowings
+
+    # Both L3 and L4 C_LOAN forms are once again active above N_Sub!
+    l3_forms, _ = resolve_leaf_active_forms(ws, "L3", exclude_borrowed=True, observer_node_id="Root")
+    l4_forms, _ = resolve_leaf_active_forms(ws, "L4", exclude_borrowed=True, observer_node_id="Root")
+    assert "C_LOAN" in l3_forms
+    assert "C_LOAN" in l4_forms
+
 

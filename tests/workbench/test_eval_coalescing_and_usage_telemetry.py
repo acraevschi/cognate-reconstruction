@@ -480,11 +480,13 @@ def test_coalescing_expands_1to1_match_and_counts_remaining_fp_units() -> None:
     )
 
     # Strict 1-to-1: r_p matches (Dice 8/10 = 0.80); r_t & r_fp are FPs; natural_class_f1 stays per-1-to-1!
+    # Because residual absorption expanded R_PT to 2 constituent rules (was_expanded=True),
+    # series_generalization_rate MUST be 0.0 (series was split across 2 rules, not generalized into 1).
     assert ev.rule_extension_overall.true_positives == 1
     assert ev.rule_extension_overall.false_positives == 2
     assert ev.rule_extension_overall.precision == pytest.approx(1.0 / 3.0)
     assert ev.natural_class_generalization_f1 == pytest.approx(2.0 / 3.0)
-    assert ev.series_generalization_rate == pytest.approx(1.0)
+    assert ev.series_generalization_rate == pytest.approx(0.0)
 
     # Coalesced: {r_p, r_t} counts as 1 unit + r_fp counts as 1 unmatched unit => 2 total units
     assert ev.coalesced_matched_truth_count == 1
@@ -499,6 +501,117 @@ def test_coalescing_expands_1to1_match_and_counts_remaining_fp_units() -> None:
     assert ev.coalesced_matches[0].similarity == pytest.approx(1.0)
     assert ev.coalesced_inferred_to_true_rule_map["r_t"] == "N01->tL01:R_PT"
     assert "r_fp" not in ev.coalesced_inferred_to_true_rule_map
+
+
+def test_advisory_c_series_generalization_rate_zero_when_1to1_match_expanded_and_one_when_unified() -> None:
+    """Advisory C: 1 of 3 series members matching ~0.52 in 1-to-1 + residual absorption of a 2nd atomic
+    rule yields series_generalization_rate == 0.0; only an unexpanded 1-to-1 series rule scores 1.0."""
+    # 11 forms (4 p, 4 t, 3 k): r_p alone has Dice = 2*4 / (4 + 11) = 8/15 = 0.5333 >= 0.50 (matches 1-to-1!)
+    # and residual absorption absorbs r_t -> was_expanded=True, 2 constituents -> series_generalization_rate == 0.0!
+    proto_forms = {
+        "C1": ("a", "p", "a"),
+        "C2": ("o", "p", "o"),
+        "C3": ("e", "p", "e"),
+        "C4": ("u", "p", "u"),
+        "C5": ("a", "t", "a"),
+        "C6": ("o", "t", "o"),
+        "C7": ("e", "t", "e"),
+        "C8": ("u", "t", "u"),
+        "C9": ("a", "k", "a"),
+        "C10": ("o", "k", "o"),
+        "C11": ("e", "k", "e"),
+    }
+    series_truth_rule = SynthPhyloBranchRule(
+        rule_id="R_PTK",
+        branch_id="N01->tL01",
+        step_order=0,
+        time_from_root_ky=1.5,
+        rule_family="voicing",
+        dsl_projection="{p, t, k} > {b, d, g} / $VOWEL _ $VOWEL",
+        target_symbols=("p", "t", "k"),
+        explicit_mapping={"p": "b", "t": "d", "k": "g"},
+        syllable_position="intervocalic",
+    )
+    truth = _build_series_truth_bundle(
+        rules=(series_truth_rule,),
+        proto_forms_map=proto_forms,
+    )
+
+    split_rules = (
+        InferredBranchRule(
+            rule_id="r_p",
+            parent_id="N01",
+            child_id="tL01",
+            step_order=0,
+            dsl="p > b / $VOWEL _ $VOWEL",
+            target_symbols=("p",),
+            affected_form_changes=(
+                RuleFormChange(concept_id="C1", source_segment="p", target_segment="b"),
+                RuleFormChange(concept_id="C2", source_segment="p", target_segment="b"),
+                RuleFormChange(concept_id="C3", source_segment="p", target_segment="b"),
+                RuleFormChange(concept_id="C4", source_segment="p", target_segment="b"),
+            ),
+        ),
+        InferredBranchRule(
+            rule_id="r_t",
+            parent_id="N01",
+            child_id="tL01",
+            step_order=1,
+            dsl="t > d / $VOWEL _ $VOWEL",
+            target_symbols=("t",),
+            affected_form_changes=(
+                RuleFormChange(concept_id="C5", source_segment="t", target_segment="d"),
+                RuleFormChange(concept_id="C6", source_segment="t", target_segment="d"),
+                RuleFormChange(concept_id="C7", source_segment="t", target_segment="d"),
+                RuleFormChange(concept_id="C8", source_segment="t", target_segment="d"),
+            ),
+        ),
+    )
+
+    ev_split = evaluate_branch_rules_axis(
+        truth=truth,
+        inferred_rules=split_rules,
+        branch_to_true_path={("N01", "tL01"): ("N01->tL01",)},
+        inferred_node_proto_forms={"N01": proto_forms},
+        matched_node_map={"N01": "N01", "tL01": "tL01"},
+    )
+    assert ev_split.rule_extension_overall.true_positives == 1
+    assert ev_split.matched_rules[0].similarity == pytest.approx(8.0 / 15.0)
+    assert len(ev_split.coalesced_matches) == 1
+    assert ev_split.coalesced_matches[0].was_expanded is True
+    assert ev_split.coalesced_matches[0].constituent_rule_ids == ("r_p", "r_t")
+    assert ev_split.series_generalization_rate == pytest.approx(0.0)
+
+    # Single unified series rule -> not expanded (1 constituent) -> series_generalization_rate == 1.0!
+    unified_rule = (
+        InferredBranchRule(
+            rule_id="r_ptk",
+            parent_id="N01",
+            child_id="tL01",
+            step_order=0,
+            dsl="{p, t, k} > {b, d, g} / $VOWEL _ $VOWEL",
+            target_symbols=("p", "t", "k"),
+            affected_form_changes=tuple(
+                RuleFormChange(
+                    concept_id=cid,
+                    source_segment=segs[1],
+                    target_segment={"p": "b", "t": "d", "k": "g"}[segs[1]],
+                )
+                for cid, segs in proto_forms.items()
+            ),
+        ),
+    )
+    ev_unified = evaluate_branch_rules_axis(
+        truth=truth,
+        inferred_rules=unified_rule,
+        branch_to_true_path={("N01", "tL01"): ("N01->tL01",)},
+        inferred_node_proto_forms={"N01": proto_forms},
+        matched_node_map={"N01": "N01", "tL01": "tL01"},
+    )
+    assert len(ev_unified.coalesced_matches) == 1
+    assert ev_unified.coalesced_matches[0].was_expanded is False
+    assert ev_unified.coalesced_matches[0].constituent_rule_ids == ("r_ptk",)
+    assert ev_unified.series_generalization_rate == pytest.approx(1.0)
 
 
 def test_coalescing_anti_gaming_gates_and_single_target_series_rate_none() -> None:

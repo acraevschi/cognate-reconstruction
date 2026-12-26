@@ -1345,6 +1345,17 @@ def _evaluate_borrowing_axis(
         recipient_true_leaf: str,
         donor_raw: str,
     ) -> float | None:
+        """Resolve an inferred rule reference to its matched truth rule's timestamp (ky from root).
+
+        Lookup checks strict 1-to-1 Hungarian matches (``inferred_to_true_rule_map``) first,
+        then falls back to post-Hungarian coalesced constituent matches
+        (``coalesced_inferred_to_true_rule_map``) so borrowing stratum brackets
+        (``after_rule`` / ``before_rule``) can still resolve timestamps when a multi-target
+        truth series rule was decomposed into multiple atomic inferred rules. Note: when
+        re-scoring historical runs with decomposed series rules, this coalesced timestamp
+        fallback intentionally increases borrowing-timing coverage relative to strict 1-to-1
+        lookup alone.
+        """
         def _lookup_rule_map(key: str) -> str | None:
             if key in rules_eval.inferred_to_true_rule_map:
                 return rules_eval.inferred_to_true_rule_map[key]
