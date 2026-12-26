@@ -2385,40 +2385,43 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
 
         _write_json(args.output, hier_result.model_dump_json(indent=2))
         summary_path = Path(args.output).expanduser().with_name("run_summary.json")
-        summary_payload = {
-            "mode": "blind-workspace",
-            "hierarchical": True,
-            "hierarchical_threshold": hierarchical_threshold,
-            "run_id": run_id,
-            "dataset_id": wordlist_input.dataset_id,
-            "configuration_sha256": configuration_sha256,
-            "final_rev": hier_result.final_rev,
-            "turn_count": hier_result.total_turn_count,
-            "tool_call_count": hier_result.total_tool_call_count,
-            "finalized": hier_result.finalized,
-            "total_cost_usd": hier_total_cost,
-            "elapsed_seconds": hier_elapsed,
-            "usage_totals": hier_usage_totals.model_dump(mode="json"),
-            "subsession_count": len(hier_result.subsession_records),
-            "untouched_isolate_count": (
-                len(hier_result.triage_partition.untouched_isolates)
-                if hier_result.triage_partition is not None
-                else 0
-            ),
-            "promoted_proto_revision_count": (
-                len(hier_orch.stitched_workspace.current_snapshot.promoted_proto_revisions)
-                if hier_orch.stitched_workspace is not None
-                else 0
-            ),
-            "final_r07_passed": (
-                hier_result.substance_v2_report.passed
-                if hier_result.substance_v2_report is not None
-                else False
-            ),
-            "manifest_path": hier_result.manifest_path,
-            "submission_path": hier_result.submission_path,
-            "audit_report_path": hier_result.audit_report_path,
-        }
+        summary_payload = _with_reasoning_history(
+            {
+                "mode": "blind-workspace",
+                "hierarchical": True,
+                "hierarchical_threshold": hierarchical_threshold,
+                "run_id": run_id,
+                "dataset_id": wordlist_input.dataset_id,
+                "configuration_sha256": configuration_sha256,
+                "final_rev": hier_result.final_rev,
+                "turn_count": hier_result.total_turn_count,
+                "tool_call_count": hier_result.total_tool_call_count,
+                "finalized": hier_result.finalized,
+                "total_cost_usd": hier_total_cost,
+                "elapsed_seconds": hier_elapsed,
+                "usage_totals": hier_usage_totals.model_dump(mode="json"),
+                "subsession_count": len(hier_result.subsession_records),
+                "untouched_isolate_count": (
+                    len(hier_result.triage_partition.untouched_isolates)
+                    if hier_result.triage_partition is not None
+                    else 0
+                ),
+                "promoted_proto_revision_count": (
+                    len(hier_orch.stitched_workspace.current_snapshot.promoted_proto_revisions)
+                    if hier_orch.stitched_workspace is not None
+                    else 0
+                ),
+                "final_r07_passed": (
+                    hier_result.substance_v2_report.passed
+                    if hier_result.substance_v2_report is not None
+                    else False
+                ),
+                "manifest_path": hier_result.manifest_path,
+                "submission_path": hier_result.submission_path,
+                "audit_report_path": hier_result.audit_report_path,
+            },
+            getattr(provider, "reasoning_decision", None),
+        )
         _write_json(str(summary_path), json.dumps(summary_payload, indent=2))
         return
 
@@ -2590,28 +2593,31 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
     session_usage_totals = getattr(session_result, "usage_totals", None)
     if session_usage_totals is None:
         session_usage_totals = SessionUsageTotals()
-    summary_payload = {
-        "mode": "blind-workspace",
-        "run_id": run_id,
-        "dataset_id": wordlist_input.dataset_id,
-        "configuration_sha256": configuration_sha256,
-        "final_rev": session_result.final_rev,
-        "turn_count": session_result.turn_count,
-        "tool_call_count": session_result.tool_call_count,
-        "finalized": session_result.finalized,
-        "total_cost_usd": float(getattr(session_result, "total_cost_usd", 0.0)),
-        "elapsed_seconds": float(getattr(session_result, "elapsed_seconds", 0.0)),
-        "usage_totals": session_usage_totals.model_dump(mode="json"),
-        "compaction_watermark_tokens": effective_watermark,
-        "compaction": session_result.compaction_telemetry.model_dump(mode="json"),
-        "tool_bpt_state": session_result.tool_bpt_state.model_dump(mode="json"),
-        "effective_limits": {
-            "max_turns": eff_max_turns,
-            "max_tool_calls": eff_max_tool_calls,
-            "max_run_seconds": args.max_run_seconds,
-            "max_total_cost_usd": args.max_total_cost_usd,
+    summary_payload = _with_reasoning_history(
+        {
+            "mode": "blind-workspace",
+            "run_id": run_id,
+            "dataset_id": wordlist_input.dataset_id,
+            "configuration_sha256": configuration_sha256,
+            "final_rev": session_result.final_rev,
+            "turn_count": session_result.turn_count,
+            "tool_call_count": session_result.tool_call_count,
+            "finalized": session_result.finalized,
+            "total_cost_usd": float(getattr(session_result, "total_cost_usd", 0.0)),
+            "elapsed_seconds": float(getattr(session_result, "elapsed_seconds", 0.0)),
+            "usage_totals": session_usage_totals.model_dump(mode="json"),
+            "compaction_watermark_tokens": effective_watermark,
+            "compaction": session_result.compaction_telemetry.model_dump(mode="json"),
+            "tool_bpt_state": session_result.tool_bpt_state.model_dump(mode="json"),
+            "effective_limits": {
+                "max_turns": eff_max_turns,
+                "max_tool_calls": eff_max_tool_calls,
+                "max_run_seconds": args.max_run_seconds,
+                "max_total_cost_usd": args.max_total_cost_usd,
+            },
         },
-    }
+        getattr(provider, "reasoning_decision", None),
+    )
     _write_json(str(summary_path), json.dumps(summary_payload, indent=2))
 
 

@@ -21,6 +21,7 @@ from cognate_reconstruction.phonology.features import (
     is_tone_token,
     is_vowel_segment,
     sequence_feature_ned,
+    strip_stress_marks,
 )
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
@@ -69,16 +70,27 @@ def _shannon_entropy(counts: Counter[str]) -> float:
     return -sum((c / total) * math.log2(c / total) for c in counts.values() if c > 0)
 
 
-def _strip_boundaries(segments: Sequence[str]) -> tuple[str, ...]:
-    return tuple(tok for tok in segments if tok not in MORPHOLOGICAL_BOUNDARY_TOKENS)
+def _normalize_segment_token(tok: str | None) -> str | None:
+    """Return stress-stripped non-boundary, non-tone segment token, or ``None``."""
+    if tok is None or tok in MORPHOLOGICAL_BOUNDARY_TOKENS or is_tone_token(tok):
+        return None
+    cleaned = strip_stress_marks(tok)
+    if (
+        not cleaned
+        or cleaned in MORPHOLOGICAL_BOUNDARY_TOKENS
+        or is_tone_token(cleaned)
+    ):
+        return None
+    return cleaned
 
 
 def _clean_non_tone(segments: Sequence[str]) -> tuple[str, ...]:
-    return tuple(
-        tok
-        for tok in segments
-        if tok not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(tok)
-    )
+    out: list[str] = []
+    for tok in segments:
+        cleaned = _normalize_segment_token(tok)
+        if cleaned is not None:
+            out.append(cleaned)
+    return tuple(out)
 
 
 def _prev_vowel_before_penult(word: Sequence[str]) -> str | None:
@@ -391,10 +403,14 @@ def compute_child_conservatism_reports(
     # Compute correspondence collapse ratio from sister correspondence tuples.
     collapse_ratio_by_taxon: dict[str, float] = {tid: 0.0 for tid in ordered_taxa}
     if correspondence_tuples and len(ordered_taxa) >= 2:
+        normalized_tuples = [
+            tuple(_normalize_segment_token(cell) for cell in tup)
+            for tup in correspondence_tuples
+        ]
         for idx, tid in enumerate(ordered_taxa):
             reflex_to_others: dict[str, set[tuple[str | None, ...]]] = defaultdict(set)
             total_non_null = 0
-            for tup in correspondence_tuples:
+            for tup in normalized_tuples:
                 if idx >= len(tup):
                     continue
                 val = tup[idx]
@@ -560,9 +576,7 @@ def compute_marginal_segment_profiles(
 
     for tid in sorted(forms_by_taxon):
         for concept_id, raw_segs in forms_by_taxon[tid]:
-            for tok in _strip_boundaries(raw_segs):
-                if is_tone_token(tok):
-                    continue
+            for tok in _clean_non_tone(raw_segs):
                 grand_total += 1
                 seg_total_counts[tok] += 1
                 seg_taxa[tok].add(tid)

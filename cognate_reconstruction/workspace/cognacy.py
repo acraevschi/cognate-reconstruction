@@ -35,6 +35,7 @@ from cognate_reconstruction.forward.verifier import _stress_aware_segmental_ned
 from cognate_reconstruction.phonology.features import (
     is_consonant_segment,
     sequence_feature_ned,
+    strip_stress_marks,
 )
 from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
 from cognate_reconstruction.schemas.cognacy import (
@@ -1225,7 +1226,11 @@ def inspect_cognate_candidates(
     taxon_seg_form_counts: dict[str, Counter[str]] = defaultdict(Counter)
     taxon_total_tokens: Counter[str] = Counter()
     for rf in by_fid.values():
-        phon = rf.phonetic_segments
+        phon = tuple(
+            cleaned
+            for tok in rf.phonetic_segments
+            if (cleaned := strip_stress_marks(tok))
+        )
         if not phon:
             continue
         taxon_total_tokens[rf.taxon_id] += len(phon)
@@ -1240,8 +1245,13 @@ def inspect_cognate_candidates(
         ):
             continue
         m_phon = m.phonetic_segments
+        m_phon_norm = tuple(
+            cleaned
+            for tok in m_phon
+            if (cleaned := strip_stress_marks(tok))
+        )
         rec_total = taxon_total_tokens.get(m.taxon_id, 0)
-        if not m_phon or rec_total <= 0:
+        if not m_phon_norm or rec_total <= 0:
             continue
         same_concept_others = [
             other
@@ -1254,7 +1264,7 @@ def inspect_cognate_candidates(
         best_asym: (
             tuple[float, int, str, int, int, float, ResolvedNodeForm, int, float] | None
         ) = None
-        for seg in dict.fromkeys(m_phon):
+        for seg in dict.fromkeys(m_phon_norm):
             rec_forms = taxon_seg_form_counts[m.taxon_id].get(seg, 0)
             rec_toks = taxon_seg_token_counts[m.taxon_id].get(seg, 0)
             rec_freq = rec_toks / float(rec_total)
@@ -1285,7 +1295,14 @@ def inspect_cognate_candidates(
                 )
                 if p_enrich > 0.065:
                     continue
-                d_ned = round(sequence_feature_ned(m_phon, donor_rf.phonetic_segments), 6)
+                donor_phon_norm = tuple(
+                    cleaned
+                    for tok in donor_rf.phonetic_segments
+                    if (cleaned := strip_stress_marks(tok))
+                )
+                if not donor_phon_norm:
+                    continue
+                d_ned = round(sequence_feature_ned(m_phon_norm, donor_phon_norm), 6)
                 if d_ned > 0.15:
                     continue
                 cand_tuple = (

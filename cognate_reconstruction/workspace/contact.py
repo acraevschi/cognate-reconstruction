@@ -37,6 +37,7 @@ from cognate_reconstruction.evaluation.metrics import normalized_edit_distance
 from cognate_reconstruction.phonology.features import (
     reattach_standalone_stress_tokens,
     sequence_feature_ned,
+    strip_stress_marks,
 )
 from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
@@ -884,7 +885,11 @@ def check_loan_stratum(
         break
 
     # Exotic segment signals via revision-cached MarginalSegmentProfile
-    obs_seg_set = set(observed_phon)
+    obs_seg_set = {
+        cleaned
+        for tok in observed_phon
+        if (cleaned := strip_stress_marks(tok))
+    }
     exotic_signals = tuple(
         mp for mp in ctx.all_marginals if mp.segment in obs_seg_set
     )

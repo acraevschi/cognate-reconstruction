@@ -2210,16 +2210,22 @@ class FamilySessionOrchestrator:
 
         latest_snap, delta_journal, id_counters = self.workspace.export_checkpoint_state()
         stored_hyps, units_v3_maps = self.workspace.export_runtime_state()
+        active_call_ids = {
+            call.call_id
+            for message in self._messages.prompt
+            for call in message.tool_calls
+        }
         provider_thought_signatures: dict[str, str] = {}
         export_signatures = getattr(self.provider, "export_thought_signatures", None)
         if callable(export_signatures):
-            active_call_ids = {
-                call.call_id
-                for message in self._messages.prompt
-                for call in message.tool_calls
-            }
             provider_thought_signatures = dict(
                 export_signatures(active_call_ids=active_call_ids)
+            )
+        provider_reasoning_history: dict[str, tuple[str, int]] = {}
+        export_reasoning = getattr(self.provider, "export_reasoning_history", None)
+        if callable(export_reasoning):
+            provider_reasoning_history = dict(
+                export_reasoning(active_call_ids=active_call_ids)
             )
         return WorkspaceSessionCheckpoint(
             dataset_id=self.workspace.dataset_id,
@@ -2255,6 +2261,7 @@ class FamilySessionOrchestrator:
             stored_node_hypotheses=stored_hyps,
             units_v3_id_maps=units_v3_maps,
             provider_thought_signatures=provider_thought_signatures,
+            provider_reasoning_history=provider_reasoning_history,
             cumulative_cost_usd=round(self._total_cost_usd, 6),
             cumulative_elapsed_seconds=round(self._elapsed_seconds(), 4),
             usage_totals=self._usage_totals,
@@ -2403,6 +2410,14 @@ class FamilySessionOrchestrator:
         )
         if persisted_signatures and callable(restore_signatures):
             restore_signatures(persisted_signatures)
+        persisted_reasoning = getattr(
+            session_state, "provider_reasoning_history", None
+        )
+        restore_reasoning = getattr(
+            orch.provider, "restore_reasoning_history", None
+        )
+        if persisted_reasoning and callable(restore_reasoning):
+            restore_reasoning(persisted_reasoning)
         orch._turn_count = int(session_state.turn_count)
         orch._tool_call_count = int(session_state.tool_call_count)
         base_cost = float(getattr(session_state, "cumulative_cost_usd", 0.0) or 0.0)

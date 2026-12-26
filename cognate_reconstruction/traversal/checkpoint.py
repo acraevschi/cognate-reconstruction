@@ -77,6 +77,9 @@ class WorkspaceSessionCheckpoint(WorkbenchModel):
         default_factory=dict
     )
     provider_thought_signatures: dict[str, str] = Field(default_factory=dict)
+    provider_reasoning_history: dict[str, tuple[str, int]] = Field(
+        default_factory=dict
+    )
     cumulative_cost_usd: NonNegativeFloat = 0.0
     cumulative_elapsed_seconds: NonNegativeFloat = 0.0
     usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)

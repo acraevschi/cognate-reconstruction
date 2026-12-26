@@ -35,6 +35,7 @@ from cognate_reconstruction.phonology.conservatism import (
     compute_child_conservatism_reports,
     compute_marginal_segment_profiles,
 )
+from cognate_reconstruction.phonology.features import strip_stress_marks
 from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine, ParsedForwardRule
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.phoneme_classes import (
@@ -707,7 +708,11 @@ def compile_promoted_clade_dossier(
             if not rf_phon or (primary_segs is not None and rf_phon == primary_phon):
                 continue
             excluded_from_majority = bool(maj_fids) and (rf.form_id not in maj_fids)
-            has_relic_seg = any(seg in relic_candidate_segments for seg in rf_phon)
+            has_relic_seg = any(
+                (cleaned := strip_stress_marks(seg))
+                and cleaned in relic_candidate_segments
+                for seg in rf_phon
+            )
             preserves_eroded_material = (
                 rf.taxon_id in recommended_witness_taxa
                 and has_eroding_sister

@@ -368,10 +368,13 @@ class LiteLLMProvider:
         # `GEMINI_SKIP_THOUGHT_SIGNATURE` to `tool_calls[0]` explicitly because
         # LiteLLM does not inject it automatically.
         self._thought_signatures: dict[str, str] = {}
-        # Same keying and the same resume caveat: the text of one response's
+        # Same keying as `_thought_signatures`: the text of one response's
         # reasoning and its reported token count, under its first call's ID.
         # Only responses that made a call are kept; a response that spent its
         # budget thinking and called nothing is not worth its tokens again.
+        # Checkpoints persist and restore this map via
+        # `export_reasoning_history` / `restore_reasoning_history` so resumed
+        # sessions keep their exact post-resume KV prefix.
         self._reasoning: dict[str, tuple[str, int]] = {}
 
     def export_thought_signatures(
@@ -400,6 +403,46 @@ class LiteLLMProvider:
                 and signature
             ):
                 self._thought_signatures[call_id] = signature
+
+    def export_reasoning_history(
+        self,
+        active_call_ids: AbstractSet[str] | None = None,
+    ) -> dict[str, tuple[str, int]]:
+        """Export recorded reasoning entries, optionally pruned to active call IDs."""
+        if active_call_ids is None:
+            return {
+                call_id: (text, int(tokens))
+                for call_id, (text, tokens) in self._reasoning.items()
+            }
+        return {
+            call_id: (text, int(tokens))
+            for call_id, (text, tokens) in self._reasoning.items()
+            if call_id in active_call_ids
+        }
+
+    def restore_reasoning_history(
+        self,
+        history: Mapping[str, tuple[str, int]] | Mapping[str, Sequence[Any]],
+    ) -> None:
+        """Restore previously exported reasoning entries into this adapter."""
+        for call_id, entry in history.items():
+            if (
+                not isinstance(call_id, str)
+                or not call_id
+                or not isinstance(entry, Sequence)
+                or isinstance(entry, (str, bytes, bytearray))
+                or len(entry) != 2
+            ):
+                continue
+            text, tokens = entry[0], entry[1]
+            if (
+                isinstance(text, str)
+                and text.strip()
+                and isinstance(tokens, int)
+                and not isinstance(tokens, bool)
+                and tokens >= 0
+            ):
+                self._reasoning[call_id] = (text, tokens)
 
     def _tool_call_payload(
         self,
