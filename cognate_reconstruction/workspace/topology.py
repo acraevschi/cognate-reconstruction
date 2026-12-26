@@ -21,7 +21,10 @@ Operates atomically on ``FamilyWorkspace`` with ZERO numeric branch lengths:
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import math
+import re
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -36,9 +39,29 @@ from cognate_reconstruction.alignment.short_ids import (
     format_pattern_id,
     validate_branch_rule_id,
 )
+from cognate_reconstruction.phonology.features import (
+    BUILTIN_BIPA_NATURAL_CLASSES,
+    STRESS_MARKS,
+    apply_feature_delta,
+    has_stress_mark,
+    is_tone_token,
+    is_vowel_segment,
+    parse_feature_spec,
+    reattach_standalone_stress_tokens,
+    segment_matches_builtin_class,
+    segment_matches_features,
+    strip_stress_marks,
+)
 from cognate_reconstruction.rules.forward_engine import (
     is_stress_shift_dsl,
     is_syllable_grammar_dsl,
+    parse_forward_rule,
+)
+from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
+from cognate_reconstruction.schemas.forward import (
+    ForwardRuleOperation,
+    ForwardTokenMatcher,
+    ProsodicTier,
 )
 from cognate_reconstruction.schemas.lexicon import LanguageLexicon, LexicalForm
 from cognate_reconstruction.schemas.wordlist_input import InputForm
@@ -226,7 +249,9 @@ def _norm_tok(token: str) -> str:
 def _is_vowel(token: str | None) -> bool:
     if not token:
         return False
-    base = _norm_tok(token)
+    base = strip_stress_marks(_norm_tok(token))
+    if not base:
+        return False
     if base in _VOWELS:
         return True
     return base[0] in _VOWELS
@@ -235,7 +260,9 @@ def _is_vowel(token: str | None) -> bool:
 def _is_front_vowel(token: str | None) -> bool:
     if not token:
         return False
-    base = _norm_tok(token)
+    base = strip_stress_marks(_norm_tok(token))
+    if not base:
+        return False
     return base in _FRONT_VOWELS or base[0] in {"i", "e", "y", "ɪ", "ɛ", "æ"}
 
 
@@ -268,8 +295,8 @@ def _directional_change_cost(
             return (1.4, "final_loss")
         return (1.8, "segment_loss")
 
-    s = _norm_tok(src)
-    d = _norm_tok(dst)
+    s = strip_stress_marks(_norm_tok(src))
+    d = strip_stress_marks(_norm_tok(dst))
     if s == d:
         return (0.0, "retention")
 
@@ -429,18 +456,33 @@ def _resolve_active_forms(workspace: FamilyWorkspace) -> list[_ActiveForm]:
         if form.origin == "attested" and form.form_id in snap.orthography_emendations:
             segs = snap.orthography_emendations[form.form_id].emended_segments
 
-        # Strip boundary tokens and active morpheme pattern affixes for phonological columns
-        phonetic_pairs = [
-            (idx, _norm_tok(s))
-            for idx, s in enumerate(segs)
-            if s not in form.morphological_boundary_tokens
-        ]
+        # Strip boundary tokens, drop standalone bare stress tokens, strip stress marks
+        # from segments, and rebuild the ambiguous_slots index map cleanly.
+        phonetic_pairs: list[tuple[int, str]] = []
+        for idx, s in enumerate(segs):
+            if s in form.morphological_boundary_tokens:
+                continue
+            norm_s = _norm_tok(s)
+            if not norm_s or norm_s in STRESS_MARKS or all(ch in STRESS_MARKS for ch in norm_s):
+                continue
+            cleaned = strip_stress_marks(norm_s).strip()
+            if not cleaned:
+                continue
+            phonetic_pairs.append((idx, cleaned))
         phonetic = tuple(tok for _idx, tok in phonetic_pairs)
         mapped_amb: dict[int, tuple[str, ...]] = {}
         if amb_slots:
             for p_idx, (raw_idx, _tok) in enumerate(phonetic_pairs):
                 if raw_idx in amb_slots:
-                    mapped_amb[p_idx] = tuple(_norm_tok(o) for o in amb_slots[raw_idx])
+                    cleaned_opts = tuple(
+                        dict.fromkeys(
+                            opt
+                            for o in amb_slots[raw_idx]
+                            if (opt := strip_stress_marks(_norm_tok(o)).strip())
+                        )
+                    )
+                    if cleaned_opts:
+                        mapped_amb[p_idx] = cleaned_opts
         stripped = _apply_morpheme_patterns(form, phonetic, snap)
         if stripped and stripped != phonetic:
             phonetic = stripped
@@ -1107,6 +1149,50 @@ def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_Me
 # Simple Forward Rule DSL Analyzer for Relative-Chronology Prefix Checks
 # =============================================================================
 
+_DEFAULT_FALLBACK_INVENTORY: tuple[str, ...] = tuple(
+    sorted(
+        _VOWELS
+        | _STOPS
+        | _FRICATIVES
+        | _AFFRICATES
+        | {"m", "n", "ŋ", "ɲ", "l", "r", "w", "j"}
+    )
+)
+
+_FALLBACK_OP_PREFIX_RE = re.compile(
+    r"^\s*(SUBSTITUTE|DELETE|EPENTHESIS|COALESCE|SPLIT|METATHESIS|"
+    r"COMPENSATORY_LENGTHENING|VOWEL_HARMONY|TONOGENESIS_CODA|REGISTROGENESIS_ONSET)\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
+_FALLBACK_TIER_META_RE = re.compile(
+    r"\[\s*tier\s*=\s*([^\]]*)\]",
+    re.IGNORECASE,
+)
+_FALLBACK_AFFIX_TONE_META_RE = re.compile(
+    r"\[\s*affix_tone\s*=\s*[^\]]*\]",
+    re.IGNORECASE,
+)
+_FALLBACK_ENV_MASK_RE = re.compile(
+    r"\$[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*|"
+    r"@[A-Za-z][A-Za-z0-9:]*(?:_[A-Za-z0-9:]+)*|"
+    r"\[[^\]]*\]"
+)
+_FALLBACK_CLASS_ALIASES: Mapping[str, str] = {
+    "V": "VOWEL",
+    "$V": "VOWEL",
+    "$VOWEL": "VOWEL",
+    "$VOWELS": "VOWEL",
+    "C": "CONSONANT",
+    "$C": "CONSONANT",
+    "$CONSONANT": "CONSONANT",
+    "$CONSONANTS": "CONSONANT",
+    "$STOP": "STOP",
+    "$STOPS": "STOP",
+    "$FRONT_VOWEL": "FRONT_VOWEL",
+    "$FRONT": "FRONT_VOWEL",
+}
+
+
 @dataclass(frozen=True)
 class _ParsedSimpleRule:
     rule_id: str
@@ -1118,78 +1204,598 @@ class _ParsedSimpleRule:
     right_tokens: frozenset[str]
     is_unconditional: bool
     requires_word_final: bool
+    requires_word_initial: bool = False
+    has_extra_condition: bool = False
+    mapping_pairs: tuple[tuple[str, str], ...] = ()
+    left_seq: tuple[frozenset[str], ...] = ()
+    right_seq: tuple[frozenset[str], ...] = ()
 
 
-def _expand_rule_class(token: str) -> set[str]:
-    t = _norm_tok(token)
-    if t in {"V", "$V", "$VOWEL", "$VOWELS"}:
-        return set(_VOWELS)
-    if t in {"C", "$C", "$CONSONANT", "$CONSONANTS"}:
-        return set(_STOPS | _FRICATIVES | _AFFRICATES | {"m", "n", "ŋ", "ɲ", "l", "r", "w", "j"})
-    if t in {"$STOP", "$STOPS"}:
-        return set(_STOPS)
-    if t in {"$FRONT_VOWEL", "$FRONT"}:
-        return set(_FRONT_VOWELS)
-    if t.startswith("{") and t.endswith("}"):
-        return {_norm_tok(item) for item in t[1:-1].split(",") if item.strip()}
-    return {t}
+def _clean_inventory_token(token: str) -> str:
+    tok = _norm_tok(token)
+    if not tok or tok == "#" or tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        return ""
+    if tok in STRESS_MARKS or all(ch in STRESS_MARKS for ch in tok):
+        return ""
+    cleaned = strip_stress_marks(tok).strip()
+    if not cleaned or cleaned == "#" or cleaned in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        return ""
+    if is_tone_token(cleaned):
+        return ""
+    return cleaned
 
 
-def _parse_simple_dsl(rule: OrderedSoundRule) -> _ParsedSimpleRule | None:
-    """Lightweight deterministic parser for standard sound-rule DSL (supports M3 & M4 rules)."""
-    raw = rule.dsl.strip()
-    if ">" not in raw:
+def _normalize_candidate_inventory(
+    candidate_inventory: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if candidate_inventory is None:
+        return _DEFAULT_FALLBACK_INVENTORY
+    cleaned = {
+        tok
+        for raw in candidate_inventory
+        if (tok := _clean_inventory_token(raw))
+    }
+    return tuple(sorted(cleaned)) if cleaned else _DEFAULT_FALLBACK_INVENTORY
+
+
+def _collect_workspace_candidate_inventory(
+    workspace: FamilyWorkspace,
+) -> tuple[str, ...]:
+    """Collect observed stress-stripped segments from leaf forms and committed proto-lexicons."""
+    snap = workspace.current_snapshot
+    inv: set[str] = set()
+
+    for form in workspace.wordlist_input.forms:
+        bnd = form.morphological_boundary_tokens
+        segs = form.segments
+        rev_key = f"{form.taxon_id}:{form.concept_id}"
+        if (
+            form.origin == "llm_reconstructed"
+            and rev_key in snap.promoted_proto_revisions
+        ):
+            segs = snap.promoted_proto_revisions[rev_key].revised_segments
+        if form.origin == "attested" and form.form_id in snap.orthography_emendations:
+            segs = snap.orthography_emendations[form.form_id].emended_segments
+        for seg in reattach_standalone_stress_tokens(segs):
+            if seg in bnd:
+                continue
+            tok = _clean_inventory_token(seg)
+            if tok:
+                inv.add(tok)
+
+    for proto_lex in snap.node_proto_lexicons.values():
+        for p_segs in proto_lex.proto_forms_by_concept.values():
+            for seg in reattach_standalone_stress_tokens(p_segs):
+                tok = _clean_inventory_token(seg)
+                if tok:
+                    inv.add(tok)
+
+    return tuple(sorted(inv)) if inv else _DEFAULT_FALLBACK_INVENTORY
+
+
+def _expand_forward_matcher(
+    matcher: ForwardTokenMatcher,
+    inventory: tuple[str, ...],
+) -> frozenset[str]:
+    if matcher.kind == "zero":
+        return frozenset()
+    if matcher.kind in {"literal", "disjunction"}:
+        lits = {
+            cleaned
+            for lit in matcher.literals
+            if (cleaned := strip_stress_marks(_norm_tok(lit)).strip())
+        }
+        if matcher.feature_predicates:
+            lits = {t for t in lits if segment_matches_features(t, matcher.feature_predicates)}
+        return frozenset(lits)
+    if matcher.kind == "any_vowel":
+        return frozenset(
+            t
+            for t in inventory
+            if is_vowel_segment(t)
+            and (
+                not matcher.feature_predicates
+                or segment_matches_features(t, matcher.feature_predicates)
+            )
+        )
+    if matcher.kind == "any_consonant":
+        return frozenset(
+            t
+            for t in inventory
+            if not is_vowel_segment(t)
+            and not is_tone_token(t)
+            and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            and (
+                not matcher.feature_predicates
+                or segment_matches_features(t, matcher.feature_predicates)
+            )
+        )
+    if matcher.kind == "class":
+        if not matcher.class_id or matcher.class_id == "TONE":
+            return frozenset()
+        return frozenset(
+            t
+            for t in inventory
+            if segment_matches_builtin_class(t, matcher.class_id)
+            and (
+                not matcher.feature_predicates
+                or segment_matches_features(t, matcher.feature_predicates)
+            )
+        )
+    if matcher.kind == "feature_predicate":
+        if not matcher.feature_predicates:
+            return frozenset()
+        return frozenset(
+            t for t in inventory if segment_matches_features(t, matcher.feature_predicates)
+        )
+    return frozenset()
+
+
+def _tokenize_fallback_clause(text: str) -> list[str]:
+    """Tokenize a DSL clause keeping ``{...}`` and ``[...]`` groups intact even with spaces."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    brace_depth = 0
+    bracket_depth = 0
+    for ch in text.strip():
+        if ch == "{":
+            brace_depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            buf.append(ch)
+        elif ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            buf.append(ch)
+        elif ch.isspace() and brace_depth == 0 and bracket_depth == 0:
+            if buf:
+                tokens.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _parse_fallback_feature_preds(raw: str) -> tuple[str, ...] | None:
+    parts = [p for p in re.split(r"[\s,]+", raw.strip()) if p]
+    if not parts:
         return None
-    lhs_part, rest = raw.split(">", 1)
-    # Strip optional '& TONE:=...' / '[tier=...]' suffixes safely
-    rest_clean = rest.split("&", 1)[0].split("[", 1)[0].strip()
+    preds: list[str] = []
+    for part in parts:
+        if part.startswith("@"):
+            continue
+        try:
+            fname, fval = parse_feature_spec(part)
+        except ValueError:
+            return None
+        preds.append(f"{fval}{fname}")
+    return tuple(preds)
+
+
+def _expand_rule_class(
+    token: str,
+    inventory: tuple[str, ...] = _DEFAULT_FALLBACK_INVENTORY,
+) -> set[str]:
+    t = _norm_tok(token)
+    if not t:
+        return set()
+    # Strip optional leading prosodic anchor prefix `@onset:...`
+    if t.startswith("@") and ":" in t:
+        t = t.split(":", 1)[1].strip()
+    if not t or t.startswith("@"):
+        return set()
+
+    # Optional trailing feature predicate `[+feat, ...]` on a class/symbol or standalone `[+feat]`
+    feat_preds: tuple[str, ...] = ()
+    if t.endswith("]") and "[" in t:
+        lb = t.index("[")
+        stem = t[:lb].strip()
+        inner = t[lb + 1 : -1]
+        parsed_preds = _parse_fallback_feature_preds(inner)
+        if parsed_preds is None:
+            return set()
+        feat_preds = parsed_preds
+        if not stem:
+            if not feat_preds:
+                return set()
+            return {seg for seg in inventory if segment_matches_features(seg, feat_preds)}
+        t = stem
+
+    base_set: set[str]
+    if t in _FALLBACK_CLASS_ALIASES:
+        cid = _FALLBACK_CLASS_ALIASES[t]
+        base_set = {seg for seg in inventory if segment_matches_builtin_class(seg, cid)}
+    elif t.startswith("$") and t[1:] in BUILTIN_BIPA_NATURAL_CLASSES:
+        cid = t[1:]
+        base_set = {seg for seg in inventory if segment_matches_builtin_class(seg, cid)}
+    elif t.startswith("{") and t.endswith("}"):
+        base_set = {
+            cleaned
+            for item in t[1:-1].split(",")
+            if (cleaned := strip_stress_marks(_norm_tok(item)).strip())
+        }
+    else:
+        cleaned = strip_stress_marks(t).strip()
+        base_set = {cleaned} if cleaned else set()
+
+    if feat_preds:
+        base_set = {seg for seg in base_set if segment_matches_features(seg, feat_preds)}
+    return base_set
+
+
+def _split_fallback_env_on_focus(env_clean: str) -> tuple[str, str] | None:
+    """Split ``env_clean`` on focus ``_`` while masking ``$CLASS_NAME``, ``@anchor``, and ``[...]``."""
+    masked_chars = list(env_clean)
+    for m in _FALLBACK_ENV_MASK_RE.finditer(env_clean):
+        for i in range(m.start(), m.end()):
+            masked_chars[i] = "X"
+    masked = "".join(masked_chars)
+    pos = masked.find("_")
+    if pos == -1:
+        return None
+    return env_clean[:pos], env_clean[pos + 1 :]
+
+
+@functools.lru_cache(maxsize=2048)
+def _parse_simple_dsl_cached(
+    dsl: str,
+    operation: str,
+    tier: str,
+    inventory: tuple[str, ...],
+) -> _ParsedSimpleRule | None:
+    raw = dsl.strip()
+    if not raw or ">" not in raw:
+        return None
+    if is_stress_shift_dsl(raw) or is_syllable_grammar_dsl(raw):
+        return None
+
+    # 1. Primary path: delegate to ForwardRuleEngine's canonical parser.
+    try:
+        parsed = parse_forward_rule(
+            raw,
+            operation=operation,
+            rule_id="r1",
+            tier=tier,
+        )
+    except ValueError:
+        parsed = None
+
+    if parsed is not None:
+        is_deletion = (
+            parsed.operation == ForwardRuleOperation.DELETE
+            or not any(atom.kind != "zero" for atom in parsed.replacements)
+        )
+        all_matchers = (*parsed.targets, *parsed.left_context, *parsed.right_context)
+        has_extra_condition = (
+            parsed.operation
+            not in {ForwardRuleOperation.SUBSTITUTE, ForwardRuleOperation.DELETE}
+            or len(parsed.targets) != 1
+            or parsed.environment_prosodic_anchor != "any"
+            or parsed.tier not in {ProsodicTier.SEGMENTAL, ProsodicTier.CONSONANT}
+            or parsed.coupled_tone_value is not None
+            or parsed.coupled_register_value is not None
+            or bool(parsed.tone_split_high or parsed.tone_split_low)
+            or any(m.prosodic_slot != "any" for m in all_matchers)
+            or any(has_stress_mark(lit) for m in all_matchers for lit in m.literals)
+            or any(
+                m.class_id == "TONE"
+                or any(
+                    "high_tone" in fp or "hitone" in fp for fp in m.feature_predicates
+                )
+                for m in all_matchers
+            )
+        )
+
+        target_set: set[str] = set()
+        rep_set: set[str] = set()
+        mapping_pairs: list[tuple[str, str]] = []
+
+        if len(parsed.targets) == 1:
+            t_set = set(_expand_forward_matcher(parsed.targets[0], inventory))
+            target_set.update(t_set)
+            if not is_deletion and len(parsed.replacements) == 1:
+                atom = parsed.replacements[0]
+                if atom.kind == "set_map":
+                    for raw_s, raw_d in atom.set_map:
+                        s_tok = strip_stress_marks(_norm_tok(raw_s)).strip()
+                        d_tok = strip_stress_marks(_norm_tok(raw_d)).strip()
+                        if s_tok and d_tok:
+                            mapping_pairs.append((s_tok, d_tok))
+                            target_set.add(s_tok)
+                            rep_set.add(d_tok)
+                elif atom.kind == "literal" and atom.literal:
+                    d_tok = strip_stress_marks(_norm_tok(atom.literal)).strip()
+                    if d_tok:
+                        rep_set.add(d_tok)
+                        for s_tok in sorted(t_set):
+                            mapping_pairs.append((s_tok, d_tok))
+                elif atom.kind == "feature_delta":
+                    for s_tok in sorted(t_set):
+                        d_raw = apply_feature_delta(
+                            s_tok,
+                            atom.feature_deltas,
+                            candidate_inventory=inventory,
+                        )
+                        d_tok = strip_stress_marks(_norm_tok(d_raw)).strip()
+                        if d_tok:
+                            mapping_pairs.append((s_tok, d_tok))
+                            rep_set.add(d_tok)
+            elif not is_deletion:
+                for atom in parsed.replacements:
+                    if atom.kind == "literal" and atom.literal:
+                        d_tok = strip_stress_marks(_norm_tok(atom.literal)).strip()
+                        if d_tok:
+                            rep_set.add(d_tok)
+        else:
+            for m in parsed.targets:
+                target_set.update(_expand_forward_matcher(m, inventory))
+            if not is_deletion:
+                for atom in parsed.replacements:
+                    if atom.kind == "literal" and atom.literal:
+                        d_tok = strip_stress_marks(_norm_tok(atom.literal)).strip()
+                        if d_tok:
+                            rep_set.add(d_tok)
+
+        left_seq = tuple(_expand_forward_matcher(m, inventory) for m in parsed.left_context)
+        right_seq = tuple(_expand_forward_matcher(m, inventory) for m in parsed.right_context)
+        left_tokens = frozenset().union(*left_seq) if left_seq else frozenset()
+        right_tokens = frozenset().union(*right_seq) if right_seq else frozenset()
+        is_unconditional = (
+            (not left_seq)
+            and (not right_seq)
+            and (not parsed.word_initial)
+            and (not parsed.word_final)
+            and (not has_extra_condition)
+        )
+        return _ParsedSimpleRule(
+            rule_id="",
+            dsl=dsl,
+            target_tokens=frozenset(target_set),
+            replacement_tokens=frozenset(rep_set),
+            is_deletion=is_deletion,
+            left_tokens=left_tokens,
+            right_tokens=right_tokens,
+            is_unconditional=is_unconditional,
+            requires_word_initial=parsed.word_initial,
+            requires_word_final=parsed.word_final,
+            has_extra_condition=has_extra_condition,
+            mapping_pairs=tuple(dict.fromkeys(mapping_pairs)),
+            left_seq=left_seq,
+            right_seq=right_seq,
+        )
+
+    # 2. Clean fallback parser for free-form / legacy M3 strings.
+    has_extra_condition = operation.lower() not in {"substitute", "delete"}
+    body = raw
+    m_op = _FALLBACK_OP_PREFIX_RE.match(raw)
+    if m_op:
+        pref_op = m_op.group(1).strip().lower()
+        if pref_op not in {"substitute", "delete"}:
+            has_extra_condition = True
+        body = m_op.group(2).strip()
+    if ">" not in body:
+        return None
+
+    lhs_part, rest = body.split(">", 1)
+    if "&" in rest:
+        has_extra_condition = True
+        rest = rest.split("&", 1)[0]
+
+    for m_tier in _FALLBACK_TIER_META_RE.finditer(rest):
+        if m_tier.group(1).strip().lower() not in {"segmental", "consonant"}:
+            has_extra_condition = True
+    if tier.lower() in {"tone", "syllable", "register"}:
+        has_extra_condition = True
+
+    rest_clean = _FALLBACK_TIER_META_RE.sub("", rest)
+    rest_clean = _FALLBACK_AFFIX_TONE_META_RE.sub("", rest_clean).strip()
+
     if "/" in rest_clean:
         rhs_part, env_part = rest_clean.split("/", 1)
     else:
         rhs_part, env_part = rest_clean, ""
-    lhs_toks = [t for t in lhs_part.strip().split() if t]
-    rhs_toks = [t for t in rhs_part.strip().split() if t]
+
+    lhs_toks = _tokenize_fallback_clause(lhs_part)
+    rhs_toks = _tokenize_fallback_clause(rhs_part)
     if not lhs_toks:
         return None
+    if len(lhs_toks) != 1:
+        has_extra_condition = True
+    if any("@" in t or has_stress_mark(t) for t in lhs_toks):
+        has_extra_condition = True
 
-    target_set: set[str] = set()
+    target_set_fb: set[str] = set()
     for tok in lhs_toks:
-        target_set.update(_expand_rule_class(tok))
+        target_set_fb.update(_expand_rule_class(tok, inventory))
 
-    is_deletion = (not rhs_toks) or rhs_toks == ["Ø"] or rhs_toks == ["∅"]
-    rep_set: set[str] = set()
-    if not is_deletion:
-        for tok in rhs_toks:
-            if tok not in {"Ø", "∅"} and not tok.startswith("\\"):
-                rep_set.update(_expand_rule_class(tok))
+    is_deletion_fb = (not rhs_toks) or rhs_toks == ["Ø"] or rhs_toks == ["∅"]
+    rep_set_fb: set[str] = set()
+    pairs_fb: list[tuple[str, str]] = []
+    if not is_deletion_fb:
+        if (
+            len(lhs_toks) == 1
+            and len(rhs_toks) == 1
+            and lhs_toks[0].startswith("{")
+            and lhs_toks[0].endswith("}")
+            and rhs_toks[0].startswith("{")
+            and rhs_toks[0].endswith("}")
+        ):
+            l_items = [
+                strip_stress_marks(_norm_tok(x)).strip()
+                for x in lhs_toks[0][1:-1].split(",")
+                if x.strip()
+            ]
+            r_items = [
+                strip_stress_marks(_norm_tok(x)).strip()
+                for x in rhs_toks[0][1:-1].split(",")
+                if x.strip()
+            ]
+            if len(l_items) == len(r_items) and l_items:
+                for s_tok, d_tok in zip(l_items, r_items):
+                    if s_tok and d_tok:
+                        pairs_fb.append((s_tok, d_tok))
+                        rep_set_fb.add(d_tok)
+            else:
+                for d_tok in r_items:
+                    if d_tok:
+                        rep_set_fb.add(d_tok)
+        elif (
+            len(lhs_toks) == 1
+            and len(rhs_toks) == 1
+            and rhs_toks[0].startswith("[")
+            and rhs_toks[0].endswith("]")
+        ):
+            delta_preds = _parse_fallback_feature_preds(rhs_toks[0][1:-1])
+            if delta_preds:
+                for s_tok in sorted(target_set_fb):
+                    d_raw = apply_feature_delta(
+                        s_tok,
+                        delta_preds,
+                        candidate_inventory=inventory,
+                    )
+                    d_tok = strip_stress_marks(_norm_tok(d_raw)).strip()
+                    if d_tok:
+                        pairs_fb.append((s_tok, d_tok))
+                        rep_set_fb.add(d_tok)
+        else:
+            for tok in rhs_toks:
+                if tok not in {"Ø", "∅"} and not tok.startswith("\\"):
+                    rep_set_fb.update(_expand_rule_class(tok, inventory))
+            if len(lhs_toks) == 1 and len(rhs_toks) == 1 and len(rep_set_fb) == 1:
+                only_dst = next(iter(rep_set_fb))
+                for s_tok in sorted(target_set_fb):
+                    pairs_fb.append((s_tok, only_dst))
+            elif len(rhs_toks) > 1:
+                has_extra_condition = True
 
-    left_set: set[str] = set()
-    right_set: set[str] = set()
-    requires_word_final = False
+    left_seq_fb: list[frozenset[str]] = []
+    right_seq_fb: list[frozenset[str]] = []
+    requires_word_initial_fb = False
+    requires_word_final_fb = False
     env_clean = env_part.strip()
-    if env_clean and "_" in env_clean:
-        l_env, r_env = env_clean.split("_", 1)
-        for tok in l_env.strip().split():
-            if tok and tok != "#":
-                left_set.update(_expand_rule_class(tok))
-        for tok in r_env.strip().split():
-            if tok == "#":
-                requires_word_final = True
-            elif tok:
-                right_set.update(_expand_rule_class(tok))
+    if env_clean:
+        split_env = _split_fallback_env_on_focus(env_clean)
+        if split_env is None:
+            has_extra_condition = True
+        else:
+            l_env, r_env = split_env
+            for tok in _tokenize_fallback_clause(l_env):
+                if tok == "#":
+                    requires_word_initial_fb = True
+                    continue
+                if tok.startswith("#") and len(tok) > 1:
+                    requires_word_initial_fb = True
+                    tok = tok[1:]
+                if tok.startswith("@") and ":" not in tok:
+                    has_extra_condition = True
+                elif tok:
+                    if "@" in tok or has_stress_mark(tok):
+                        has_extra_condition = True
+                    left_seq_fb.append(frozenset(_expand_rule_class(tok, inventory)))
+            for tok in _tokenize_fallback_clause(r_env):
+                if tok == "#":
+                    requires_word_final_fb = True
+                    continue
+                if tok.endswith("#") and len(tok) > 1:
+                    requires_word_final_fb = True
+                    tok = tok[:-1]
+                if tok.startswith("@") and ":" not in tok:
+                    has_extra_condition = True
+                elif tok:
+                    if "@" in tok or has_stress_mark(tok):
+                        has_extra_condition = True
+                    right_seq_fb.append(frozenset(_expand_rule_class(tok, inventory)))
 
-    is_unconditional = (not left_set) and (not right_set) and (not requires_word_final)
-    return _ParsedSimpleRule(
-        rule_id=rule.rule_id,
-        dsl=rule.dsl,
-        target_tokens=frozenset(target_set),
-        replacement_tokens=frozenset(rep_set),
-        is_deletion=is_deletion,
-        left_tokens=frozenset(left_set),
-        right_tokens=frozenset(right_set),
-        is_unconditional=is_unconditional,
-        requires_word_final=requires_word_final,
+    left_seq_t = tuple(left_seq_fb)
+    right_seq_t = tuple(right_seq_fb)
+    left_tokens_fb = frozenset().union(*left_seq_t) if left_seq_t else frozenset()
+    right_tokens_fb = frozenset().union(*right_seq_t) if right_seq_t else frozenset()
+    is_unconditional_fb = (
+        (not left_seq_t)
+        and (not right_seq_t)
+        and (not requires_word_initial_fb)
+        and (not requires_word_final_fb)
+        and (not has_extra_condition)
     )
+    return _ParsedSimpleRule(
+        rule_id="",
+        dsl=dsl,
+        target_tokens=frozenset(target_set_fb),
+        replacement_tokens=frozenset(rep_set_fb),
+        is_deletion=is_deletion_fb,
+        left_tokens=left_tokens_fb,
+        right_tokens=right_tokens_fb,
+        is_unconditional=is_unconditional_fb,
+        requires_word_initial=requires_word_initial_fb,
+        requires_word_final=requires_word_final_fb,
+        has_extra_condition=has_extra_condition,
+        mapping_pairs=tuple(dict.fromkeys(pairs_fb)),
+        left_seq=left_seq_t,
+        right_seq=right_seq_t,
+    )
+
+
+def _parse_simple_dsl(
+    rule: OrderedSoundRule,
+    *,
+    candidate_inventory: Sequence[str] | None = None,
+) -> _ParsedSimpleRule | None:
+    """Deterministic sound-rule DSL analyzer backed by ``parse_forward_rule`` with M3 fallback."""
+    inv_key = _normalize_candidate_inventory(candidate_inventory)
+    cached = _parse_simple_dsl_cached(
+        rule.dsl,
+        rule.operation,
+        rule.tier,
+        inv_key,
+    )
+    if cached is None:
+        return None
+    return dataclasses.replace(cached, rule_id=rule.rule_id)
+
+
+def _pq_bleeds_env_set(
+    pq: _ParsedSimpleRule,
+    env_set: frozenset[str],
+) -> bool:
+    if not env_set:
+        return False
+    if pq.is_deletion:
+        return bool(pq.target_tokens & env_set)
+    if pq.mapping_pairs:
+        return any(s in env_set and d not in env_set for s, d in pq.mapping_pairs)
+    return bool(pq.target_tokens & env_set) and not (pq.replacement_tokens <= env_set)
+
+
+def _child_satisfies_pr_1hop_context(
+    pr: _ParsedSimpleRule,
+    w: _ColumnWitness,
+    cl: str,
+) -> bool:
+    if len(pr.left_seq) == 1:
+        if w.left_context.get(cl) not in pr.left_seq[-1]:
+            return False
+    elif len(pr.left_seq) == 0 and pr.requires_word_initial:
+        if w.left_context.get(cl) != "#":
+            return False
+    elif len(pr.left_seq) > 1 and pr.left_seq[-1]:
+        if w.left_context.get(cl) not in pr.left_seq[-1]:
+            return False
+
+    if len(pr.right_seq) == 1:
+        if w.right_context.get(cl) not in pr.right_seq[0]:
+            return False
+    elif len(pr.right_seq) == 0 and pr.requires_word_final:
+        if w.right_context.get(cl) != "#":
+            return False
+    elif len(pr.right_seq) > 1 and pr.right_seq[0]:
+        if w.right_context.get(cl) not in pr.right_seq[0]:
+            return False
+    return True
 
 
 def _detect_chronology_prefix_violations(
@@ -1208,156 +1814,307 @@ def _detect_chronology_prefix_violations(
     if not clade_rules:
         return []
 
+    candidate_inv = _collect_workspace_candidate_inventory(workspace)
+    parsed_clade: list[_ParsedSimpleRule | None] = [
+        _parse_simple_dsl(r, candidate_inventory=candidate_inv) for r in clade_rules
+    ]
+
     violations: list[dict[str, Any]] = []
     clade_leaves = workspace.descendant_leaves(node_id)
 
-    for clade_rule in clade_rules:
-        pr = _parse_simple_dsl(clade_rule)
+    for clade_idx, pr in enumerate(parsed_clade):
         if pr is None:
             continue
+
+        pr_pure_targets = pr.target_tokens - pr.replacement_tokens
+        pr_pure_outputs = pr.replacement_tokens - pr.target_tokens
+        pr_pair_set = frozenset(pr.mapping_pairs)
 
         for child_id in node.children:
             daughter_edge = f"{node_id}->{child_id}"
             daughter_rules = snap.branch_rules.get(daughter_edge, ())
+            if not daughter_rules:
+                continue
+            parsed_daughter: list[_ParsedSimpleRule | None] = [
+                _parse_simple_dsl(r, candidate_inventory=candidate_inv)
+                for r in daughter_rules
+            ]
             child_leaves = workspace.descendant_leaves(child_id)
             sister_leaves = clade_leaves - child_leaves
 
-            for daughter_rule in daughter_rules:
-                pq = _parse_simple_dsl(daughter_rule)
+            for daughter_idx, pq in enumerate(parsed_daughter):
                 if pq is None:
                     continue
 
-                # Case 1: Unconditional clade rule eliminates target that daughter rule still targets
+                # Case 1: Unconditional clade rule eliminates target that daughter rule still targets,
+                # unless an intervening rule on clade_edge (after pr) or daughter_edge (before pq)
+                # recreates an overlapping target (chain-shift / target-recreation guard).
+                overlap = pr.target_tokens & pq.target_tokens
+                if pr.is_unconditional and pr.target_tokens and overlap:
+                    eliminated_overlap = frozenset(
+                        t
+                        for t in overlap
+                        if t not in pr.replacement_tokens
+                        and (t, t) not in pr_pair_set
+                    )
+                    if eliminated_overlap:
+                        intervening = [
+                            p for p in parsed_clade[clade_idx + 1 :] if p is not None
+                        ] + [
+                            p for p in parsed_daughter[:daughter_idx] if p is not None
+                        ]
+                        recreated = any(
+                            bool(ir.replacement_tokens & eliminated_overlap)
+                            for ir in intervening
+                        )
+                        if not recreated:
+                            violations.append(
+                                {
+                                    "clade_edge": clade_edge,
+                                    "clade_rule_id": pr.rule_id,
+                                    "clade_rule_dsl": pr.dsl,
+                                    "daughter_edge": daughter_edge,
+                                    "daughter_rule_id": pq.rule_id,
+                                    "daughter_rule_dsl": pq.dsl,
+                                    "violation_kind": "daughter_target_bled_by_clade_rule",
+                                    "witness_count": 0,
+                                    "explanation": (
+                                        f"Unconditional clade rule {pr.rule_id} ({pr.dsl}) on {clade_edge} "
+                                        f"eliminates target {sorted(eliminated_overlap)}, "
+                                        f"making daughter rule {pq.rule_id} ({pq.dsl}) on {daughter_edge} "
+                                        f"inapplicable unless {pq.rule_id} preceded {pr.rule_id}."
+                                    ),
+                                }
+                            )
+                            continue
+
+                # Case 2: Daughter rule destroys clade rule's 1-hop conditioning environment,
+                # and child retains unshifted clade target where sister satisfies clade's full
+                # 1-hop context and shifted -> pq bled pr! Skip unverifiable >1-hop contexts.
                 if (
-                    pr.is_unconditional
-                    and pr.target_tokens
-                    and not (pr.target_tokens & pr.replacement_tokens)
-                    and (pq.target_tokens & pr.target_tokens)
+                    len(pr.left_seq) <= 1
+                    and len(pr.right_seq) <= 1
+                    and pr_pure_targets
+                    and pr_pure_outputs
                 ):
-                    violations.append(
-                        {
-                            "clade_edge": clade_edge,
-                            "clade_rule_id": pr.rule_id,
-                            "clade_rule_dsl": pr.dsl,
-                            "daughter_edge": daughter_edge,
-                            "daughter_rule_id": pq.rule_id,
-                            "daughter_rule_dsl": pq.dsl,
-                            "violation_kind": "daughter_target_bled_by_clade_rule",
-                            "witness_count": 0,
-                            "explanation": (
-                                f"Unconditional clade rule {pr.rule_id} ({pr.dsl}) on {clade_edge} "
-                                f"eliminates target {sorted(pr.target_tokens & pq.target_tokens)}, "
-                                f"making daughter rule {pq.rule_id} ({pq.dsl}) on {daughter_edge} "
-                                f"inapplicable unless {pq.rule_id} preceded {pr.rule_id}."
-                            ),
-                        }
-                    )
-                    continue
+                    has_left_1hop = len(pr.left_seq) == 1 and bool(pr.left_seq[-1])
+                    has_right_1hop = len(pr.right_seq) == 1 and bool(pr.right_seq[0])
+                    bleeds_left = has_left_1hop and _pq_bleeds_env_set(pq, pr.left_seq[-1])
+                    bleeds_right = has_right_1hop and _pq_bleeds_env_set(pq, pr.right_seq[0])
 
-                # Case 2: Daughter rule destroys clade rule's conditioning environment or target,
-                # and child's surface forms show unshifted clade target where sisters shifted -> q bled r!
-                destroys_env = bool(
-                    (pq.target_tokens & (pr.left_tokens | pr.right_tokens))
-                    and (
-                        pq.is_deletion
-                        or not (pq.replacement_tokens <= (pr.left_tokens | pr.right_tokens))
-                    )
-                )
-                if destroys_env and pr.target_tokens and pr.replacement_tokens:
-                    bled_concepts: list[str] = []
-                    for pat in patterns:
-                        for w in pat.witnesses:
-                            child_unshifted = any(
-                                w.reflexes.get(cl) in pr.target_tokens for cl in child_leaves
-                            )
-                            sister_shifted = any(
-                                w.reflexes.get(sl) in pr.replacement_tokens for sl in sister_leaves
-                            )
-                            if not (child_unshifted and sister_shifted):
-                                continue
-                            # Check whether child lost/mutated the triggering neighbor preserved in sister
-                            sister_has_trigger = any(
-                                (w.right_context.get(sl) in pr.right_tokens)
-                                or (w.left_context.get(sl) in pr.left_tokens)
-                                for sl in sister_leaves
-                            )
-                            child_lost_trigger = any(
-                                (pr.right_tokens and w.right_context.get(cl) not in pr.right_tokens)
-                                or (pr.left_tokens and w.left_context.get(cl) not in pr.left_tokens)
-                                for cl in child_leaves
-                            )
-                            if sister_has_trigger and child_lost_trigger:
-                                bled_concepts.append(w.concept_id)
-                    unique_bled = tuple(dict.fromkeys(bled_concepts))
-                    if unique_bled:
-                        violations.append(
-                            {
-                                "clade_edge": clade_edge,
-                                "clade_rule_id": pr.rule_id,
-                                "clade_rule_dsl": pr.dsl,
-                                "daughter_edge": daughter_edge,
-                                "daughter_rule_id": pq.rule_id,
-                                "daughter_rule_dsl": pq.dsl,
-                                "violation_kind": "daughter_bled_clade_rule",
-                                "witness_count": len(unique_bled),
-                                "example_concepts": list(unique_bled[:5]),
-                                "explanation": (
-                                    f"Daughter rule {pq.rule_id} ({pq.dsl}) on {daughter_edge} "
-                                    f"bled clade rule {pr.rule_id} ({pr.dsl}) on {len(unique_bled)} "
-                                    f"concepts ({', '.join(unique_bled[:3])}): child retains unshifted "
-                                    f"reflex after losing trigger, proving {pq.rule_id} preceded {pr.rule_id}."
-                                ),
-                            }
-                        )
+                    if bleeds_left or bleeds_right:
+                        adj_left = pr.left_seq[-1] if has_left_1hop else frozenset()
+                        adj_right = pr.right_seq[0] if has_right_1hop else frozenset()
+                        bled_concepts: list[str] = []
+                        for pat in patterns:
+                            for w in pat.witnesses:
+                                sister_ok = False
+                                for sl in sister_leaves:
+                                    if w.reflexes.get(sl) not in pr_pure_outputs:
+                                        continue
+                                    if has_left_1hop and w.left_context.get(sl) not in adj_left:
+                                        continue
+                                    if (
+                                        not has_left_1hop
+                                        and pr.requires_word_initial
+                                        and w.left_context.get(sl) != "#"
+                                    ):
+                                        continue
+                                    if has_right_1hop and w.right_context.get(sl) not in adj_right:
+                                        continue
+                                    if (
+                                        not has_right_1hop
+                                        and pr.requires_word_final
+                                        and w.right_context.get(sl) != "#"
+                                    ):
+                                        continue
+                                    sister_ok = True
+                                    break
+                                if not sister_ok:
+                                    continue
 
-                # Case 3: Daughter rule feeds clade rule (creates clade rule's target or trigger)
-                # and child shows shifted clade output on forms where sister retains q's input!
-                feeds_clade = bool(
-                    (pq.replacement_tokens & pr.target_tokens)
-                    or (pq.replacement_tokens & (pr.left_tokens | pr.right_tokens))
-                )
-                if feeds_clade and pr.replacement_tokens and pq.target_tokens:
-                    fed_concepts: list[str] = []
-                    for pat in patterns:
-                        for w in pat.witnesses:
-                            child_shifted = any(
-                                w.reflexes.get(cl) in pr.replacement_tokens for cl in child_leaves
+                                child_ok = False
+                                for cl in child_leaves:
+                                    if w.reflexes.get(cl) not in pr_pure_targets:
+                                        continue
+                                    lost_left = bleeds_left and (
+                                        w.left_context.get(cl) not in adj_left
+                                    )
+                                    lost_right = bleeds_right and (
+                                        w.right_context.get(cl) not in adj_right
+                                    )
+                                    if lost_left or lost_right:
+                                        child_ok = True
+                                        break
+                                if child_ok:
+                                    bled_concepts.append(w.concept_id)
+
+                        unique_bled = tuple(dict.fromkeys(bled_concepts))
+                        if unique_bled:
+                            violations.append(
+                                {
+                                    "clade_edge": clade_edge,
+                                    "clade_rule_id": pr.rule_id,
+                                    "clade_rule_dsl": pr.dsl,
+                                    "daughter_edge": daughter_edge,
+                                    "daughter_rule_id": pq.rule_id,
+                                    "daughter_rule_dsl": pq.dsl,
+                                    "violation_kind": "daughter_bled_clade_rule",
+                                    "witness_count": len(unique_bled),
+                                    "example_concepts": list(unique_bled[:5]),
+                                    "explanation": (
+                                        f"Daughter rule {pq.rule_id} ({pq.dsl}) on {daughter_edge} "
+                                        f"bled clade rule {pr.rule_id} ({pr.dsl}) on {len(unique_bled)} "
+                                        f"concepts ({', '.join(unique_bled[:3])}): child retains unshifted "
+                                        f"reflex after losing trigger, proving {pq.rule_id} preceded {pr.rule_id}."
+                                    ),
+                                }
                             )
-                            sister_has_q_input = any(
-                                (w.reflexes.get(sl) in pq.target_tokens)
-                                or (w.right_context.get(sl) in pq.target_tokens)
-                                or (w.left_context.get(sl) in pq.target_tokens)
-                                for sl in sister_leaves
+
+                # Case 3: Daughter rule feeds clade rule (strict new-membership entry into pr's
+                # target or 1-hop left/right trigger), with sister retention & exact slot alignment.
+                if (not pq.is_deletion) and pq.mapping_pairs and pr_pure_targets and pr_pure_outputs:
+                    target_feed_pairs = [
+                        (s, d)
+                        for s, d in pq.mapping_pairs
+                        if s not in pr.target_tokens and d in pr.target_tokens
+                    ]
+                    left_feed_pairs = [
+                        (s, d)
+                        for s, d in pq.mapping_pairs
+                        if len(pr.left_seq) == 1
+                        and s not in pr.left_seq[-1]
+                        and d in pr.left_seq[-1]
+                    ]
+                    right_feed_pairs = [
+                        (s, d)
+                        for s, d in pq.mapping_pairs
+                        if len(pr.right_seq) == 1
+                        and s not in pr.right_seq[0]
+                        and d in pr.right_seq[0]
+                    ]
+
+                    if target_feed_pairs or left_feed_pairs or right_feed_pairs:
+                        fed_concepts: list[str] = []
+                        for pat in patterns:
+                            for w in pat.witnesses:
+                                # Sister must NOT have shifted to pr's pure output.
+                                if any(
+                                    w.reflexes.get(sl) in pr_pure_outputs
+                                    for sl in sister_leaves
+                                ):
+                                    continue
+                                shifted_children = [
+                                    cl
+                                    for cl in child_leaves
+                                    if w.reflexes.get(cl) in pr_pure_outputs
+                                    and _child_satisfies_pr_1hop_context(pr, w, cl)
+                                ]
+                                if not shifted_children:
+                                    continue
+
+                                matched_feed = False
+
+                                # Mode A: Target feeding (sister retains s, child shifted s -> d -> pr_out)
+                                if target_feed_pairs:
+                                    for cl in shifted_children:
+                                        if (
+                                            pq.requires_word_initial
+                                            and len(pq.left_seq) == 0
+                                            and w.left_context.get(cl) != "#"
+                                        ):
+                                            continue
+                                        if (
+                                            pq.requires_word_final
+                                            and len(pq.right_seq) == 0
+                                            and w.right_context.get(cl) != "#"
+                                        ):
+                                            continue
+                                        c_val = w.reflexes.get(cl)
+                                        for sl in sister_leaves:
+                                            if (
+                                                pq.requires_word_initial
+                                                and len(pq.left_seq) == 0
+                                                and w.left_context.get(sl) != "#"
+                                            ):
+                                                continue
+                                            if (
+                                                pq.requires_word_final
+                                                and len(pq.right_seq) == 0
+                                                and w.right_context.get(sl) != "#"
+                                            ):
+                                                continue
+                                            s_val = w.reflexes.get(sl)
+                                            for src, dst in target_feed_pairs:
+                                                if s_val != src:
+                                                    continue
+                                                if pr_pair_set and (dst, c_val) not in pr_pair_set:
+                                                    continue
+                                                matched_feed = True
+                                                break
+                                            if matched_feed:
+                                                break
+                                        if matched_feed:
+                                            break
+
+                                # Mode B: Left-env 1-hop feeding
+                                if not matched_feed and left_feed_pairs:
+                                    for cl in shifted_children:
+                                        c_left = w.left_context.get(cl)
+                                        for sl in sister_leaves:
+                                            if w.reflexes.get(sl) not in pr_pure_targets:
+                                                continue
+                                            s_left = w.left_context.get(sl)
+                                            if any(
+                                                s_left == src and c_left == dst
+                                                for src, dst in left_feed_pairs
+                                            ):
+                                                matched_feed = True
+                                                break
+                                        if matched_feed:
+                                            break
+
+                                # Mode C: Right-env 1-hop feeding
+                                if not matched_feed and right_feed_pairs:
+                                    for cl in shifted_children:
+                                        c_right = w.right_context.get(cl)
+                                        for sl in sister_leaves:
+                                            if w.reflexes.get(sl) not in pr_pure_targets:
+                                                continue
+                                            s_right = w.right_context.get(sl)
+                                            if any(
+                                                s_right == src and c_right == dst
+                                                for src, dst in right_feed_pairs
+                                            ):
+                                                matched_feed = True
+                                                break
+                                        if matched_feed:
+                                            break
+
+                                if matched_feed:
+                                    fed_concepts.append(w.concept_id)
+
+                        unique_fed = tuple(dict.fromkeys(fed_concepts))
+                        if unique_fed:
+                            violations.append(
+                                {
+                                    "clade_edge": clade_edge,
+                                    "clade_rule_id": pr.rule_id,
+                                    "clade_rule_dsl": pr.dsl,
+                                    "daughter_edge": daughter_edge,
+                                    "daughter_rule_id": pq.rule_id,
+                                    "daughter_rule_dsl": pq.dsl,
+                                    "violation_kind": "daughter_fed_clade_rule",
+                                    "witness_count": len(unique_fed),
+                                    "example_concepts": list(unique_fed[:5]),
+                                    "explanation": (
+                                        f"Daughter rule {pq.rule_id} ({pq.dsl}) on {daughter_edge} "
+                                        f"fed clade rule {pr.rule_id} ({pr.dsl}) on {len(unique_fed)} "
+                                        f"concepts ({', '.join(unique_fed[:3])}), proving {pq.rule_id} "
+                                        f"applied before {pr.rule_id} (wave/drift rather than shared clade prefix)."
+                                    ),
+                                }
                             )
-                            child_has_q_output = any(
-                                (w.right_context.get(cl) in pq.replacement_tokens)
-                                or (w.left_context.get(cl) in pq.replacement_tokens)
-                                or (pq.replacement_tokens & pr.target_tokens)
-                                for cl in child_leaves
-                            )
-                            if child_shifted and sister_has_q_input and child_has_q_output:
-                                fed_concepts.append(w.concept_id)
-                    unique_fed = tuple(dict.fromkeys(fed_concepts))
-                    if unique_fed:
-                        violations.append(
-                            {
-                                "clade_edge": clade_edge,
-                                "clade_rule_id": pr.rule_id,
-                                "clade_rule_dsl": pr.dsl,
-                                "daughter_edge": daughter_edge,
-                                "daughter_rule_id": pq.rule_id,
-                                "daughter_rule_dsl": pq.dsl,
-                                "violation_kind": "daughter_fed_clade_rule",
-                                "witness_count": len(unique_fed),
-                                "example_concepts": list(unique_fed[:5]),
-                                "explanation": (
-                                    f"Daughter rule {pq.rule_id} ({pq.dsl}) on {daughter_edge} "
-                                    f"fed clade rule {pr.rule_id} ({pr.dsl}) on {len(unique_fed)} "
-                                    f"concepts ({', '.join(unique_fed[:3])}), proving {pq.rule_id} "
-                                    f"applied before {pr.rule_id} (wave/drift rather than shared clade prefix)."
-                                ),
-                            }
-                        )
 
     return violations
 
@@ -2253,15 +3010,138 @@ def dissolve_clade(
             prev.active_focus_node_ids, node_id, parent_id, new_nodes
         )
 
-        # Strictly leave borrowings, semantic_shifts, morpheme_patterns,
-        # orthography_emendations, promoted_proto_revisions, and cognate_clusters untouched!
-        return {
+        # Remap or clear borrowing rule references invalidated when clade_edge rules were
+        # removed or daughter rule_ids were reminted by _merge_rule_tuples_dedup_ids, while
+        # leaving unrelated/unchanged borrowings untouched.
+        updated_borrowings = dict(prev.borrowings)
+        borrowings_changed = False
+        if prev.borrowings:
+            def _norm_dsl(dsl_str: str) -> str:
+                return " ".join(dsl_str.strip().split())
+
+            def _lineage_rules_for(
+                nodes_map: Mapping[str, TreeNodeState],
+                rules_map: Mapping[str, tuple[OrderedSoundRule, ...]],
+                target_nid: str,
+            ) -> list[tuple[str, OrderedSoundRule]]:
+                path: list[str] = []
+                cur: str | None = target_nid
+                seen_n: set[str] = set()
+                while cur is not None and cur not in seen_n:
+                    seen_n.add(cur)
+                    path.append(cur)
+                    n_obj = nodes_map.get(cur)
+                    if n_obj is None:
+                        break
+                    cur = n_obj.parent_id
+                path.reverse()
+                lineage: list[tuple[str, OrderedSoundRule]] = []
+                for idx in range(len(path) - 1):
+                    ek = f"{path[idx]}->{path[idx + 1]}"
+                    for r in rules_map.get(ek, ()):
+                        lineage.append((ek, r))
+                return lineage
+
+            prev_active_rule_ids: set[str] = set()
+            prev_edge_rules: dict[tuple[str, str], OrderedSoundRule] = {}
+            prev_rules_by_id: dict[str, list[tuple[str, OrderedSoundRule]]] = defaultdict(list)
+            for ek, rtuple in prev.branch_rules.items():
+                for r in rtuple:
+                    prev_active_rule_ids.add(r.rule_id)
+                    prev_edge_rules[(ek, r.rule_id)] = r
+                    prev_rules_by_id[r.rule_id].append((ek, r))
+
+            new_active_rule_ids: set[str] = set()
+            new_active_edge_rule_keys: set[tuple[str, str]] = set()
+            for ek, rtuple in new_branch_rules.items():
+                for r in rtuple:
+                    new_active_rule_ids.add(r.rule_id)
+                    new_active_edge_rule_keys.add((ek, r.rule_id))
+
+            for fid, b_ann in prev.borrowings.items():
+                if b_ann.after_rule is None and b_ann.before_rule is None:
+                    continue
+                prev_rec_lin = _lineage_rules_for(prev.nodes, prev.branch_rules, b_ann.taxon_id)
+                prev_don_lin = (
+                    _lineage_rules_for(prev.nodes, prev.branch_rules, b_ann.donor)
+                    if b_ann.donor in prev.nodes
+                    else []
+                )
+                new_rec_lin = _lineage_rules_for(new_nodes, new_branch_rules, b_ann.taxon_id)
+                new_don_lin = (
+                    _lineage_rules_for(new_nodes, new_branch_rules, b_ann.donor)
+                    if b_ann.donor in new_nodes
+                    else []
+                )
+
+                def _remap_ref(ref: str | None, *, include_donor: bool) -> str | None:
+                    if ref is None:
+                        return None
+                    prev_scope = [*prev_rec_lin, *prev_don_lin] if include_donor else prev_rec_lin
+                    new_scope = [*new_rec_lin, *new_don_lin] if include_donor else new_rec_lin
+
+                    if ":" in ref and "->" in ref.rsplit(":", 1)[0]:
+                        edge_part, rid_part = ref.rsplit(":", 1)
+                        if (edge_part, rid_part) in new_active_edge_rule_keys:
+                            return ref
+                        old_rule = prev_edge_rules.get((edge_part, rid_part))
+                        if old_rule is None:
+                            return ref
+                        old_dsl = _norm_dsl(old_rule.dsl)
+                        for new_ek, new_r in new_scope:
+                            if _norm_dsl(new_r.dsl) == old_dsl:
+                                return f"{new_ek}:{new_r.rule_id}"
+                        return None if not keep_daughter_rules else ref
+
+                    # Bare rule_id
+                    prev_lin_matches = [r for _ek, r in prev_scope if r.rule_id == ref]
+                    new_lin_ids = {r.rule_id for _ek, r in new_scope}
+                    still_valid_globally = ref in new_active_rule_ids
+                    lost_from_lineage = bool(prev_lin_matches) and (ref not in new_lin_ids)
+                    lost_globally = (ref in prev_active_rule_ids) and (not still_valid_globally)
+                    if not (lost_from_lineage or lost_globally):
+                        return ref
+
+                    candidate_dsls = {
+                        _norm_dsl(r.dsl)
+                        for r in (
+                            prev_lin_matches
+                            if prev_lin_matches
+                            else [r for _ek, r in prev_rules_by_id.get(ref, ())]
+                        )
+                    }
+                    for _new_ek, new_r in new_scope:
+                        if _norm_dsl(new_r.dsl) in candidate_dsls:
+                            return new_r.rule_id
+                    if not keep_daughter_rules:
+                        return None
+                    return ref
+
+                new_after = _remap_ref(b_ann.after_rule, include_donor=True)
+                new_before = _remap_ref(b_ann.before_rule, include_donor=False)
+                if new_after != b_ann.after_rule or new_before != b_ann.before_rule:
+                    updated_borrowings[fid] = b_ann.model_copy(
+                        update={
+                            "after_rule": new_after,
+                            "before_rule": new_before,
+                            "updated_at_rev": prev.rev + 1,
+                        }
+                    )
+                    borrowings_changed = True
+
+        # Strictly leave semantic_shifts, morpheme_patterns, orthography_emendations,
+        # promoted_proto_revisions, and cognate_clusters untouched (and borrowings untouched
+        # unless a dissolved/reminted rule reference required remapping or clearing).
+        delta: dict[str, Any] = {
             "nodes": new_nodes,
             "branch_rules": new_branch_rules,
             "node_proto_lexicons": new_proto_lexicons,
             "archived_clades": (*prev.archived_clades, arch_record),
             "active_focus_node_ids": new_focus,
         }
+        if borrowings_changed:
+            delta["borrowings"] = updated_borrowings
+        return delta
 
     commit = workspace.commit_mutation(
         "dissolve_clade",
@@ -2882,7 +3762,10 @@ def _extract_paradigm_ir_signals(
             continue
         citation = next((c for c in paradigm.cells if c.is_citation), paradigm.cells[0])
         cit_segs = tuple(
-            _norm_tok(s) for s in citation.segments if s not in citation.morphological_boundary_tokens
+            cleaned
+            for s in reattach_standalone_stress_tokens(citation.segments)
+            if s not in citation.morphological_boundary_tokens
+            and (cleaned := strip_stress_marks(_norm_tok(s)).strip())
         )
         if not cit_segs:
             continue
@@ -2891,7 +3774,10 @@ def _extract_paradigm_ir_signals(
             if cell.cell_form_id == citation.cell_form_id:
                 continue
             cell_segs = tuple(
-                _norm_tok(s) for s in cell.segments if s not in cell.morphological_boundary_tokens
+                cleaned
+                for s in reattach_standalone_stress_tokens(cell.segments)
+                if s not in cell.morphological_boundary_tokens
+                and (cleaned := strip_stress_marks(_norm_tok(s)).strip())
             )
             # Detect stem-final devoicing / loss recovered before a suffix:
             # e.g. citation ends in 't' while suffixed cell has 'd' at len(cit_segs)-1 followed by vowel suffix
@@ -2937,10 +3823,11 @@ def diagnose_root_asymmetries(
     )
 
     # Collect explicit branch-rule merger hints if already authored on branches
+    candidate_inv = _collect_workspace_candidate_inventory(workspace)
     branch_merger_notes: list[str] = []
     for edge_key, rules in sorted(snap.branch_rules.items()):
         for r in rules:
-            pr = _parse_simple_dsl(r)
+            pr = _parse_simple_dsl(r, candidate_inventory=candidate_inv)
             if pr and pr.is_unconditional and not pr.is_deletion and pr.target_tokens != pr.replacement_tokens:
                 branch_merger_notes.append(f"{edge_key} {r.rule_id}: {r.dsl}")
 

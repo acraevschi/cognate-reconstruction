@@ -26,6 +26,7 @@ from cognate_reconstruction.phonology.features import (
     BUILTIN_BIPA_NATURAL_CLASSES,
     PRIMARY_STRESS_MARK,
     SECONDARY_STRESS_MARK,
+    _SYNTHESIS_POOL,
     apply_feature_delta,
     apply_stress_mark,
     has_stress_mark,
@@ -897,6 +898,124 @@ def _parse_environment_clause(
     )
 
 
+def _matcher_is_pure_vowel(
+    matcher: ForwardTokenMatcher,
+    *,
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+) -> bool:
+    """Return True iff ``matcher`` matches strictly vowel segments (never consonants/zero/tones)."""
+    if matcher.kind in {"zero", "any_consonant"}:
+        return False
+
+    pred_map: dict[str, str] = {}
+    for pred in matcher.feature_predicates:
+        try:
+            fname, fval = parse_feature_spec(pred)
+        except ValueError:
+            return False
+        pred_map[fname] = fval
+    if pred_map.get("syllabic") == "-" or pred_map.get("consonantal") == "+":
+        return False
+
+    if matcher.kind == "any_vowel":
+        return True
+
+    if matcher.kind in {"literal", "disjunction"}:
+        return bool(matcher.literals) and all(
+            is_vowel_segment(lit) for lit in matcher.literals
+        )
+
+    if matcher.kind == "class":
+        cid = matcher.class_id
+        if not cid or cid == "TONE":
+            return False
+        if phoneme_classes and cid in phoneme_classes:
+            members = phoneme_classes[cid]
+            return bool(members) and all(is_vowel_segment(seg) for seg in members)
+        builtin_preds = BUILTIN_BIPA_NATURAL_CLASSES.get(cid)
+        if builtin_preds is None:
+            return False
+        combined_map: dict[str, str] = {}
+        for pred in builtin_preds:
+            fname, fval = parse_feature_spec(pred)
+            combined_map[fname] = fval
+        combined_map.update(pred_map)
+        if combined_map.get("syllabic") == "-" or combined_map.get("consonantal") == "+":
+            return False
+        return combined_map.get("syllabic") == "+"
+
+    if matcher.kind == "feature_predicate":
+        if not pred_map:
+            return False
+        if pred_map.get("syllabic") == "+":
+            return True
+        any_vowel_match = False
+        for seg in _SYNTHESIS_POOL:
+            if segment_matches_features(seg, matcher.feature_predicates):
+                if not is_vowel_segment(seg):
+                    return False
+                any_vowel_match = True
+        return any_vowel_match
+
+    return False
+
+
+def _replacement_atom_is_vowel_compatible(atom: ForwardReplacementAtom) -> bool:
+    """Return True iff ``atom`` is a non-zero vowel-compatible 1-to-1 replacement spec."""
+    if atom.kind in {"zero", "backref", "backref_delta"}:
+        return False
+    if atom.kind == "literal":
+        return bool(atom.literal) and is_vowel_segment(atom.literal)
+    if atom.kind == "set_map":
+        return bool(atom.set_map) and all(
+            is_vowel_segment(lhs) and is_vowel_segment(rhs)
+            for lhs, rhs in atom.set_map
+        )
+    if atom.kind == "feature_delta":
+        if not atom.feature_deltas:
+            return False
+        for pred in atom.feature_deltas:
+            try:
+                fname, fval = parse_feature_spec(pred)
+            except ValueError:
+                return False
+            if (fname == "syllabic" and fval == "-") or (
+                fname == "consonantal" and fval == "+"
+            ):
+                return False
+        return True
+    return False
+
+
+def _is_pure_vowel_projection_context(
+    targets: tuple[ForwardTokenMatcher, ...],
+    replacements: tuple[ForwardReplacementAtom, ...],
+    left_context: tuple[ForwardTokenMatcher, ...],
+    right_context: tuple[ForwardTokenMatcher, ...],
+    *,
+    word_initial: bool = False,
+    word_final: bool = False,
+    env_prosodic: SyllablePositionAnchor = "any",
+    phoneme_classes: Mapping[str, Sequence[str]] | None = None,
+    allow_word_boundary: bool = False,
+) -> bool:
+    """Return True iff a rule's targets, replacements, and single-vowel trigger fit vowel-tier harmony."""
+    if len(targets) != 1 or len(replacements) != 1:
+        return False
+    if not _matcher_is_pure_vowel(targets[0], phoneme_classes=phoneme_classes):
+        return False
+    if not _replacement_atom_is_vowel_compatible(replacements[0]):
+        return False
+    if env_prosodic != "any":
+        return False
+    if (word_initial or word_final) and not allow_word_boundary:
+        return False
+    if len(left_context) + len(right_context) != 1:
+        return False
+    trigger = left_context[0] if left_context else right_context[0]
+    return _matcher_is_pure_vowel(trigger, phoneme_classes=phoneme_classes)
+
+
 def _infer_operation(
     targets: tuple[ForwardTokenMatcher, ...],
     replacements: tuple[ForwardReplacementAtom, ...],
@@ -904,12 +1023,13 @@ def _infer_operation(
     coupled_tone: str | None,
     coupled_register: str | None,
     has_tone_split: bool = False,
+    is_pure_vowel_projection: bool = False,
 ) -> ForwardRuleOperation:
     if coupled_tone is not None:
         return ForwardRuleOperation.TONOGENESIS_CODA
     if coupled_register is not None or has_tone_split:
         return ForwardRuleOperation.REGISTROGENESIS_ONSET
-    if tier == ProsodicTier.VOWEL:
+    if tier == ProsodicTier.VOWEL and is_pure_vowel_projection:
         return ForwardRuleOperation.VOWEL_HARMONY
     if len(targets) == 1 and targets[0].kind == "zero":
         return ForwardRuleOperation.EPENTHESIS
@@ -1170,15 +1290,6 @@ def parse_forward_rule(
         else (tier if isinstance(tier, ProsodicTier) else ProsodicTier(str(tier).lower()))
     )
 
-    has_tone_split = bool(tone_split_high or tone_split_low)
-    inferred_op = _infer_operation(
-        targets,
-        replacements,
-        resolved_tier,
-        coupled_tone,
-        coupled_register,
-        has_tone_split=has_tone_split,
-    )
     requested_op: ForwardRuleOperation | None = None
     if operation is not None:
         requested_op = (
@@ -1203,6 +1314,33 @@ def parse_forward_rule(
     elif prefix_op is not None:
         requested_op = prefix_op
 
+    explicit_vowel_harmony = (
+        requested_op == ForwardRuleOperation.VOWEL_HARMONY
+        or prefix_op == ForwardRuleOperation.VOWEL_HARMONY
+    )
+    pure_vowel_proj = _is_pure_vowel_projection_context(
+        targets,
+        replacements,
+        left_ctx,
+        right_ctx,
+        word_initial=word_initial,
+        word_final=word_final,
+        env_prosodic=env_prosodic,
+        phoneme_classes=phoneme_classes,
+        allow_word_boundary=False,
+    )
+
+    has_tone_split = bool(tone_split_high or tone_split_low)
+    inferred_op = _infer_operation(
+        targets,
+        replacements,
+        resolved_tier,
+        coupled_tone,
+        coupled_register,
+        has_tone_split=has_tone_split,
+        is_pure_vowel_projection=pure_vowel_proj,
+    )
+
     if requested_op is not None:
         # Never allow schema default "substitute" to silently disable unambiguous structural DSL ops.
         if (
@@ -1217,6 +1355,16 @@ def parse_forward_rule(
             resolved_tier = ProsodicTier.VOWEL
     else:
         resolved_op = inferred_op
+
+    # Demote accidental tier="vowel" on non-harmony segmental rules (e.g. consonant context,
+    # multi-token context, word-boundary, unconditional shift, or deletion) to SEGMENTAL so
+    # (operation, tier) remain consistent without raising ValueError on persisted rules.
+    if (
+        resolved_tier == ProsodicTier.VOWEL
+        and not explicit_vowel_harmony
+        and not pure_vowel_proj
+    ):
+        resolved_tier = ProsodicTier.SEGMENTAL
 
     # Operation-specific structural guards.
     non_zero_reps = [r for r in replacements if r.kind != "zero"]
@@ -1776,6 +1924,31 @@ class ForwardRuleEngine:
             matched.append(segments[cursor])
             cursor += 1
         return cursor, tuple(matched)
+
+    def _context_has_no_consonant_matchers(self, rule: ParsedForwardRule) -> bool:
+        """Return True iff ``rule`` is safe to execute on the vowel-only harmony projection."""
+        if len(rule.targets) != 1 or rule.targets[0].kind == "zero":
+            return False
+        if len(rule.replacements) != 1 or rule.replacements[0].kind == "zero":
+            return False
+        if not all(
+            _matcher_is_pure_vowel(m, phoneme_classes=self.phoneme_classes)
+            for m in (*rule.left_context, *rule.right_context)
+        ):
+            return False
+        if rule.operation != ForwardRuleOperation.VOWEL_HARMONY:
+            return _is_pure_vowel_projection_context(
+                rule.targets,
+                rule.replacements,
+                rule.left_context,
+                rule.right_context,
+                word_initial=rule.word_initial,
+                word_final=rule.word_final,
+                env_prosodic=rule.environment_prosodic_anchor,
+                phoneme_classes=self.phoneme_classes,
+                allow_word_boundary=False,
+            )
+        return True
 
     def _apply_vowel_harmony(
         self,
@@ -3191,7 +3364,7 @@ class ForwardRuleEngine:
         if (
             rule.operation == ForwardRuleOperation.VOWEL_HARMONY
             or rule.tier == ProsodicTier.VOWEL
-        ):
+        ) and self._context_has_no_consonant_matchers(rule):
             vh_step = self._apply_vowel_harmony(
                 rule, bare_segs, bare_prosody, None, form_id
             )
@@ -3780,7 +3953,10 @@ class ForwardRuleEngine:
                 active_stress_policy=norm_stress_policy,
             )
 
-        if rule.operation == ForwardRuleOperation.VOWEL_HARMONY or rule.tier == ProsodicTier.VOWEL:
+        if (
+            rule.operation == ForwardRuleOperation.VOWEL_HARMONY
+            or rule.tier == ProsodicTier.VOWEL
+        ) and self._context_has_no_consonant_matchers(rule):
             return self._apply_vowel_harmony(rule, segs, prosody, analysis, form_id)
 
         # Zero-width EPENTHESIS.
