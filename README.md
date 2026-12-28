@@ -50,49 +50,59 @@ explicit identity fallback, which must be distinguished from a model commitment.
 ## Highlight evaluation metric (blind joint reconstruction)
 
 For blind joint phylogeny + comparative reconstruction runs (scored by
-`synthphylo-eval-v2.1`), we report one canonical Oracle-normalized headline
-metric paired with complementary diagnostics (all normalized against the
-canonical whole-family `blind_observed__with_outgroups` oracle regime,
-invariant to CLI `--regime`):
+`synthphylo-eval-v2.1` via `tools/evaluate_synthphylo_run.py`), our primary
+headline metric is the **Comparative Reconstruction Score (`CRS`)**, evaluated
+against the **Observable Reference Tree** $T^*_{\text{obs}}$ (where chronological
+internal edges with zero inherited phonological/lexical changes — both zero-event
+timestamps and pure loan-only edges — are contracted with branch lengths summed)
+and the regime-invariant `blind_observed__with_outgroups` oracle:
 
-- **Primary Oracle-normalized headline metric — Full-Tree Oracle-Normalized Accuracy**
-  (short badge `Oracle-Norm Acc`;
-  `proto_reconstruction.full_tree_oracle_normalized_accuracy`): full-tree exact
-  proto-form accuracy normalized by **Full-Tree Oracle Ceiling**
-  (`proto_reconstruction.full_tree_oracle_ceiling`, the mean
-  `bayes_tie_expectation` under `blind_observed__with_outgroups`) across
-  **all** ground-truth `(node_id, concept_id)` targets — including partially
-  merged slots (`0 < bayes_tie_expectation < 1`) and every true internal node
-  (`Root` and all true subclades `N01..N_k`). Any unrecovered ground-truth
-  clade (`node_id not in matched_true_nodes`) or missing prediction scores
-  `0.0` in the numerator while its true `bayes_tie_expectation` remains in the
-  denominator, eliminating survivorship bias while keeping the score invariant
-  to `--regime`. The companion **Consistent-Tie Normalized Accuracy**
-  (`proto_reconstruction.full_tree_consistent_tie_normalized_accuracy`) divides
-  the same full-tree numerator by mean `consistent_tie_upper_bound` under
-  `blind_observed__with_outgroups`.
-- **Clade-conditioned companion — Matched-Clade Oracle-Normalized Accuracy**
-  (short badge `Matched Oracle-Norm Acc`;
-  `proto_reconstruction.matched_clade_oracle_normalized_accuracy`, normalized
-  by **Matched-Clade Oracle Ceiling**,
-  `proto_reconstruction.matched_clade_oracle_ceiling`): restricts the same
-  `blind_observed__with_outgroups` Bayes-tie normalization to recovered clades
-  (`node_id in matched_true_nodes`) to isolate phonological and cognacy
-  reconstruction quality from phylogenetic clade recall.
-- **Unnormalized exact & phonetic-distance diagnostics — `Full-Tree Validated-Target Exact & Feature NED`**
-  (`proto_reconstruction.full_tree_validated_target.raw_exact_rate` and
-  `raw_mean_feature_ned`): unnormalized exact match rate and mean 28-feature
-  BIPA normalized edit distance across all comparative-method-recoverable
-  (`validated_target`) full-tree slots (scoring `Exact = 0.0` and
-  `Feature NED = 1.0` on unrecovered clades or omitted predictions), separating
-  1-feature phonetic near-misses (e.g. `*top` vs `*tɒp`) from structural/tree
-  failures.
-
-*(Deprecated backward-compatible aliases `full_tree_outgroup_oracle_efficiency`,
-`full_tree_outgroup_oracle_ceiling`, `matched_clade_outgroup_oracle_efficiency`,
-`matched_clade_outgroup_oracle_ceiling`, and
-`full_tree_outgroup_consistent_tie_efficiency` remain populated with identical
-values.)*
+- **Primary headline metric — Comparative Reconstruction Score (`CRS`)**
+  (`comparative_reconstruction.crs`, configurable via `--crs-weights`, default
+  `0.45,0.35,0.20` for `(w_root, w_sub, w_rules)`):
+  $$\mathrm{CRS} = \left(\tilde{w}_{\text{root}}\sqrt{\mathrm{Root}} + \tilde{w}_{\text{sub}}\sqrt{\mathrm{Sub}} + \tilde{w}_{\text{rules}}\sqrt{\mathrm{CoalescedRuleF1}}\right)^2 \in [0, 1].$$
+  The order-$1/2$ power mean prevents star-tree gaming (a perfect root with zero
+  subgroups and zero rules is capped at $\tilde{w}_{\text{root}}^2 = 0.2025$) while
+  preserving smooth credit across all three pillars of the Comparative Method:
+  1. **Proto-Root (`Root`):** `SetCons(Root, C)`
+     (`comparative_reconstruction.root_set_consistent_accuracy`), the set-consistent
+     recoverable accuracy strictly in `[0, 1]` over concepts with positive
+     `consistent_tie_upper_bound` under `blind_observed__with_outgroups` (fixing
+     tie double-counting), paired with `root_mean_feature_ned`.
+  2. **Inherited Subgroup Innovation & Discovery (`Sub`) & Internal Nodes:**
+     `comparative_reconstruction.subgroup_innovation_score`, a Jaccard/union-style
+     inherited-innovation weighted score across observable subgroups
+     $V^*_{\text{sub}} = V_{\text{int}}(T^*_{\text{obs}}) \setminus \{\text{Root}\}$:
+     each subgroup $u$ is weighted by $\tilde{w}^*(u) \propto h(L(u)) \cdot \Delta_{\text{FNED, inh}}(u)$
+     (Shannon split entropy times inherited feature-NED excluding borrowed concepts),
+     scored by $q(u) = \sqrt{\mathrm{SetCons}(u, \mathcal{C}) \cdot \mathrm{SetCons}(u, \mathrm{inh\_changed}(u))}$
+     (which crushes root-copying), and penalized symmetrically in the denominator
+     $1 + \mathrm{FP\_mass}$ where crossing false clades incur $\alpha = 1.0$ and
+     compatible polytomy over-resolutions incur $\alpha = 0.5$. Reported alongside
+     **`Topo`** (`subgroup_topology_ceiling`, $q \equiv 1$),
+     `matched_internal_set_consistent_accuracy`, and
+     `matched_internal_innovation_accuracy`.
+  3. **Sound-Change Discovery (`Rules`):**
+     `rules_chronology.coalesced_extensional_f1` (`comparative_reconstruction.coalesced_rule_f1`),
+     accompanied by strict 1-to-1 `rule_extension_overall`, interacting-pair
+     chronology (`relative_order_precedence_accuracy`, `relative_order_kendall_tau_b`),
+     and diagnostic loan-stratified commuting rule-pair ordering
+     (`loan_stratified_commuting_pair_count`, `loan_stratified_ordering_accuracy`).
+- **Primary one-line topology metric — Observable `gRF-Sim`**
+  (`phylogeny.observable_generalized_rf_similarity` = `1 - CID` evaluated against
+  $T^*_{\text{obs}}$, alongside `observable_tree_newick`,
+  `contracted_zero_change_nodes`, `observable_rooted_splits`,
+  `observable_unrooted_splits`, and `observable_quartets`).
+- **Complementary & legacy Oracle-normalized diagnostics** (retained for full
+  backward compatibility):
+  - **Full-Tree & Matched-Clade Oracle-Normalized Accuracy**
+    (`proto_reconstruction.full_tree_oracle_normalized_accuracy`,
+    `matched_clade_oracle_normalized_accuracy`,
+    `full_tree_consistent_tie_normalized_accuracy`, plus deprecated aliases
+    `full_tree_outgroup_oracle_efficiency`, etc.).
+  - **Unnormalized exact & phonetic-distance diagnostics** —
+    `proto_reconstruction.full_tree_validated_target.raw_exact_rate` and
+    `raw_mean_feature_ned`.
 
 ## Documentation map
 

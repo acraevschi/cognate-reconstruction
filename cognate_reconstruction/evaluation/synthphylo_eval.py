@@ -18,7 +18,7 @@ import statistics
 from typing import TYPE_CHECKING, Any, Literal
 import unicodedata
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from cognate_reconstruction.evaluation.diagnostics import strip_suprasegmental_tokens
 from cognate_reconstruction.evaluation.forward import compute_corpus_contrast_equivalence
@@ -58,6 +58,7 @@ from cognate_reconstruction.ingestion.synthphylo import (
     SynthPhyloProtoForm,
     SynthPhyloTruthBundle,
 )
+from cognate_reconstruction.ingestion.tree_normalization import to_newick
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     NonEmptyStr,
@@ -71,6 +72,7 @@ SYNTHPHYLO_SUBMISSION_SCHEMA_VERSION: Literal["synthphylo-submission-v1"] = (
     "synthphylo-submission-v1"
 )
 OUTGROUP_ORACLE_REGIME: str = "blind_observed__with_outgroups"
+DEFAULT_CRS_WEIGHTS: tuple[float, float, float] = (0.45, 0.35, 0.20)
 
 BORROWING_STRATA: tuple[str, ...] = (
     "late_internal",
@@ -227,6 +229,42 @@ class PhylogenyRootingEvaluation(WorkbenchModel):
     compressed_branch_paths: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
         default_factory=dict
     )
+    # Observable reference tree T*_obs (zero-inherited-change edges contracted)
+    observable_tree_newick: str = ""
+    contracted_zero_change_nodes: tuple[NonEmptyStr, ...] = ()
+    observable_generalized_rf_similarity: float = Field(ge=0.0, le=1.0)
+    observable_rooted_splits: PrecisionRecallF1
+    observable_unrooted_splits: PrecisionRecallF1
+    observable_quartets: PrecisionRecallF1
+
+    @model_validator(mode="before")
+    @classmethod
+    def _backfill_observable_fields(cls, data: Any, info: ValidationInfo) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        updated: dict[str, Any] | None = None
+        for obs_key, raw_key in (
+            ("observable_generalized_rf_similarity", "generalized_rf_similarity"),
+            ("observable_rooted_splits", "rooted_splits"),
+            ("observable_unrooted_splits", "unrooted_splits"),
+            ("observable_quartets", "quartets"),
+        ):
+            if obs_key not in data and raw_key in data:
+                if updated is None:
+                    updated = dict(data)
+                updated[obs_key] = data[raw_key]
+        if info.mode == "json":
+            if updated is None:
+                updated = dict(data)
+            cbp = updated.get("compressed_branch_paths")
+            if isinstance(cbp, Mapping):
+                updated["compressed_branch_paths"] = {
+                    k: tuple(v) if isinstance(v, list) else v for k, v in cbp.items()
+                }
+            czn = updated.get("contracted_zero_change_nodes")
+            if isinstance(czn, list):
+                updated["contracted_zero_change_nodes"] = tuple(czn)
+        return updated if updated is not None else data
 
 
 class BorrowingEvaluation(WorkbenchModel):
@@ -327,6 +365,18 @@ class ProtoReconstructionEvaluation(WorkbenchModel):
     delta_exact_vs_sankoff: float | None = None
     delta_exact_vs_loo_ctmc: float | None = None
     lexical_stress_exact_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
+    # SetCons / CRS subgroup-coupled summaries (additive, strictly bounded in [0, 1])
+    root_set_consistent_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
+    matched_internal_set_consistent_accuracy: float | None = Field(
+        default=None, ge=0.0, le=1.0
+    )
+    matched_internal_innovation_accuracy: float | None = Field(
+        default=None, ge=0.0, le=1.0
+    )
+    subgroup_innovation_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    per_node_set_consistent_accuracy: dict[NonEmptyStr, float] = Field(
+        default_factory=dict
+    )
     item_scores: dict[NonEmptyStr, ProtoItemScore] = Field(default_factory=dict)
 
     @model_validator(mode="before")
@@ -392,6 +442,38 @@ class PairedParadigmAblationReport(WorkbenchModel):
     control_subset_delta: float | None = None
 
 
+class ComparativeReconstructionScoreSummary(WorkbenchModel):
+    """Unified Comparative Reconstruction Score (CRS) headline summary on ``T*_obs``."""
+
+    crs: float = Field(ge=0.0, le=1.0)
+    weights: tuple[float, float, float]
+    root_set_consistent_accuracy: float = Field(ge=0.0, le=1.0)
+    root_mean_feature_ned: float | None = Field(default=None, ge=0.0, le=1.0)
+    subgroup_innovation_score: float = Field(ge=0.0, le=1.0)
+    subgroup_topology_ceiling: float = Field(ge=0.0, le=1.0)
+    matched_internal_set_consistent_accuracy: float | None = Field(
+        default=None, ge=0.0, le=1.0
+    )
+    matched_internal_innovation_accuracy: float | None = Field(
+        default=None, ge=0.0, le=1.0
+    )
+    coalesced_rule_f1: float = Field(ge=0.0, le=1.0)
+    observable_tree_grf_similarity: float = Field(ge=0.0, le=1.0)
+    false_clade_penalty_mass: float = Field(ge=0.0)
+    per_node_set_consistent_accuracy: dict[NonEmptyStr, float] = Field(
+        default_factory=dict
+    )
+    per_node_changed_set_consistent_accuracy: dict[NonEmptyStr, float] = Field(
+        default_factory=dict
+    )
+    per_node_subgroup_weights: dict[NonEmptyStr, float] = Field(
+        default_factory=dict
+    )
+    per_node_innovation_quality: dict[NonEmptyStr, float] = Field(
+        default_factory=dict
+    )
+
+
 class SynthPhyloEvalReport(WorkbenchModel):
     """Complete 6-axis ``synthphylo-eval-v2.1`` evaluation report."""
 
@@ -407,6 +489,7 @@ class SynthPhyloEvalReport(WorkbenchModel):
     cognacy_morphology_orthography: CognacyMorphemeShiftOrthographyEvaluation
     proto_reconstruction: ProtoReconstructionEvaluation
     macro_promotion: MacroPromotionEvaluation | None = None
+    comparative_reconstruction: ComparativeReconstructionScoreSummary | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -764,9 +847,200 @@ def _true_ancestor_path(
     return None
 
 
+def _normalize_tokens_for_view(
+    tokens: Sequence[str],
+    view: str,
+) -> tuple[str, ...]:
+    """Normalize form tokens identically to ``_evaluate_proto_reconstruction_axis`` for ``view``."""
+    nfc = tuple(unicodedata.normalize("NFC", t) for t in tokens)
+    seg = strip_stress_from_segments(nfc)
+    if not seg:
+        return ()
+    if view in {"segmental_only", "boundary_stripped_relabel"}:
+        strip_bounds = view == "boundary_stripped_relabel"
+        return strip_suprasegmental_tokens(seg, strip_boundaries=strip_bounds)
+    return seg
+
+
+def _normalize_branch_id(
+    branch_id: str,
+    truth: SynthPhyloTruthBundle,
+) -> str:
+    if "->" in branch_id:
+        p_raw, c_raw = branch_id.split("->", 1)
+        return (
+            f"{truth.strip_family_prefix(p_raw.strip())}"
+            f"->{truth.strip_family_prefix(c_raw.strip())}"
+        )
+    return truth.strip_family_prefix(branch_id.strip())
+
+
+def _combine_branch_lengths(
+    upper: float | None,
+    lower: float | None,
+) -> float | None:
+    if upper is None:
+        return lower
+    if lower is None:
+        return upper
+    return upper + lower
+
+
+def _clone_tree_with_lengths(
+    root: TreeNode,
+    *,
+    strip_prefix: str | None = None,
+) -> tuple[TreeNode, dict[int, str], dict[str, TreeNode]]:
+    """Copy a parsed TreeNode stripping optional family prefix while preserving branch lengths."""
+    prefix = f"{strip_prefix}:" if strip_prefix else None
+
+    def _visit(node: TreeNode) -> TreeNode:
+        label = node.label
+        if label is not None and prefix and label.startswith(prefix):
+            label = label[len(prefix) :]
+        children = [_visit(c) for c in node.children]
+        cloned = TreeNode(
+            label=label,
+            children=children,
+            branch_length=node.branch_length,
+        )
+        for child in children:
+            child.parent = cloned
+        return cloned
+
+    cloned_root = _visit(root)
+    id_map = assign_node_ids(cloned_root)
+    by_id: dict[str, TreeNode] = {}
+
+    def _index(node: TreeNode) -> None:
+        by_id[id_map[id(node)]] = node
+        for child in node.children:
+            _index(child)
+
+    _index(cloned_root)
+    return cloned_root, id_map, by_id
+
+
+def _build_observable_reference_tree(
+    truth: SynthPhyloTruthBundle,
+    true_parsed: TreeNode,
+    *,
+    view: str,
+) -> tuple[
+    TreeNode,
+    dict[int, str],
+    dict[str, TreeNode],
+    dict[str, frozenset[str]],
+    str,
+    tuple[str, ...],
+    dict[str, frozenset[str]],
+    dict[str, float],
+]:
+    """Contract zero-inherited-change internal edges of ``T*`` into ``T*_obs``."""
+    len_root, len_id_map, len_by_id = _clone_tree_with_lengths(
+        true_parsed, strip_prefix=truth.family_id
+    )
+    root_id = len_id_map[id(len_root)]
+
+    proto_norm_by_node: dict[str, dict[str, tuple[str, ...]]] = defaultdict(dict)
+    for pf in truth.proto_lexicons.proto_forms:
+        proto_norm_by_node[pf.node_id][pf.concept_id] = _normalize_tokens_for_view(
+            pf.tokens, view
+        )
+
+    borrowed_concepts_by_branch: dict[str, set[str]] = defaultdict(set)
+    for ev in truth.events.events:
+        if ev.event_kind != "borrowing":
+            continue
+        norm_b = _normalize_branch_id(ev.branch_id, truth)
+        cids = {truth.strip_family_prefix(c) for c in ev.affected_concept_ids}
+        if not cids and isinstance(ev.details.get("concept_id"), str):
+            raw_det_c = str(ev.details["concept_id"]).strip()
+            if raw_det_c:
+                cids.add(truth.strip_family_prefix(raw_det_c))
+        borrowed_concepts_by_branch[norm_b].update(cids)
+
+    inh_changed_by_node: dict[str, frozenset[str]] = {}
+    delta_fned_inh_by_node: dict[str, float] = {}
+    contracted_set: set[str] = set()
+
+    for nid, node in sorted(len_by_id.items()):
+        if node.is_leaf or nid == root_id or node.parent is None:
+            continue
+        pid = len_id_map[id(node.parent)]
+        branch_id = f"{pid}->{nid}"
+        borr_cids = borrowed_concepts_by_branch.get(branch_id, set())
+        p_forms = proto_norm_by_node.get(pid)
+        u_forms = proto_norm_by_node.get(nid)
+        if p_forms and u_forms:
+            changed: set[str] = set()
+            delta_fned = 0.0
+            for cid in sorted(set(p_forms) | set(u_forms)):
+                if cid in borr_cids:
+                    continue
+                p_toks = p_forms.get(cid, ())
+                u_toks = u_forms.get(cid, ())
+                if p_toks != u_toks:
+                    changed.add(cid)
+                    delta_fned += feature_normalized_edit_distance(p_toks, u_toks)
+            inh_changed_by_node[nid] = frozenset(changed)
+            delta_fned_inh_by_node[nid] = delta_fned
+            if not changed:
+                contracted_set.add(nid)
+        else:
+            inh_changed_by_node[nid] = frozenset()
+            delta_fned_inh_by_node[nid] = 0.0
+
+    def _contract(node: TreeNode) -> list[TreeNode]:
+        nid = len_id_map[id(node)]
+        rebuilt_children: list[TreeNode] = []
+        for child in node.children:
+            rebuilt_children.extend(_contract(child))
+        if nid in contracted_set:
+            for ch in rebuilt_children:
+                ch.branch_length = _combine_branch_lengths(
+                    node.branch_length, ch.branch_length
+                )
+            return rebuilt_children
+        rebuilt = TreeNode(
+            label=node.label,
+            children=rebuilt_children,
+            branch_length=node.branch_length,
+        )
+        for ch in rebuilt_children:
+            ch.parent = rebuilt
+        return [rebuilt]
+
+    obs_root = _contract(len_root)[0]
+    obs_root.parent = None
+    obs_id_map = assign_node_ids(obs_root)
+    obs_by_id: dict[str, TreeNode] = {}
+
+    def _index_obs(node: TreeNode) -> None:
+        obs_by_id[obs_id_map[id(node)]] = node
+        for ch in node.children:
+            _index_obs(ch)
+
+    _index_obs(obs_root)
+    obs_node_leaves, _ = _clade_leaf_sets(obs_root, obs_id_map)
+    obs_newick = to_newick(obs_root)
+    return (
+        obs_root,
+        obs_id_map,
+        obs_by_id,
+        obs_node_leaves,
+        obs_newick,
+        tuple(sorted(contracted_set)),
+        inh_changed_by_node,
+        delta_fned_inh_by_node,
+    )
+
+
 def _evaluate_phylogeny_axis(
     truth: SynthPhyloTruthBundle,
     submission: SynthPhyloRunSubmission,
+    *,
+    view: str = DEFAULT_SYNTHPHYLO_VIEW,
 ) -> tuple[
     PhylogenyRootingEvaluation,
     dict[str, str],
@@ -775,6 +1049,13 @@ def _evaluate_phylogeny_axis(
     dict[str, frozenset[str]],
     dict[str, frozenset[str]],
     dict[str, str],
+    dict[str, TreeNode],
+    str,
+    dict[str, TreeNode],
+    str,
+    dict[str, frozenset[str]],
+    dict[str, frozenset[str]],
+    dict[str, float],
 ]:
     true_parsed = parse_newick(truth.tree_newick)
     inf_parsed = parse_newick(submission.inferred_newick)
@@ -932,6 +1213,42 @@ def _evaluate_phylogeny_axis(
         all_true_leaves,
     )
 
+    # Observable reference tree T*_obs (zero-inherited-change internal edges contracted)
+    (
+        obs_true_root,
+        obs_true_id_map,
+        obs_true_by_id,
+        obs_true_node_leaves,
+        obs_tree_newick,
+        contracted_zero_change_nodes,
+        inh_changed_by_node,
+        delta_fned_inh_by_node,
+    ) = _build_observable_reference_tree(truth, true_parsed, view=view)
+    obs_true_root_id = obs_true_id_map[id(obs_true_root)]
+
+    obs_true_unrooted = _nontrivial_unrooted_splits(
+        obs_true_node_leaves, all_true_leaves
+    )
+    obs_unrooted_prf = compute_prf(
+        len(inf_unrooted & obs_true_unrooted),
+        len(inf_unrooted - obs_true_unrooted),
+        len(obs_true_unrooted - inf_unrooted),
+    )
+    obs_true_rooted = _nontrivial_rooted_clades(
+        obs_true_node_leaves, all_true_leaves
+    )
+    obs_rooted_prf = compute_prf(
+        len(inf_rooted & obs_true_rooted),
+        len(inf_rooted - obs_true_rooted),
+        len(obs_true_rooted - inf_rooted),
+    )
+    obs_gen_rf_cid = _generalized_rf_cid(
+        inf_unrooted, obs_true_unrooted, all_true_leaves
+    )
+    obs_quartets_prf = _evaluate_quartets(
+        inf_unrooted, obs_true_unrooted, all_true_leaves
+    )
+
     report = PhylogenyRootingEvaluation(
         generalized_rf_cid=gen_rf_cid,
         generalized_rf_similarity=1.0 - gen_rf_cid,
@@ -948,6 +1265,12 @@ def _evaluate_phylogeny_axis(
         root_ambiguity_declared=submission.root_ambiguity_declared,
         matched_node_map=matched_node_map,
         compressed_branch_paths=compressed_branch_paths,
+        observable_tree_newick=obs_tree_newick,
+        contracted_zero_change_nodes=contracted_zero_change_nodes,
+        observable_generalized_rf_similarity=1.0 - obs_gen_rf_cid,
+        observable_rooted_splits=obs_rooted_prf,
+        observable_unrooted_splits=obs_unrooted_prf,
+        observable_quartets=obs_quartets_prf,
     )
     return (
         report,
@@ -957,6 +1280,13 @@ def _evaluate_phylogeny_axis(
         inf_node_leaves,
         true_node_leaves,
         root_alias_map,
+        inf_by_id,
+        inf_root_id,
+        obs_true_by_id,
+        obs_true_root_id,
+        obs_true_node_leaves,
+        inh_changed_by_node,
+        delta_fned_inh_by_node,
     )
 
 
@@ -2522,6 +2852,299 @@ def compare_paired_paradigm_runs(
 # ---------------------------------------------------------------------------
 
 
+def _validate_and_normalize_crs_weights(
+    crs_weights: Sequence[float],
+) -> tuple[float, float, float]:
+    if len(crs_weights) != 3:
+        raise ValueError(
+            f"crs_weights must contain exactly 3 weights (w_root, w_sub, w_rules), got {len(crs_weights)}"
+        )
+    vals = tuple(float(w) for w in crs_weights)
+    for idx, w in enumerate(vals):
+        if not math.isfinite(w) or w < 0.0:
+            raise ValueError(
+                f"crs_weights[{idx}] must be finite and non-negative, got {w!r}"
+            )
+    total = vals[0] + vals[1] + vals[2]
+    if total <= 0.0:
+        raise ValueError(
+            f"crs_weights must have a strictly positive sum, got {vals!r}"
+        )
+    return (vals[0] / total, vals[1] / total, vals[2] / total)
+
+
+def _compute_comparative_reconstruction_summary(
+    *,
+    truth: SynthPhyloTruthBundle,
+    normalized_submission: SynthPhyloRunSubmission,
+    matched_node_map: Mapping[str, str],
+    inf_node_leaves: Mapping[str, frozenset[str]],
+    inf_by_id: Mapping[str, TreeNode],
+    inf_root_id: str,
+    obs_true_by_id: Mapping[str, TreeNode],
+    obs_true_root_id: str,
+    obs_true_node_leaves: Mapping[str, frozenset[str]],
+    inh_changed_by_node: Mapping[str, frozenset[str]],
+    delta_fned_inh_by_node: Mapping[str, float],
+    phylogeny_eval: PhylogenyRootingEvaluation,
+    rules_eval: RuleChronologyEvaluation,
+    proto_eval: ProtoReconstructionEvaluation,
+    view: str,
+    crs_weights: tuple[float, float, float],
+) -> ComparativeReconstructionScoreSummary:
+    """Compute SetCons, Sub, Topo, and Comparative Reconstruction Score (CRS) on ``T*_obs``."""
+    norm_weights = _validate_and_normalize_crs_weights(crs_weights)
+
+    true_to_inf_forms: dict[str, dict[str, tuple[str, ...]]] = {}
+    for inf_nid, true_nid in matched_node_map.items():
+        if inf_nid in normalized_submission.node_proto_forms:
+            true_to_inf_forms[true_nid] = {
+                truth.strip_family_prefix(cid): tuple(
+                    unicodedata.normalize("NFC", t) for t in toks
+                )
+                for cid, toks in normalized_submission.node_proto_forms[inf_nid].items()
+            }
+        elif true_nid not in true_to_inf_forms:
+            true_to_inf_forms[true_nid] = {}
+
+    matched_true_nodes = set(matched_node_map.values())
+    oracle = truth.oracle_summary
+
+    proto_by_node: dict[str, dict[str, SynthPhyloProtoForm]] = defaultdict(dict)
+    for pf in truth.proto_lexicons.proto_forms:
+        proto_by_node[pf.node_id][pf.concept_id] = pf
+
+    def _set_cons(
+        node_id: str,
+        concept_subset: Sequence[str] | frozenset[str] | None = None,
+    ) -> float:
+        node_pfs = proto_by_node.get(node_id, {})
+        if not node_pfs:
+            return 0.0
+        target_cids = (
+            sorted(node_pfs.keys())
+            if concept_subset is None
+            else sorted(c for c in concept_subset if c in node_pfs)
+        )
+        if not target_cids:
+            return 0.0
+        is_matched = node_id in matched_true_nodes
+        pred_map = true_to_inf_forms.get(node_id, {}) if is_matched else {}
+        rec_total = 0
+        hits = 0
+        for cid in target_cids:
+            pf = node_pfs[cid]
+            if oracle is not None:
+                out_orec = oracle.record_for(
+                    node_id,
+                    cid,
+                    regime=OUTGROUP_ORACLE_REGIME,
+                    view=view,
+                )
+                if out_orec is not None and out_orec.consistent_tie_upper_bound is not None:
+                    if out_orec.consistent_tie_upper_bound <= 0.0:
+                        continue
+                elif not pf.tokens:
+                    continue
+            elif not pf.tokens:
+                continue
+
+            rec_total += 1
+            if not is_matched:
+                continue
+            raw_pred = pred_map.get(cid)
+            if raw_pred is None:
+                continue
+            pred_norm = _normalize_tokens_for_view(raw_pred, view)
+            if not pred_norm:
+                continue
+            _, out_gold_alts = _select_proto_alternatives(
+                pf, OUTGROUP_ORACLE_REGIME, view
+            )
+            gold_alts_norm = tuple(
+                norm
+                for a in out_gold_alts
+                if (norm := _normalize_tokens_for_view(a, view))
+            )
+            if gold_alts_norm and compare_to_nearest(pred_norm, gold_alts_norm).exact:
+                hits += 1
+        return (hits / rec_total) if rec_total > 0 else 0.0
+
+    root_nid = truth.proto_lexicons.root_node_id
+    all_leaves = obs_true_node_leaves[obs_true_root_id]
+    n_leaves = len(all_leaves)
+    v_sub = sorted(
+        nid
+        for nid, node in obs_true_by_id.items()
+        if not node.is_leaf and nid != obs_true_root_id
+    )
+    v_sub_leaf_sets: dict[str, frozenset[str]] = {
+        u: obs_true_node_leaves[u] for u in v_sub
+    }
+    v_sub_by_leaves: dict[frozenset[str], str] = {
+        lset: u for u, lset in v_sub_leaf_sets.items()
+    }
+
+    h_by_u: dict[str, float] = {
+        u: _split_entropy(len(v_sub_leaf_sets[u]), n_leaves) for u in v_sub
+    }
+    h_star_obs = sum(h_by_u.values())
+    raw_w_by_u: dict[str, float] = {
+        u: h_by_u[u] * delta_fned_inh_by_node.get(u, 0.0) for u in v_sub
+    }
+    total_raw_w = sum(raw_w_by_u.values())
+
+    if v_sub:
+        if total_raw_w > 0.0:
+            w_tilde: dict[str, float] = {
+                u: raw_w_by_u[u] / total_raw_w for u in v_sub
+            }
+        elif h_star_obs > 0.0:
+            w_tilde = {u: h_by_u[u] / h_star_obs for u in v_sub}
+        else:
+            w_tilde = {u: 1.0 / len(v_sub) for u in v_sub}
+    else:
+        w_tilde = {}
+
+    root_sc = _set_cons(root_nid)
+    per_node_sc: dict[str, float] = {root_nid: root_sc}
+    per_node_chg_sc: dict[str, float] = {}
+    per_node_q: dict[str, float] = {}
+
+    inf_non_root_leaf_sets: set[frozenset[str]] = {
+        inf_node_leaves[inf_nid]
+        for inf_nid, inf_node in inf_by_id.items()
+        if not inf_node.is_leaf and inf_nid != inf_root_id
+    }
+    matched_obs_subgroups: list[str] = []
+    for u in v_sub:
+        is_obs_matched = v_sub_leaf_sets[u] in inf_non_root_leaf_sets
+        if is_obs_matched:
+            sc_all = _set_cons(u)
+            sc_chg = _set_cons(u, inh_changed_by_node.get(u, frozenset()))
+            q_u = math.sqrt(sc_all * sc_chg)
+            matched_obs_subgroups.append(u)
+        else:
+            sc_all = 0.0
+            sc_chg = 0.0
+            q_u = 0.0
+        per_node_sc[u] = sc_all
+        per_node_chg_sc[u] = sc_chg
+        per_node_q[u] = q_u
+
+    # Symmetric FP_mass on T*_obs: every inferred non-root clade not in V*_sub
+    h_denom = (
+        h_star_obs
+        if (v_sub and h_star_obs > 0.0)
+        else (math.log2(n_leaves) if n_leaves >= 2 else 1.0)
+    )
+    fp_mass = 0.0
+    seen_fp_lsets: set[frozenset[str]] = set()
+    for inf_nid, inf_node in sorted(inf_by_id.items()):
+        if inf_node.is_leaf or inf_nid == inf_root_id:
+            continue
+        v_lset = inf_node_leaves[inf_nid]
+        if len(v_lset) < 2 or len(v_lset) >= n_leaves:
+            continue
+        if v_lset in v_sub_by_leaves or v_lset in seen_fp_lsets:
+            continue
+        seen_fp_lsets.add(v_lset)
+        crosses = any(
+            bool(v_lset & u_lset)
+            and not (v_lset <= u_lset)
+            and not (u_lset <= v_lset)
+            for u_lset in v_sub_leaf_sets.values()
+        )
+        alpha = 1.0 if crosses else 0.5
+        fp_mass += alpha * (_split_entropy(len(v_lset), n_leaves) / h_denom)
+
+    if v_sub:
+        sub_num = sum(w_tilde[u] * per_node_q[u] for u in matched_obs_subgroups)
+        topo_num = sum(w_tilde[u] for u in matched_obs_subgroups)
+        sub_score = min(1.0, max(0.0, sub_num / (1.0 + fp_mass)))
+        topo_score = min(1.0, max(0.0, topo_num / (1.0 + fp_mass)))
+    else:
+        sub_score = min(1.0, max(0.0, 1.0 / (1.0 + fp_mass)))
+        topo_score = sub_score
+
+    matched_int_sc = (
+        statistics.fmean(per_node_sc[u] for u in matched_obs_subgroups)
+        if matched_obs_subgroups
+        else None
+    )
+    matched_int_chg_sc = (
+        statistics.fmean(per_node_chg_sc[u] for u in matched_obs_subgroups)
+        if matched_obs_subgroups
+        else None
+    )
+
+    coalesced_rule_f1 = rules_eval.coalesced_extensional_f1
+    w_root, w_sub, w_rules = norm_weights
+    crs_val = min(
+        1.0,
+        max(
+            0.0,
+            (
+                w_root * math.sqrt(root_sc)
+                + w_sub * math.sqrt(sub_score)
+                + w_rules * math.sqrt(coalesced_rule_f1)
+            )
+            ** 2,
+        ),
+    )
+
+    root_mean_fned: float | None = None
+    root_pfs = proto_by_node.get(root_nid, {})
+    if root_pfs:
+        root_pred_map = (
+            true_to_inf_forms.get(root_nid, {})
+            if root_nid in matched_true_nodes
+            else {}
+        )
+        fneds: list[float] = []
+        for cid in sorted(root_pfs):
+            pf = root_pfs[cid]
+            raw_pred = root_pred_map.get(cid)
+            if raw_pred is None:
+                fneds.append(1.0)
+                continue
+            pred_norm = _normalize_tokens_for_view(raw_pred, view)
+            _, out_gold_alts = _select_proto_alternatives(
+                pf, OUTGROUP_ORACLE_REGIME, view
+            )
+            gold_alts_norm = tuple(
+                norm
+                for a in out_gold_alts
+                if (norm := _normalize_tokens_for_view(a, view))
+            )
+            if not pred_norm or not gold_alts_norm:
+                fneds.append(1.0)
+                continue
+            cmp_r = compare_to_nearest(pred_norm, gold_alts_norm)
+            fneds.append(
+                feature_normalized_edit_distance(pred_norm, cmp_r.nearest_target)
+            )
+        root_mean_fned = statistics.fmean(fneds) if fneds else None
+
+    return ComparativeReconstructionScoreSummary(
+        crs=crs_val,
+        weights=norm_weights,
+        root_set_consistent_accuracy=root_sc,
+        root_mean_feature_ned=root_mean_fned,
+        subgroup_innovation_score=sub_score,
+        subgroup_topology_ceiling=topo_score,
+        matched_internal_set_consistent_accuracy=matched_int_sc,
+        matched_internal_innovation_accuracy=matched_int_chg_sc,
+        coalesced_rule_f1=coalesced_rule_f1,
+        observable_tree_grf_similarity=phylogeny_eval.observable_generalized_rf_similarity,
+        false_clade_penalty_mass=fp_mass,
+        per_node_set_consistent_accuracy=dict(sorted(per_node_sc.items())),
+        per_node_changed_set_consistent_accuracy=dict(sorted(per_node_chg_sc.items())),
+        per_node_subgroup_weights=dict(sorted(w_tilde.items())),
+        per_node_innovation_quality=dict(sorted(per_node_q.items())),
+    )
+
+
 def evaluate_synthphylo_reconstruction(
     truth: SynthPhyloTruthBundle,
     submission: SynthPhyloRunSubmission,
@@ -2529,9 +3152,12 @@ def evaluate_synthphylo_reconstruction(
     regime: str = DEFAULT_SYNTHPHYLO_REGIME,
     view: str = DEFAULT_SYNTHPHYLO_VIEW,
     rule_match_threshold: float = 0.50,
+    crs_weights: tuple[float, float, float] = DEFAULT_CRS_WEIGHTS,
 ) -> SynthPhyloEvalReport:
     """Evaluate a blind, human-steered, or hierarchical reconstruction on all 6 axes."""
-    # Axis 1: Polytomy-Aware Phylogeny & Rooting
+    norm_crs_weights = _validate_and_normalize_crs_weights(crs_weights)
+
+    # Axis 1: Polytomy-Aware Phylogeny & Rooting (+ Observable Reference Tree T*_obs)
     (
         phylogeny_eval,
         matched_node_map,
@@ -2540,7 +3166,14 @@ def evaluate_synthphylo_reconstruction(
         inf_node_leaves,
         true_node_leaves,
         root_alias_map,
-    ) = _evaluate_phylogeny_axis(truth, submission)
+        inf_by_id,
+        inf_root_id,
+        obs_true_by_id,
+        obs_true_root_id,
+        obs_true_node_leaves,
+        inh_changed_by_node,
+        delta_fned_inh_by_node,
+    ) = _evaluate_phylogeny_axis(truth, submission, view=view)
 
     # Resolve optional "Root" -> "internal:root" alias and strip optional family prefix on rule/proto keys
     def _norm_node(nid: str) -> str:
@@ -2611,6 +3244,42 @@ def evaluate_synthphylo_reconstruction(
         view=view,
     )
 
+    # Unified Comparative Reconstruction Score (CRS) on T*_obs
+    crs_summary = _compute_comparative_reconstruction_summary(
+        truth=truth,
+        normalized_submission=normalized_submission,
+        matched_node_map=matched_node_map,
+        inf_node_leaves=inf_node_leaves,
+        inf_by_id=inf_by_id,
+        inf_root_id=inf_root_id,
+        obs_true_by_id=obs_true_by_id,
+        obs_true_root_id=obs_true_root_id,
+        obs_true_node_leaves=obs_true_node_leaves,
+        inh_changed_by_node=inh_changed_by_node,
+        delta_fned_inh_by_node=delta_fned_inh_by_node,
+        phylogeny_eval=phylogeny_eval,
+        rules_eval=rules_eval,
+        proto_eval=proto_eval,
+        view=view,
+        crs_weights=norm_crs_weights,
+    )
+
+    proto_eval_enriched = proto_eval.model_copy(
+        update={
+            "root_set_consistent_accuracy": crs_summary.root_set_consistent_accuracy,
+            "matched_internal_set_consistent_accuracy": (
+                crs_summary.matched_internal_set_consistent_accuracy
+            ),
+            "matched_internal_innovation_accuracy": (
+                crs_summary.matched_internal_innovation_accuracy
+            ),
+            "subgroup_innovation_score": crs_summary.subgroup_innovation_score,
+            "per_node_set_consistent_accuracy": (
+                crs_summary.per_node_set_consistent_accuracy
+            ),
+        }
+    )
+
     return SynthPhyloEvalReport(
         dataset_id=submission.dataset_id,
         family_id=truth.family_id,
@@ -2621,8 +3290,9 @@ def evaluate_synthphylo_reconstruction(
         rules_chronology=rules_eval,
         borrowing=borrowing_eval,
         cognacy_morphology_orthography=cognacy_eval,
-        proto_reconstruction=proto_eval,
+        proto_reconstruction=proto_eval_enriched,
         macro_promotion=macro_eval,
+        comparative_reconstruction=crs_summary,
     )
 
 
@@ -3113,11 +3783,13 @@ def workspace_to_synthphylo_submission(
 
 __all__ = [
     "BORROWING_STRATA",
+    "DEFAULT_CRS_WEIGHTS",
     "OUTGROUP_ORACLE_REGIME",
     "SYNTHPHYLO_EVAL_SCHEMA_VERSION",
     "SYNTHPHYLO_SUBMISSION_SCHEMA_VERSION",
     "BorrowingEvaluation",
     "CognacyMorphemeShiftOrthographyEvaluation",
+    "ComparativeReconstructionScoreSummary",
     "InferredBorrowing",
     "InferredCognateSpan",
     "InferredOrthographyEmendation",

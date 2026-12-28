@@ -17,10 +17,12 @@ from cognate_reconstruction.evaluation.metrics import (
     normalized_edit_distance,
 )
 from cognate_reconstruction.evaluation.synthphylo_eval import (
+    DEFAULT_CRS_WEIGHTS,
     SYNTHPHYLO_EVAL_SCHEMA_VERSION,
     SYNTHPHYLO_SUBMISSION_SCHEMA_VERSION,
     BorrowingEvaluation,
     CognacyMorphemeShiftOrthographyEvaluation,
+    ComparativeReconstructionScoreSummary,
     InferredBorrowing,
     InferredCognateSpan,
     InferredOrthographyEmendation,
@@ -57,7 +59,9 @@ __all__ = [
     "BCubedScores",
     "BorrowingEvaluation",
     "CognacyMorphemeShiftOrthographyEvaluation",
+    "ComparativeReconstructionScoreSummary",
     "DEFAULT_CRITIC_MODE",
+    "DEFAULT_CRS_WEIGHTS",
     "GradedComparison",
     "InferredBorrowing",
     "InferredBranchRule",

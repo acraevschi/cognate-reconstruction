@@ -11,6 +11,7 @@ from typing import Any
 import _bootstrap  # noqa: F401
 
 from cognate_reconstruction.evaluation.synthphylo_eval import (
+    DEFAULT_CRS_WEIGHTS,
     SynthPhyloRunSubmission,
     compare_paired_paradigm_runs,
     evaluate_synthphylo_reconstruction,
@@ -74,6 +75,30 @@ def load_submission_or_workspace_run(path: Path) -> SynthPhyloRunSubmission:
     return workspace_to_synthphylo_submission(workspace)
 
 
+def _parse_crs_weights(raw: str) -> tuple[float, float, float]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError(
+            f"--crs-weights must be 3 comma-separated numbers (w_root,w_sub,w_rules), got {raw!r}"
+        )
+    try:
+        vals = (float(parts[0]), float(parts[1]), float(parts[2]))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--crs-weights must be valid floats, got {raw!r}"
+        ) from exc
+    if any(v < 0.0 or v != v or v in (float("inf"), float("-inf")) for v in vals):
+        raise argparse.ArgumentTypeError(
+            f"--crs-weights values must be finite and non-negative, got {raw!r}"
+        )
+    total = sum(vals)
+    if total <= 0.0:
+        raise argparse.ArgumentTypeError(
+            f"--crs-weights must have a strictly positive sum, got {raw!r}"
+        )
+    return (vals[0] / total, vals[1] / total, vals[2] / total)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="evaluate_synthphylo_run",
@@ -124,6 +149,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum Hungarian extension Dice/F1 threshold for rule matching (default: 0.50).",
     )
     parser.add_argument(
+        "--crs-weights",
+        type=_parse_crs_weights,
+        default=DEFAULT_CRS_WEIGHTS,
+        help=(
+            "Comma-separated (w_root,w_sub,w_rules) weights for Comparative Reconstruction "
+            "Score (default: 0.45,0.35,0.20; normalized automatically)."
+        ),
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -154,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         regime=args.regime,
         view=args.view,
         rule_match_threshold=args.rule_match_threshold,
+        crs_weights=args.crs_weights,
     )
 
     payload: dict[str, Any] = {
@@ -169,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
             regime=args.regime,
             view=args.view,
             rule_match_threshold=args.rule_match_threshold,
+            crs_weights=args.crs_weights,
         )
         ablation = compare_paired_paradigm_runs(report, paired_report, truth)
         payload["with_paradigms_report"] = paired_report.model_dump(mode="json")
@@ -192,6 +228,35 @@ def main(argv: list[str] | None = None) -> int:
         summary_lines = [
             f"[{report.schema_version}] {report.family_id} (regime={report.regime}, view={report.view})",
         ]
+        crs = report.comparative_reconstruction
+        if crs is not None:
+            w_r, w_s, w_f = crs.weights
+            root_fned_str = (
+                f", RootFeatNED={crs.root_mean_feature_ned:.3f}"
+                if crs.root_mean_feature_ned is not None
+                else ""
+            )
+            int_str = (
+                f", MatchedIntSetCons={crs.matched_internal_set_consistent_accuracy:.3f}"
+                if crs.matched_internal_set_consistent_accuracy is not None
+                else ""
+            )
+            int_inn_str = (
+                f", MatchedIntInnov={crs.matched_internal_innovation_accuracy:.3f}"
+                if crs.matched_internal_innovation_accuracy is not None
+                else ""
+            )
+            summary_lines.append(
+                f"  ★ Headline (Comparative Reconstruction Score): "
+                f"CRS={crs.crs:.3f} ({crs.crs * 100:.1f}%) "
+                f"[Root={crs.root_set_consistent_accuracy:.3f}{root_fned_str}, "
+                f"Sub={crs.subgroup_innovation_score:.3f} "
+                f"(Topo={crs.subgroup_topology_ceiling:.3f}, "
+                f"FP_mass={crs.false_clade_penalty_mass:.3f}{int_str}{int_inn_str}), "
+                f"Rules={crs.coalesced_rule_f1:.3f}; "
+                f"gRF-Sim(T*_obs)={crs.observable_tree_grf_similarity:.3f}; "
+                f"weights={w_r:.2f}/{w_s:.2f}/{w_f:.2f}]"
+            )
         if pr.full_tree_oracle_normalized_accuracy is not None:
             oracle_parts = [
                 f"Oracle-Norm Acc={pr.full_tree_oracle_normalized_accuracy:.3f} "
@@ -229,11 +294,20 @@ def main(argv: list[str] | None = None) -> int:
             )
         summary_lines.extend(
             [
-                f"  Axis 1 Phylogeny: CID={p.generalized_rf_cid:.3f}, "
+                f"  Axis 1 Phylogeny: gRF-Sim(T*_obs)={p.observable_generalized_rf_similarity:.3f} "
+                f"(contracted={len(p.contracted_zero_change_nodes)}), "
+                f"CID={p.generalized_rf_cid:.3f}, "
                 f"Unrooted P/R/F1={p.unrooted_splits.precision:.3f}/{p.unrooted_splits.recall:.3f}/{p.unrooted_splits.f1:.3f}, "
                 f"Rooted F1={p.rooted_splits.f1:.3f}, RootExact={p.root_exact} (dist={p.root_distance_edges})",
                 f"  Axis 2 Rules/Chronology: Ext F1={r.rule_extension_overall.f1:.3f}, "
-                f"RelOrderAcc={r.relative_order_precedence_accuracy}, TauB={r.relative_order_kendall_tau_b}",
+                f"Coalesced F1={r.coalesced_extensional_f1:.3f}, "
+                f"RelOrderAcc={r.relative_order_precedence_accuracy}, TauB={r.relative_order_kendall_tau_b}"
+                + (
+                    f", LoanStratPairs={r.loan_stratified_commuting_pair_count} "
+                    f"(Acc={r.loan_stratified_ordering_accuracy})"
+                    if r.loan_stratified_commuting_pair_count > 0
+                    else ""
+                ),
                 f"  Axis 3 Borrowing: F1={b.loan_detection.f1:.3f}, "
                 f"DonorExact={b.donor_clade_exact_rate}, StratumContainment={b.relative_stratum_containment_rate}",
                 f"  Axis 4 Cognacy/Morph/Ortho: FormBCubed={c.form_cognacy_bcubed.f1:.3f}, "

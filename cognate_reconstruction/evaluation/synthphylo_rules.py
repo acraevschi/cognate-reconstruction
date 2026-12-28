@@ -674,6 +674,12 @@ class RuleChronologyEvaluation(WorkbenchModel):
     coalesced_inferred_to_true_rule_map: dict[NonEmptyStr, NonEmptyStr] = Field(
         default_factory=dict
     )
+    # Additive loan-stratified commuting rule-pair diagnostics (not folded into RelOrderAcc)
+    loan_stratified_commuting_pair_count: int = Field(default=0, ge=0)
+    matched_loan_stratified_commuting_pair_count: int = Field(default=0, ge=0)
+    concordant_loan_stratified_commuting_pair_count: int = Field(default=0, ge=0)
+    loan_stratified_ordering_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
+    loan_stratified_commuting_pairs: tuple[NonEmptyStr, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -2183,6 +2189,233 @@ def seed_proto_form_stress_marks(
     return tokens
 
 
+def _normalize_branch_id_for_truth(
+    branch_id: str,
+    truth: SynthPhyloTruthBundle,
+) -> str:
+    if "->" in branch_id:
+        p_raw, c_raw = branch_id.split("->", 1)
+        return (
+            f"{truth.strip_family_prefix(p_raw.strip())}"
+            f"->{truth.strip_family_prefix(c_raw.strip())}"
+        )
+    return truth.strip_family_prefix(branch_id.strip())
+
+
+def _extract_explicit_loan_entry_tokens(
+    ev: SynthPhyloSimulationEvent,
+) -> tuple[str, ...] | None:
+    """Return adapted recipient entry tokens if explicitly embedded on ``ev.details``."""
+    details = ev.details or {}
+    for key in (
+        "adapted_tokens",
+        "entry_tokens",
+        "borrowed_tokens",
+        "recipient_tokens",
+        "post_borrowing_tokens",
+    ):
+        val = details.get(key)
+        if isinstance(val, str):
+            toks = tuple(
+                unicodedata.normalize("NFC", t) for t in val.split() if t.strip()
+            )
+            if toks:
+                return toks
+        elif isinstance(val, Sequence) and not isinstance(val, (bytes, bytearray)):
+            toks = tuple(
+                unicodedata.normalize("NFC", str(t))
+                for t in val
+                if str(t).strip()
+            )
+            if toks:
+                return toks
+    return None
+
+
+def _reverse_single_triple_on_tokens(
+    tokens: tuple[str, ...],
+    bef_str: str,
+    aft_str: str,
+    *,
+    rule: SynthPhyloBranchRule,
+    parsed_rule: ParsedForwardRule | None,
+    catalog: Mapping[str, frozenset[str]],
+    engine: ForwardRuleEngine,
+    syllable_grammar: SyllableGrammar | None = None,
+    tone_inventory: Sequence[str] | Mapping[str, str] | None = None,
+    tone_constraint_config: Mapping[str, Any] | None = None,
+    active_stress_policy: str | None = None,
+) -> tuple[tuple[str, ...], bool]:
+    """Attempt to invert one post-loan ``(bef, aft)`` change triple on ``tokens``."""
+    bef_toks = () if bef_str in _GAP_LITERALS else tuple(bef_str.split())
+    aft_toks = () if aft_str in _GAP_LITERALS else tuple(aft_str.split())
+    if not aft_toks and not bef_toks:
+        return tokens, True
+
+    def _replace_span(pos: int, span_len: int, repl: tuple[str, ...]) -> tuple[str, ...]:
+        if span_len == 1 and len(repl) == 1:
+            _, orig_stress = strip_stress_from_segment(tokens[pos])
+            new_tok = apply_stress_mark(repl[0], orig_stress) if orig_stress else repl[0]
+            return tokens[:pos] + (new_tok,) + tokens[pos + 1 :]
+        return tokens[:pos] + repl + tokens[pos + span_len :]
+
+    def _recovers_forward(cand: tuple[str, ...]) -> bool:
+        if parsed_rule is None:
+            return False
+        fwd_out, _ = _apply_dsl_rule_to_tokens(
+            cand,
+            rule.dsl_projection,
+            rule.operation,
+            catalog,
+            explicit_mapping=rule.explicit_mapping,
+            engine=engine,
+            parsed_rule=parsed_rule,
+            syllable_grammar=syllable_grammar,
+            tone_inventory=tone_inventory,
+            tone_constraint_config=tone_constraint_config,
+            active_stress_policy=active_stress_policy,
+        )
+        return strip_stress_from_segments(fwd_out) == strip_stress_from_segments(tokens)
+
+    # Deletion (aft empty, bef non-empty): verify unique re-insertion position via forward replay.
+    if not aft_toks:
+        if parsed_rule is None:
+            return tokens, False
+        valid_cands: list[tuple[str, ...]] = []
+        for pos in range(len(tokens) + 1):
+            cand = tokens[:pos] + bef_toks + tokens[pos:]
+            if _recovers_forward(cand):
+                valid_cands.append(cand)
+        if len(valid_cands) == 1:
+            return valid_cands[0], True
+        return tokens, False
+
+    span_len = len(aft_toks)
+    stripped_cur = tuple(strip_stress_marks(t) for t in tokens)
+    match_positions = [
+        pos
+        for pos in range(len(stripped_cur) - span_len + 1)
+        if stripped_cur[pos : pos + span_len] == aft_toks
+    ]
+    if not match_positions:
+        return tokens, False
+    if len(match_positions) == 1:
+        return _replace_span(match_positions[0], span_len, bef_toks), True
+
+    if parsed_rule is not None:
+        valid_cands = []
+        for pos in match_positions:
+            cand = _replace_span(pos, span_len, bef_toks)
+            if _recovers_forward(cand):
+                valid_cands.append(cand)
+        if len(valid_cands) == 1:
+            return valid_cands[0], True
+    return tokens, False
+
+
+def _reconstruct_loan_entry_from_branch_end(
+    end_tokens: tuple[str, ...],
+    *,
+    concept_id: str,
+    ev_time_ky: float,
+    branch_rules: Sequence[SynthPhyloBranchRule],
+    rule_ext_by_branch_rule: Mapping[tuple[str, str], SynthPhyloRuleExtensionRecord],
+    event_concepts_by_branch_rule: Mapping[tuple[str, str], set[str]],
+    truth: SynthPhyloTruthBundle,
+    catalog: Mapping[str, frozenset[str]],
+    family_seg_set: frozenset[str],
+    engine: ForwardRuleEngine,
+    rule_ctx_by_key: Mapping[
+        tuple[str, str],
+        tuple[
+            SyllableGrammar,
+            Sequence[str] | Mapping[str, str] | None,
+            Mapping[str, Any] | None,
+            str | None,
+            ParsedForwardRule | None,
+        ],
+    ],
+) -> tuple[tuple[str, ...], set[str]]:
+    """Invert post-``ev_time_ky`` rules on ``norm_ev_branch`` to recover the loan entry form.
+
+    Returns ``(reconstructed_tokens, unreversed_post_loan_outputs)`` where any post-loan
+    rule output segment that could not be unambiguously reversed is placed in
+    ``unreversed_post_loan_outputs`` so downstream counterfactual ``r_a`` checks never
+    false-trigger on segments introduced after loan entry.
+    """
+    post_rules = sorted(
+        (r for r in branch_rules if float(r.time_from_root_ky) > ev_time_ky),
+        key=lambda r: (float(r.time_from_root_ky), r.step_order, r.rule_id),
+        reverse=True,
+    )
+    cur_tokens = end_tokens
+    unreversed_outputs: set[str] = set()
+
+    for rk in post_rules:
+        r_key = (rk.branch_id, rk.rule_id)
+        ext_rec = rule_ext_by_branch_rule.get(r_key)
+        ctx = rule_ctx_by_key.get(r_key)
+        if ctx is not None:
+            rk_gram, rk_tone_inv, rk_tone_cfg, rk_stress, rk_parsed = ctx
+        else:
+            rk_gram = _resolve_branch_syllable_grammar(truth, rk.branch_id)
+            rk_tone_inv = _resolve_branch_tone_inventory(
+                truth, rk.branch_id, step_order=rk.step_order
+            )
+            rk_tone_cfg = _resolve_branch_tone_constraint_config(
+                truth, rk.branch_id, step_order=rk.step_order
+            )
+            rk_stress = _resolve_node_stress_policy(
+                truth,
+                rk.branch_id.split("->", 1)[0].strip() if "->" in rk.branch_id else None,
+            )
+            rk_parsed, _ = _parse_dsl_with_forward_engine(
+                engine,
+                rk.dsl_projection,
+                rk.operation,
+                explicit_mapping=rk.explicit_mapping,
+                rule_id=rk.rule_id,
+            )
+
+        if ext_rec is not None:
+            raw_triples = (
+                ext_rec.citation_extension_triples
+                if ext_rec.citation_extension_triples is not None
+                else ext_rec.extension_triples
+            )
+            cid_triples = [
+                (strip_stress_marks(bef), strip_stress_marks(aft))
+                for c_raw, bef, aft in raw_triples
+                if truth.strip_family_prefix(c_raw) == concept_id
+            ]
+            for bef_s, aft_s in reversed(cid_triples):
+                next_tokens, ok = _reverse_single_triple_on_tokens(
+                    cur_tokens,
+                    bef_s,
+                    aft_s,
+                    rule=rk,
+                    parsed_rule=rk_parsed,
+                    catalog=catalog,
+                    engine=engine,
+                    syllable_grammar=rk_gram,
+                    tone_inventory=rk_tone_inv,
+                    tone_constraint_config=rk_tone_cfg,
+                    active_stress_policy=rk_stress,
+                )
+                if ok:
+                    cur_tokens = next_tokens
+                elif aft_s not in _GAP_LITERALS:
+                    unreversed_outputs.add(aft_s)
+                    unreversed_outputs.update(aft_s.split())
+        elif concept_id in event_concepts_by_branch_rule.get(r_key, ()):
+            # No rule_extensions record for rk, but events.json confirms rk affected concept_id:
+            # conservatively guard all output segments of rk against false counterfactual triggers.
+            _, rk_outputs, _ = _extract_true_rule_alphabets(rk, catalog, family_seg_set)
+            unreversed_outputs.update(strip_stress_marks(s) for s in rk_outputs if s)
+
+    return cur_tokens, unreversed_outputs
+
+
 def evaluate_branch_rules_axis(
     *,
     truth: SynthPhyloTruthBundle,
@@ -2226,6 +2459,7 @@ def evaluate_branch_rules_axis(
     # marks (primary ˈ + secondary ˌ for multi-domain compounds) when recorded.
     node_stress_systems = truth.proto_lexicons.node_stress_systems
     true_proto_by_node: dict[str, dict[str, tuple[str, ...]]] = defaultdict(dict)
+    proto_tokens_by_node_form_id: dict[tuple[str, str], tuple[str, ...]] = {}
     for pf in truth.proto_lexicons.proto_forms:
         raw_node_stress = (
             node_stress_systems.get(pf.node_id)
@@ -2248,12 +2482,36 @@ def evaluate_branch_rules_axis(
         else:
             seeded = seed_proto_form_stress_marks(pf, syllable_grammar=node_gram)
         true_proto_by_node[pf.node_id][pf.concept_id] = seeded
+        proto_tokens_by_node_form_id[(pf.node_id, pf.form_id)] = seeded
 
-    # Index true rule events -> affected concepts and prosody_shift / tone_loss events by branch
+    # Index leaf loan forms strictly scoped by raw_language_id so a descendant leaf never
+    # overwrites another leaf or substitutes for an internal recipient node.
+    leaf_loan_tokens_by_lang_event: dict[tuple[str, str], tuple[str, ...]] = {}
+    leaf_tokens_by_lang_form_id: dict[tuple[str, str], tuple[str, ...]] = {}
+    leaf_loan_tokens_by_lang_concept: dict[tuple[str, str], tuple[str, ...]] = {}
+    for row in truth.cldf_truth.forms_loans:
+        if not row.segments:
+            continue
+        leaf_tokens_by_lang_form_id[(row.raw_language_id, row.raw_form_id)] = (
+            row.segments
+        )
+        if row.loan_event_id:
+            leaf_loan_tokens_by_lang_event[(row.raw_language_id, row.loan_event_id)] = (
+                row.segments
+            )
+        if row.is_loan:
+            leaf_loan_tokens_by_lang_concept[(row.raw_language_id, row.parameter_id)] = (
+                row.segments
+            )
+
+    # Index true rule events -> affected concepts and prosody_shift / tone_loss / borrowing events by branch
     event_concepts_by_branch_rule: dict[tuple[str, str], set[str]] = defaultdict(set)
     prosody_events_by_branch: dict[str, list[SynthPhyloSimulationEvent]] = defaultdict(list)
     truth_prosody_timeline_by_branch: dict[str, list[SynthPhyloSimulationEvent]] = defaultdict(list)
+    borrowing_events_by_branch: dict[str, list[SynthPhyloSimulationEvent]] = defaultdict(list)
+    borrowing_times_by_branch_concept: dict[tuple[str, str], list[float]] = defaultdict(list)
     for ev in truth.events.events:
+        norm_ev_branch = _normalize_branch_id_for_truth(ev.branch_id, truth)
         if ev.rule_id is not None:
             event_concepts_by_branch_rule[(ev.branch_id, ev.rule_id)].update(
                 truth.strip_family_prefix(c) for c in ev.affected_concept_ids
@@ -2263,6 +2521,17 @@ def evaluate_branch_rules_axis(
             truth_prosody_timeline_by_branch[ev.branch_id].append(ev)
         elif ev.event_kind == "tone_loss":
             truth_prosody_timeline_by_branch[ev.branch_id].append(ev)
+        elif ev.event_kind == "borrowing":
+            borrowing_events_by_branch[norm_ev_branch].append(ev)
+            ev_cids = [truth.strip_family_prefix(c) for c in ev.affected_concept_ids]
+            if not ev_cids and isinstance(ev.details.get("concept_id"), str):
+                raw_det_cid = str(ev.details["concept_id"]).strip()
+                if raw_det_cid:
+                    ev_cids = [truth.strip_family_prefix(raw_det_cid)]
+            for cid_b in ev_cids:
+                borrowing_times_by_branch_concept[(norm_ev_branch, cid_b)].append(
+                    float(ev.time_from_root_ky)
+                )
     for b_id in prosody_events_by_branch:
         prosody_events_by_branch[b_id].sort(
             key=lambda e: (e.step_order, e.time_from_root_ky, e.event_id)
@@ -2271,6 +2540,12 @@ def evaluate_branch_rules_axis(
         truth_prosody_timeline_by_branch[b_id].sort(
             key=lambda e: (e.step_order, e.time_from_root_ky, e.event_id)
         )
+    for b_id in borrowing_events_by_branch:
+        borrowing_events_by_branch[b_id].sort(
+            key=lambda e: (e.time_from_root_ky, e.step_order, e.event_id)
+        )
+    for bc_key in borrowing_times_by_branch_concept:
+        borrowing_times_by_branch_concept[bc_key].sort()
 
     # Index exact ground-truth rule extensions when truth/rule_extensions.json is present
     rule_ext_by_branch_rule: dict[tuple[str, str], SynthPhyloRuleExtensionRecord] = {}
@@ -2288,13 +2563,19 @@ def evaluate_branch_rules_axis(
 
     # Group true rules by branch_id in chronological order
     true_rules_by_branch: dict[str, list[SynthPhyloBranchRule]] = defaultdict(list)
+    true_rules_by_norm_branch: dict[str, list[SynthPhyloBranchRule]] = defaultdict(list)
     true_rule_time_map: dict[str, float] = {}
     for tr in truth.branch_rules.rules:
         true_rules_by_branch[tr.branch_id].append(tr)
+        true_rules_by_norm_branch[_normalize_branch_id_for_truth(tr.branch_id, truth)].append(tr)
         true_rule_time_map[f"{tr.branch_id}:{tr.rule_id}"] = tr.time_from_root_ky
         true_rule_time_map.setdefault(tr.rule_id, tr.time_from_root_ky)
     for b_id in true_rules_by_branch:
         true_rules_by_branch[b_id].sort(key=lambda r: (r.step_order, r.time_from_root_ky, r.rule_id))
+    for b_id in true_rules_by_norm_branch:
+        true_rules_by_norm_branch[b_id].sort(
+            key=lambda r: (r.step_order, r.time_from_root_ky, r.rule_id)
+        )
 
     # Group inferred rules by (parent_id, child_id) in step_order
     inferred_by_branch: dict[tuple[str, str], list[InferredBranchRule]] = defaultdict(list)
@@ -2326,6 +2607,11 @@ def evaluate_branch_rules_axis(
     coalesced_matched_interacting_pair_count = 0
     coalesced_concordant_interacting_pair_count = 0
     coalesced_tau_values: list[float] = []
+    # Deduplicated across compressed paths by true pair key (norm_ra_branch, ra_id, norm_rb_branch, rb_id):
+    # maps key -> [earliest_witness_label, matched_occurrences, concordant_occurrences]
+    loan_strat_pair_records: dict[
+        tuple[str, str, str, str], tuple[str, int, int]
+    ] = {}
 
     for inf_branch, true_path in sorted(branch_to_true_path.items()):
         inf_parent, inf_child = inf_branch
@@ -2986,10 +3272,42 @@ def evaluate_branch_rules_axis(
                 )
 
         # Evaluate relative chronology strictly over empirically order-identifiable interacting pairs
+        # (and separately record loan-stratified commuting rule-pair diagnostics without folding them
+        # into relative_order_precedence_accuracy).
         branch_interacting_true_ranks: list[int] = []
         branch_interacting_inf_ranks: list[int] = []
         branch_matched_interacting_indices: set[int] = set()
         coalesced_branch_matched_interacting_indices: set[int] = set()
+        path_borrowing_events: list[tuple[str, SynthPhyloSimulationEvent]] = []
+        path_borrowing_times_by_concept: dict[str, list[float]] = defaultdict(list)
+        for tb_id in true_path:
+            norm_tb = _normalize_branch_id_for_truth(tb_id, truth)
+            for bev in borrowing_events_by_branch.get(norm_tb, ()):
+                path_borrowing_events.append((norm_tb, bev))
+                bev_cids = [truth.strip_family_prefix(c) for c in bev.affected_concept_ids]
+                if not bev_cids and isinstance(bev.details.get("concept_id"), str):
+                    raw_bc = str(bev.details["concept_id"]).strip()
+                    if raw_bc:
+                        bev_cids = [truth.strip_family_prefix(raw_bc)]
+                for bc_id in bev_cids:
+                    path_borrowing_times_by_concept[bc_id].append(float(bev.time_from_root_ky))
+        path_borrowing_events.sort(
+            key=lambda item: (
+                item[1].time_from_root_ky,
+                item[1].step_order,
+                item[1].event_id,
+            )
+        )
+        for bc_id in path_borrowing_times_by_concept:
+            path_borrowing_times_by_concept[bc_id].sort()
+        path_rule_ctx_by_key = {
+            (path_true_rules[idx].branch_id, path_true_rules[idx].rule_id): true_rule_eval_ctx[idx]
+            for idx in range(len(path_true_rules))
+            if idx < len(true_rule_eval_ctx)
+        }
+        reconstructed_entry_cache: dict[
+            tuple[str, str, str], tuple[tuple[str, ...], set[str]]
+        ] = {}
         for a in range(len(path_true_rules) - 1):
             if (path_true_rules[a].branch_id, path_true_rules[a].rule_id) in unobservable_true_keys:
                 continue
@@ -3020,6 +3338,197 @@ def evaluate_branch_rules_axis(
                     parsed_a=p_a,
                     parsed_b=p_b,
                 ):
+                    # Diagnostic-only check: does a loan enter strictly between commuting (r_a, r_b)
+                    # that would have undergone r_a AND subsequently underwent r_b?
+                    if path_borrowing_events and p_a is not None:
+                        ra = path_true_rules[a]
+                        rb = path_true_rules[b]
+                        t_a = float(ra.time_from_root_ky)
+                        t_b = float(rb.time_from_root_ky)
+                        if t_a < t_b:
+                            norm_ra_branch = _normalize_branch_id_for_truth(ra.branch_id, truth)
+                            norm_rb_branch = _normalize_branch_id_for_truth(rb.branch_id, truth)
+                            has_exact_rb_ext = (
+                                (rb.branch_id, rb.rule_id) in rule_ext_by_branch_rule
+                                or (
+                                    truth.rule_extensions is not None
+                                    and rb.affected_form_count == 0
+                                )
+                            )
+                            witness_label: str | None = None
+                            for norm_ev_branch, bev in path_borrowing_events:
+                                t_ev = float(bev.time_from_root_ky)
+                                if not (t_a < t_ev < t_b):
+                                    continue
+                                ev_cids = [
+                                    truth.strip_family_prefix(c)
+                                    for c in bev.affected_concept_ids
+                                ]
+                                if not ev_cids and isinstance(bev.details.get("concept_id"), str):
+                                    raw_det_c = str(bev.details["concept_id"]).strip()
+                                    if raw_det_c:
+                                        ev_cids = [truth.strip_family_prefix(raw_det_c)]
+                                ev_child = (
+                                    norm_ev_branch.split("->", 1)[1]
+                                    if "->" in norm_ev_branch
+                                    else norm_ev_branch
+                                )
+                                ev_child_is_internal = ev_child in true_proto_by_node
+                                explicit_toks = _extract_explicit_loan_entry_tokens(bev)
+                                for cid_l in ev_cids:
+                                    # Skip if a later borrowing anywhere along true_path overwrote cid_l before r_b.
+                                    later_path_overwrite = any(
+                                        t_ev < t_other < t_b
+                                        for t_other in path_borrowing_times_by_concept.get(
+                                            cid_l, ()
+                                        )
+                                    )
+                                    if later_path_overwrite:
+                                        continue
+                                    is_explicit_entry = explicit_toks is not None
+                                    entry_toks = explicit_toks
+                                    unreversed_outputs: set[str] = set()
+                                    if entry_toks is None:
+                                        has_later_same_branch = any(
+                                            t_other > t_ev
+                                            for t_other in borrowing_times_by_branch_concept.get(
+                                                (norm_ev_branch, cid_l), ()
+                                            )
+                                        )
+                                        end_toks: tuple[str, ...] | None = None
+                                        if ev_child_is_internal:
+                                            for raw_fid in bev.affected_form_ids:
+                                                end_toks = proto_tokens_by_node_form_id.get(
+                                                    (ev_child, raw_fid)
+                                                )
+                                                if end_toks is not None:
+                                                    break
+                                            if end_toks is None and not has_later_same_branch:
+                                                end_toks = true_proto_by_node.get(
+                                                    ev_child, {}
+                                                ).get(cid_l)
+                                        else:
+                                            end_toks = leaf_loan_tokens_by_lang_event.get(
+                                                (ev_child, bev.event_id)
+                                            )
+                                            if end_toks is None:
+                                                for raw_fid in bev.affected_form_ids:
+                                                    end_toks = leaf_tokens_by_lang_form_id.get(
+                                                        (ev_child, raw_fid)
+                                                    )
+                                                    if end_toks is not None:
+                                                        break
+                                            if end_toks is None and not has_later_same_branch:
+                                                end_toks = leaf_loan_tokens_by_lang_concept.get(
+                                                    (ev_child, cid_l)
+                                                )
+                                        if not end_toks:
+                                            continue
+                                        cache_key = (norm_ev_branch, bev.event_id, cid_l)
+                                        if cache_key not in reconstructed_entry_cache:
+                                            reconstructed_entry_cache[cache_key] = (
+                                                _reconstruct_loan_entry_from_branch_end(
+                                                    end_toks,
+                                                    concept_id=cid_l,
+                                                    ev_time_ky=t_ev,
+                                                    branch_rules=true_rules_by_norm_branch.get(
+                                                        norm_ev_branch, ()
+                                                    ),
+                                                    rule_ext_by_branch_rule=rule_ext_by_branch_rule,
+                                                    event_concepts_by_branch_rule=event_concepts_by_branch_rule,
+                                                    truth=truth,
+                                                    catalog=catalog,
+                                                    family_seg_set=family_seg_set,
+                                                    engine=fwd_engine,
+                                                    rule_ctx_by_key=path_rule_ctx_by_key,
+                                                )
+                                            )
+                                        entry_toks, unreversed_outputs = (
+                                            reconstructed_entry_cache[cache_key]
+                                        )
+                                    if not entry_toks:
+                                        continue
+                                    _, ch_a = _apply_dsl_rule_to_tokens(
+                                        entry_toks,
+                                        ra.dsl_projection,
+                                        ra.operation,
+                                        catalog,
+                                        explicit_mapping=ra.explicit_mapping,
+                                        engine=fwd_engine,
+                                        parsed_rule=p_a,
+                                        syllable_grammar=gram_a,
+                                        tone_inventory=tone_inv_a,
+                                        tone_constraint_config=tone_cfg_a,
+                                        active_stress_policy=stress_a,
+                                    )
+                                    if not ch_a:
+                                        continue
+                                    if unreversed_outputs and all(
+                                        strip_stress_marks(bef_c) in unreversed_outputs
+                                        for bef_c, _ in ch_a
+                                    ):
+                                        continue
+                                    underwent_b = cid_l in true_concepts_list[b]
+                                    if (
+                                        not underwent_b
+                                        and not has_exact_rb_ext
+                                        and p_b is not None
+                                        and (is_explicit_entry or norm_ev_branch != norm_rb_branch)
+                                    ):
+                                        _, ch_b = _apply_dsl_rule_to_tokens(
+                                            entry_toks,
+                                            rb.dsl_projection,
+                                            rb.operation,
+                                            catalog,
+                                            explicit_mapping=rb.explicit_mapping,
+                                            engine=fwd_engine,
+                                            parsed_rule=p_b,
+                                            syllable_grammar=gram_b,
+                                            tone_inventory=tone_inv_b,
+                                            tone_constraint_config=tone_cfg_b,
+                                            active_stress_policy=stress_b,
+                                        )
+                                        underwent_b = bool(ch_b)
+                                    if underwent_b:
+                                        branch_lbl = (
+                                            norm_ra_branch
+                                            if norm_ra_branch == norm_rb_branch
+                                            else norm_ev_branch
+                                        )
+                                        witness_label = (
+                                            f"{branch_lbl}:{ra.rule_id}"
+                                            f"<{cid_l}@{t_ev:.3f}ky<{rb.rule_id}"
+                                        )
+                                        break
+                                if witness_label is not None:
+                                    break
+                            if witness_label is not None:
+                                pair_key = (
+                                    norm_ra_branch,
+                                    ra.rule_id,
+                                    norm_rb_branch,
+                                    rb.rule_id,
+                                )
+                                is_pair_matched = (
+                                    a in true_idx_to_inf_idx and b in true_idx_to_inf_idx
+                                )
+                                is_pair_conc = (
+                                    is_pair_matched
+                                    and true_idx_to_inf_idx[a] < true_idx_to_inf_idx[b]
+                                )
+                                prev_rec = loan_strat_pair_records.get(pair_key)
+                                if prev_rec is None:
+                                    loan_strat_pair_records[pair_key] = (
+                                        witness_label,
+                                        1 if is_pair_matched else 0,
+                                        1 if is_pair_conc else 0,
+                                    )
+                                else:
+                                    loan_strat_pair_records[pair_key] = (
+                                        prev_rec[0],
+                                        prev_rec[1] + (1 if is_pair_matched else 0),
+                                        prev_rec[2] + (1 if is_pair_conc else 0),
+                                    )
                     continue
                 interacting_pair_count += 1
                 if a in true_idx_to_inf_idx and b in true_idx_to_inf_idx:
@@ -3225,6 +3734,24 @@ def evaluate_branch_rules_axis(
     coalesced_rel_tau = (
         statistics.fmean(coalesced_tau_values) if coalesced_tau_values else None
     )
+    loan_stratified_commuting_pair_count = len(loan_strat_pair_records)
+    matched_loan_stratified_commuting_pair_count = sum(
+        1 for _, m_cnt, _ in loan_strat_pair_records.values() if m_cnt > 0
+    )
+    concordant_loan_stratified_commuting_pair_count = sum(
+        1
+        for _, m_cnt, c_cnt in loan_strat_pair_records.values()
+        if m_cnt > 0 and c_cnt == m_cnt
+    )
+    loan_stratified_commuting_pairs = [
+        lbl for lbl, _, _ in loan_strat_pair_records.values()
+    ]
+    loan_stratified_ord_acc = (
+        concordant_loan_stratified_commuting_pair_count
+        / matched_loan_stratified_commuting_pair_count
+        if matched_loan_stratified_commuting_pair_count > 0
+        else None
+    )
 
     # Forward leaf exact rate & token/28-feature NED
     fwd_exact_hits = 0
@@ -3305,6 +3832,11 @@ def evaluate_branch_rules_axis(
         coalesced_concordant_interacting_pair_count=coalesced_concordant_interacting_pair_count,
         coalesced_matches=tuple(coalesced_matches),
         coalesced_inferred_to_true_rule_map=coalesced_inferred_to_true_rule_map,
+        loan_stratified_commuting_pair_count=loan_stratified_commuting_pair_count,
+        matched_loan_stratified_commuting_pair_count=matched_loan_stratified_commuting_pair_count,
+        concordant_loan_stratified_commuting_pair_count=concordant_loan_stratified_commuting_pair_count,
+        loan_stratified_ordering_accuracy=loan_stratified_ord_acc,
+        loan_stratified_commuting_pairs=tuple(sorted(loan_stratified_commuting_pairs)),
     )
 
 
