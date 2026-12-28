@@ -1225,11 +1225,20 @@ def survey_node_dossier(
             cid: [f.segments for flist in resolved_by_child[cid].values() for f in flist]
             for cid in child_ids
         }
+        concept_forms_for_cons = {
+            cid: {
+                concept: flist[0].segments
+                for concept, flist in resolved_by_child[cid].items()
+                if flist
+            }
+            for cid in child_ids
+        }
         corr_tuples = [cset.segments for cset in pattern_sets for _ in range(min(cset.support, 5))]
         conservatism_reports = compute_child_conservatism_reports(
             forms_for_cons,
             correspondence_tuples=corr_tuples,
             taxon_order=child_ids,
+            concept_forms_by_taxon=concept_forms_for_cons,
         )
         forms_for_marg = {
             cid: [
@@ -4380,14 +4389,26 @@ def _assemble_node_proto_candidates(
                 ]
                 for ch in child_ids
             }
+            concept_forms_for_cons: dict[str, dict[str, tuple[str, ...]]] = {
+                ch: {
+                    concept: flist[0].segments
+                    for concept, flist in resolved_by_child.get(ch, {}).items()
+                    if flist
+                }
+                for ch in child_ids
+            }
         else:
             forms_by_ch: dict[str, list[tuple[str, ...]]] = {ch: [] for ch in child_ids}
+            concept_forms_for_cons = {ch: {} for ch in child_ids}
             for a_item in aln_map.alignments:
                 for m in a_item.members:
                     if not m.is_anchor and m.variety_id in forms_by_ch and not m.form_id.startswith("missing:"):
                         toks = tuple(t for t in m.aligned_segments if t is not None)
                         if toks:
                             forms_by_ch[m.variety_id].append(toks)
+                            concept_forms_for_cons[m.variety_id].setdefault(
+                                a_item.concept_id, toks
+                            )
             forms_for_cons = forms_by_ch
         corresp_tuples = [
             cset.segments for cset in pat_sets for _ in range(max(1, cset.support))
@@ -4396,6 +4417,7 @@ def _assemble_node_proto_candidates(
             forms_for_cons,
             correspondence_tuples=corresp_tuples,
             taxon_order=child_ids,
+            concept_forms_by_taxon=concept_forms_for_cons,
         )
         cons_rank_by_child = {
             rep.taxon_id: (
@@ -5146,6 +5168,14 @@ def _select_default_residue_witness(
         ]
         for cid in child_ids
     }
+    concept_forms_for_cons = {
+        cid: {
+            concept: flist[0].segments
+            for concept, flist in resolved_by_child.get(cid, {}).items()
+            if flist
+        }
+        for cid in child_ids
+    }
     corresp_tuples = [
         cset.segments
         for cset in pat_sets
@@ -5155,6 +5185,7 @@ def _select_default_residue_witness(
         forms_for_cons,
         correspondence_tuples=corresp_tuples,
         taxon_order=child_ids,
+        concept_forms_by_taxon=concept_forms_for_cons,
     )
     recommended = next(
         (rep.taxon_id for rep in cons_reports if rep.recommended_witness),

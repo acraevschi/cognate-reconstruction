@@ -1930,10 +1930,17 @@ def _rule_extension_similarity(
     """Compute Dice/F1 similarity between inferred and true rule change extensions."""
     if inferred_ext and true_ext:
         exact_inter = len(inferred_ext & true_ext)
-        if exact_inter > 0:
-            return (2.0 * exact_inter) / (len(inferred_ext) + len(true_ext))
-    # Fallback for abstract/prosodic rules where only concept set & operation match
-    if inferred_concepts and true_concepts and inferred_op == true_op:
+        return (2.0 * exact_inter) / (len(inferred_ext) + len(true_ext))
+    # Fallback strictly for abstract/prosodic rules without concrete segmental triples
+    if (
+        inferred_concepts
+        and true_concepts
+        and inferred_op == true_op
+        and (
+            (not inferred_ext and not true_ext)
+            or inferred_op in {"tonogenesis_coda", "registrogenesis_onset"}
+        )
+    ):
         inter = len(inferred_concepts & true_concepts)
         if inter > 0:
             return (2.0 * inter) / (len(inferred_concepts) + len(true_concepts))

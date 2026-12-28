@@ -9,6 +9,7 @@ profiles for ``survey_node_dossier`` and Stage-2 ``relic_archaism`` promotion.
 from __future__ import annotations
 
 import math
+import statistics
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Literal
@@ -17,9 +18,12 @@ from pydantic import Field
 
 from cognate_reconstruction.phonology.features import (
     feature_distance,
+    has_stress_mark,
     is_consonant_segment,
     is_tone_token,
     is_vowel_segment,
+    reattach_standalone_stress_tokens,
+    segment_matches_builtin_class,
     sequence_feature_ned,
     strip_stress_marks,
 )
@@ -68,6 +72,250 @@ def _shannon_entropy(counts: Counter[str]) -> float:
     if total <= 0:
         return 0.0
     return -sum((c / total) * math.log2(c / total) for c in counts.values() if c > 0)
+
+
+def _log_comb(n: int, k: int) -> float:
+    if k < 0 or k > n:
+        return float("-inf")
+    return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+
+
+def _fisher_exact_2x2(a: int, b: int, c: int, d: int) -> float:
+    """Exact two-sided Fisher hypergeometric p-value for ``[[a, b], [c, d]]``."""
+    r1 = a + b
+    r2 = c + d
+    c1 = a + c
+    n = r1 + r2
+    if r1 <= 0 or r2 <= 0 or c1 <= 0 or (b + d) <= 0:
+        return 1.0
+    denom = _log_comb(n, c1)
+    lo = max(0, c1 - r2)
+    hi = min(r1, c1)
+    p_obs = math.exp(_log_comb(r1, a) + _log_comb(r2, c1 - a) - denom)
+    tol = p_obs * (1.0 + 1e-12)
+    p_total = 0.0
+    for k in range(lo, hi + 1):
+        pk = math.exp(_log_comb(r1, k) + _log_comb(r2, c1 - k) - denom)
+        if pk <= tol:
+            p_total += pk
+    return min(1.0, p_total)
+
+
+def _is_front_vowel_seg(tok: str) -> bool:
+    return bool(tok) and tok != "#" and is_vowel_segment(tok) and segment_matches_builtin_class(
+        tok, "FRONT_VOWEL"
+    )
+
+
+def _extract_stress_annotated_segments(raw_form: Sequence[str]) -> list[tuple[str, bool]]:
+    """Strip boundaries/tones while preserving syllable-level stress on vowels."""
+    reattached = reattach_standalone_stress_tokens(raw_form)
+    out: list[tuple[str, bool]] = []
+    pending_onset_stress = False
+    for tok in reattached:
+        if tok in MORPHOLOGICAL_BOUNDARY_TOKENS or is_tone_token(tok):
+            if tok == "+":
+                pending_onset_stress = False
+            continue
+        tok_has_stress = has_stress_mark(tok)
+        cleaned = _normalize_segment_token(tok)
+        if cleaned is None:
+            continue
+        if is_vowel_segment(cleaned):
+            is_str = tok_has_stress or pending_onset_stress
+            pending_onset_stress = False
+            out.append((cleaned, is_str))
+        else:
+            if tok_has_stress:
+                pending_onset_stress = True
+            out.append((cleaned, False))
+    return out
+
+
+def _build_taxon_segment_env_profiles(
+    raw_forms: Sequence[Sequence[str]],
+) -> tuple[dict[str, dict[str, Counter[str]]], bool]:
+    """Collect per-segment phonological environment histograms within one taxon."""
+    profiles: dict[str, dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
+    taxon_has_stress = False
+    for raw_form in raw_forms:
+        seq = _extract_stress_annotated_segments(raw_form)
+        if not seq:
+            continue
+        v_indices = [idx for idx, (s, _) in enumerate(seq) if is_vowel_segment(s)]
+        v_pos_map = {idx: pos for pos, idx in enumerate(v_indices)}
+        n_v = len(v_indices)
+        n_seq = len(seq)
+        for idx, (seg, is_str) in enumerate(seq):
+            if is_str:
+                taxon_has_stress = True
+            ltok = seq[idx - 1][0] if idx > 0 else "#"
+            rtok = seq[idx + 1][0] if idx + 1 < n_seq else "#"
+            p = profiles[seg]
+            p["left_coarse"][
+                "#" if ltok == "#" else ("V" if is_vowel_segment(ltok) else "C")
+            ] += 1
+            p["right_coarse"][
+                "#" if rtok == "#" else ("V" if is_vowel_segment(rtok) else "C")
+            ] += 1
+            p["left_front"]["V_front" if _is_front_vowel_seg(ltok) else "other"] += 1
+            p["right_front"]["V_front" if _is_front_vowel_seg(rtok) else "other"] += 1
+            p["intervocalic"][
+                "V_V" if (is_vowel_segment(ltok) and is_vowel_segment(rtok)) else "other"
+            ] += 1
+            if idx in v_pos_map:
+                vp = v_pos_map[idx]
+                p["stressed"]["stressed" if is_str else "unstressed"] += 1
+                p["initial_syllable"]["init" if vp == 0 else "other"] += 1
+                p["final_syllable"]["final" if vp == n_v - 1 else "other"] += 1
+                p["penultimate_syllable"][
+                    "penult" if (n_v >= 2 and vp == n_v - 2) else "other"
+                ] += 1
+    return profiles, taxon_has_stress
+
+
+def _is_conditioned_split_in_taxon(
+    profiles: Mapping[str, Mapping[str, Counter[str]]],
+    taxon_has_stress: bool,
+    seg1: str,
+    seg2: str,
+    *,
+    min_n: int = 2,
+    p_thresh: float = 0.02,
+    tvd_thresh: float = 0.50,
+    allow_complete_comp: bool = True,
+) -> bool:
+    """Return True iff ``seg1`` and ``seg2`` are in conditioned complementary distribution."""
+    e1 = profiles.get(seg1)
+    e2 = profiles.get(seg2)
+    if not e1 or not e2:
+        return False
+    n1 = sum(e1["right_coarse"].values())
+    n2 = sum(e2["right_coarse"].values())
+    if n1 < min_n or n2 < min_n:
+        return False
+
+    views: list[tuple[str, tuple[str, ...]]] = [
+        ("right_coarse", ("C", "V", "#")),
+        ("left_coarse", ("C", "V", "#")),
+        ("right_front", ("V_front",)),
+        ("left_front", ("V_front",)),
+        ("intervocalic", ("V_V",)),
+    ]
+    if is_vowel_segment(seg1) and is_vowel_segment(seg2):
+        views.extend(
+            (
+                ("initial_syllable", ("init",)),
+                ("final_syllable", ("final",)),
+                ("penultimate_syllable", ("penult",)),
+            )
+        )
+        if taxon_has_stress:
+            views.append(("stressed", ("stressed",)))
+
+    for vname, cats in views:
+        c1 = e1.get(vname)
+        c2 = e2.get(vname)
+        if not c1 or not c2:
+            continue
+        t1 = sum(c1.values())
+        t2 = sum(c2.values())
+        if t1 < min_n or t2 < min_n:
+            continue
+        for cat in cats:
+            a_in = c1.get(cat, 0)
+            b_in = c2.get(cat, 0)
+            tvd = abs((a_in / float(t1)) - (b_in / float(t2)))
+            if allow_complete_comp and tvd >= 0.90 and min(t1, t2) >= 2:
+                return True
+            if tvd >= tvd_thresh:
+                p_val = _fisher_exact_2x2(a_in, t1 - a_in, b_in, t2 - b_in)
+                if p_val < p_thresh:
+                    return True
+    return False
+
+
+def _extract_medial_anaptyxis_vowels(
+    self_w: Sequence[str], peer_w: Sequence[str]
+) -> tuple[tuple[str, bool, bool], ...]:
+    """Return ``(vowel, is_echo, has_adjacent_vowel)`` for each medial vowel breaking an intact ``peer_w`` cluster.
+
+    Returns an empty tuple if ``self_w`` vs. ``peer_w`` does not show consonant-frame-preserving
+    medial cluster breaking (rejecting equal/shorter forms, whole-word compounding, coda changes,
+    and apocope-exposed pairs).
+    """
+    if len(self_w) <= len(peer_w) or not _are_comparable_length(self_w, peer_w):
+        return ()
+    cc_peer = sum(
+        1
+        for k in range(len(peer_w) - 1)
+        if is_consonant_segment(peer_w[k]) and is_consonant_segment(peer_w[k + 1])
+    )
+    if cc_peer == 0:
+        return ()
+    cc_self = sum(
+        1
+        for k in range(len(self_w) - 1)
+        if is_consonant_segment(self_w[k]) and is_consonant_segment(self_w[k + 1])
+    )
+    if cc_peer <= cc_self:
+        return ()
+    c_self_pos = [
+        (idx, tok) for idx, tok in enumerate(self_w) if is_consonant_segment(tok)
+    ]
+    c_peer_pos = [
+        (idx, tok) for idx, tok in enumerate(peer_w) if is_consonant_segment(tok)
+    ]
+    if len(c_self_pos) < 2 or len(c_self_pos) != len(c_peer_pos):
+        return ()
+    v_self = sum(1 for t in self_w if is_vowel_segment(t))
+    v_peer = sum(1 for t in peer_w if is_vowel_segment(t))
+    if v_self <= v_peer:
+        return ()
+    if _is_apocope_exposed_pair(peer_w, self_w):
+        return ()
+    c_self = tuple(tok for _, tok in c_self_pos)
+    c_peer = tuple(tok for _, tok in c_peer_pos)
+    if sequence_feature_ned(c_self, c_peer) > 0.25:
+        return ()
+
+    extracted: list[tuple[str, bool, bool]] = []
+    for k in range(len(c_peer_pos) - 1):
+        if c_peer_pos[k + 1][0] != c_peer_pos[k][0] + 1:
+            continue
+        i0 = c_self_pos[k][0]
+        i1 = c_self_pos[k + 1][0]
+        if i1 <= i0 + 1:
+            continue
+        mid_vowels = [
+            self_w[p] for p in range(i0 + 1, i1) if is_vowel_segment(self_w[p])
+        ]
+        if not mid_vowels:
+            continue
+        prev_v = next(
+            (self_w[p] for p in range(i0 - 1, -1, -1) if is_vowel_segment(self_w[p])),
+            None,
+        )
+        next_v = next(
+            (
+                self_w[p]
+                for p in range(i1 + 1, len(self_w))
+                if is_vowel_segment(self_w[p])
+            ),
+            None,
+        )
+        has_adj = prev_v is not None or next_v is not None
+        for v_tok in mid_vowels:
+            is_echo = (prev_v is not None and v_tok == prev_v) or (
+                next_v is not None and v_tok == next_v
+            )
+            extracted.append((v_tok, is_echo, has_adj))
+    return tuple(extracted)
+
+
+def _is_medial_anaptyxis_pair(self_w: Sequence[str], peer_w: Sequence[str]) -> bool:
+    """True iff ``self_w`` inserted a medial vowel breaking a consonant cluster intact in ``peer_w``."""
+    return bool(_extract_medial_anaptyxis_vowels(self_w, peer_w))
 
 
 def _normalize_segment_token(tok: str | None) -> str | None:
@@ -349,6 +597,8 @@ def compute_child_conservatism_reports(
     shared_slots_by_taxon: dict[str, set[object]] = {tid: set() for tid in ordered_taxa}
     apoc_slots_by_taxon: dict[str, set[object]] = {tid: set() for tid in ordered_taxa}
     coda_loss_slots_by_taxon: dict[str, set[object]] = {tid: set() for tid in ordered_taxa}
+    anaptyxis_slots_by_taxon: dict[str, set[object]] = {tid: set() for tid in ordered_taxa}
+    anaptyxis_peers_by_taxon: dict[str, set[str]] = {tid: set() for tid in ordered_taxa}
     pair_apoc_rate: dict[tuple[str, str], float] = {}
     pair_coda_loss_rate: dict[tuple[str, str], float] = {}
 
@@ -386,6 +636,10 @@ def compute_child_conservatism_reports(
                 n_apoc = 0
                 n_closs = 0
                 peer_is_paragogic = paragogic_peer.get(peer, False)
+                pair_anap_slots: set[object] = set()
+                pair_anap_v_counts: Counter[str] = Counter()
+                pair_anap_echo_hits = 0
+                pair_anap_echo_elig = 0
                 for slot_key, wa, wb in pairs:
                     if not _are_comparable_length(wa, wb):
                         continue
@@ -397,50 +651,284 @@ def compute_child_conservatism_reports(
                     if _is_coda_loss_pair(wa, wb):
                         n_closs += 1
                         coda_loss_slots_by_taxon[tid].add(slot_key)
+                    ins_vowels = _extract_medial_anaptyxis_vowels(wa, wb)
+                    if ins_vowels:
+                        pair_anap_slots.add(slot_key)
+                        for v_tok, is_echo, has_adj in ins_vowels:
+                            pair_anap_v_counts[v_tok] += 1
+                            if has_adj:
+                                pair_anap_echo_elig += 1
+                                if is_echo:
+                                    pair_anap_echo_hits += 1
                 pair_apoc_rate[(tid, peer)] = (n_apoc / float(n_comp)) if n_comp > 0 else 0.0
                 pair_coda_loss_rate[(tid, peer)] = (n_closs / float(n_comp)) if n_comp > 0 else 0.0
+                # Mirror _is_predictable_paragoge_peer: only treat medial cluster-breaking
+                # against ``peer`` as epenthetic anaptyxis when the inserted medial vowels
+                # show predictable quality (>= 70% single epenthetic vowel or >= 70% adjacent
+                # echo vowel across >= 2 instances), never when high-entropy contrastive proto-
+                # vowels are retained against a syncopating peer.
+                n_ins_v = sum(pair_anap_v_counts.values())
+                if n_ins_v >= 2 and (
+                    (max(pair_anap_v_counts.values()) / float(n_ins_v)) >= 0.70
+                    or (
+                        pair_anap_echo_elig >= 2
+                        and (pair_anap_echo_hits / float(pair_anap_echo_elig)) >= 0.70
+                    )
+                ):
+                    anaptyxis_slots_by_taxon[tid].update(pair_anap_slots)
+                    anaptyxis_peers_by_taxon[tid].add(peer)
 
-    # Compute correspondence collapse ratio from sister correspondence tuples.
+    # Build per-taxon segment environment profiles (preserving raw stress before normalization)
+    # for conditioned-split detection in both the lone-preserver collapse guard and secondary-split
+    # entropy folding.
+    env_profiles_by_taxon: dict[str, dict[str, dict[str, Counter[str]]]] = {}
+    taxon_has_stress_map: dict[str, bool] = {}
+    for tid in ordered_taxa:
+        prof, has_str = _build_taxon_segment_env_profiles(forms_by_taxon.get(tid, ()))
+        env_profiles_by_taxon[tid] = prof
+        taxon_has_stress_map[tid] = has_str
+
+    # Compute scale-invariant pairwise recurrent collapse ratio with Opus lone-preserver
+    # asymmetry guard:
+    # - med_collapse_i = median_{j != i} pair_collapse(i | j) (immune to combinatorial K-way blowup)
+    # - minority_uncond_collapse_i = max_{j != i} uncond_collapse(i | j), counting ONLY strictly
+    #   asymmetric recurrent 2-to-1 collapses (v_j1, v_j2) -> v_i whose reflexes in j are NOT in
+    #   conditioned complementary distribution (so a lone archaic preserver ranks #1 against 9
+    #   merged sisters, while a lone conditioned splitter does NOT penalize conservative sisters).
     collapse_ratio_by_taxon: dict[str, float] = {tid: 0.0 for tid in ordered_taxa}
+    split_candidates_by_taxon: dict[str, dict[str, set[str]]] = {
+        tid: defaultdict(set) for tid in ordered_taxa
+    }
     if correspondence_tuples and len(ordered_taxa) >= 2:
         normalized_tuples = [
             tuple(_normalize_segment_token(cell) for cell in tup)
             for tup in correspondence_tuples
         ]
-        for idx, tid in enumerate(ordered_taxa):
-            reflex_to_others: dict[str, set[tuple[str | None, ...]]] = defaultdict(set)
-            total_non_null = 0
-            for tup in normalized_tuples:
-                if idx >= len(tup):
+        n_taxa = len(ordered_taxa)
+        pair_counts_all: dict[tuple[int, int], Counter[tuple[str, str]]] = {}
+        for i in range(n_taxa):
+            for j in range(n_taxa):
+                if i == j:
                     continue
-                val = tup[idx]
-                if val is None:
+                pc: Counter[tuple[str, str]] = Counter()
+                for tup in normalized_tuples:
+                    if i < len(tup) and j < len(tup):
+                        vi, vj = tup[i], tup[j]
+                        if vi is not None and vj is not None:
+                            pc[(vi, vj)] += 1
+                pair_counts_all[(i, j)] = pc
+
+        for i, tid in enumerate(ordered_taxa):
+            pair_scores: list[float] = []
+            uncond_scores: list[float] = []
+            for j, peer in enumerate(ordered_taxa):
+                if i == j:
                     continue
-                other = tuple(tup[j] for j in range(len(tup)) if j != idx)
-                if any(o is not None for o in other):
-                    total_non_null += 1
-                    reflex_to_others[val].add(other)
-            if total_non_null > 0 and reflex_to_others:
-                collapsed_patterns = sum(
-                    max(0, len(others) - 1) for others in reflex_to_others.values()
-                )
-                total_distinct = sum(len(others) for others in reflex_to_others.values())
-                collapse_ratio_by_taxon[tid] = min(
-                    1.0,
-                    collapsed_patterns / float(max(1, total_distinct)),
+                pc = pair_counts_all[(i, j)]
+                if not pc:
+                    continue
+                total_occ = sum(pc.values())
+                n_repeat = sum(1 for c in pc.values() if c >= 2)
+                min_sup = 2 if (total_occ >= 30 and n_repeat >= 5) else 1
+                rec_pairs = [(vi, vj) for (vi, vj), cnt in pc.items() if cnt >= min_sup]
+                if not rec_pairs:
+                    pair_scores.append(0.0)
+                    uncond_scores.append(0.0)
+                    continue
+
+                by_vi: dict[str, set[str]] = defaultdict(set)
+                by_vj: dict[str, set[str]] = defaultdict(set)
+                for vi, vj in rec_pairs:
+                    by_vi[vi].add(vj)
+                    by_vj[vj].add(vi)
+
+                total_distinct = sum(len(vjs) for vjs in by_vi.values())
+                collapsed_all = sum(max(0, len(vjs) - 1) for vjs in by_vi.values())
+                pair_scores.append(
+                    min(1.0, collapsed_all / float(max(1, total_distinct)))
                 )
 
+                # Track correspondence-linked candidate splits inside peer (j) for entropy folding
+                for vjs in by_vi.values():
+                    if len(vjs) >= 2:
+                        sorted_vjs = sorted(vjs)
+                        for a_idx in range(len(sorted_vjs)):
+                            for b_idx in range(a_idx + 1, len(sorted_vjs)):
+                                va, vb = sorted_vjs[a_idx], sorted_vjs[b_idx]
+                                split_candidates_by_taxon[peer][va].add(vb)
+                                split_candidates_by_taxon[peer][vb].add(va)
+
+                # Lone-preserver guard: strictly asymmetric unconditioned collapses in (i | j)
+                uncond_collapsed = 0
+                peer_prof = env_profiles_by_taxon[peer]
+                peer_has_stress = taxon_has_stress_map[peer]
+                for vi, vjs in by_vi.items():
+                    if len(vjs) < 2:
+                        continue
+                    asym_vjs = sorted(
+                        (vj for vj in vjs if len(by_vj[vj]) == 1),
+                        key=lambda vj: (-pc[(vi, vj)], vj),
+                    )
+                    if len(asym_vjs) < 2:
+                        continue
+                    kept_uncond: list[str] = []
+                    for vj in asym_vjs:
+                        # Exclude reflexes in conditioned complementary distribution in peer
+                        if all(
+                            not _is_conditioned_split_in_taxon(
+                                peer_prof, peer_has_stress, vj, kv
+                            )
+                            for kv in kept_uncond
+                        ):
+                            kept_uncond.append(vj)
+                    uncond_collapsed += max(0, len(kept_uncond) - 1)
+                uncond_scores.append(
+                    min(1.0, uncond_collapsed / float(max(1, total_distinct)))
+                )
+
+            med_collapse = statistics.median(pair_scores) if pair_scores else 0.0
+            minority_uncond = max(uncond_scores, default=0.0)
+            collapse_ratio_by_taxon[tid] = max(med_collapse, minority_uncond)
+
+    # Compute raw reported phoneme entropy (exact stress-stripped Shannon entropy) AND
+    # internal effective entropy with conditioned secondary splits (e.g. stressed V > Vː,
+    # push-chain a > æː, velar palatalization k > kʲ) folded into their primary base.
     phoneme_ent_by_taxon = {tid: _shannon_entropy(seg_counts_by_taxon[tid]) for tid in ordered_taxa}
+    eff_phoneme_ent_by_taxon: dict[str, float] = {}
+    folded_splits_by_taxon: dict[str, int] = {tid: 0 for tid in ordered_taxa}
+    seg_taxa_presence: dict[str, set[str]] = defaultdict(set)
+    for tid in ordered_taxa:
+        for seg in seg_counts_by_taxon[tid]:
+            seg_taxa_presence[seg].add(tid)
+
+    for tid in ordered_taxa:
+        raw_counts = seg_counts_by_taxon[tid]
+        eff_counts: Counter[str] = Counter(raw_counts)
+        if len(ordered_taxa) >= 2 and raw_counts:
+            t_prof = env_profiles_by_taxon[tid]
+            t_has_stress = taxon_has_stress_map[tid]
+            # Fold conditioned secondary length/palatalization splits (e.g. initial/penultimate/
+            # stressed V > Vː, push-chain a > æː, velar palatalization k > kʲ) into their primary
+            # base segment for internal conservatism scoring while preserving raw phoneme_entropy_bits.
+            for seg in sorted(raw_counts, key=lambda s: (raw_counts[s], s)):
+                if seg not in eff_counts or eff_counts[seg] <= 0:
+                    continue
+                if "ː" not in seg and "ʲ" not in seg:
+                    continue
+                is_singleton = len(seg_taxa_presence[seg]) == 1
+                stripped_sec = seg.replace("ː", "").replace("ʲ", "")
+                candidate_bases: list[str] = []
+                if stripped_sec != seg and stripped_sec in eff_counts:
+                    candidate_bases.append(stripped_sec)
+                if is_singleton:
+                    for partner in sorted(
+                        split_candidates_by_taxon[tid].get(seg, ()),
+                        key=lambda p: (-raw_counts.get(p, 0), p),
+                    ):
+                        if partner in eff_counts and partner != seg and partner not in candidate_bases:
+                            candidate_bases.append(partner)
+
+                for base in candidate_bases:
+                    if is_singleton:
+                        is_cond = _is_conditioned_split_in_taxon(
+                            t_prof,
+                            t_has_stress,
+                            base,
+                            seg,
+                            min_n=2,
+                            p_thresh=0.02,
+                            tvd_thresh=0.50,
+                            allow_complete_comp=True,
+                        )
+                    else:
+                        # For non-singleton secondary ː/ʲ (e.g. L02 initial-stressed V > Vː
+                        # when another sister has word-final CL -Vː), fold only on strict
+                        # stress / initial / penultimate / front-palatalization conditioning.
+                        is_cond = False
+                        e1 = t_prof.get(base)
+                        e2 = t_prof.get(seg)
+                        if e1 and e2:
+                            n1 = sum(e1["right_coarse"].values())
+                            n2 = sum(e2["right_coarse"].values())
+                            if n1 >= 3 and n2 >= 3:
+                                check_views = [
+                                    ("right_front", "V_front"),
+                                    ("left_front", "V_front"),
+                                ]
+                                if is_vowel_segment(base) and is_vowel_segment(seg):
+                                    check_views.extend(
+                                        [
+                                            ("initial_syllable", "init"),
+                                            ("penultimate_syllable", "penult"),
+                                        ]
+                                    )
+                                    if t_has_stress:
+                                        check_views.append(("stressed", "stressed"))
+                                for vn, cat in check_views:
+                                    c1 = e1.get(vn)
+                                    c2 = e2.get(vn)
+                                    if not c1 or not c2:
+                                        continue
+                                    t1 = sum(c1.values())
+                                    t2 = sum(c2.values())
+                                    if t1 < 3 or t2 < 3:
+                                        continue
+                                    a_in = c1.get(cat, 0)
+                                    b_in = c2.get(cat, 0)
+                                    # Require the derived secondary segment `seg` to be ENRICHED
+                                    # inside the conditioning environment (not depleted, which on
+                                    # disyllables would falsely match word-final lengthening as
+                                    # depleted in initial_syllable!).
+                                    enrichment = (b_in / float(t2)) - (a_in / float(t1))
+                                    if (
+                                        enrichment >= 0.65
+                                        and _fisher_exact_2x2(
+                                            a_in, t1 - a_in, b_in, t2 - b_in
+                                        )
+                                        < 0.005
+                                    ):
+                                        is_cond = True
+                                        break
+                    if is_cond:
+                        eff_counts[base] += eff_counts.pop(seg)
+                        folded_splits_by_taxon[tid] += 1
+                        break
+        eff_phoneme_ent_by_taxon[tid] = _shannon_entropy(eff_counts)
+
     coda_ent_by_taxon = {tid: _shannon_entropy(coda_counts_by_taxon[tid]) for tid in ordered_taxa}
     coda_types_by_taxon = {tid: len(coda_counts_by_taxon[tid]) for tid in ordered_taxa}
 
-    max_phoneme_ent = max(phoneme_ent_by_taxon.values(), default=0.0)
+    max_eff_phoneme_ent = max(eff_phoneme_ent_by_taxon.values(), default=0.0)
     max_mean_len = max(mean_len_by_taxon.values(), default=0.0)
+    med_len = statistics.median(mean_len_by_taxon.values()) if ordered_taxa else 0.0
+    med_c = statistics.median(mean_c_by_taxon.values()) if ordered_taxa else 0.0
+    med_v = statistics.median(mean_v_by_taxon.values()) if ordered_taxa else 0.0
+    ref_len = med_len if len(ordered_taxa) >= 3 else max_mean_len
 
+    # Precompute taxon-level apocope / coda-loss rates so is_true_coda_erosion can reject
+    # any peer whose surface codas were exposed by final-vowel apocope globally (even when
+    # comparing against an equal-length syncopated sister where pairwise apocope is 0.0).
+    final_apocope_rate_by_taxon: dict[str, float] = {}
+    final_coda_loss_by_taxon: dict[str, float] = {}
+    for tid in ordered_taxa:
+        n_shared_tid = len(shared_slots_by_taxon[tid])
+        final_apocope_rate_by_taxon[tid] = (
+            (len(apoc_slots_by_taxon[tid]) / float(n_shared_tid))
+            if n_shared_tid > 0
+            else 0.0
+        )
+        final_coda_loss_by_taxon[tid] = (
+            (len(coda_loss_slots_by_taxon[tid]) / float(n_shared_tid))
+            if n_shared_tid > 0
+            else 0.0
+        )
+
+    min_anap_corrob_peers = max(2, (len(ordered_taxa) - 1) // 3)
     raw_scores: dict[str, float] = {}
     drafts: list[dict[str, object]] = []
     for tid in ordered_taxa:
         p_ent = phoneme_ent_by_taxon[tid]
+        eff_p_ent = eff_phoneme_ent_by_taxon[tid]
         c_ent = coda_ent_by_taxon[tid]
         c_types = coda_types_by_taxon[tid]
         c_rate = coda_rate_by_taxon[tid]
@@ -451,45 +939,73 @@ def compute_child_conservatism_reports(
 
         n_shared = len(shared_slots_by_taxon[tid])
         n_apoc_slots = len(apoc_slots_by_taxon[tid])
-        n_closs_slots = len(coda_loss_slots_by_taxon[tid])
-        final_apocope_rate = (n_apoc_slots / float(n_shared)) if n_shared > 0 else 0.0
-        final_coda_loss = (n_closs_slots / float(n_shared)) if n_shared > 0 else 0.0
+        n_anap_slots = len(anaptyxis_slots_by_taxon[tid])
+        final_apocope_rate = final_apocope_rate_by_taxon[tid]
+        final_coda_loss = final_coda_loss_by_taxon[tid]
+        raw_medial_anaptyxis_rate = (n_anap_slots / float(n_shared)) if n_shared > 0 else 0.0
+        # Gate medial anaptyxis against a single syncopating outlier when K >= 3:
+        # require surplus mean vowels above the sibling median AND corroboration from
+        # >= min_corrob_peers intact-cluster peers (protecting conservative sisters even
+        # against single-vowel syncope like *i > Ø / C _ C).
+        anaptyxis_corroborated = len(ordered_taxa) < 3 or (
+            m_v > med_v + 1e-6
+            and len(anaptyxis_peers_by_taxon[tid]) >= min_anap_corrob_peers
+        )
+        medial_anaptyxis_rate = (
+            raw_medial_anaptyxis_rate if anaptyxis_corroborated else 0.0
+        )
 
         flags: list[str] = []
-        # True coda erosion: either direct edge-aligned coda deletion/glottalization
-        # (robust to added vocalic prefixes/suffixes/diphthongs), OR oral coda
-        # neutralization without apocope illusion.
-        is_true_coda_erosion = any(
-            peer != tid
-            and coda_ent_by_taxon[peer] >= 0.8
-            and (
-                c_ent < 0.60 * coda_ent_by_taxon[peer]
-                or (
-                    coda_types_by_taxon[peer] >= 4
-                    and c_types <= int(0.65 * coda_types_by_taxon[peer])
-                    and c_ent < 0.72 * coda_ent_by_taxon[peer]
-                )
+        # True coda erosion: require peer to actually have substantial non-apocopated codas
+        # (coda_rate >= 0.20, non-apocope coda rate >= 0.15, and apocope < 35% of peer's codas)
+        # on BOTH branches, using peer_apoc = max(pairwise, global) so an apocopated peer
+        # cannot stamp false coda_erosion onto an equal-length syncopated sister, plus
+        # vowel-deficit guard on the fallback branch.
+        is_true_coda_erosion = False
+        for peer in ordered_taxa:
+            if peer == tid:
+                continue
+            peer_apoc = max(
+                pair_apoc_rate.get((peer, tid), 0.0),
+                final_apocope_rate_by_taxon[peer],
             )
-            and (
-                (
-                    pair_coda_loss_rate.get((tid, peer), 0.0) >= 0.20
-                    and pair_coda_loss_rate.get((tid, peer), 0.0)
-                    > pair_apoc_rate.get((peer, tid), 0.0)
+            if (
+                coda_rate_by_taxon[peer] >= 0.20
+                and (coda_rate_by_taxon[peer] - peer_apoc) >= 0.15
+                and peer_apoc < 0.35 * coda_rate_by_taxon[peer]
+                and coda_ent_by_taxon[peer] >= 0.8
+                and (
+                    c_ent < 0.60 * coda_ent_by_taxon[peer]
+                    or (
+                        coda_types_by_taxon[peer] >= 4
+                        and c_types <= int(0.65 * coda_types_by_taxon[peer])
+                        and c_ent < 0.72 * coda_ent_by_taxon[peer]
+                    )
                 )
-                or (
-                    pair_apoc_rate.get((peer, tid), 0.0) < 0.20
-                    and pair_apoc_rate.get((tid, peer), 0.0) < 0.20
-                    and m_len <= mean_len_by_taxon[peer] + 0.05
-                    and m_v <= mean_v_by_taxon[peer] + 0.15
+                and (
+                    (
+                        pair_coda_loss_rate.get((tid, peer), 0.0) >= 0.20
+                        and pair_coda_loss_rate.get((tid, peer), 0.0) > peer_apoc
+                    )
+                    or (
+                        peer_apoc < 0.20
+                        and pair_apoc_rate.get((tid, peer), 0.0) < 0.20
+                        and m_len <= mean_len_by_taxon[peer] + 0.05
+                        and m_v <= mean_v_by_taxon[peer] + 0.15
+                        and not (
+                            mean_v_by_taxon[peer] < m_v - 0.12
+                            and mean_c_by_taxon[peer] <= m_c + 0.10
+                        )
+                    )
                 )
-            )
-            for peer in ordered_taxa
-        )
+            ):
+                is_true_coda_erosion = True
+                break
         if is_true_coda_erosion:
             flags.append("coda_erosion")
-        if max_phoneme_ent >= 1.5 and p_ent < 0.80 * max_phoneme_ent:
+        if max_eff_phoneme_ent >= 1.5 and eff_p_ent < 0.80 * max_eff_phoneme_ent:
             flags.append("inventory_reduction")
-        if max_mean_len >= 2.5 and m_len < 0.80 * max_mean_len:
+        if ref_len >= 2.5 and m_len < 0.80 * ref_len:
             flags.append("length_truncation")
         # Edge-aligned final-vowel apocope: taxon ends in ...C# where >= 1 non-paragogic
         # sibling ends in matching ...C' V# (unaffected by CVV>CV monophthongization,
@@ -502,22 +1018,37 @@ def compute_child_conservatism_reports(
         if collapse >= 0.35:
             flags.append("contrast_collapse")
 
-        # Attenuate coda_entropy_bits strictly by directly measured final-vowel apocope
-        # exposure rate (leaving genuine ancestral codas under CVV>CV monophthongization
-        # or medial syncope at 100% credit).
-        coda_apocope_scale = 1.0
-        if c_rate > 0.0 and final_apocope_rate > 0.0:
-            coda_apocope_scale = max(
-                0.0,
-                min(1.0, (c_rate - final_apocope_rate) / max(c_rate, 1e-6)),
-            )
+        # Product coda scale: jointly penalize apocope-exposed codas AND sparse secondary codas
+        # (so open-syllable families and heavily apocopated sisters get ~0 bonus while true CVC gets 1.0).
+        eff_cr = max(0.0, c_rate - final_apocope_rate)
+        coda_apocope_scale = (
+            ((eff_cr / max(c_rate, 1e-6)) ** 2) * (min(1.0, eff_cr / 0.25) ** 2)
+            if c_rate > 0.0
+            else 0.0
+        )
+
+        # Evidence-gated consonant/vowel length credit:
+        # - Preserve full 0.45 weight on retained consonants AND vowels (so vowel apocope is
+        #   properly penalized relative to vowel-retaining sisters), while attenuating surplus
+        #   consonants only by apocope exposure and surplus vowels by medial anaptyxis/paragoge.
+        m_c_eff = m_c - max(0.0, m_c - med_c) * min(1.0, final_apocope_rate / 0.25)
+        v_ins_signal = (
+            1.0
+            if paragogic_peer.get(tid, False)
+            else min(1.0, medial_anaptyxis_rate / 0.15)
+        )
+        m_v_eff = m_v - max(0.0, m_v - med_v) * v_ins_signal
+        anaptyxis_penalty = (
+            0.75 * medial_anaptyxis_rate if medial_anaptyxis_rate >= 0.15 else 0.0
+        )
 
         score = (
-            p_ent
+            eff_p_ent
             + 0.85 * coda_apocope_scale * c_ent
-            + 0.45 * m_len
+            + 0.45 * (m_c_eff + m_v_eff)
             - 2.2 * collapse
             - 0.35 * len(flags)
+            - anaptyxis_penalty
         )
         raw_scores[tid] = score
         drafts.append(
@@ -539,7 +1070,14 @@ def compute_child_conservatism_reports(
             }
         )
 
-    best_tid = max(ordered_taxa, key=lambda t: (raw_scores[t], -ordered_taxa.index(t)))
+    best_tid = max(
+        ordered_taxa,
+        key=lambda t: (
+            round(raw_scores[t], 6),
+            -folded_splits_by_taxon[t],
+            -ordered_taxa.index(t),
+        ),
+    )
     reports = tuple(
         ChildConservatismReport(
             **d,  # type: ignore[arg-type]

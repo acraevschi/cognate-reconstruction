@@ -1273,6 +1273,10 @@ def test_r07_substance_v2_all_7_checks_incl_over_emendation(tmp_path: Path) -> N
     )
     rep_c2 = evaluate_real_run_substance_v2(ws_c2)
     assert rep_c2.counts_by_check["unconditioned_prosodic_merger"] >= 1
+    pros_c2 = [f for f in rep_c2.findings if f.check_kind == "unconditioned_prosodic_merger"]
+    assert all(f.severity == "advisory" for f in pros_c2)
+    assert all("KEEP single proto-tone" in f.remediation for f in pros_c2)
+    # Missing outgoing split rule still fails Check 4 (forward_cascade_residual_mismatch)
     assert not rep_c2.passed
 
     # --- CHECK 3: orphaned_disposition ---

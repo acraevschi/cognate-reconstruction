@@ -18,6 +18,7 @@ from cognate_reconstruction.forward.synthesizer import (
 from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
     apply_stress_mark,
+    is_tone_token,
     strip_stress_from_segment,
     strip_stress_from_segments,
     strip_stress_marks,
@@ -160,6 +161,7 @@ def _evaluate_rule_sequence(
     dict[str, int],
     int,
     int,
+    int,
     list[float],
 ]:
     """Run ``parsed_rules`` in order across ``paired_concepts`` and collect full metrics."""
@@ -169,6 +171,7 @@ def _evaluate_rule_sequence(
     items: list[BranchDerivationItem] = []
     masked_count = 0
     stress_only_residual_count = 0
+    tone_only_residual_count = 0
     segmental_neds: list[float] = []
 
     for cid, parent_form, child_forms in paired_concepts:
@@ -209,12 +212,14 @@ def _evaluate_rule_sequence(
             seg_ned = 0.0
         else:
             seg_ned = ned
+            pred_has_stress = any(
+                ch in tok for tok in trace.predicted_segments for ch in STRESS_MARKS
+            )
+            is_stress_only = False
             if (
                 target_stress_transcribed is True
                 and not exact
-                and not any(
-                    ch in tok for tok in trace.predicted_segments for ch in STRESS_MARKS
-                )
+                and not pred_has_stress
             ):
                 _seg_tf, seg_exact, _seg_ambig, seg_ned_val = _best_target_match(
                     trace.predicted_segments,
@@ -223,9 +228,32 @@ def _evaluate_rule_sequence(
                 )
                 if seg_exact:
                     stress_only_residual_count += 1
+                    is_stress_only = True
                     seg_ned = 0.0
                 else:
                     seg_ned = seg_ned_val
+            if not exact and not is_stress_only:
+                pred_no_tone = tuple(
+                    tok for tok in trace.predicted_segments if not is_tone_token(tok)
+                )
+                pred_has_tone = len(pred_no_tone) != len(trace.predicted_segments)
+                tone_match_stress_flag = (
+                    target_stress_transcribed if pred_has_stress else False
+                )
+                for cf in child_forms:
+                    cf_no_tone = tuple(
+                        tok for tok in cf.segments if not is_tone_token(tok)
+                    )
+                    if not (pred_has_tone or len(cf_no_tone) != len(cf.segments)):
+                        continue
+                    t_exact, _t_ambig = segments_match_target(
+                        pred_no_tone,
+                        cf_no_tone,
+                        target_stress_transcribed=tone_match_stress_flag,
+                    )
+                    if t_exact:
+                        tone_only_residual_count += 1
+                        break
         segmental_neds.append(seg_ned)
 
         items.append(
@@ -252,6 +280,7 @@ def _evaluate_rule_sequence(
         empty_counts,
         masked_count,
         stress_only_residual_count,
+        tone_only_residual_count,
         segmental_neds,
     )
 
@@ -449,7 +478,7 @@ def _detect_ordering_swaps(
                 + list(parsed_rules[i:j])
                 + list(parsed_rules[j + 1 :])
             )
-            swap_all_items, swap_apps, _, _, _, _, _ = _evaluate_rule_sequence(
+            swap_all_items, swap_apps, _, _, _, _, _, _ = _evaluate_rule_sequence(
                 engine,
                 swapped,
                 paired_concepts,
@@ -1018,6 +1047,7 @@ def verify_branch_derivation(
         empty_counts,
         masked_count,
         stress_only_resid_n,
+        tone_only_resid_n,
         all_seg_neds,
     ) = _evaluate_rule_sequence(
         engine,
@@ -1058,6 +1088,11 @@ def verify_branch_derivation(
         advisories.append(
             f"unassigned_leaf_stress: {stress_only_resid_n}/{total_n} forms on {edge_key} "
             "match segmentally and differ only by leaf stress transcription"
+        )
+    if tone_only_resid_n > 0:
+        advisories.append(
+            f"tone_only_residuals: {tone_only_resid_n}/{total_n} forms on {edge_key} "
+            "match segmentally and differ only on tone tokens; inspect tone rules on this branch."
         )
     for it in unmasked_items:
         if it.suspect_loan and it.child_form_id is not None:
@@ -1117,10 +1152,18 @@ def verify_branch_derivation(
             if diag.exact_match_delta > 0:
                 advisories.append(f"chronology_ordering_inconsistency: {diag.summary}")
 
-    if resid_n > 0 and exact_rate < 0.85:
+    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
+    use_seg_stress_adj = not parent_has_stress and stress_only_resid_n > 0
+    eff_exact_rate = seg_exact_rate if use_seg_stress_adj else exact_rate
+    eff_resid_n = (
+        max(0, total_n - (exact_n + stress_only_resid_n))
+        if use_seg_stress_adj
+        else resid_n
+    )
+    if eff_resid_n > 0 and eff_exact_rate < 0.85:
         advisories.append(
-            f"forward_cascade_residual_mismatch: Branch {edge_key} exact_match_rate={exact_rate:.2%} "
-            f"({resid_n}/{total_n} residuals)."
+            f"forward_cascade_residual_mismatch: Branch {edge_key} exact_match_rate={eff_exact_rate:.2%} "
+            f"({eff_resid_n}/{total_n} residuals)."
         )
 
     effective_failures_only = failures_only and not include_passing
@@ -1150,6 +1193,7 @@ def verify_branch_derivation(
         exact_match_count=exact_n,
         residual_count=resid_n,
         stress_only_residual_count=stress_only_resid_n,
+        tone_only_residual_count=tone_only_resid_n,
         exact_match_rate=exact_rate,
         segmental_exact_match_rate=seg_exact_rate,
         mean_feature_ned=mean_ned,
@@ -1266,8 +1310,12 @@ def verify_family_derivation(
                         rule_count=len(raw_rules),
                         evaluated_concept_count=br_res.evaluated_concept_count,
                         exact_match_rate=br_res.exact_match_rate,
+                        segmental_exact_match_rate=br_res.segmental_exact_match_rate,
                         mean_feature_ned=br_res.mean_feature_ned,
+                        segmental_mean_feature_ned=br_res.segmental_mean_feature_ned,
                         residual_count=br_res.residual_count,
+                        stress_only_residual_count=br_res.stress_only_residual_count,
+                        tone_only_residual_count=br_res.tone_only_residual_count,
                         vacuous_rule_ids=vacuous,
                         beneficial_swap_count=beneficial,
                     )

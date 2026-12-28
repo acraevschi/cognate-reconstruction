@@ -365,6 +365,7 @@ class _ActiveForm:
     candidate_rank: int | None
     witness_role: str | None
     ambiguous_slots: Mapping[int, tuple[str, ...]] = field(default_factory=dict)
+    stressed_indices: frozenset[int] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -376,6 +377,9 @@ class _ColumnWitness:
     left_context: dict[str, str]
     right_context: dict[str, str]
     prev_vowel: dict[str, str | None] = field(default_factory=dict)
+    is_stressed: dict[str, bool] = field(default_factory=dict)
+    vowel_pos: dict[str, tuple[int, int]] = field(default_factory=dict)
+    onset_voicing: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -456,23 +460,46 @@ def _resolve_active_forms(workspace: FamilyWorkspace) -> list[_ActiveForm]:
         if form.origin == "attested" and form.form_id in snap.orthography_emendations:
             segs = snap.orthography_emendations[form.form_id].emended_segments
 
-        # Strip boundary tokens, drop standalone bare stress tokens, strip stress marks
-        # from segments, and rebuild the ambiguous_slots index map cleanly.
-        phonetic_pairs: list[tuple[int, str]] = []
-        for idx, s in enumerate(segs):
+        # Strip boundary tokens, reattach/propagate stress marks onto stressed_indices
+        # while keeping phonetic segments stress-stripped, and rebuild ambiguous_slots cleanly.
+        # Run standalone-stress reattachment when no raw ambiguous_slots index remapping needs
+        # original token offsets, otherwise track pending stress inline to keep raw_idx exact.
+        reattached = reattach_standalone_stress_tokens(segs) if not amb_slots else segs
+        phonetic_pairs: list[tuple[int, str, bool]] = []
+        pending_stress = False
+        pending_onset_stress = False
+        for idx, s in enumerate(reattached):
             if s in form.morphological_boundary_tokens:
+                if s == "+":
+                    pending_stress = False
+                    pending_onset_stress = False
                 continue
             norm_s = _norm_tok(s)
-            if not norm_s or norm_s in STRESS_MARKS or all(ch in STRESS_MARKS for ch in norm_s):
+            if not norm_s:
                 continue
+            if norm_s in STRESS_MARKS or all(ch in STRESS_MARKS for ch in norm_s):
+                pending_stress = True
+                continue
+            tok_has_stress = pending_stress or has_stress_mark(norm_s)
+            pending_stress = False
             cleaned = strip_stress_marks(norm_s).strip()
             if not cleaned:
                 continue
-            phonetic_pairs.append((idx, cleaned))
-        phonetic = tuple(tok for _idx, tok in phonetic_pairs)
+            if _is_vowel(cleaned):
+                is_str = tok_has_stress or pending_onset_stress
+                pending_onset_stress = False
+                phonetic_pairs.append((idx, cleaned, is_str))
+            else:
+                if tok_has_stress and not is_tone_token(cleaned):
+                    pending_onset_stress = True
+                phonetic_pairs.append((idx, cleaned, False))
+        phonetic = tuple(tok for _idx, tok, _str in phonetic_pairs)
+        stressed_idx_set: frozenset[int] = frozenset(
+            p_idx for p_idx, (_raw_idx, _tok, is_str) in enumerate(phonetic_pairs) if is_str
+        )
         mapped_amb: dict[int, tuple[str, ...]] = {}
         if amb_slots:
-            for p_idx, (raw_idx, _tok) in enumerate(phonetic_pairs):
+            for p_idx, (raw_idx, _tok, _str) in enumerate(phonetic_pairs):
                 if raw_idx in amb_slots:
                     cleaned_opts = tuple(
                         dict.fromkeys(
@@ -485,6 +512,18 @@ def _resolve_active_forms(workspace: FamilyWorkspace) -> list[_ActiveForm]:
                         mapped_amb[p_idx] = cleaned_opts
         stripped = _apply_morpheme_patterns(form, phonetic, snap)
         if stripped and stripped != phonetic:
+            # Remap stressed_indices if stripped is a contiguous subslice of phonetic.
+            remapped_stress: set[int] = set()
+            n_st = len(stripped)
+            for start_off in range(0, max(0, len(phonetic) - n_st) + 1):
+                if phonetic[start_off : start_off + n_st] == stripped:
+                    remapped_stress = {
+                        si - start_off
+                        for si in stressed_idx_set
+                        if start_off <= si < start_off + n_st
+                    }
+                    break
+            stressed_idx_set = frozenset(remapped_stress)
             phonetic = stripped
             mapped_amb = {}
         if not phonetic:
@@ -499,6 +538,7 @@ def _resolve_active_forms(workspace: FamilyWorkspace) -> list[_ActiveForm]:
                 candidate_rank=form.candidate_rank,
                 witness_role=form.witness_role,
                 ambiguous_slots=mapped_amb,
+                stressed_indices=stressed_idx_set,
             )
         )
     return active
@@ -621,26 +661,73 @@ def _extract_correspondence_patterns(
         ]
         groups.append((f"concept:{concept_id}", concept_id, picked))
 
+    assert "#" not in MORPHOLOGICAL_BOUNDARY_TOKENS
     aligner = LingPyAligner()
     columns_by_key: dict[tuple[tuple[str, str | None], ...], list[_ColumnWitness]] = defaultdict(list)
+
+    def _syllable_onset_voicing(row: Sequence[str | None], col_idx: int) -> str:
+        """Classify syllable onset obstruent voicing for the syllable anchored at ``col_idx``."""
+        tok = row[col_idx]
+        if tok is None:
+            return "other"
+        nuc_c: int | None = None
+        if _is_vowel(tok):
+            nuc_c = col_idx
+        else:
+            for j in range(col_idx - 1, -1, -1):
+                cand = row[j]
+                if cand is None or cand in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                    continue
+                if is_tone_token(cand):
+                    # Hit previous syllable's tone before finding a vowel -> no nucleus
+                    break
+                if _is_vowel(cand):
+                    nuc_c = j
+                    break
+        if nuc_c is None:
+            return "other"
+        # Walk leftward from nucleus across optional medial glides/liquids to the onset obstruent.
+        for j in range(nuc_c - 1, -1, -1):
+            cand = row[j]
+            if cand is None or cand in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                continue
+            if _is_vowel(cand) or is_tone_token(cand):
+                break
+            if segment_matches_builtin_class(cand, "VOICED_OBSTRUENT"):
+                return "vd_obs"
+            if segment_matches_builtin_class(cand, "VOICELESS_OBSTRUENT"):
+                return "vl_obs"
+            # Continue past medial glides/liquids (e.g. b w o ²¹ -> b); stop at other consonants
+            if not (
+                segment_matches_builtin_class(cand, "GLIDE")
+                or segment_matches_builtin_class(cand, "LIQUID")
+            ):
+                break
+        return "other"
 
     for group_id, concept_id, group_forms in groups:
         aligned = _align_group_rows(group_forms, aligner)
         if len(aligned) < 2:
             continue
         forms_by_tid = {f.taxon_id: f for f in group_forms}
-        # Map aligned column index -> original phonetic segment index per taxon
+        # Map aligned column index -> original phonetic segment index and vowel syllable position
         col_to_seg_idx: dict[str, list[int | None]] = {}
+        col_to_vpos: dict[str, dict[int, tuple[int, int]]] = {}
         for tid, row in aligned.items():
             seg_cursor = 0
             mapping: list[int | None] = []
-            for cell in row:
+            vowel_cols: list[int] = []
+            for c_i, cell in enumerate(row):
                 if cell is None:
                     mapping.append(None)
                 else:
                     mapping.append(seg_cursor)
                     seg_cursor += 1
+                    if _is_vowel(cell):
+                        vowel_cols.append(c_i)
             col_to_seg_idx[tid] = mapping
+            n_v = len(vowel_cols)
+            col_to_vpos[tid] = {c_i: (vp, n_v) for vp, c_i in enumerate(vowel_cols)}
 
         width = len(next(iter(aligned.values())))
         for col_idx in range(width):
@@ -649,6 +736,9 @@ def _extract_correspondence_patterns(
             left_ctx: dict[str, str] = {}
             right_ctx: dict[str, str] = {}
             prev_v_ctx: dict[str, str | None] = {}
+            stressed_ctx: dict[str, bool] = {}
+            vpos_ctx: dict[str, tuple[int, int]] = {}
+            onset_v_ctx: dict[str, str] = {}
             for tid in sorted(aligned.keys()):
                 row = aligned[tid]
                 tok = row[col_idx]
@@ -657,21 +747,41 @@ def _extract_correspondence_patterns(
                 af = forms_by_tid.get(tid)
                 if af is not None and seg_pos is not None and seg_pos in af.ambiguous_slots:
                     ambig_opts_by_tid[tid] = af.ambiguous_slots[seg_pos]
-                # Find nearest non-gap left and right neighbor and preceding stem vowel
+                stressed_ctx[tid] = bool(
+                    af is not None and seg_pos is not None and seg_pos in af.stressed_indices
+                )
+                if col_idx in col_to_vpos[tid]:
+                    vpos_ctx[tid] = col_to_vpos[tid][col_idx]
+                if tok is not None and (is_tone_token(tok) or _is_vowel(tok)):
+                    onset_v_ctx[tid] = _syllable_onset_voicing(row, col_idx)
+                # Find nearest non-gap left and right neighbor and preceding stem vowel,
+                # skipping standalone tone tokens and morphological boundaries (never '#').
                 left_tok = "#"
                 prev_v: str | None = None
                 for j in range(col_idx - 1, -1, -1):
-                    if row[j] is not None:
-                        if left_tok == "#":
-                            left_tok = row[j] or "#"
-                        if prev_v is None and _is_vowel(row[j]):
-                            prev_v = row[j]
-                            break
+                    cand = row[j]
+                    if (
+                        cand is None
+                        or is_tone_token(cand)
+                        or cand in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    ):
+                        continue
+                    if left_tok == "#":
+                        left_tok = cand
+                    if prev_v is None and _is_vowel(cand):
+                        prev_v = cand
+                        break
                 right_tok = "#"
                 for j in range(col_idx + 1, width):
-                    if row[j] is not None:
-                        right_tok = row[j] or "#"
-                        break
+                    cand = row[j]
+                    if (
+                        cand is None
+                        or is_tone_token(cand)
+                        or cand in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    ):
+                        continue
+                    right_tok = cand
+                    break
                 left_ctx[tid] = left_tok
                 right_ctx[tid] = right_tok
                 prev_v_ctx[tid] = prev_v
@@ -702,6 +812,9 @@ def _extract_correspondence_patterns(
                     left_context=left_ctx,
                     right_context=right_ctx,
                     prev_vowel=prev_v_ctx,
+                    is_stressed=stressed_ctx,
+                    vowel_pos=vpos_ctx,
+                    onset_voicing=onset_v_ctx,
                 )
             )
 
@@ -914,15 +1027,42 @@ def _assess_merger_conditioning(
     if not pair_by_taxon:
         return (0.0, None, 1.0, False)
 
-    view_splits: tuple[tuple[str, tuple[str, ...]], ...] = (
+    is_vowel_pair = _is_vowel(merged_reflex) or any(
+        _is_vowel(r) for pair in pair_by_taxon.values() for r in pair
+    )
+    is_tone_pair = is_tone_token(merged_reflex) or any(
+        is_tone_token(r) for pair in pair_by_taxon.values() for r in pair
+    )
+
+    view_splits_list: list[tuple[str, tuple[str, ...]]] = [
         ("right_coarse", ("C", "V", "#")),
         ("left_coarse", ("C", "V", "#")),
         ("right_front", ("V_front",)),
         ("left_front", ("V_front",)),
         ("intervocalic", ("V_V",)),
-    )
+    ]
+    if is_vowel_pair:
+        view_splits_list.extend(
+            (
+                ("initial_syllable", ("init",)),
+                ("final_syllable", ("final",)),
+                ("penultimate_syllable", ("penult",)),
+                ("stressed_vowel", ("stressed",)),
+            )
+        )
+    if is_tone_pair:
+        # Test both taxon-local and cross-taxon column onset voicing so post-registrogenesis
+        # stop devoicing in the splitting clade does not mask ancestral voicing retained in sisters;
+        # both views are counted in Bonferroni M (doubling the onset_voicing hypothesis budget).
+        view_splits_list.extend(
+            (
+                ("onset_voicing", ("vl_obs", "vd_obs")),
+                ("onset_voicing_column", ("vl_obs", "vd_obs")),
+            )
+        )
+    view_splits = tuple(view_splits_list)
     view_names = tuple(v for v, _ in view_splits)
-    num_bonferroni_tests = sum(len(cats) for _, cats in view_splits)  # M = 9
+    num_bonferroni_tests = sum(len(cats) for _, cats in view_splits)
 
     views_a: dict[str, Counter[str]] = {v: Counter() for v in view_names}
     views_b: dict[str, Counter[str]] = {v: Counter() for v in view_names}
@@ -930,12 +1070,41 @@ def _assess_merger_conditioning(
     seen_dist_occ: set[tuple[str, int, str]] = set()
     seen_merged_occ: set[tuple[str, int, str]] = set()
 
-    def _record_env(dst: dict[str, Counter[str]], ltok: str, rtok: str) -> None:
+    def _column_onset_voicing(w: _ColumnWitness) -> str:
+        vals = set(w.onset_voicing.values())
+        if "vd_obs" in vals:
+            return "vd_obs"
+        if "vl_obs" in vals:
+            return "vl_obs"
+        return "other"
+
+    def _record_env(dst: dict[str, Counter[str]], w: _ColumnWitness, tid: str) -> None:
+        ltok = w.left_context.get(tid, "#")
+        rtok = w.right_context.get(tid, "#")
         dst["right_coarse"][_coarse_env_class(rtok)] += 1
         dst["left_coarse"][_coarse_env_class(ltok)] += 1
         dst["right_front"]["V_front" if _is_front_vowel(rtok) else "other"] += 1
         dst["left_front"]["V_front" if _is_front_vowel(ltok) else "other"] += 1
         dst["intervocalic"]["V_V" if (_is_vowel(ltok) and _is_vowel(rtok)) else "other"] += 1
+        if is_vowel_pair:
+            vpos_info = w.vowel_pos.get(tid)
+            if vpos_info is not None:
+                vp, nv = vpos_info
+                dst["initial_syllable"]["init" if vp == 0 else "other"] += 1
+                dst["final_syllable"]["final" if vp == nv - 1 else "other"] += 1
+                dst["penultimate_syllable"][
+                    "penult" if (nv >= 2 and vp == nv - 2) else "other"
+                ] += 1
+            else:
+                dst["initial_syllable"]["other"] += 1
+                dst["final_syllable"]["other"] += 1
+                dst["penultimate_syllable"]["other"] += 1
+            dst["stressed_vowel"][
+                "stressed" if w.is_stressed.get(tid, False) else "unstressed"
+            ] += 1
+        if is_tone_pair:
+            dst["onset_voicing"][w.onset_voicing.get(tid, "other")] += 1
+            dst["onset_voicing_column"][_column_onset_voicing(w)] += 1
 
     for pat in all_patterns:
         # Pool all compatible witnesses where merged_taxa attest merged_reflex without
@@ -967,11 +1136,7 @@ def _assess_merger_conditioning(
                 if occ in seen_dist_occ:
                     continue
                 seen_dist_occ.add(occ)
-                _record_env(
-                    views_a if val == ra_t else views_b,
-                    w.left_context.get(tid, "#"),
-                    w.right_context.get(tid, "#"),
-                )
+                _record_env(views_a if val == ra_t else views_b, w, tid)
             if has_dist_pair:
                 for mt in merged_taxa:
                     if w.reflexes.get(mt) != merged_reflex:
@@ -980,11 +1145,7 @@ def _assess_merger_conditioning(
                     if m_occ in seen_merged_occ:
                         continue
                     seen_merged_occ.add(m_occ)
-                    _record_env(
-                        views_merged,
-                        w.left_context.get(mt, "#"),
-                        w.right_context.get(mt, "#"),
-                    )
+                    _record_env(views_merged, w, mt)
 
     # Require minimum per-reflex support n1 >= 3 and n2 >= 3 so tiny samples (2+2, 5+1) never fire.
     n1 = sum(views_a["right_coarse"].values())
@@ -1017,10 +1178,15 @@ def _assess_merger_conditioning(
                 raw_max_view = vname
             # Merged-taxa environment check: merged_reflex in merged_taxa must occur both
             # inside and outside the conditioning environment `cat`!
+            # Exception for stressed_vowel when merged_taxa carry zero stress marks (untranscribed
+            # stress in merged sisters): allow distinguishing-taxon stress conditioning directly.
             m_in = cm.get(cat, 0)
             m_out = m_total - m_in
-            if m_total > 0 and (m_in < 1 or m_out < 1):
-                continue
+            if m_total > 0:
+                if vname == "stressed_vowel" and cm.get("stressed", 0) == 0:
+                    pass
+                elif m_in < 1 or m_out < 1:
+                    continue
             p_raw = _fisher_exact_2x2_two_sided(a_in, a_out, b_in, b_out)
             p_bonf = min(1.0, p_raw * float(num_bonferroni_tests))
             if (p_bonf < best_p_bonf) or (
@@ -1139,10 +1305,29 @@ def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_Me
                 )
             )
 
-    mergers.sort(
+    # Fold subsumed partial-coverage merger fragments sharing (merged_reflex, distinguished_reflexes)
+    # whose merged_taxa and distinguishing_taxa are subsets of a fuller-coverage observation
+    # (prevents missing-coverage lexical-replacement fragments from hiding distinguishing clades).
+    folded: list[_MergerPair] = []
+    for m in mergers:
+        m_dist_set = frozenset(m.distinguished_reflexes)
+        m_cov = len(m.merged_taxa) + len(m.distinguishing_taxa)
+        subsumed = any(
+            k is not m
+            and k.merged_reflex == m.merged_reflex
+            and frozenset(k.distinguished_reflexes) == m_dist_set
+            and m.merged_taxa <= k.merged_taxa
+            and m.distinguishing_taxa <= k.distinguishing_taxa
+            and (len(k.merged_taxa) + len(k.distinguishing_taxa)) > m_cov
+            for k in mergers
+        )
+        if not subsumed:
+            folded.append(m)
+
+    folded.sort(
         key=lambda m: (-(m.support_a + m.support_b), sorted(m.merged_taxa), m.merged_reflex)
     )
-    return mergers
+    return folded
 
 
 # =============================================================================
@@ -2680,17 +2865,32 @@ def _audit_single_clade(
             and not (in_non_null & out_non_null)
             and (len(in_non_null) == 1 or _are_close_allophones(in_non_null))
         ):
+            out_att_non_null = [t for t in out_att if pat.reflexes[t] is not None]
+            # When the family has >= 2 outgroup taxa yet only 1 outgroup taxon attests a non-null
+            # reflex (e.g. clade-exclusive lexical replacement where a single derived sister differs),
+            # the pattern is unpolarized against the rest of the family -> downweight 0.25x.
+            # By contrast, len(outgroup) == 1 (a genuine basal 2-way split with only 1 outgroup
+            # taxon in the entire family) preserves full weight 1.0.
+            is_unpolarized_single_outgroup = (
+                len(outgroup) >= 2 and len(out_att_non_null) == 1
+            )
+            eff_spec = round(
+                pat.specificity_bits * (0.25 if is_unpolarized_single_outgroup else 1.0),
+                2,
+            )
             syn_item: dict[str, Any] = {
                 "pattern_id": pat.pattern_id,
                 "support": pat.support,
                 "reflexes": {t: pat.reflexes[t] for t in sorted(pat.reflexes)},
                 "ingroup_reflexes": sorted(in_non_null),
                 "outgroup_reflexes": sorted(out_non_null),
-                "weighted_specificity": round(pat.specificity_bits, 2),
+                "weighted_specificity": eff_spec,
                 "is_merger_participant": pat.is_merger_participant,
                 "is_conditioned_homoplasy_prone": pat.is_conditioned_homoplasy_prone,
                 "dominant_context": pat.dominant_context,
             }
+            if is_unpolarized_single_outgroup:
+                syn_item["unpolarized_single_outgroup"] = True
             if pat.homoplasy_reason:
                 syn_item["homoplasy_note"] = pat.homoplasy_reason
             if include_member_examples:
@@ -3831,19 +4031,105 @@ def diagnose_root_asymmetries(
             if pr and pr.is_unconditional and not pr.is_deletion and pr.target_tokens != pr.replacement_tokens:
                 branch_merger_notes.append(f"{edge_key} {r.rule_id}: {r.dsl}")
 
+    def _contract_candidate_tree(
+        oriented_children: Mapping[str, tuple[str, ...]],
+        root_key: str,
+    ) -> tuple[dict[str, tuple[str, ...]], str, dict[str, frozenset[str]]]:
+        """Contract degree-2 unary pass-through nodes and precompute leaf sets per node."""
+
+        def _resolve_unary(u: str) -> str:
+            cur = u
+            seen: set[str] = set()
+            while cur not in seen:
+                seen.add(cur)
+                kids = oriented_children.get(cur, ())
+                if len(kids) == 1:
+                    cur = kids[0]
+                else:
+                    break
+            return cur
+
+        c_root = _resolve_unary(root_key)
+        c_children: dict[str, tuple[str, ...]] = {}
+        stack = [c_root]
+        visited: set[str] = set()
+        while stack:
+            u = stack.pop()
+            if u in visited:
+                continue
+            visited.add(u)
+            resolved_kids = tuple(_resolve_unary(k) for k in oriented_children.get(u, ()))
+            c_children[u] = resolved_kids
+            for rk in resolved_kids:
+                if rk not in visited:
+                    stack.append(rk)
+
+        leaves_under: dict[str, frozenset[str]] = {}
+
+        def _collect_leaves(u: str) -> frozenset[str]:
+            if u in leaves_under:
+                return leaves_under[u]
+            kids = c_children.get(u, ())
+            if not kids:
+                res = (
+                    frozenset({u})
+                    if (u in snap.nodes and snap.nodes[u].is_leaf)
+                    else frozenset()
+                )
+            else:
+                acc: set[str] = set()
+                for k in kids:
+                    acc.update(_collect_leaves(k))
+                res = frozenset(acc)
+            leaves_under[u] = res
+            return res
+
+        _collect_leaves(c_root)
+        return c_children, c_root, leaves_under
+
     scored_candidates: list[dict[str, Any]] = []
     for cand in candidates:
+        # Contract unary nodes (e.g. Former_Root pass-throughs) on THIS candidate-rooted tree
+        # so u_lca and monophyly checks operate on the true candidate topology.
+        c_children, c_root, leaves_under = _contract_candidate_tree(
+            cand.oriented_children, cand.root_key
+        )
+        all_tree_leaves = leaves_under.get(c_root, frozenset())
+
+        def _find_lca(target_taxa: frozenset[str]) -> str:
+            best_u = c_root
+            best_sz = len(all_tree_leaves) + 1
+            for u, u_leaves in leaves_under.items():
+                if target_taxa <= u_leaves and len(u_leaves) < best_sz:
+                    best_u = u
+                    best_sz = len(u_leaves)
+            return best_u
+
+        def _partitions_at_lca(u_lca: str) -> list[frozenset[str]]:
+            parts = [
+                leaves_under[k]
+                for k in c_children.get(u_lca, ())
+                if leaves_under.get(k)
+            ]
+            if u_lca != c_root:
+                parent_comp = all_tree_leaves - leaves_under.get(u_lca, frozenset())
+                if parent_comp:
+                    parts.append(parent_comp)
+            return parts
+
         # 1. Irreversible 2-to-1 Merger Asymmetry
         impossible_splits: list[str] = []
         polarized_mergers: list[str] = []
         merger_score = 0.0
 
         for m in mergers:
+            u_lca = _find_lca(m.merged_taxa | m.distinguishing_taxa)
+            u_parts = _partitions_at_lca(u_lca)
             subtrees_with_merged = [
-                idx for idx, st in enumerate(cand.primary_subtrees) if st & m.merged_taxa
+                idx for idx, st in enumerate(u_parts) if st & m.merged_taxa
             ]
             subtrees_with_dist = [
-                idx for idx, st in enumerate(cand.primary_subtrees) if st & m.distinguishing_taxa
+                idx for idx, st in enumerate(u_parts) if st & m.distinguishing_taxa
             ]
             weight = math.log2(1.0 + min(m.support_a, m.support_b))
             # Soft statistical downweighting (never hard 0.0 erase on multi-taxon clades):
@@ -3858,8 +4144,8 @@ def diagnose_root_asymmetries(
                     # suppress impossible_splits veto so a private conditioned sound law does
                     # not force an impossible unconditioned 1-to-2 split penalty.
                     continue
-                # Merged taxa span >= 2 primary root branches while distinguishing taxa sit inside ONE branch ->
-                # Root reconstructs the merged phoneme, forcing an IMPOSSIBLE unconditioned 1-to-2 split!
+                # Merged taxa span >= 2 branches at u_lca while distinguishing taxa sit inside ONE branch ->
+                # forces an IMPOSSIBLE unconditioned 1-to-2 split!
                 merger_score -= 12.0 * weight
                 impossible_splits.append(
                     f"Splits merged taxa {sorted(m.merged_taxa)} ({m.merged_reflex}) across root while "
@@ -3878,8 +4164,14 @@ def diagnose_root_asymmetries(
                     # A statistically significant conditioned split confined to a single leaf
                     # must not pull root placement onto that leaf.
                     continue
-                # Multi-taxon merged clade cleanly confined to one primary root branch;
-                # contrast preserved across root! (Single-leaf mergers cannot polarize root.)
+                # Monophyly guard: merged_taxa must form a clean clade excluding all
+                # distinguishing_taxa (prevents split_edge from getting fake polarized credit
+                # by bundling paraphyletic areal-wave taxa alongside distinguishing taxa inside Former_Root).
+                lca_m = _find_lca(m.merged_taxa)
+                if leaves_under.get(lca_m, frozenset()) & m.distinguishing_taxa:
+                    continue
+                # Multi-taxon merged clade cleanly confined to one monophyletic branch;
+                # contrast preserved outside it! (Single-leaf mergers cannot polarize root.)
                 merger_score += 4.0 * weight
                 polarized_mergers.append(
                     f"Cleanly polarizes irreversible merger {{{m.distinguished_reflexes[0]}, "
@@ -3887,7 +4179,7 @@ def diagnose_root_asymmetries(
                     f"{sorted(m.merged_taxa)} ({m.pattern_a_id}[{m.support_a}] + {m.pattern_b_id}[{m.support_b}])."
                 )
 
-        # 2. Lost-Trigger / Counterbleeding Asymmetry
+        # 2. Lost-Trigger / Counterbleeding Asymmetry (with matching u_lca & monophyly guard)
         lost_trigger_violations: list[str] = []
         lost_trigger_score = 0.0
         for lt in lost_triggers:
@@ -3895,25 +4187,32 @@ def diagnose_root_asymmetries(
                 # Single-taxon uniform word-edge vowel ([V, None, ...]) is equally explained
                 # by single-branch paragoge/prothesis (Ø > V / C _ #) vs multi-branch apocope.
                 continue
+            lt_del = lt["deleted_taxa"]
+            lt_pres = lt["preserved_taxa"]
+            u_lca_lt = _find_lca(lt_del | lt_pres)
+            lt_parts = _partitions_at_lca(u_lca_lt)
             del_subtrees = [
-                idx for idx, st in enumerate(cand.primary_subtrees) if st & lt["deleted_taxa"]
+                idx for idx, st in enumerate(lt_parts) if st & lt_del
             ]
             pres_subtrees = [
-                idx for idx, st in enumerate(cand.primary_subtrees) if st & lt["preserved_taxa"]
+                idx for idx, st in enumerate(lt_parts) if st & lt_pres
             ]
             lt_w = math.log2(1.0 + lt["support"])
             if len(del_subtrees) >= 2 and len(pres_subtrees) == 1:
                 lost_trigger_score -= 8.0 * lt_w
                 lost_trigger_violations.append(
-                    f"Rooting splits trigger-deleted taxa {sorted(lt['deleted_taxa'])} across root, "
-                    f"forcing unconditioned epenthesis of {lt['deleted_segments']} in {sorted(lt['preserved_taxa'])} "
+                    f"Rooting splits trigger-deleted taxa {sorted(lt_del)} across root, "
+                    f"forcing unconditioned epenthesis of {lt['deleted_segments']} in {sorted(lt_pres)} "
                     f"({lt['pattern_id']})."
                 )
             elif (
-                len(lt["deleted_taxa"]) >= 2
+                len(lt_del) >= 2
                 and len(del_subtrees) == 1
                 and (set(pres_subtrees) - set(del_subtrees))
             ):
+                lca_del = _find_lca(lt_del)
+                if leaves_under.get(lca_del, frozenset()) & lt_pres:
+                    continue
                 lost_trigger_score += 1.5 * lt_w
 
         # 3. Directional Phonetic Naturalness (exact Sankoff directional parsimony; ZERO branch lengths)
@@ -3973,23 +4272,37 @@ def diagnose_root_asymmetries(
         )
     )
 
-    # Determine honest root ambiguity: top two candidates have 0 impossible splits AND tie closely
+    # Determine honest root ambiguity: top candidate ties another equal-impossible-split
+    # candidate closely; when differential merger + lost-trigger signal is negligible, scale
+    # tie margin with directional naturalness (which grows linearly with taxon count K) so
+    # parsimony noise never forces fake rooting (including polytomy split_edge vs promote_node).
     is_root_ambiguous = False
     ambiguity_reason: str | None = None
     if len(scored_candidates) >= 2:
-        top1, top2 = scored_candidates[0], scored_candidates[1]
-        score_gap = abs(top1["total_asymmetry_score"] - top2["total_asymmetry_score"])
-        if (
-            top1["impossible_unconditioned_split_count"]
-            == top2["impossible_unconditioned_split_count"]
-            and score_gap < 0.75
-        ):
-            is_root_ambiguous = True
-            ambiguity_reason = (
-                f"Top root candidates {top1['candidate_id']} ({top1['total_asymmetry_score']}) "
-                f"and {top2['candidate_id']} ({top2['total_asymmetry_score']}) tie within margin "
-                f"(gap={score_gap:.3f} < 0.75); consider declare_root_ambiguous=True or an honest root polytomy."
-            )
+        top1 = scored_candidates[0]
+        imp1 = top1["impossible_unconditioned_split_count"]
+        sig1 = top1["merger_asymmetry_score"] + top1["lost_trigger_score"]
+        for alt in scored_candidates[1:]:
+            imp2 = alt["impossible_unconditioned_split_count"]
+            if imp2 != imp1:
+                continue
+            score_gap = abs(top1["total_asymmetry_score"] - alt["total_asymmetry_score"])
+            sig2 = alt["merger_asymmetry_score"] + alt["lost_trigger_score"]
+            sig_tol = max(0.75, 0.05 * max(abs(sig1), abs(sig2)))
+            if abs(sig1 - sig2) < sig_tol:
+                tie_margin = max(
+                    0.75, 0.025 * abs(top1["directional_naturalness_score"])
+                )
+            else:
+                tie_margin = 0.75
+            if score_gap < tie_margin:
+                is_root_ambiguous = True
+                ambiguity_reason = (
+                    f"Top root candidates {top1['candidate_id']} ({top1['total_asymmetry_score']}) "
+                    f"and {alt['candidate_id']} ({alt['total_asymmetry_score']}) tie within margin "
+                    f"(gap={score_gap:.3f} < {tie_margin:.3f}); consider declare_root_ambiguous=True or an honest root polytomy."
+                )
+                break
     elif len(scored_candidates) == 1:
         is_root_ambiguous = len(mergers) == 0 and len(lost_triggers) == 0
 

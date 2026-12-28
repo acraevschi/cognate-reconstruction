@@ -403,8 +403,9 @@ def test_live_run8_rev10_root_conservatism_demotes_l04_and_substance_critic_pass
         for m in dossier.marginal_segment_profiles
     )
 
-    # substance_critic: selecting new recommended_witness ('L08') passes with 0 eroding_residue_witness;
-    # selecting heavily lenited 'L04' now properly flags eroding_residue_witness recommending 'L08'.
+    # substance_critic: selecting recommended_witness ('L08') passes with 0 eroding_residue_witness;
+    # non-eroding 'L04' is demoted without bogus contrast_collapse, while apocopated 'L09'
+    # properly flags eroding_residue_witness recommending 'L08'.
     asm_l08 = workspace_test_proto_assembly(
         WorkspaceTestProtoAssemblyArgs(node_id="Root", residue_witness_child_id="L08"),
         ws10,
@@ -418,18 +419,18 @@ def test_live_run8_rev10_root_conservatism_demotes_l04_and_substance_critic_pass
     )
     assert not any("eroding_residue_witness" in a for a in adv_l08)
 
-    asm_l04 = workspace_test_proto_assembly(
-        WorkspaceTestProtoAssemblyArgs(node_id="Root", residue_witness_child_id="L04"),
+    asm_l09 = workspace_test_proto_assembly(
+        WorkspaceTestProtoAssemblyArgs(node_id="Root", residue_witness_child_id="L09"),
         ws10,
-        "call_asm_l04",
+        "call_asm_l09",
     )
-    adv_l04 = evaluate_node_substance_v2_advisories(
+    adv_l09 = evaluate_node_substance_v2_advisories(
         ws10,
         "Root",
-        hyp_record=ws10._node_hypotheses[asm_l04.hypothesis_id],
-        unaccounted_column_rate=asm_l04.unaccounted_column_rate,
+        hyp_record=ws10._node_hypotheses[asm_l09.hypothesis_id],
+        unaccounted_column_rate=asm_l09.unaccounted_column_rate,
     )
-    assert any("eroding_residue_witness" in a and "'L08'" in a for a in adv_l04)
+    assert any("eroding_residue_witness" in a and "'L08'" in a for a in adv_l09)
 
 
 # =============================================================================

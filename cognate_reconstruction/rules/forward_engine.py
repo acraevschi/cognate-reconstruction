@@ -17,6 +17,7 @@ order with lossless ``FormAnalysis`` index remapping:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
@@ -1730,19 +1731,32 @@ class ForwardRuleEngine:
                 ):
                     return False
 
+        is_tone_epenthesis = (
+            span_start == span_end and self._rule_replaces_explicit_tone(rule)
+        )
         # Left context (transparent across `-`, stops at `+` domain boundary).
         cursor = span_start - 1
-        for matcher in reversed(rule.left_context):
+        for ctx_idx, matcher in enumerate(reversed(rule.left_context)):
+            skip_tones = (
+                not self._matcher_targets_tone(matcher)
+                and not (is_tone_epenthesis and ctx_idx == 0)
+            )
             while cursor >= dom_start and (
-                segments[cursor] == "-" or is_tone_token(segments[cursor])
+                segments[cursor] == "-"
+                or (skip_tones and is_tone_token(segments[cursor]))
             ):
                 cursor -= 1
             if cursor < dom_start or not self._matches_token(matcher, segments[cursor], prosody, cursor):
                 return False
             cursor -= 1
         if rule.word_initial:
+            skip_edge_tones = not (
+                self._rule_targets_explicit_tone(rule)
+                or self._rule_replaces_explicit_tone(rule)
+            )
             while cursor >= dom_start and (
-                segments[cursor] == "-" or is_tone_token(segments[cursor])
+                segments[cursor] == "-"
+                or (skip_edge_tones and is_tone_token(segments[cursor]))
             ):
                 cursor -= 1
             if cursor >= dom_start:
@@ -1750,17 +1764,27 @@ class ForwardRuleEngine:
 
         # Right context (transparent across `-`, stops at `+` domain boundary).
         cursor = span_end
-        for matcher in rule.right_context:
+        for ctx_idx, matcher in enumerate(rule.right_context):
+            skip_tones = (
+                not self._matcher_targets_tone(matcher)
+                and not (is_tone_epenthesis and ctx_idx == 0)
+            )
             while cursor < dom_end and (
-                segments[cursor] == "-" or is_tone_token(segments[cursor])
+                segments[cursor] == "-"
+                or (skip_tones and is_tone_token(segments[cursor]))
             ):
                 cursor += 1
             if cursor >= dom_end or not self._matches_token(matcher, segments[cursor], prosody, cursor):
                 return False
             cursor += 1
         if rule.word_final:
+            skip_edge_tones = not (
+                self._rule_targets_explicit_tone(rule)
+                or self._rule_replaces_explicit_tone(rule)
+            )
             while cursor < dom_end and (
-                segments[cursor] == "-" or is_tone_token(segments[cursor])
+                segments[cursor] == "-"
+                or (skip_edge_tones and is_tone_token(segments[cursor]))
             ):
                 cursor += 1
             if cursor < dom_end:
@@ -2196,20 +2220,83 @@ class ForwardRuleEngine:
 
         return sorted(set(orphaned))
 
-    @staticmethod
-    def _rule_targets_explicit_tone(rule: ParsedForwardRule) -> bool:
-        for matcher in rule.targets:
-            if matcher.kind == "class" and matcher.class_id == "TONE":
+    class _class_or_instance_method:
+        """Allow calling tone-inspection helpers on either an engine instance or the class."""
+
+        def __init__(self, func: Any) -> None:
+            self._func = func
+
+        def __get__(self, instance: Any, owner: Any = None) -> Any:
+            return functools.partial(self._func, instance)
+
+    @_class_or_instance_method
+    def _matcher_targets_tone(
+        self: ForwardRuleEngine | None,
+        matcher: ForwardTokenMatcher,
+    ) -> bool:
+        if matcher.kind == "class" and matcher.class_id is not None:
+            if matcher.class_id == "TONE":
                 return True
-            if matcher.kind in ("literal", "disjunction") and any(
-                is_tone_token(lit) for lit in matcher.literals
+            if self is not None and matcher.class_id in self.phoneme_classes:
+                if any(
+                    is_tone_token(tok)
+                    for tok in self.phoneme_classes[matcher.class_id]
+                ):
+                    return True
+        if any(is_tone_token(lit) for lit in matcher.literals):
+            return True
+        if matcher.feature_predicates and any(
+            "high_tone" in fp or "hitone" in fp for fp in matcher.feature_predicates
+        ):
+            return True
+        return False
+
+    @_class_or_instance_method
+    def _rule_targets_explicit_tone(
+        self: ForwardRuleEngine | None,
+        rule: ParsedForwardRule,
+    ) -> bool:
+        check_m = (
+            self._matcher_targets_tone
+            if self is not None
+            else ForwardRuleEngine._matcher_targets_tone
+        )
+        return any(check_m(m) for m in rule.targets)
+
+    @_class_or_instance_method
+    def _rule_replaces_explicit_tone(
+        self: ForwardRuleEngine | None,
+        rule: ParsedForwardRule,
+    ) -> bool:
+        del self
+        for atom in rule.replacements:
+            if atom.literal is not None and is_tone_token(atom.literal):
+                return True
+            if atom.set_map and any(
+                is_tone_token(rhs_val) for _lhs, rhs_val in atom.set_map
             ):
                 return True
-            if matcher.feature_predicates and any(
-                "high_tone" in fp or "hitone" in fp for fp in matcher.feature_predicates
+            if atom.feature_deltas and any(
+                "high_tone" in fd or "hitone" in fd for fd in atom.feature_deltas
             ):
                 return True
         return False
+
+    @_class_or_instance_method
+    def _rule_references_explicit_tone(
+        self: ForwardRuleEngine | None,
+        rule: ParsedForwardRule,
+    ) -> bool:
+        check_m = (
+            self._matcher_targets_tone
+            if self is not None
+            else ForwardRuleEngine._matcher_targets_tone
+        )
+        if any(check_m(m) for m in rule.targets):
+            return True
+        if ForwardRuleEngine._rule_replaces_explicit_tone(rule):
+            return True
+        return any(check_m(m) for m in (*rule.left_context, *rule.right_context))
 
     @staticmethod
     def _evolve_tone_inventory_for_register_split(
@@ -3949,11 +4036,11 @@ class ForwardRuleEngine:
             )
 
         # Nucleus-docked autosegmental path ONLY when the input contains standalone Chao
-        # tone tokens and the rule does not explicitly target tone tokens (zero overhead
-        # no-op on atonal forms and symbolic H/L legacy tests).
-        if any(is_chao_tone_token(tok) for tok in segs) and not self._rule_targets_explicit_tone(
-            rule
-        ):
+        # tone tokens and the rule does not explicitly reference tone tokens in targets,
+        # contexts, or replacements (zero overhead no-op on atonal forms and legacy tests).
+        if any(
+            is_chao_tone_token(tok) for tok in segs
+        ) and not self._rule_references_explicit_tone(rule):
             return self._apply_segmental_with_autosegmental_tones(
                 rule,
                 segs,
@@ -3980,11 +4067,13 @@ class ForwardRuleEngine:
                 if self._environment_matches(rule, segs, prosody, pos, pos):
                     raw_sites.append(pos)
             # Collapse consecutive zero-width sites straddling transparent '-' affix
-            # boundary tokens or standalone tone tokens (which _environment_matches skips).
+            # boundary tokens or standalone tone tokens (which _environment_matches skips
+            # unless the rule explicitly references tones).
+            dedup_skip_tones = not self._rule_references_explicit_tone(rule)
             insert_sites: list[int] = []
             for pos in raw_sites:
                 if insert_sites and all(
-                    segs[k] == "-" or is_tone_token(segs[k])
+                    segs[k] == "-" or (dedup_skip_tones and is_tone_token(segs[k]))
                     for k in range(insert_sites[-1], pos)
                 ):
                     continue
@@ -4062,6 +4151,7 @@ class ForwardRuleEngine:
             ForwardRuleOperation.COALESCE,
             ForwardRuleOperation.COMPENSATORY_LENGTHENING,
         }
+        explicit_tone_target = self._rule_targets_explicit_tone(rule)
         active_tone_map: dict[str, str] | None = None
         target_hits = 0
         applied_spans: list[tuple[int, int, tuple[str, ...]]] = []
@@ -4069,6 +4159,7 @@ class ForwardRuleEngine:
         while idx < len(segs):
             can_skip_tones = (
                 is_coalesce_or_cl
+                and not explicit_tone_target
                 and len(rule.targets) >= 2
                 and is_vowel_segment(segs[idx])
             )
@@ -4088,7 +4179,7 @@ class ForwardRuleEngine:
             ]
             rep: tuple[str, ...] | None = None
             output_is_syllabic = False
-            if internal_tone_indices:
+            if is_coalesce_or_cl and internal_tone_indices and not explicit_tone_target:
                 # Mirror SynthPhylo `coal_is_v`: never skip/dock tone tokens when the
                 # coalesced output is non-syllabic (e.g. V+C -> C or C+C -> C).
                 rep = self._materialize_replacement(rule, matched_tokens)
@@ -4226,12 +4317,17 @@ class ForwardRuleEngine:
                     else:
                         rep_with_tones = (
                             (*rep, *(segs[k] for k in internal_tone_indices))
-                            if internal_tone_indices
+                            if (internal_tone_indices and not explicit_tone_target)
                             else rep
                         )
                         applied_spans.append((idx, span_end, rep_with_tones))
                     idx = span_end
-                elif is_coalesce_or_cl and output_is_syllabic and internal_tone_indices:
+                elif (
+                    is_coalesce_or_cl
+                    and output_is_syllabic
+                    and internal_tone_indices
+                    and not explicit_tone_target
+                ):
                     rep_with_tones = (*rep, *(segs[k] for k in internal_tone_indices))
                     if rep_with_tones != segs[idx:span_end]:
                         applied_spans.append((idx, span_end, rep_with_tones))
@@ -4277,6 +4373,96 @@ class ForwardRuleEngine:
             for d_idx in orphaned_dashes:
                 applied_spans.append((d_idx, d_idx + 1, ()))
             applied_spans.sort(key=lambda sp: (sp[0], sp[1]))
+
+        # When a non-autosegmental vowel-deleting rule (e.g. tone-conditioned `a > Ø / C _ ²²`)
+        # deletes the sole vowel of a '+'-delimited domain (or leaves a pre-vocalic stranded tone
+        # with no preceding vowel in its domain), clean or re-dock the stranded tone safely.
+        if (
+            rule.operation == ForwardRuleOperation.DELETE
+            and not explicit_tone_target
+            and not self._rule_replaces_explicit_tone(rule)
+            and any(
+                is_vowel_segment(segs[k])
+                for s_t, e_t, r_t in applied_spans
+                if not r_t
+                for k in range(s_t, e_t)
+            )
+            and any(is_tone_token(tok) for tok in segs)
+        ):
+            deleted_indices = {
+                k for s_t, e_t, r_t in applied_spans if not r_t for k in range(s_t, e_t)
+            }
+            # Split indices into '+'-delimited domains.
+            dom_ranges: list[tuple[int, int]] = []
+            d_lo = 0
+            for k, tok in enumerate(segs):
+                if rule.respect_compound_boundary and tok == "+":
+                    dom_ranges.append((d_lo, k))
+                    d_lo = k + 1
+            dom_ranges.append((d_lo, len(segs)))
+
+            extra_tone_spans: list[tuple[int, int, tuple[str, ...]]] = []
+            for d_lo, d_hi in dom_ranges:
+                dom_deleted_v = any(
+                    k in deleted_indices and is_vowel_segment(segs[k])
+                    for k in range(d_lo, d_hi)
+                )
+                if not dom_deleted_v:
+                    continue
+                surviving_vowels = [
+                    k
+                    for k in range(d_lo, d_hi)
+                    if k not in deleted_indices and is_vowel_segment(segs[k])
+                ]
+                surviving_tones = [
+                    k
+                    for k in range(d_lo, d_hi)
+                    if k not in deleted_indices and is_tone_token(segs[k])
+                ]
+                if not surviving_tones:
+                    continue
+                if not surviving_vowels:
+                    # Vowelless domain: strip stranded standalone tones cleanly.
+                    for t_idx in surviving_tones:
+                        extra_tone_spans.append((t_idx, t_idx + 1, ()))
+                else:
+                    # Any surviving tone left before the first surviving vowel is stranded.
+                    first_v = surviving_vowels[0]
+                    pre_tones = [t_idx for t_idx in surviving_tones if t_idx < first_v]
+                    if pre_tones:
+                        for t_idx in pre_tones:
+                            extra_tone_spans.append((t_idx, t_idx + 1, ()))
+                        # If the first surviving syllable has no tone of its own, re-dock the
+                        # rightmost stranded tone after that syllable's nucleus/coda.
+                        first_syl = prosody.syllable_for_index(first_v)
+                        first_syl_has_tone = bool(
+                            first_syl is not None
+                            and any(
+                                tk not in deleted_indices
+                                for tk in first_syl.tone_indices
+                            )
+                        )
+                        if not first_syl_has_tone:
+                            if first_syl is not None:
+                                dock_pos = (
+                                    max(
+                                        k
+                                        for k in (
+                                            *first_syl.nucleus_indices,
+                                            *first_syl.coda_indices,
+                                        )
+                                        if k not in deleted_indices
+                                    )
+                                    + 1
+                                )
+                            else:
+                                dock_pos = first_v + 1
+                            extra_tone_spans.append(
+                                (dock_pos, dock_pos, (segs[pre_tones[-1]],))
+                            )
+            if extra_tone_spans:
+                applied_spans.extend(extra_tone_spans)
+                applied_spans.sort(key=lambda sp: (sp[0], sp[1]))
 
         explicit_stress_target = self._rule_explicitly_targets_stress(rule)
         deleted_stress_sites: list[tuple[int, int, str]] = []

@@ -309,6 +309,14 @@ def _check_node_conservatism_and_prosody_and_dispositions(
         res_witness = hyp_record.get("residue_witness_child_id")
         if res_policy == "retain_from_witness" and isinstance(res_witness, str) and res_witness in child_ids:
             corresp_tuples = [cs.segments for cs in pat_sets for _ in range(max(1, cs.support))]
+            concept_forms_for_cons = {
+                cid: {
+                    concept: flist[0].segments
+                    for concept, flist in resolved_by_child[cid].items()
+                    if flist
+                }
+                for cid in child_ids
+            }
             cons_reports = compute_child_conservatism_reports(
                 {
                     cid: [
@@ -320,6 +328,7 @@ def _check_node_conservatism_and_prosody_and_dispositions(
                 },
                 correspondence_tuples=corresp_tuples,
                 taxon_order=child_ids,
+                concept_forms_by_taxon=concept_forms_for_cons,
             )
             rep_by_id = {r.taxon_id: r for r in cons_reports}
             w_rep = rep_by_id.get(res_witness)
@@ -334,10 +343,11 @@ def _check_node_conservatism_and_prosody_and_dispositions(
                     or best_rep.conservatism_score > w_rep.conservatism_score + 0.05
                 )
             ):
-                severe_flags = {"coda_erosion", "length_truncation", "contrast_collapse"}
+                structural_flags = {"coda_erosion", "length_truncation", "vowel_apocope"}
                 is_blocking = bool(
-                    unaccounted_column_rate > 0.0
-                    or (set(w_rep.erosion_flags) & severe_flags)
+                    (set(w_rep.erosion_flags) & structural_flags)
+                    and not (set(best_rep.erosion_flags) & structural_flags)
+                    and (best_rep.conservatism_score - w_rep.conservatism_score) >= 0.50
                 )
                 findings.append(
                     SubstanceV2Finding(
@@ -374,8 +384,18 @@ def _check_node_conservatism_and_prosody_and_dispositions(
     claims_by_pattern = (
         hyp_record.get("claims_by_pattern", {}) if hyp_record is not None else {}
     )
-    # Check whether any outgoing edge from node_id defines a prosodic split rule.
+    # Check whether any outgoing edge from node_id defines a prosodic or explicit-tone rule
+    # (including explicit-tone rules authored on default tier='segmental').
     has_outgoing_prosodic_rule = False
+    phoneme_classes_for_check = (
+        {
+            cls_spec.class_id: cls_spec.members
+            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
+        }
+        if workspace.wordlist_input.leaf_phoneme_classes is not None
+        else None
+    )
+    tone_check_engine: ForwardRuleEngine | None = None
     for child_id in child_ids:
         for rule in snap.branch_rules.get(f"{node_id}->{child_id}", ()):
             if rule.operation in ("tonogenesis_coda", "registrogenesis_onset") or rule.tier in (
@@ -385,6 +405,24 @@ def _check_node_conservatism_and_prosody_and_dispositions(
             ):
                 has_outgoing_prosodic_rule = True
                 break
+            try:
+                if tone_check_engine is None:
+                    tone_check_engine = ForwardRuleEngine(
+                        phoneme_classes=phoneme_classes_for_check
+                    )
+                parsed_r = tone_check_engine.parse(
+                    rule.dsl,
+                    operation=rule.operation,
+                    rule_id=rule.rule_id,
+                    tier=rule.tier,
+                )
+                if tone_check_engine._rule_references_explicit_tone(parsed_r):
+                    has_outgoing_prosodic_rule = True
+                    break
+            except ValueError:
+                pass
+        if has_outgoing_prosodic_rule:
+            break
 
     for assoc in prosodic_assocs:
         if assoc.tier != "prosodic" or assoc.fisher_p_value > 0.05:
@@ -411,16 +449,34 @@ def _check_node_conservatism_and_prosody_and_dispositions(
             and not pb_cond
             and not has_outgoing_prosodic_rule
         ):
+            # Prosodic complementary distribution (Fisher p <= 0.05) indicates a conditioned
+            # daughter split (e.g. registrogenesis or Proto-Tai/Sinitic parallel split) from a
+            # single parent proto-tone. Reconstructing pa_seg == pb_seg at node_id is
+            # phonologically correct (missing branch rules are enforced by Check 4), so emit
+            # an advisory instructing the solver to KEEP the single proto-tone and model the
+            # split via an outgoing branch rule.
+            splitting_children = [
+                cid
+                for cid, ra_c, rb_c in zip(
+                    child_ids, assoc.segments[0], assoc.segments[1]
+                )
+                if ra_c is not None and rb_c is not None and ra_c != rb_c
+            ]
+            branch_hint = (
+                ", ".join(f"{node_id}->{ch}" for ch in splitting_children)
+                if splitting_children
+                else f"outgoing branch(es) of {node_id}"
+            )
             findings.append(
                 SubstanceV2Finding(
                     check_kind="unconditioned_prosodic_merger",
-                    severity="blocking",
+                    severity="advisory",
                     node_id=node_id,
                     subject_id=f"{p_a}+{p_b}",
                     summary=(
-                        f"Patterns {p_a} and {p_b} at {node_id} are merged unconditioned to "
-                        f"{pa_seg!r} despite significant prosodic conditioning {assoc.condition!r} "
-                        f"(Fisher p={assoc.fisher_p_value:.4g})."
+                        f"Patterns {p_a} and {p_b} at {node_id} reconstruct to single proto-tone "
+                        f"{pa_seg!r} with significant prosodic conditioning {assoc.condition!r} "
+                        f"(Fisher p={assoc.fisher_p_value:.4g}) and no outgoing tone/prosodic rule yet."
                     ),
                     evidence={
                         "pattern_ids": [p_a, p_b],
@@ -429,10 +485,12 @@ def _check_node_conservatism_and_prosody_and_dispositions(
                         "fisher_p_value": assoc.fisher_p_value,
                         "supports": list(assoc.supports),
                         "with_condition": list(assoc.with_condition),
+                        "splitting_children": splitting_children,
                     },
                     remediation=(
-                        f"Add explicit prosodic conditioning on {p_a}/{p_b} or register a "
-                        "tonogenesis_coda / registrogenesis_onset branch rule explaining the split."
+                        f"KEEP single proto-tone {pa_seg!r} at {node_id} (do NOT split into "
+                        f"post-split daughter tones); model {assoc.condition} via an outgoing "
+                        f"tone/registrogenesis/tonogenesis rule on the splitting branch(es) ({branch_hint})."
                     ),
                 )
             )

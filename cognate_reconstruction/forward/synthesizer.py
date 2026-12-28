@@ -14,6 +14,7 @@ from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
     apply_stress_mark,
     expand_stress_for_display,
+    is_vowel_segment,
     sequence_feature_ned,
     strip_stress_from_segment,
     strip_stress_from_segments,
@@ -445,8 +446,15 @@ def resolve_node_forms(
 def taxon_has_explicit_stress(
     workspace: FamilyWorkspace,
     node_id: str,
+    *,
+    min_fraction: float = 0.50,
 ) -> bool:
-    """Return True iff ``node_id`` carries explicit stress marks (``ˈ`` or ``ˌ``) in its active forms.
+    """Return True iff ``node_id`` systematically transcribes explicit stress (``ˈ``/``ˌ``).
+
+    Measures explicit stress prevalence over polysyllabic vocalic forms (>= 2 vowels)
+    when at least 3 exist (else all vocalic forms) and requires >= 50%, preventing
+    incidental proto-form stress leakage (e.g. 3%–35% from a single stressed child)
+    from disabling stress-adjusted branch verification.
 
     - For leaf doculects: checks all non-borrowed active forms (with any active
       orthography emendations / promoted revisions applied).
@@ -456,36 +464,56 @@ def taxon_has_explicit_stress(
     node = snap.nodes.get(node_id)
     if node is None:
         return False
+
+    form_sequences: list[Sequence[str]] = []
     if not node.is_leaf:
         proto = snap.node_proto_lexicons.get(node_id)
         if proto is None:
             return False
-        return any(
-            ch in tok
-            for segs in proto.proto_forms_by_concept.values()
-            for tok in segs
-            for ch in STRESS_MARKS
-        )
+        form_sequences.extend(proto.proto_forms_by_concept.values())
+    else:
+        for form in workspace.wordlist_input.forms:
+            if form.taxon_id != node_id:
+                continue
+            if form.witness_role == "relic_archaism":
+                continue
+            b_ann = snap.borrowings.get(form.form_id)
+            if b_ann is not None and b_ann.status == "borrowed":
+                continue
+            segs: Sequence[str] = form.segments
+            pr_key = f"{form.taxon_id}:{form.concept_id}"
+            if (
+                form.origin == "llm_reconstructed"
+                and pr_key in snap.promoted_proto_revisions
+            ):
+                segs = snap.promoted_proto_revisions[pr_key].revised_segments
+            elif form.origin == "attested" and form.form_id in snap.orthography_emendations:
+                segs = snap.orthography_emendations[form.form_id].emended_segments
+            form_sequences.append(segs)
 
-    for form in workspace.wordlist_input.forms:
-        if form.taxon_id != node_id:
+    vocalic_total = 0
+    vocalic_stressed = 0
+    poly_total = 0
+    poly_stressed = 0
+    for segs in form_sequences:
+        v_count = sum(1 for tok in segs if is_vowel_segment(tok))
+        if v_count <= 0:
             continue
-        if form.witness_role == "relic_archaism":
-            continue
-        b_ann = snap.borrowings.get(form.form_id)
-        if b_ann is not None and b_ann.status == "borrowed":
-            continue
-        segs: Sequence[str] = form.segments
-        pr_key = f"{form.taxon_id}:{form.concept_id}"
-        if (
-            form.origin == "llm_reconstructed"
-            and pr_key in snap.promoted_proto_revisions
-        ):
-            segs = snap.promoted_proto_revisions[pr_key].revised_segments
-        elif form.origin == "attested" and form.form_id in snap.orthography_emendations:
-            segs = snap.orthography_emendations[form.form_id].emended_segments
-        if any(ch in tok for tok in segs for ch in STRESS_MARKS):
-            return True
+        has_stress = any(ch in tok for tok in segs for ch in STRESS_MARKS)
+        vocalic_total += 1
+        if has_stress:
+            vocalic_stressed += 1
+        if v_count >= 2:
+            poly_total += 1
+            if has_stress:
+                poly_stressed += 1
+
+    if min_fraction <= 0.0:
+        return vocalic_stressed > 0
+    if poly_total >= 3:
+        return (poly_stressed / float(poly_total)) >= min_fraction
+    if vocalic_total > 0:
+        return (vocalic_stressed / float(vocalic_total)) >= min_fraction
     return False
 
 
@@ -541,8 +569,12 @@ def node_supports_proto_stress(
         return taxon_has_explicit_stress(workspace, node_id)
 
     all_leaves = set(workspace.leaf_ids)
+    # Any attested leaf carrying explicit stress marks in its wordlist counts toward
+    # permitting explicit stress in ancestral proto-forms (non-circular leaf-only gate).
     stressed_leaves = {
-        lid for lid in all_leaves if taxon_has_explicit_stress(workspace, lid)
+        lid
+        for lid in all_leaves
+        if taxon_has_explicit_stress(workspace, lid, min_fraction=0.0)
     }
 
     stressed_child_count = 0
