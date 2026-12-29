@@ -30,6 +30,13 @@ from cognate_reconstruction.schemas.workspace import (
 )
 
 BorrowingStatus = Literal["borrowed", "suspect", "inherited"]
+LoanDirectionVerdict = Literal[
+    "forward_supported",
+    "reverse_supported",
+    "ambiguous_symmetric",
+    "native_regular",
+    "insufficient_evidence",
+]
 
 
 class MarkBorrowingArgs(WorkbenchModel):
@@ -174,6 +181,9 @@ class CheckLoanStratumResult(WorkbenchModel):
     suggested_before_rule: NonEmptyStr | None = None
     inferred_recipient_clade: NonEmptyStr | None = None
     co_recipient_form_ids: tuple[NonEmptyStr, ...] = ()
+    donor_inherited_feature_ned: float | None = Field(default=None, ge=0.0, le=1.0)
+    reverse_direction_feature_ned: float | None = Field(default=None, ge=0.0, le=1.0)
+    direction_verdict: LoanDirectionVerdict | None = None
     summary: NonEmptyStr
 
 
@@ -276,6 +286,7 @@ __all__ = [
     "CheckLoanStratumResult",
     "LinkSemanticShiftArgs",
     "LinkSemanticShiftResult",
+    "LoanDirectionVerdict",
     "LoanStratumCandidate",
     "MarkBorrowingArgs",
     "MarkBorrowingResult",

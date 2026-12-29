@@ -89,7 +89,11 @@ from cognate_reconstruction.hitl.intervention import (
     AskLinguistResponder,
     InterventionQueue,
 )
-from cognate_reconstruction.phonology.features import strip_stress_from_segments
+from cognate_reconstruction.phonology.features import (
+    STRESS_MARKS,
+    is_tone_token,
+    strip_stress_from_segments,
+)
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     NonEmptyStr,
@@ -299,20 +303,77 @@ def _build_lexicon_profile_section(wl: Any) -> str:
     prefix_counts: dict[str, Counter[tuple[str, ...]]] = {tid: Counter() for tid in taxa_order}
     suffix_counts: dict[str, Counter[tuple[str, ...]]] = {tid: Counter() for tid in taxa_order}
     phon_form_counts: dict[str, int] = {tid: 0 for tid in taxa_order}
+    seg_counts_by_taxon: dict[str, Counter[str]] = {tid: Counter() for tid in taxa_order}
+    tone_counts_by_taxon: dict[str, Counter[str]] = {tid: Counter() for tid in taxa_order}
+    stressed_form_counts: dict[str, int] = {tid: 0 for tid in taxa_order}
+    dash_form_counts: dict[str, int] = {tid: 0 for tid in taxa_order}
+    plus_form_counts: dict[str, int] = {tid: 0 for tid in taxa_order}
+    explicit_affix_counts: dict[str, Counter[tuple[str, tuple[str, ...]]]] = {
+        tid: Counter() for tid in taxa_order
+    }
 
     for form in wl.forms:
         tid = form.taxon_id
         forms_by_taxon[tid].append(form)
         cell_counts_by_taxon[tid][form.concept_id] += 1
-        phon = strip_stress_from_segments(form.phonetic_segments)
-        if not phon:
+
+        raw_segs = form.segments
+        if "-" in raw_segs:
+            dash_form_counts[tid] += 1
+            # Extract explicit prefix/suffix pieces separated by '-' (stress & tone stripped)
+            parts_by_dash: list[tuple[str, ...]] = []
+            cur_part: list[str] = []
+            for tok in raw_segs:
+                if tok == "-":
+                    parts_by_dash.append(tuple(cur_part))
+                    cur_part = []
+                elif tok not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                    cleaned_list = strip_stress_from_segments((tok,))
+                    for ctok in cleaned_list:
+                        if not is_tone_token(ctok):
+                            cur_part.append(ctok)
+            parts_by_dash.append(tuple(cur_part))
+            if len(parts_by_dash) >= 2:
+                first_part = parts_by_dash[0]
+                last_part = parts_by_dash[-1]
+                rest_after_first = sum(len(p) for p in parts_by_dash[1:])
+                rest_before_last = sum(len(p) for p in parts_by_dash[:-1])
+                if 1 <= len(last_part) <= 3 and rest_before_last >= 2:
+                    explicit_affix_counts[tid][("suffix", last_part)] += 1
+                if 1 <= len(first_part) <= 3 and rest_after_first >= 2:
+                    explicit_affix_counts[tid][("prefix", first_part)] += 1
+        if "+" in raw_segs:
+            plus_form_counts[tid] += 1
+
+        raw_phon = form.phonetic_segments
+        if any(ch in tok for tok in raw_phon for ch in STRESS_MARKS):
+            stressed_form_counts[tid] += 1
+
+        phon_nostress = strip_stress_from_segments(raw_phon)
+        if not phon_nostress:
+            continue
+        non_tone_phon: list[str] = []
+        for tok in phon_nostress:
+            if is_tone_token(tok):
+                tone_counts_by_taxon[tid][tok] += 1
+            else:
+                non_tone_phon.append(tok)
+        seg_counts_by_taxon[tid].update(non_tone_phon)
+
+        edge_phon = tuple(non_tone_phon)
+        if not edge_phon:
             continue
         phon_form_counts[tid] += 1
-        n_phon = len(phon)
+        n_phon = len(edge_phon)
         for k in (1, 2):
             if n_phon >= k + 2:
-                prefix_counts[tid][phon[:k]] += 1
-                suffix_counts[tid][phon[-k:]] += 1
+                prefix_counts[tid][edge_phon[:k]] += 1
+                suffix_counts[tid][edge_phon[-k:]] += 1
+
+    # Count how many taxa attest each non-tone segment so rare_segs prioritizes taxon-unique segments
+    seg_taxon_prevalence: Counter[str] = Counter()
+    for tid in taxa_order:
+        seg_taxon_prevalence.update(seg_counts_by_taxon[tid].keys())
 
     profile_lines = ["[LEXICON_PROFILE]"]
     for tid in taxa_order:
@@ -321,12 +382,15 @@ def _build_lexicon_profile_section(wl: Any) -> str:
         n_phon_forms = phon_form_counts[tid]
         doublets = sum(1 for cnt in cell_counts_by_taxon[tid].values() if cnt > 1)
 
-        seg_counts: Counter[str] = Counter()
-        for form in t_forms:
-            seg_counts.update(strip_stress_from_segments(form.phonetic_segments))
+        seg_counts = seg_counts_by_taxon[tid]
         rare_segs = sorted(
             ((cnt, seg) for seg, cnt in seg_counts.items() if cnt <= 2),
-            key=lambda item: (item[0], item[1]),
+            key=lambda item: (
+                0 if seg_taxon_prevalence[item[1]] == 1 else 1,
+                seg_taxon_prevalence[item[1]],
+                item[0],
+                item[1],
+            ),
         )[:5]
 
         # Exact integer ceil(0.20 * n_taxon_forms) = (n + 4) // 5
@@ -379,6 +443,39 @@ def _build_lexicon_profile_section(wl: Any) -> str:
         parts = [f"forms={n_forms}/{total_concepts}"]
         if doublets > 0:
             parts.append(f"doublets={doublets}")
+        if stressed_form_counts[tid] > 0 and n_forms > 0:
+            stress_pct = max(
+                1, int(round(100.0 * stressed_form_counts[tid] / float(n_forms)))
+            )
+            parts.append(f"stress={stress_pct}%")
+        t_tones = tone_counts_by_taxon[tid]
+        if t_tones:
+            sorted_tones = sorted(t_tones.items(), key=lambda it: (-it[1], it[0]))
+            tone_list = ", ".join(t for t, _ in sorted_tones[:8])
+            parts.append(f"tones={len(t_tones)} [{tone_list}]")
+        n_dash = dash_form_counts[tid]
+        n_plus = plus_form_counts[tid]
+        if n_dash > 0 or n_plus > 0:
+            parts.append(f"bounds='-':{n_dash},'+':{n_plus}")
+            min_expl = 2 if n_forms < 15 else 3
+            expl_sorted = sorted(
+                (
+                    (kind, gram, cnt)
+                    for (kind, gram), cnt in explicit_affix_counts[tid].items()
+                    if cnt >= min_expl
+                ),
+                key=lambda it: (-it[2], -len(it[1]), it[0], it[1]),
+            )[:5]
+            if expl_sorted:
+                expl_strs = [
+                    (
+                        f"{' '.join(gram)}- ({cnt})"
+                        if kind == "prefix"
+                        else f"-{' '.join(gram)} ({cnt})"
+                    )
+                    for kind, gram, cnt in expl_sorted
+                ]
+                parts.append(f"explicit_affixes=[{', '.join(expl_strs)}]")
         if rare_segs:
             rare_str = ", ".join(f"{seg} ({cnt})" for cnt, seg in rare_segs)
             parts.append(f"rare_segs=[{rare_str}]")

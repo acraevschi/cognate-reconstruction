@@ -35,7 +35,7 @@ from cognate_reconstruction.phonology.conservatism import (
     compute_child_conservatism_reports,
     compute_marginal_segment_profiles,
 )
-from cognate_reconstruction.phonology.features import strip_stress_marks
+from cognate_reconstruction.phonology.features import STRESS_MARKS, strip_stress_marks
 from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine, ParsedForwardRule
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.phoneme_classes import (
@@ -559,8 +559,11 @@ def compile_promoted_clade_dossier(
 
     # Compute default confidence heuristic if beam probabilities are absent
     base_conf = 0.85
-    if root_lex.forward_exact_match_rate is not None:
-        base_conf = max(0.25, min(0.98, round(0.5 * root_lex.forward_exact_match_rate + 0.45 * (1.0 - root_lex.unaccounted_column_rate), 4)))
+    eff_root_fwd_rate = root_lex.forward_exact_match_rate
+    if eff_root_fwd_rate is None and hasattr(workspace, "_live_forward_fit_by_node"):
+        eff_root_fwd_rate = workspace._live_forward_fit_by_node(workspace.rev).get("Root")
+    if eff_root_fwd_rate is not None:
+        base_conf = max(0.25, min(0.98, round(0.5 * eff_root_fwd_rate + 0.45 * (1.0 - root_lex.unaccounted_column_rate), 4)))
     else:
         base_conf = max(0.25, min(0.95, round(0.90 * (1.0 - root_lex.unaccounted_column_rate), 4)))
 
@@ -1781,9 +1784,27 @@ def stitch_hierarchical_workspace(
 
         fam_ver = verify_family_derivation(stitched_ws, failures_only=True)
         rates_by_parent: dict[str, list[float]] = defaultdict(list)
+        stitched_lexs = stitched_ws.current_snapshot.node_proto_lexicons
         for b_rep in fam_ver.branch_rollups:
             if b_rep.evaluated_concept_count > 0:
-                rates_by_parent[b_rep.parent_id].append(b_rep.exact_match_rate)
+                parent_lex = stitched_lexs.get(b_rep.parent_id)
+                parent_has_stress = (
+                    parent_lex is not None
+                    and any(
+                        any(ch in STRESS_MARKS for tok in segs for ch in tok)
+                        for segs in parent_lex.proto_forms_by_concept.values()
+                    )
+                )
+                eff_branch_rate = (
+                    b_rep.segmental_exact_match_rate
+                    if (
+                        not parent_has_stress
+                        and b_rep.stress_only_residual_count > 0
+                        and b_rep.segmental_exact_match_rate is not None
+                    )
+                    else b_rep.exact_match_rate
+                )
+                rates_by_parent[b_rep.parent_id].append(eff_branch_rate)
 
         if rates_by_parent:
             refreshed_lexicons = dict(stitched_ws.current_snapshot.node_proto_lexicons)

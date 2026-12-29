@@ -154,6 +154,8 @@ class ApplyMorphemePatternResult(WorkbenchModel):
     segmentation_overlay_id: NonEmptyStr | None = None
     matched_count: int = Field(ge=0)
     sister_corroborated_count: int = Field(default=0, ge=0)
+    already_segmented_count: int = Field(default=0, ge=0)
+    replaces_existing_boundary_count: int = Field(default=0, ge=0)
     excluded_count: int = Field(default=0, ge=0)
     skipped_short_stem_count: int = Field(default=0, ge=0)
     skipped_short_stem_form_ids: tuple[NonEmptyStr, ...] = ()

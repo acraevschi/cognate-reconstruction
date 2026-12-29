@@ -35,6 +35,7 @@ from cognate_reconstruction.phonology.conservatism import (
 )
 from cognate_reconstruction.evaluation.metrics import normalized_edit_distance
 from cognate_reconstruction.phonology.features import (
+    STRESS_MARKS,
     reattach_standalone_stress_tokens,
     sequence_feature_ned,
     strip_stress_marks,
@@ -45,6 +46,7 @@ from cognate_reconstruction.schemas.contact import (
     BorrowingStatus,
     CheckLoanStratumResult,
     LinkSemanticShiftResult,
+    LoanDirectionVerdict,
     LoanStratumCandidate,
     MarkBorrowingResult,
 )
@@ -69,6 +71,30 @@ def _raise_tool_error(
     from cognate_reconstruction.agent.error_codes import ToolInputError
 
     raise ToolInputError(message, code=code, remediation=remediation)
+
+
+def _has_stress_mark(segs: Sequence[str]) -> bool:
+    return any(ch in tok for tok in segs for ch in STRESS_MARKS)
+
+
+def _stress_adjusted_feature_ned(pred: Sequence[str], obs: Sequence[str]) -> float:
+    """Compute BIPA feature NED, stripping stress when ``pred`` lacks stress while ``obs`` carries stress."""
+    if not _has_stress_mark(pred) and _has_stress_mark(obs):
+        pred_cmp = tuple(c for tok in pred if (c := strip_stress_marks(tok)))
+        obs_cmp = tuple(c for tok in obs if (c := strip_stress_marks(tok)))
+        return round(sequence_feature_ned(pred_cmp, obs_cmp), 6)
+    return round(sequence_feature_ned(pred, obs), 6)
+
+
+def _lca_node_id(path_a: Sequence[str], path_b: Sequence[str]) -> str:
+    """Return lowest common ancestor node_id of two Root-down lineage paths."""
+    lca = path_a[0] if path_a else "Root"
+    for a_node, b_node in zip(path_a, path_b):
+        if a_node == b_node:
+            lca = a_node
+        else:
+            break
+    return lca
 
 
 def _lineage_path_from_root(snap: WorkspaceSnapshot, node_id: str) -> list[str]:
@@ -614,6 +640,22 @@ class _LoanStratumWorkspaceContext:
         tuple[str, str],
         dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool]],
     ] = field(default_factory=dict)
+    donor_raw_stages_cache: dict[
+        tuple[str, str],
+        list[
+            tuple[
+                tuple[str, ...],
+                str | None,
+                tuple[str, ...],
+                bool,
+                int | None,
+                int | None,
+            ]
+        ],
+    ] = field(default_factory=dict)
+    anc_cascade_cache: dict[tuple[str, str, str], tuple[str, ...]] = field(
+        default_factory=dict
+    )
 
 
 _LOAN_STRATUM_CACHE: OrderedDict[
@@ -750,6 +792,19 @@ def check_loan_stratum(
     )
 
     # Resolve candidate donor node IDs
+    explicit_donors = bool(candidate_donor_ids)
+    rec_parent_id = snap.nodes[recipient_taxon].parent_id if recipient_taxon in snap.nodes else None
+    post_split_edge_key = (
+        f"{rec_parent_id}->{recipient_taxon}"
+        if rec_parent_id is not None and rec_parent_id != "Root"
+        else None
+    )
+    post_split_rec_rule_ids: frozenset[str] = (
+        frozenset(r.rule_id for r in snap.branch_rules.get(post_split_edge_key, ()))
+        if post_split_edge_key is not None
+        else frozenset()
+    )
+
     if candidate_donor_ids:
         donors: list[str] = []
         for did in candidate_donor_ids:
@@ -817,21 +872,36 @@ def check_loan_stratum(
     # walking past intermediate ancestors that are quarantined, cluster-exclusive without outgroup
     # witness, or discontinuous with a higher committed ancestor (so inherited_ned reflects true
     # inheritance from above a suspect recipient subclade).
+    def _cached_anc_cascade_phon(
+        anc_id: str,
+        target_node_id: str,
+        sub_path: Sequence[str],
+    ) -> tuple[str, ...] | None:
+        proto_state = snap.node_proto_lexicons.get(anc_id)
+        if proto_state is None or concept_id not in proto_state.proto_forms_by_concept:
+            return None
+        ck = (anc_id, target_node_id, concept_id)
+        if use_ctx_engine and ck in ctx.anc_cascade_cache:
+            return ctx.anc_cascade_cache[ck]
+        anc_segs = _phonetic(proto_state.proto_forms_by_concept[concept_id])
+        sub_compiled = _compiled_path_rules(sub_path, compiled_by_edge)
+        trace = engine.apply_cascade(sub_compiled, anc_segs, concept_id=concept_id)
+        exp_phon = _phonetic(trace.predicted_segments)
+        if use_ctx_engine:
+            ctx.anc_cascade_cache[ck] = exp_phon
+        return exp_phon
+
     form_cg_ids: set[str] = {
         cg_id for cg_id, cg in snap.cognate_clusters.items() if form_id in cg.form_ids
     }
     anc_cascades: dict[int, tuple[tuple[str, ...], float]] = {}
     for idx in range(len(rec_path) - 2, -1, -1):
         anc_id = rec_path[idx]
-        proto_state = snap.node_proto_lexicons.get(anc_id)
-        if proto_state is not None and concept_id in proto_state.proto_forms_by_concept:
-            anc_segs = _phonetic(proto_state.proto_forms_by_concept[concept_id])
-            sub_compiled = _compiled_path_rules(rec_path[idx:], compiled_by_edge)
-            trace = engine.apply_cascade(sub_compiled, anc_segs, concept_id=concept_id)
-            exp_phon = _phonetic(trace.predicted_segments)
+        exp_phon = _cached_anc_cascade_phon(anc_id, recipient_taxon, rec_path[idx:])
+        if exp_phon is not None:
             anc_cascades[idx] = (
                 exp_phon,
-                round(sequence_feature_ned(exp_phon, observed_phon), 6),
+                _stress_adjusted_feature_ned(exp_phon, observed_phon),
             )
 
     def _is_suspect_recipient_ancestor(idx: int) -> bool:
@@ -897,85 +967,148 @@ def check_loan_stratum(
     def _get_donor_dedup_stages(
         did: str,
     ) -> dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool]]:
-        cache_slot = (did, concept_id)
+        donor_path = _lineage_path_from_root(snap, did)
+        lca_id = _lca_node_id(rec_path, donor_path)
+        lca_idx = donor_path.index(lca_id) if lca_id in donor_path else 0
+        cache_slot = (f"{did}|{lca_id}", concept_id)
         if use_ctx_engine and cache_slot in ctx.donor_stages_cache:
             return ctx.donor_stages_cache[cache_slot]
 
-        donor_lineage = _lineage_rules(snap, did)
-        donor_rule_objs = tuple(r for _, r in donor_lineage)
-        donor_path = _lineage_path_from_root(snap, did)
-        compiled_donor = _compiled_path_rules(donor_path, compiled_by_edge)
+        raw_key = (did, concept_id)
+        raw_stages = ctx.donor_raw_stages_cache.get(raw_key) if use_ctx_engine else None
+        if raw_stages is None:
+            donor_lineage = _lineage_rules(snap, did)
+            donor_rule_objs = tuple(r for _, r in donor_lineage)
+            compiled_donor = _compiled_path_rules(donor_path, compiled_by_edge)
 
-        # Build donor stages: (stage_segments, donor_form_id, baked_in_donor_rule_ids, is_cascade_verified)
-        stages: list[tuple[tuple[str, ...], str | None, tuple[str, ...], bool]] = []
+            # Build raw donor stages once per (did, concept_id):
+            # (stage_segments, donor_form_id, baked_in_donor_rule_ids, is_cascade_verified, anc_idx, p_step)
+            raw_stages = []
 
-        # Compute cascade-verified donor rules from Root (or nearest committed ancestor) when available
-        # so vacuous donor rules (e.g. E2 q>χ on *pita) are NOT blindly reported as baked in.
-        verified_full_donor_applied: tuple[str, ...] | None = None
-        root_proto = snap.node_proto_lexicons.get("Root")
-        if (
-            compiled_donor
-            and root_proto is not None
-            and concept_id in root_proto.proto_forms_by_concept
-        ):
-            r_segs = _phonetic(root_proto.proto_forms_by_concept[concept_id])
-            dt_full = engine.apply_cascade(compiled_donor, r_segs, concept_id=concept_id)
-            verified_full_donor_applied = tuple(
-                st.rule_id for st in dt_full.steps if st.applied
-            )
-
-        # 1. Surface / committed forms of donor node itself
-        if snap.nodes[did].is_leaf:
-            if did not in ctx.leaf_forms_excl:
-                excl_map, _ = resolve_leaf_active_forms(
-                    workspace, did, exclude_borrowed=True, apply_morpheme_patterns=True
+            # 1. Surface / committed forms of donor node itself
+            if snap.nodes[did].is_leaf:
+                if did not in ctx.leaf_forms_excl:
+                    excl_map, _ = resolve_leaf_active_forms(
+                        workspace, did, exclude_borrowed=True, apply_morpheme_patterns=True
+                    )
+                    ctx.leaf_forms_excl[did] = excl_map
+                d_forms: list[ResolvedNodeForm] = list(
+                    ctx.leaf_forms_excl[did].get(concept_id, ())
                 )
-                ctx.leaf_forms_excl[did] = excl_map
-            d_forms: list[ResolvedNodeForm] = list(
-                ctx.leaf_forms_excl[did].get(concept_id, ())
-            )
-            if not d_forms:
-                d_forms = list(ctx.leaf_forms_all.get(did, {}).get(concept_id, ()))
-        else:
-            if cache_slot not in ctx.internal_node_forms_excl:
-                d_forms_map, _ = resolve_node_forms(
-                    workspace,
-                    did,
-                    concept_ids=(concept_id,),
-                    exclude_borrowed=True,
-                    apply_morpheme_patterns=True,
-                )
-                ctx.internal_node_forms_excl[cache_slot] = list(
-                    d_forms_map.get(concept_id, ())
-                )
-            d_forms = ctx.internal_node_forms_excl[cache_slot]
+                if not d_forms:
+                    d_forms = list(ctx.leaf_forms_all.get(did, {}).get(concept_id, ()))
+            else:
+                internal_slot = (did, concept_id)
+                if internal_slot not in ctx.internal_node_forms_excl:
+                    d_forms_map, _ = resolve_node_forms(
+                        workspace,
+                        did,
+                        concept_ids=(concept_id,),
+                        exclude_borrowed=True,
+                        apply_morpheme_patterns=True,
+                    )
+                    ctx.internal_node_forms_excl[internal_slot] = list(
+                        d_forms_map.get(concept_id, ())
+                    )
+                d_forms = ctx.internal_node_forms_excl[internal_slot]
 
-        baked_all = tuple(r.rule_id for r in donor_rule_objs)
-        for df in d_forms:
-            phon = df.phonetic_segments
-            if phon:
-                if verified_full_donor_applied is not None:
-                    stages.append((phon, df.form_id, verified_full_donor_applied, True))
-                else:
-                    stages.append((phon, df.form_id, baked_all, False))
-
-        # 2. Intermediate donor rule prefixes p = 0..k from Root/ancestor proto-form if committed
-        for anc_idx in range(len(donor_path) - 2, -1, -1):
-            anc_id = donor_path[anc_idx]
-            proto_state = snap.node_proto_lexicons.get(anc_id)
-            if proto_state is None or concept_id not in proto_state.proto_forms_by_concept:
-                continue
-            anc_segs = _phonetic(proto_state.proto_forms_by_concept[concept_id])
-            sub_compiled_d = _compiled_path_rules(donor_path[anc_idx:], compiled_by_edge)
-            # Evaluate every prefix p = 0..len(sub_compiled_d)
-            for p in range(len(sub_compiled_d) + 1):
-                d_trace = engine.apply_cascade(
-                    sub_compiled_d[:p], anc_segs, concept_id=concept_id
+            verified_full_donor_applied: tuple[str, ...] | None = None
+            root_full_trace: Any | None = None
+            root_proto = snap.node_proto_lexicons.get("Root")
+            if (
+                compiled_donor
+                and d_forms
+                and root_proto is not None
+                and concept_id in root_proto.proto_forms_by_concept
+            ):
+                r_segs = _phonetic(root_proto.proto_forms_by_concept[concept_id])
+                root_full_trace = engine.apply_cascade(
+                    compiled_donor, r_segs, concept_id=concept_id
                 )
-                stage_phon = _phonetic(d_trace.predicted_segments)
-                baked = tuple(st.rule_id for st in d_trace.steps if st.applied)
-                stages.append((stage_phon, f"{anc_id}:{concept_id}:p{p}", baked, True))
-            break
+                dt_full_phon = _phonetic(root_full_trace.predicted_segments)
+                if use_ctx_engine:
+                    ctx.anc_cascade_cache[("Root", did, concept_id)] = dt_full_phon
+                if any(
+                    _stress_adjusted_feature_ned(dt_full_phon, df.phonetic_segments) <= 0.35
+                    or _stress_adjusted_feature_ned(r_segs, df.phonetic_segments) <= 0.35
+                    for df in d_forms
+                    if df.phonetic_segments
+                ):
+                    verified_full_donor_applied = tuple(
+                        st.rule_id for st in root_full_trace.steps if st.applied
+                    )
+
+            baked_all = tuple(r.rule_id for r in donor_rule_objs)
+            for df in d_forms:
+                phon = df.phonetic_segments
+                if phon:
+                    if verified_full_donor_applied is not None:
+                        raw_stages.append(
+                            (phon, df.form_id, verified_full_donor_applied, True, None, None)
+                        )
+                    else:
+                        raw_stages.append((phon, df.form_id, baked_all, False, None, None))
+
+            # 2. Intermediate donor rule prefixes from nearest committed ancestor sharing etymon,
+            #    derived in O(L) from a SINGLE apply_cascade trace's per-step outputs!
+            if d_forms:
+                for anc_idx in range(len(donor_path) - 2, -1, -1):
+                    anc_id = donor_path[anc_idx]
+                    proto_state = snap.node_proto_lexicons.get(anc_id)
+                    if proto_state is None or concept_id not in proto_state.proto_forms_by_concept:
+                        continue
+                    anc_segs = _phonetic(proto_state.proto_forms_by_concept[concept_id])
+                    sub_compiled_d = _compiled_path_rules(donor_path[anc_idx:], compiled_by_edge)
+                    if anc_id == "Root" and root_full_trace is not None:
+                        full_d_trace = root_full_trace
+                    else:
+                        full_d_trace = engine.apply_cascade(
+                            sub_compiled_d, anc_segs, concept_id=concept_id
+                        )
+                    full_d_phon = _phonetic(full_d_trace.predicted_segments)
+                    if use_ctx_engine:
+                        ctx.anc_cascade_cache[(anc_id, did, concept_id)] = full_d_phon
+                    donor_shares_etymon = any(
+                        _stress_adjusted_feature_ned(full_d_phon, df.phonetic_segments) <= 0.35
+                        or _stress_adjusted_feature_ned(anc_segs, df.phonetic_segments) <= 0.35
+                        for df in d_forms
+                        if df.phonetic_segments
+                    )
+                    if not donor_shares_etymon:
+                        break
+                    # p = 0 (unmodified ancestor proto)
+                    raw_stages.append(
+                        (anc_segs, f"{anc_id}:{concept_id}:p0", (), True, anc_idx, 0)
+                    )
+                    baked_acc: list[str] = []
+                    for p, st in enumerate(full_d_trace.steps, start=1):
+                        if st.applied:
+                            baked_acc.append(st.rule_id)
+                        stage_phon = _phonetic(st.output_segments)
+                        raw_stages.append(
+                            (
+                                stage_phon,
+                                f"{anc_id}:{concept_id}:p{p}",
+                                tuple(baked_acc),
+                                True,
+                                anc_idx,
+                                p,
+                            )
+                        )
+                    break
+
+            if use_ctx_engine:
+                ctx.donor_raw_stages_cache[raw_key] = raw_stages
+
+        # Filter intermediate donor stages strictly BELOW LCA(did, recipient_taxon)
+        # (anc_idx >= lca_idx, and p >= 1 when anc_idx == lca_idx) before deduplicating!
+        stages = [
+            (s_phon, s_fid, s_baked, s_verified)
+            for s_phon, s_fid, s_baked, s_verified, s_anc_idx, s_p in raw_stages
+            if s_anc_idx is None
+            or (s_anc_idx > lca_idx)
+            or (s_anc_idx == lca_idx and (s_p or 0) >= 1)
+        ]
 
         # Deduplicate identical donor stages: strictly prefer cascade-verified applied rules
         # over blind baked_all, and prefer observed donor form IDs when equally verified!
@@ -1048,7 +1181,7 @@ def check_loan_stratum(
                         compiled_rec[q:], stage_phon, concept_id=concept_id
                     )
                     pred_phon = _phonetic(r_trace.predicted_segments)
-                    ned = round(sequence_feature_ned(pred_phon, observed_phon), 6)
+                    ned = _stress_adjusted_feature_ned(pred_phon, observed_phon)
                     exact = pred_phon == observed_phon
                     undergone = tuple(st.rule_id for st in r_trace.steps if st.applied)
                     q_results.append((q, ned, exact, pred_phon, undergone))
@@ -1134,6 +1267,24 @@ def check_loan_stratum(
 
         if best_for_donor is not None:
             sc_key, cand_obj = best_for_donor
+            # Exclude direct clade sisters from default donors unless explicitly requested
+            # or recipient provably skipped a post-split rule on rec_parent -> recipient_taxon.
+            is_direct_clade_sister = (
+                not explicit_donors
+                and rec_parent_id is not None
+                and rec_parent_id != "Root"
+                and snap.nodes[did].parent_id == rec_parent_id
+            )
+            if is_direct_clade_sister:
+                skipped_post_split = any(
+                    rid in post_split_rec_rule_ids
+                    for rid in cand_obj.recipient_rules_skipped
+                )
+                beats_inh = inherited_ned is None or (
+                    cand_obj.feature_ned + 0.05 < inherited_ned
+                )
+                if not (skipped_post_split and beats_inh):
+                    continue
             candidates_scored.append(((sc_key[0], sc_key[1], sc_key[2], did), cand_obj))
 
     candidates_scored.sort(key=lambda item: item[0])
@@ -1207,33 +1358,223 @@ def check_loan_stratum(
                 best_external_for_clade = best_ext
                 break
 
-    # Determine top suggestion (checking substrate hints when no internal donor fits well)
+    # Bidirectional directionality helper: evaluate donor's own inherited baseline and
+    # reverse direction (recipient -> donor) to catch reversed loan hypotheses!
+    def _resolve_node_observed_phon(
+        node_id: str,
+        preferred_form_id: str | None,
+        fallback_phon: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        if preferred_form_id is not None and preferred_form_id in workspace.forms_by_id:
+            for rf in ctx.leaf_forms_all.get(node_id, {}).get(concept_id, ()):
+                if rf.form_id == preferred_form_id and rf.phonetic_segments:
+                    return rf.phonetic_segments
+        if snap.nodes[node_id].is_leaf:
+            leaf_list = ctx.leaf_forms_all.get(node_id, {}).get(concept_id, ())
+            for rf in leaf_list:
+                if rf.phonetic_segments:
+                    return rf.phonetic_segments
+        proto_st = snap.node_proto_lexicons.get(node_id)
+        if proto_st is not None and concept_id in proto_st.proto_forms_by_concept:
+            return _phonetic(proto_st.proto_forms_by_concept[concept_id])
+        return fallback_phon
+
+    def _compute_node_inherited_ned(
+        node_id: str,
+        node_obs_phon: tuple[str, ...],
+    ) -> float | None:
+        d_path = _lineage_path_from_root(snap, node_id)
+        d_cascades: dict[int, float] = {}
+        for idx in range(len(d_path) - 2, -1, -1):
+            anc_id = d_path[idx]
+            exp_p = _cached_anc_cascade_phon(anc_id, node_id, d_path[idx:])
+            if exp_p is not None:
+                d_cascades[idx] = _stress_adjusted_feature_ned(exp_p, node_obs_phon)
+        for idx in range(len(d_path) - 2, -1, -1):
+            if idx not in d_cascades:
+                continue
+            anc_ned = d_cascades[idx]
+            # Walk past an intermediate ancestor that absorbed the loan (<= 0.12) while a
+            # higher committed ancestor fails (>= 0.25), symmetric with recipient baseline.
+            if d_path[idx] != "Root" and anc_ned <= 0.12:
+                if any(
+                    d_cascades[h_idx] >= 0.25
+                    for h_idx in range(idx - 1, -1, -1)
+                    if h_idx in d_cascades
+                ):
+                    continue
+            return anc_ned
+        return None
+
+    def _evaluate_bidirectional_candidate(
+        cand: LoanStratumCandidate,
+    ) -> tuple[float | None, float, tuple[str, ...]]:
+        did = cand.donor_id
+        donor_obs_phon = _resolve_node_observed_phon(
+            did, cand.donor_form_id, cand.donor_stage_segments
+        )
+        donor_inh_ned = _compute_node_inherited_ned(did, donor_obs_phon)
+        d_path = _lineage_path_from_root(snap, did)
+        d_compiled = _compiled_path_rules(d_path, compiled_by_edge)
+        dm = len(d_compiled)
+        # Sweep reverse direction: observed_phon entering donor lineage after d_compiled[:q_rev]
+        q_rev_results: list[tuple[int, float]] = []
+        for q_rev in range(dm + 1):
+            rev_tr = engine.apply_cascade(
+                d_compiled[q_rev:], observed_phon, concept_id=concept_id
+            )
+            rev_pred = _phonetic(rev_tr.predicted_segments)
+            rev_ned_q = _stress_adjusted_feature_ned(rev_pred, donor_obs_phon)
+            q_rev_results.append((q_rev, rev_ned_q))
+        best_rev_ned = min(item[1] for item in q_rev_results)
+        q_rev_earliest = min(
+            item[0] for item in q_rev_results if item[1] <= best_rev_ned + 1e-9
+        )
+        rev_skipped_list: list[str] = []
+        for r_idx in range(q_rev_earliest):
+            st = engine.apply_rule(d_compiled[r_idx], observed_phon, form_id=form_id)
+            if st.applied:
+                rev_skipped_list.append(d_compiled[r_idx].rule_id)
+        if q_rev_earliest > 0:
+            last_r_id = d_compiled[q_rev_earliest - 1].rule_id
+            if last_r_id not in rev_skipped_list:
+                rev_skipped_list.append(last_r_id)
+        return donor_inh_ned, best_rev_ned, tuple(rev_skipped_list)
+
+    # Determine top suggestion with native-regular guard + bidirectional directionality verdict
     has_substrate_hint = any(
         mp.classification == "loan_or_substrate_hint" for mp in exotic_signals
     )
     suggested_donor = "?"
     suggested_after: str | None = None
     suggested_before: str | None = None
-    if best_external_for_clade is not None:
-        suggested_donor = best_external_for_clade.donor_id
-        suggested_after = best_external_for_clade.suggested_after_rule
-        suggested_before = best_external_for_clade.suggested_before_rule
-    elif ranked_candidates:
-        top = ranked_candidates[0]
-        if top.feature_ned <= 0.20 or (
-            inherited_ned is not None and top.feature_ned + 0.05 < inherited_ned
+    donor_inherited_feature_ned: float | None = None
+    reverse_direction_feature_ned: float | None = None
+    direction_verdict: LoanDirectionVerdict = "insufficient_evidence"
+
+    primary_cand = best_external_for_clade or (
+        ranked_candidates[0] if ranked_candidates else None
+    )
+    is_native_regular = (
+        best_external_for_clade is None
+        and inherited_ned is not None
+        and inherited_ned <= 0.05
+        and not (
+            primary_cand is not None
+            and bool(primary_cand.recipient_rules_skipped)
+            and primary_cand.feature_ned < inherited_ned - 1e-6
+        )
+    )
+
+    if is_native_regular:
+        direction_verdict = "native_regular"
+        suggested_donor = "?"
+        suggested_after = None
+        suggested_before = None
+        if primary_cand is not None:
+            donor_inherited_feature_ned, reverse_direction_feature_ned, _ = (
+                _evaluate_bidirectional_candidate(primary_cand)
+            )
+    elif primary_cand is not None and (
+        best_external_for_clade is not None
+        or primary_cand.feature_ned <= 0.20
+        or (inherited_ned is not None and primary_cand.feature_ned + 0.05 < inherited_ned)
+    ):
+        def _classify_pair(
+            cand: LoanStratumCandidate,
+        ) -> tuple[LoanDirectionVerdict, float | None, float]:
+            d_inh, rev_ned, rev_skipped = _evaluate_bidirectional_candidate(cand)
+            rec_skipped = cand.recipient_rules_skipped
+            rev_strong = (
+                (
+                    bool(rev_skipped)
+                    and not bool(rec_skipped)
+                    and rev_ned <= cand.feature_ned + 0.05
+                )
+                or (
+                    d_inh is not None
+                    and inherited_ned is not None
+                    and d_inh >= inherited_ned + 0.08
+                    and rev_ned <= cand.feature_ned + 0.05
+                    and len(rev_skipped) >= len(rec_skipped)
+                )
+                or (
+                    d_inh is not None
+                    and d_inh >= 0.25
+                    and inherited_ned is not None
+                    and inherited_ned <= 0.12
+                    and not bool(rec_skipped)
+                    and rev_ned <= cand.feature_ned + 0.05
+                )
+            )
+            if rev_strong:
+                return "reverse_supported", d_inh, rev_ned
+            fwd_strong = (
+                (
+                    best_external_for_clade is not None
+                    and cand is best_external_for_clade
+                )
+                or (
+                    bool(rec_skipped)
+                    and not bool(rev_skipped)
+                    and (inherited_ned is None or cand.feature_ned < inherited_ned - 1e-6)
+                )
+                or (
+                    inherited_ned is not None
+                    and (d_inh is None or inherited_ned >= d_inh + 0.08)
+                    and cand.feature_ned + 0.05 < inherited_ned
+                )
+            )
+            if fwd_strong:
+                return "forward_supported", d_inh, rev_ned
+            if cand.feature_ned <= 0.20 and rev_ned <= 0.20:
+                return "ambiguous_symmetric", d_inh, rev_ned
+            return "insufficient_evidence", d_inh, rev_ned
+
+        chosen_cand = primary_cand
+        direction_verdict, donor_inherited_feature_ned, reverse_direction_feature_ned = (
+            _classify_pair(chosen_cand)
+        )
+        # If the top-ranked candidate turns out to be reverse_supported while recipient itself
+        # failed inheritance, check whether a near-tied alternate donor is forward_supported.
+        if (
+            direction_verdict == "reverse_supported"
+            and best_external_for_clade is None
+            and inherited_ned is not None
+            and inherited_ned > 0.05
         ):
-            suggested_donor = top.donor_id
-            suggested_after = top.suggested_after_rule
-            suggested_before = top.suggested_before_rule
-        elif has_substrate_hint:
-            suggested_donor = "EXT_SUBSTRATE"
+            for alt_cand in ranked_candidates[1:]:
+                if alt_cand.feature_ned > primary_cand.feature_ned + 0.05:
+                    break
+                alt_verdict, alt_d_inh, alt_rev_ned = _classify_pair(alt_cand)
+                if alt_verdict == "forward_supported":
+                    chosen_cand = alt_cand
+                    direction_verdict = alt_verdict
+                    donor_inherited_feature_ned = alt_d_inh
+                    reverse_direction_feature_ned = alt_rev_ned
+                    break
+
+        if direction_verdict == "reverse_supported":
+            suggested_donor = "?"
+            suggested_after = None
+            suggested_before = None
+            inferred_recipient_clade = None
+            co_recipient_form_ids = ()
+        else:
+            suggested_donor = chosen_cand.donor_id
+            suggested_after = chosen_cand.suggested_after_rule
+            suggested_before = chosen_cand.suggested_before_rule
     elif has_substrate_hint:
         suggested_donor = "EXT_SUBSTRATE"
+        direction_verdict = (
+            "forward_supported"
+            if (inherited_ned is not None and inherited_ned >= 0.20)
+            else "insufficient_evidence"
+        )
 
     summary = (
         f"check_loan_stratum({form_id}='{''.join(observed_phon)}'): "
-        f"suggested_donor={suggested_donor}, "
+        f"suggested_donor={suggested_donor}, direction_verdict={direction_verdict}, "
         f"after_rule={suggested_after}, before_rule={suggested_before}, "
         + (
             f"inferred_recipient_clade={inferred_recipient_clade} "
@@ -1259,6 +1600,9 @@ def check_loan_stratum(
         suggested_before_rule=suggested_before,
         inferred_recipient_clade=inferred_recipient_clade,
         co_recipient_form_ids=co_recipient_form_ids,
+        donor_inherited_feature_ned=donor_inherited_feature_ned,
+        reverse_direction_feature_ned=reverse_direction_feature_ned,
+        direction_verdict=direction_verdict,
         summary=summary,
     )
 

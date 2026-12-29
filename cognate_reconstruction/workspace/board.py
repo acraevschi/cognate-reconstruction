@@ -167,6 +167,7 @@ class WorkingBoardRenderer:
         taxa_by_id: Mapping[str, TaxonSpec],
         total_concepts: int,
         forms_by_id: Mapping[str, InputForm] | None = None,
+        live_forward_fit_by_node: Mapping[str, float] | None = None,
         context_tokens_used: int = 0,
         context_ceiling_tokens: int = 400_000,
         soft_compaction_watermark_tokens: int = 330_000,
@@ -251,11 +252,21 @@ class WorkingBoardRenderer:
                 u_count = sum(unresolved_by_taxon.get(lid, 0) for lid in desc_leaves)
                 s_count = sum(shifts_by_taxon.get(lid, 0) for lid in desc_leaves)
                 r_count = sum(repairs_by_taxon.get(d, 0) for d in desc_all)
-                fwd_pct = (
-                    round(proto_state.forward_exact_match_rate * 100.0, 1)
-                    if proto_state and proto_state.forward_exact_match_rate is not None
+                live_rate = (
+                    live_forward_fit_by_node.get(nid)
+                    if live_forward_fit_by_node is not None
                     else None
                 )
+                eff_rate = (
+                    live_rate
+                    if live_rate is not None
+                    else (
+                        proto_state.forward_exact_match_rate
+                        if proto_state is not None
+                        else None
+                    )
+                )
+                fwd_pct = round(eff_rate * 100.0, 1) if eff_rate is not None else None
                 node_rollups.append(
                     NodeBoardRollup(
                         node_id=nid,
@@ -322,7 +333,14 @@ class WorkingBoardRenderer:
         off_focus_loans = 0
         for b in sorted(snapshot.borrowings.values(), key=lambda x: x.borrowing_id):
             is_unresolved = b.status == "borrowed" and b.donor == "?"
-            in_focus = b.taxon_id in focus_taxa or b.donor in focus_taxa
+            in_focus = (
+                b.taxon_id in focus_taxa
+                or b.donor in focus_taxa
+                or (
+                    b.recipient_node_id is not None
+                    and b.recipient_node_id in focus_taxa
+                )
+            )
             if is_unresolved or in_focus:
                 stratum_bits: list[str] = []
                 if b.after_rule:
@@ -330,7 +348,8 @@ class WorkingBoardRenderer:
                 if b.before_rule:
                     stratum_bits.append(f"before={b.before_rule}")
                 stratum_txt = ",".join(stratum_bits) if stratum_bits else (b.stratum_label or "unspecified")
-                line = f"{b.borrowing_id} {b.form_id} [{b.status}, donor={b.donor}, stratum={stratum_txt}]"
+                clade_txt = f", clade={b.recipient_node_id}" if b.recipient_node_id else ""
+                line = f"{b.borrowing_id} {b.form_id} [{b.status}, donor={b.donor}{clade_txt}, stratum={stratum_txt}]"
                 if is_unresolved:
                     unresolved_loan_lines.append(line)
                 else:

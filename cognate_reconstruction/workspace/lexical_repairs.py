@@ -23,9 +23,11 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from cognate_reconstruction.alignment.short_ids import WorkspaceIdAllocator
 from cognate_reconstruction.morphology.reduplication import detect_reduplication
 from cognate_reconstruction.phonology.features import (
+    STRESS_MARKS,
     parse_bipa_segment,
     reattach_standalone_stress_tokens,
     sequence_feature_ned,
+    strip_stress_marks,
 )
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.evidence import EvidencePiece, FormAnalysis
@@ -191,6 +193,8 @@ def match_morpheme_pattern(
     """Deterministically match and segment one form across all 5 ``pattern_kind``s.
 
     Works uniformly on raw or previously segmented forms (operates over phonetic tokens).
+    When ``affix_segments`` carries no stress mark, matching is stress-insensitive while
+    preserving original stress marks in ``stem_segments`` and ``segmented_segments``.
     """
     phon = _strip_boundaries(reattach_standalone_stress_tokens(segments))
     if not phon:
@@ -199,14 +203,17 @@ def match_morpheme_pattern(
     aff = reattach_standalone_stress_tokens(affix_segments)
     k = len(aff)
     n = len(phon)
+    aff_has_stress = any(ch in tok for tok in aff for ch in STRESS_MARKS)
+    phon_cmp = phon if aff_has_stress else tuple(strip_stress_marks(t) for t in phon)
 
     if pattern_kind == "prefix":
-        if k == 0 or n <= k or phon[:k] != aff:
+        if k == 0 or n <= k or phon_cmp[:k] != aff:
             return MorphemePatternMatch(False, phon, phon)
+        matched_aff = phon[:k]
         stem = phon[k:]
         if len(stem) < min_stem_length:
             return MorphemePatternMatch(False, phon, phon, skipped_reason="below_min_stem_length")
-        segmented = (*aff, boundary_marker, *stem)
+        segmented = (*matched_aff, boundary_marker, *stem)
         return MorphemePatternMatch(
             matched=True,
             stem_segments=stem,
@@ -216,12 +223,13 @@ def match_morpheme_pattern(
         )
 
     if pattern_kind == "suffix":
-        if k == 0 or n <= k or phon[-k:] != aff:
+        if k == 0 or n <= k or phon_cmp[-k:] != aff:
             return MorphemePatternMatch(False, phon, phon)
         stem = phon[:-k]
+        matched_aff = phon[-k:]
         if len(stem) < min_stem_length:
             return MorphemePatternMatch(False, phon, phon, skipped_reason="below_min_stem_length")
-        segmented = (*stem, boundary_marker, *aff)
+        segmented = (*stem, boundary_marker, *matched_aff)
         return MorphemePatternMatch(
             matched=True,
             stem_segments=stem,
@@ -235,15 +243,16 @@ def match_morpheme_pattern(
             return MorphemePatternMatch(False, phon, phon)
         # Strict interior match: 1 <= pos <= n - k - 1 (earliest post-onset site first)
         for pos in range(1, n - k):
-            if phon[pos : pos + k] == aff:
+            if phon_cmp[pos : pos + k] == aff:
                 left = phon[:pos]
+                matched_aff = phon[pos : pos + k]
                 right = phon[pos + k :]
                 stem = left + right
                 if len(stem) < min_stem_length:
                     return MorphemePatternMatch(
                         False, phon, phon, skipped_reason="below_min_stem_length"
                     )
-                segmented = (*left, boundary_marker, *aff, boundary_marker, *right)
+                segmented = (*left, boundary_marker, *matched_aff, boundary_marker, *right)
                 return MorphemePatternMatch(
                     matched=True,
                     stem_segments=stem,
@@ -258,12 +267,16 @@ def match_morpheme_pattern(
         lp, ls = len(pref), len(suff)
         if n <= lp + ls:
             return MorphemePatternMatch(False, phon, phon)
-        if phon[:lp] != pref or phon[-ls:] != suff:
+        circ_has_stress = any(ch in tok for tok in (*pref, *suff) for ch in STRESS_MARKS)
+        circ_phon_cmp = phon if circ_has_stress else tuple(strip_stress_marks(t) for t in phon)
+        if circ_phon_cmp[:lp] != pref or circ_phon_cmp[-ls:] != suff:
             return MorphemePatternMatch(False, phon, phon)
+        matched_pref = phon[:lp]
         stem = phon[lp : n - ls]
+        matched_suff = phon[n - ls :]
         if len(stem) < min_stem_length:
             return MorphemePatternMatch(False, phon, phon, skipped_reason="below_min_stem_length")
-        segmented = (*pref, boundary_marker, *stem, boundary_marker, *suff)
+        segmented = (*matched_pref, boundary_marker, *stem, boundary_marker, *matched_suff)
         return MorphemePatternMatch(
             matched=True,
             stem_segments=stem,
@@ -273,11 +286,12 @@ def match_morpheme_pattern(
         )
 
     # pattern_kind == "reduplication"
+    phon_nostress = tuple(strip_stress_marks(t) for t in phon)
     upper_joined = "".join(t.upper() for t in aff)
     if (len(aff) == 1 and aff[0].upper() in _REDUP_FULL_TAGS) or upper_joined in _REDUP_FULL_TAGS:
         if n >= 4 and n % 2 == 0:
             half = n // 2
-            if phon[:half] == phon[half:]:
+            if phon_nostress[:half] == phon_nostress[half:]:
                 stem = phon[half:]
                 if len(stem) < min_stem_length:
                     return MorphemePatternMatch(
@@ -296,9 +310,9 @@ def match_morpheme_pattern(
     if upper_joined in _REDUP_CV_TAGS:
         if (
             n >= 4
-            and phon[0:2] == phon[2:4]
-            and _is_consonant_seg(phon[0])
-            and _is_vowel_seg(phon[1])
+            and phon_nostress[0:2] == phon_nostress[2:4]
+            and _is_consonant_seg(phon_nostress[0])
+            and _is_vowel_seg(phon_nostress[1])
         ):
             stem = phon[2:]
             if len(stem) < min_stem_length:
@@ -318,10 +332,10 @@ def match_morpheme_pattern(
     if upper_joined in _REDUP_CVC_TAGS:
         if (
             n >= 6
-            and phon[0:3] == phon[3:6]
-            and _is_consonant_seg(phon[0])
-            and _is_vowel_seg(phon[1])
-            and _is_consonant_seg(phon[2])
+            and phon_nostress[0:3] == phon_nostress[3:6]
+            and _is_consonant_seg(phon_nostress[0])
+            and _is_vowel_seg(phon_nostress[1])
+            and _is_consonant_seg(phon_nostress[2])
         ):
             stem = phon[3:]
             if len(stem) < min_stem_length:
@@ -363,7 +377,7 @@ def match_morpheme_pattern(
         )
 
     # Explicit literal reduplicant copy (e.g., ('p','a') matching 'p a p a t' or 't a p a p a')
-    if n >= 2 * k and phon[:k] == aff and phon[k : 2 * k] == aff:
+    if n >= 2 * k and phon_cmp[:k] == aff and phon_cmp[k : 2 * k] == aff:
         stem = phon[k:]
         if len(stem) < min_stem_length:
             return MorphemePatternMatch(
@@ -377,7 +391,7 @@ def match_morpheme_pattern(
             affix_positions=tuple(range(0, k)),
             stem_positions=tuple(range(k, n)),
         )
-    if n >= 2 * k and phon[-k:] == aff and phon[-2 * k : -k] == aff:
+    if n >= 2 * k and phon_cmp[-k:] == aff and phon_cmp[-2 * k : -k] == aff:
         stem = phon[:-k]
         if len(stem) < min_stem_length:
             return MorphemePatternMatch(
@@ -849,6 +863,17 @@ def apply_morpheme_pattern(
     matched_entries: list[tuple[str, str, str | None, tuple[str, ...], MorphemePatternMatch, bool]] = []
     excluded_matched_count = 0
     skipped_short: list[str] = []
+    already_segmented_count = 0
+    replaces_existing_boundary_count = 0
+
+    active_prior_ov: Mapping[str, tuple[str, ...]] = {}
+    if snap.active_segmentation_overlay_id:
+        active_prior_ov = snap.segmentation_overlays.get(
+            snap.active_segmentation_overlay_id,
+            getattr(workspace, "_segmentation_overlays", {}).get(
+                snap.active_segmentation_overlay_id, {}
+            ),
+        )
 
     for form in workspace.wordlist_input.forms:
         if form.taxon_id != language_id:
@@ -865,6 +890,9 @@ def apply_morpheme_pattern(
 
         # Base segments include any orthography emendation and prior morpheme patterns.
         base_segs = _base_attested_segments_for_form(workspace, form.form_id, snap)
+        pre_pattern_segs = reattach_standalone_stress_tokens(
+            active_prior_ov.get(form.form_id, base_segs)
+        )
         cur_stem = apply_morpheme_patterns_to_segments(
             form.form_id,
             form.taxon_id,
@@ -886,6 +914,13 @@ def apply_morpheme_pattern(
         if form.form_id in excl_set:
             excluded_matched_count += 1
             continue
+
+        has_pre_boundary = any(t in MORPHOLOGICAL_BOUNDARY_TOKENS for t in pre_pattern_segs)
+        if has_pre_boundary:
+            if pre_pattern_segs == m.segmented_segments:
+                already_segmented_count += 1
+            else:
+                replaces_existing_boundary_count += 1
 
         # Sister corroboration: a sister in the same concept lacks the affix and stripping
         # strictly lowers either normalized BIPA NED or unnormalized feature edit distance.
@@ -917,7 +952,7 @@ def apply_morpheme_pattern(
                 break
 
         matched_entries.append(
-            (form.form_id, form.concept_id, form.pos, cur_stem, m, corroborated)
+            (form.form_id, form.concept_id, form.pos, pre_pattern_segs, m, corroborated)
         )
 
     if irregular_exception:
@@ -973,10 +1008,16 @@ def apply_morpheme_pattern(
     consistency_passed = irregular_exception or (matched_count >= MIN_LEXICON_WIDE_PATTERN_MATCHES)
 
     if dry_run:
+        boundary_note = ""
+        if already_segmented_count or replaces_existing_boundary_count:
+            boundary_note = (
+                f", already_segmented={already_segmented_count}, "
+                f"replaces_existing_boundary={replaces_existing_boundary_count}"
+            )
         summary = (
             f"[dry_run] apply_morpheme_pattern({language_id}, {pattern_kind} "
             f"{boundary_marker}{''.join(norm_affix)}): matched={matched_count}, "
-            f"sister_corroborated={corroborated_count}, skipped_short={len(skipped_short)}, "
+            f"sister_corroborated={corroborated_count}{boundary_note}, skipped_short={len(skipped_short)}, "
             f"consistency_gate={'PASS' if consistency_passed else 'FAIL (<3 matches)'}."
         )
         return ApplyMorphemePatternResult(
@@ -991,6 +1032,8 @@ def apply_morpheme_pattern(
             segmentation_overlay_id=None,
             matched_count=matched_count,
             sister_corroborated_count=corroborated_count,
+            already_segmented_count=already_segmented_count,
+            replaces_existing_boundary_count=replaces_existing_boundary_count,
             excluded_count=excluded_matched_count,
             skipped_short_stem_count=len(skipped_short),
             skipped_short_stem_form_ids=tuple(skipped_short),
@@ -1110,6 +1153,8 @@ def apply_morpheme_pattern(
         segmentation_overlay_id=seg_ov_id_out,
         matched_count=matched_count,
         sister_corroborated_count=corroborated_count,
+        already_segmented_count=already_segmented_count,
+        replaces_existing_boundary_count=replaces_existing_boundary_count,
         excluded_count=excluded_matched_count,
         skipped_short_stem_count=len(skipped_short),
         skipped_short_stem_form_ids=tuple(skipped_short),

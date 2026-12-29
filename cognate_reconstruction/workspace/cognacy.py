@@ -33,6 +33,7 @@ from cognate_reconstruction.forward.synthesizer import (
 )
 from cognate_reconstruction.forward.verifier import _stress_aware_segmental_ned
 from cognate_reconstruction.phonology.features import (
+    STRESS_MARKS,
     is_consonant_segment,
     sequence_feature_ned,
     strip_stress_marks,
@@ -71,6 +72,17 @@ def _segmental_ned(a: Sequence[str], b: Sequence[str]) -> float:
     return round(
         _stress_aware_segmental_ned(a, b, target_stress_transcribed=False), 6
     )
+
+
+def _stress_adjusted_fned(pred: Sequence[str], obs: Sequence[str]) -> float:
+    """Compute BIPA feature NED, stripping stress when ``pred`` lacks stress while ``obs`` carries stress."""
+    pred_stressed = any(ch in tok for tok in pred for ch in STRESS_MARKS)
+    obs_stressed = any(ch in tok for tok in obs for ch in STRESS_MARKS)
+    if not pred_stressed and obs_stressed:
+        p_cmp = tuple(c for tok in pred if (c := strip_stress_marks(tok)))
+        o_cmp = tuple(c for tok in obs if (c := strip_stress_marks(tok)))
+        return round(sequence_feature_ned(p_cmp, o_cmp), 6)
+    return round(sequence_feature_ned(pred, obs), 6)
 
 
 def _is_regular_forward_fit(feature_ned: float, segmental_ned: float) -> bool:
@@ -735,6 +747,61 @@ def inspect_cognate_candidates(
     emitted_outlier_fids: set[str] = set()
     protected_donor_fids: set[str] = set()
 
+    # Precompute per-taxon stress-stripped segment counts once for both (b.0) subclade
+    # external-substrate detection and (b.1) Tier-0 asymmetric donor-phoneme scanning.
+    taxon_seg_token_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    taxon_seg_form_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    taxon_total_tokens: Counter[str] = Counter()
+    for rf in by_fid.values():
+        phon = tuple(
+            cleaned
+            for tok in rf.phonetic_segments
+            if (cleaned := strip_stress_marks(tok))
+        )
+        if not phon:
+            continue
+        taxon_total_tokens[rf.taxon_id] += len(phon)
+        taxon_seg_token_counts[rf.taxon_id].update(phon)
+        taxon_seg_form_counts[rf.taxon_id].update(set(phon))
+
+    def _provably_skipped_branch_rules(
+        proj: tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None,
+        obs_phon: Sequence[str],
+        taxon_id: str,
+        concept_id: str,
+        form_id: str,
+    ) -> tuple[str, ...]:
+        """Return rule IDs applied in ``proj`` that ``obs_phon`` provably skipped."""
+        if proj is None or not proj[3]:
+            return ()
+        anc_id, proto_segs, pred_phon, applied_rules = proj
+        if _segmental_ned(pred_phon, obs_phon) == 0.0:
+            return ()
+        path = _lineage_path(snap, anc_id, taxon_id)
+        if path is None:
+            return ()
+        comp = _compiled_path_rules(path)
+        applied_set = set(applied_rules)
+        skipped: list[str] = []
+        for cr in comp:
+            if cr.rule_id in applied_set:
+                st = engine.apply_rule(cr, obs_phon, form_id=form_id)
+                if st.applied:
+                    skipped.append(cr.rule_id)
+        if not skipped:
+            full_ned = _stress_adjusted_fned(pred_phon, obs_phon)
+            for p_i in range(len(comp)):
+                p_tr = engine.apply_cascade(comp[:p_i], proto_segs, concept_id=concept_id)
+                p_ph = tuple(
+                    t
+                    for t in p_tr.predicted_segments
+                    if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                if _stress_adjusted_fned(p_ph, obs_phon) + 1e-6 < full_ned:
+                    skipped.append(comp[p_i].rule_id)
+                    break
+        return tuple(skipped)
+
     # (b.0) Monophyletic-subclade loan scanning + genealogical & donor-regularity direction guard
     all_leaf_set = set(workspace.taxa_by_id)
     max_subclade_leaves = max(2, len(all_leaf_set) // 3)
@@ -748,6 +815,10 @@ def inspect_cognate_candidates(
         ),
         key=lambda nid: (-len(workspace.descendant_leaves(nid)), nid),
     )
+    tier1a_by_clade: dict[
+        str,
+        list[tuple[bool, tuple[float, float, str, str], ClusterOutlierCandidate]],
+    ] = defaultdict(list)
 
     def _lineage_replaced_superclade(
         target_node: str,
@@ -1008,7 +1079,7 @@ def inspect_cognate_candidates(
                 best_donor_hit: (
                     tuple[
                         tuple[int, int, float, int, str],
-                        tuple[float, ResolvedNodeForm, float, bool, bool, bool, bool],
+                        tuple[float, ResolvedNodeForm, float, bool, bool, bool, bool, bool],
                     ]
                     | None
                 ) = None
@@ -1062,9 +1133,7 @@ def inspect_cognate_candidates(
                     # Direction guard on donor ext_rf: check D's own parent derivation & superclade retention.
                     d_proj = _project_from_nearest_ancestor(ext_rf.taxon_id, cid)
                     d_fwd_ned = (
-                        round(
-                            sequence_feature_ned(d_proj[2], ext_rf.phonetic_segments), 6
-                        )
+                        _stress_adjusted_fned(d_proj[2], ext_rf.phonetic_segments)
                         if d_proj is not None
                         else None
                     )
@@ -1073,9 +1142,13 @@ def inspect_cognate_candidates(
                         if d_proj is not None
                         else None
                     )
+                    d_skipped_rules = _provably_skipped_branch_rules(
+                        d_proj, ext_rf.phonetic_segments, ext_rf.taxon_id, cid, ext_rf.form_id
+                    )
                     d_regular = (
                         d_fwd_ned is not None
                         and d_fwd_sned is not None
+                        and not d_skipped_rules
                         and _is_regular_forward_fit(d_fwd_ned, d_fwd_sned)
                     )
                     d_fails = (
@@ -1086,6 +1159,10 @@ def inspect_cognate_candidates(
                     d_replaced = _lineage_replaced_superclade(
                         ext_rf.taxon_id, shared_cg_id, cid
                     )
+
+                    # Do NOT accuse C if D itself provably skipped its own branch rule while C did not fail above!
+                    if d_skipped_rules and not c_fails_above:
+                        continue
 
                     # Do NOT accuse C if D itself is the clear borrower (D replaced its superclade
                     # and fails parent(D), while C did not replace its superclade).
@@ -1113,6 +1190,7 @@ def inspect_cognate_candidates(
                         same_disjunct_cluster,
                         d_fails,
                         d_replaced,
+                        bool(d_skipped_rules),
                     )
                     # Prefer genuinely close regular donors first, then disjunct-cluster donors,
                     # then smallest donor NED — preventing distant unrelated d_regular forms from
@@ -1128,21 +1206,126 @@ def inspect_cognate_candidates(
                         best_donor_hit = (cand_key, cand_hit)
 
                 if best_donor_hit is None:
+                    # External-substrate subclade fallback: when C fails derivation from above
+                    # and carries a clade-exclusive rare exotic segment absent everywhere outside C,
+                    # surface C as an EXT_SUBSTRATE subclade loan candidate.
+                    if c_fails_above and c_projs:
+                        max_clade_sub_forms = max(2, int(round(0.04 * n_concepts)))
+                        non_c_leaves = all_leaf_set - c_leaves
+                        clade_seg_hits: Counter[str] = Counter()
+                        for cf in c_forms:
+                            cf_segs = {
+                                cleaned
+                                for tok in cf.phonetic_segments
+                                if (cleaned := strip_stress_marks(tok))
+                            }
+                            clade_seg_hits.update(cf_segs)
+                        exotic_clade_segs = sorted(
+                            seg
+                            for seg, leaf_cnt in clade_seg_hits.items()
+                            if leaf_cnt >= 2
+                            and all(
+                                taxon_seg_form_counts[ot].get(seg, 0) == 0
+                                for ot in non_c_leaves
+                            )
+                            and all(
+                                taxon_seg_form_counts[lt].get(seg, 0) <= max_clade_sub_forms
+                                for lt in c_leaves
+                            )
+                        )
+                        if exotic_clade_segs:
+                            co_fids = tuple(sorted(rf.form_id for rf in c_forms))
+                            rep_rf = c_forms[0]
+                            rep_proj = next(
+                                (item for item in c_projs if item[0].form_id == rep_rf.form_id),
+                                None,
+                            )
+                            rep_pred = rep_proj[2] if rep_proj is not None else None
+                            rep_fwd_ned = rep_proj[3] if rep_proj is not None else None
+                            rep_anc = (
+                                rep_proj[1]
+                                if rep_proj is not None
+                                else snap.nodes[clade_id].parent_id
+                            )
+                            other_all = [o for o in c_all_forms if o.taxon_id not in c_leaves]
+                            mean_pmi = (
+                                round(
+                                    sum(
+                                        scorer.score_forms(rep_rf.form_id, o.form_id)
+                                        for o in other_all
+                                    )
+                                    / float(len(other_all)),
+                                    6,
+                                )
+                                if other_all
+                                else 0.0
+                            )
+                            sub_reason = (
+                                f"monophyletic subclade external-substrate loan candidate on {clade_id} "
+                                f"(co_recipients={list(co_fids)}); failed derivation from {rep_anc} "
+                                f"(NED={(rep_fwd_ned or 0.35):.2f}); clade-exclusive rare exotic segment(s): "
+                                f"{exotic_clade_segs[:4]}; call check_loan_stratum / "
+                                f"mark_borrowing(recipient_node_id={clade_id!r}, donor='EXT_SUBSTRATE')"
+                            )
+                            tier1a_by_clade[clade_id].append(
+                                (
+                                    c_replaced,
+                                    (0.25, -(rep_fwd_ned or 0.5), cid, rep_rf.form_id),
+                                    ClusterOutlierCandidate(
+                                        concept_id=cid,
+                                        cluster_id=shared_cg_id or cid,
+                                        form_id=rep_rf.form_id,
+                                        taxon_id=rep_rf.taxon_id,
+                                        segments=rep_rf.phonetic_segments,
+                                        mean_cluster_pmi=mean_pmi,
+                                        forward_predicted_segments=rep_pred,
+                                        forward_feature_ned=rep_fwd_ned,
+                                        recommended_action="check_loan_stratum",
+                                        inferred_recipient_clade=clade_id,
+                                        co_recipient_form_ids=co_fids,
+                                        reason=sub_reason,
+                                    ),
+                                )
+                            )
+                            emitted_outlier_fids.update(co_fids)
                     continue
 
-                _, (d_ned, donor_rf, d_cap, d_regular, is_disjunct, d_fails, d_replaced) = (
-                    best_donor_hit
-                )
+                _, (
+                    d_ned,
+                    donor_rf,
+                    d_cap,
+                    d_regular,
+                    is_disjunct,
+                    d_fails,
+                    d_replaced,
+                    d_skipped,
+                ) = best_donor_hit
                 # Protect regular/genealogically-supported donor D from false outlier accusation,
-                # without silently hiding a donor that itself fails its own parent derivation!
-                if is_disjunct and (d_regular or (c_replaced and not d_fails and not d_replaced)):
+                # without silently hiding a donor that fails its own parent derivation or
+                # provably skipped an active branch rule!
+                if (
+                    is_disjunct
+                    and not d_skipped
+                    and (d_regular or (c_replaced and not d_fails and not d_replaced))
+                ):
                     for ext_rf in ext_forms:
                         ext_cg_obj = form_to_cluster.get(ext_rf.form_id)
                         if (
                             ext_cg_obj is not None
                             and ext_cg_obj.cluster_id == shared_cg_id
                         ):
-                            protected_donor_fids.add(ext_rf.form_id)
+                            if ext_rf.form_id == donor_rf.form_id:
+                                protected_donor_fids.add(ext_rf.form_id)
+                            else:
+                                ext_proj = _project_from_nearest_ancestor(ext_rf.taxon_id, cid)
+                                if not _provably_skipped_branch_rules(
+                                    ext_proj,
+                                    ext_rf.phonetic_segments,
+                                    ext_rf.taxon_id,
+                                    cid,
+                                    ext_rf.form_id,
+                                ):
+                                    protected_donor_fids.add(ext_rf.form_id)
 
                 co_fids = tuple(sorted(rf.form_id for rf in c_forms))
                 rep_rf = c_forms[0]
@@ -1192,9 +1375,10 @@ def inspect_cognate_candidates(
                     + (", regular in donor lineage" if d_regular else "")
                     + f"); call check_loan_stratum / mark_borrowing(recipient_node_id={clade_id!r}, donor={donor_rf.taxon_id!r})"
                 )
-                outliers_raw.append(
+                tier1a_by_clade[clade_id].append(
                     (
-                        (1, 0, d_ned, -(rep_fwd_ned or 0.5), cid, rep_rf.form_id),
+                        bool(c_replaced and is_disjunct),
+                        (d_ned, -(rep_fwd_ned or 0.5), cid, rep_rf.form_id),
                         ClusterOutlierCandidate(
                             concept_id=cid,
                             cluster_id=shared_cg_id or cid,
@@ -1213,6 +1397,22 @@ def inspect_cognate_candidates(
                 )
                 emitted_outlier_fids.update(co_fids)
 
+    # Cap unreplaced/systemic Tier-1a subclade hits at the first 5 entries per clade
+    # (demoting #6+ to Tier (1, 2, ...) after Tier 1b) so one clade with an unmodeled
+    # suffix/sound change cannot crowd out all Tier-1b single-leaf loans, while keeping
+    # genealogically proven superclade-replacing disjunct subclade loans (c_replaced=True)
+    # surfaced in Tier 1a.
+    for _clade_id, clade_items in tier1a_by_clade.items():
+        clade_items.sort(key=lambda item: (0 if item[0] else 1, item[1]))
+        unreplaced_rank = 0
+        for is_proven_replaced, sub_key, cand_obj in clade_items:
+            if is_proven_replaced:
+                tier_sub = 0
+            else:
+                tier_sub = 0 if unreplaced_rank < 5 else 2
+                unreplaced_rank += 1
+            outliers_raw.append(((1, tier_sub, *sub_key), cand_obj))
+
     # (b.1) Tier 0 — Corpus-scaled per-taxon asymmetric donor-phoneme loan signal:
     # runs FIRST so Tier-0 donor-phoneme signals are never shadowed by cluster scans.
     max_rec_forms = max(1, int(round(0.025 * n_concepts)))
@@ -1221,21 +1421,6 @@ def inspect_cognate_candidates(
     max_rec_freq = 0.018
     min_donor_freq = 0.025
     min_freq_ratio = 6.0
-
-    taxon_seg_token_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    taxon_seg_form_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    taxon_total_tokens: Counter[str] = Counter()
-    for rf in by_fid.values():
-        phon = tuple(
-            cleaned
-            for tok in rf.phonetic_segments
-            if (cleaned := strip_stress_marks(tok))
-        )
-        if not phon:
-            continue
-        taxon_total_tokens[rf.taxon_id] += len(phon)
-        taxon_seg_token_counts[rf.taxon_id].update(phon)
-        taxon_seg_form_counts[rf.taxon_id].update(set(phon))
 
     for m in sorted(by_fid.values(), key=lambda x: x.form_id):
         if (
@@ -1261,18 +1446,76 @@ def inspect_cognate_candidates(
         if not same_concept_others:
             continue
 
+        m_all_anc_projs: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] | None = None
+        m_fails_nearest_anc: bool | None = None
+        m_anc_proto_segs: set[str] | None = None
+        m_fned_dir: float | None = None
+        m_comp_root: tuple[Any, ...] | None = None
+        m_dir_ready = False
+
+        def _ensure_m_anc_projs() -> tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...]:
+            nonlocal m_all_anc_projs
+            if m_all_anc_projs is None:
+                m_all_anc_projs = _project_from_all_ancestors(m.taxon_id, m.concept_id)
+            return m_all_anc_projs
+
+        def _ensure_m_sprachbund_info() -> tuple[bool, set[str]]:
+            nonlocal m_fails_nearest_anc, m_anc_proto_segs
+            if m_fails_nearest_anc is None or m_anc_proto_segs is None:
+                projs = _ensure_m_anc_projs()
+                nearest = projs[0] if projs else None
+                m_fails_nearest_anc = bool(
+                    nearest is not None
+                    and (
+                        _is_failed_forward_fit(
+                            _stress_adjusted_fned(nearest[2], m_phon),
+                            _segmental_ned(nearest[2], m_phon),
+                        )
+                        or bool(
+                            _provably_skipped_branch_rules(
+                                nearest, m_phon, m.taxon_id, m.concept_id, m.form_id
+                            )
+                        )
+                    )
+                )
+                segs_acc: set[str] = set()
+                for _aid, p_segs, pred_p, _apps in projs:
+                    for tok in (*p_segs, *pred_p):
+                        cleaned_tok = strip_stress_marks(tok)
+                        if cleaned_tok and cleaned_tok not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                            segs_acc.add(cleaned_tok)
+                m_anc_proto_segs = segs_acc
+            return m_fails_nearest_anc, m_anc_proto_segs
+
+        def _ensure_m_dir_info() -> tuple[float | None, tuple[Any, ...]]:
+            nonlocal m_fned_dir, m_comp_root, m_dir_ready
+            if not m_dir_ready:
+                projs = _ensure_m_anc_projs()
+                dir_proj = next((p for p in projs if p[0] == "Root"), projs[0] if projs else None)
+                m_fned_dir = (
+                    _stress_adjusted_fned(dir_proj[2], m_phon)
+                    if dir_proj is not None
+                    else None
+                )
+                m_path_root = _lineage_path(snap, "Root", m.taxon_id)
+                m_comp_root = _compiled_path_rules(m_path_root) if m_path_root else ()
+                m_dir_ready = True
+            return m_fned_dir, m_comp_root or ()
+
         best_asym: (
-            tuple[float, int, str, int, int, float, ResolvedNodeForm, int, float] | None
+            tuple[float, int, str, int, int, float, ResolvedNodeForm, int, float, bool] | None
         ) = None
         for seg in dict.fromkeys(m_phon_norm):
             rec_forms = taxon_seg_form_counts[m.taxon_id].get(seg, 0)
             rec_toks = taxon_seg_token_counts[m.taxon_id].get(seg, 0)
             rec_freq = rec_toks / float(rec_total)
-            if not (
+            passes_strict = (
                 rec_forms <= max_rec_forms
                 and rec_toks <= max_rec_toks
                 and rec_freq <= max_rec_freq
-            ):
+            )
+            passes_sprachbund = not passes_strict and rec_freq <= 0.05
+            if not (passes_strict or passes_sprachbund):
                 continue
             for donor_rf in same_concept_others:
                 d_tid = donor_rf.taxon_id
@@ -1281,11 +1524,21 @@ def inspect_cognate_candidates(
                     continue
                 d_toks = taxon_seg_token_counts[d_tid].get(seg, 0)
                 d_freq = d_toks / float(d_total)
+                req_ratio = min_freq_ratio if passes_strict else 4.0
+                req_p = 0.065 if passes_strict else 0.01
                 if not (
                     d_toks >= min_donor_toks
                     and d_freq >= min_donor_freq
-                    and (d_freq / max(rec_freq, 1e-9)) >= min_freq_ratio
+                    and (d_freq / max(rec_freq, 1e-9)) >= req_ratio
                 ):
+                    continue
+                donor_phon_norm = tuple(
+                    cleaned
+                    for tok in donor_rf.phonetic_segments
+                    if (cleaned := strip_stress_marks(tok))
+                )
+                # Strictly require donor's form in this concept to actually contain seg!
+                if not donor_phon_norm or seg not in donor_phon_norm:
                     continue
                 p_enrich = _fisher_one_sided_enrichment(
                     d_toks,
@@ -1293,18 +1546,82 @@ def inspect_cognate_candidates(
                     rec_toks,
                     rec_total - rec_toks,
                 )
-                if p_enrich > 0.065:
-                    continue
-                donor_phon_norm = tuple(
-                    cleaned
-                    for tok in donor_rf.phonetic_segments
-                    if (cleaned := strip_stress_marks(tok))
-                )
-                if not donor_phon_norm:
+                if p_enrich > req_p:
                     continue
                 d_ned = round(sequence_feature_ned(m_phon_norm, donor_phon_norm), 6)
                 if d_ned > 0.15:
                     continue
+                if passes_sprachbund:
+                    if _segmental_ned(m_phon_norm, donor_phon_norm) > 0.34:
+                        continue
+                    fails_near, anc_segs = _ensure_m_sprachbund_info()
+                    if not (fails_near and seg not in anc_segs):
+                        continue
+
+                # Bidirectional donor-vs-recipient direction guard: do not accuse m as borrowing
+                # from donor_rf when donor_rf itself violates its own branch rules or fails its
+                # ancestor cascade strictly worse than m!
+                m_fned_cur, m_comp_cur = _ensure_m_dir_info()
+                d_all_projs = _project_from_all_ancestors(d_tid, m.concept_id)
+                d_near_proj = d_all_projs[0] if d_all_projs else None
+                if passes_sprachbund and d_near_proj is not None:
+                    d_near_fned = _stress_adjusted_fned(
+                        d_near_proj[2], donor_rf.phonetic_segments
+                    )
+                    d_near_sned = _segmental_ned(
+                        d_near_proj[2], donor_rf.phonetic_segments
+                    )
+                    if _is_failed_forward_fit(d_near_fned, d_near_sned):
+                        continue
+                d_dir_proj = next(
+                    (p for p in d_all_projs if p[0] == "Root"),
+                    d_near_proj,
+                )
+                d_fned_dir = (
+                    _stress_adjusted_fned(d_dir_proj[2], donor_rf.phonetic_segments)
+                    if d_dir_proj is not None
+                    else None
+                )
+                d_path_root = _lineage_path(snap, "Root", d_tid)
+                d_comp_root = _compiled_path_rules(d_path_root) if d_path_root else ()
+                m_skips_own = bool(
+                    m_comp_cur
+                    and _stress_adjusted_fned(
+                        tuple(
+                            t
+                            for t in engine.apply_cascade(
+                                m_comp_cur,
+                                donor_rf.phonetic_segments,
+                                concept_id=m.concept_id,
+                            ).predicted_segments
+                            if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                        ),
+                        m_phon,
+                    )
+                    > d_ned + 0.01
+                )
+                d_skips_own = bool(
+                    d_comp_root
+                    and _stress_adjusted_fned(
+                        tuple(
+                            t
+                            for t in engine.apply_cascade(
+                                d_comp_root, m_phon, concept_id=m.concept_id
+                            ).predicted_segments
+                            if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                        ),
+                        donor_rf.phonetic_segments,
+                    )
+                    > d_ned + 0.01
+                )
+                if (d_skips_own and not m_skips_own) or (
+                    d_fned_dir is not None
+                    and m_fned_cur is not None
+                    and d_fned_dir >= m_fned_cur + 0.10
+                    and not m_skips_own
+                ):
+                    continue
+
                 cand_tuple = (
                     d_ned,
                     -d_toks,
@@ -1315,6 +1632,7 @@ def inspect_cognate_candidates(
                     donor_rf,
                     d_toks,
                     d_freq,
+                    passes_sprachbund,
                 )
                 if best_asym is None or (
                     cand_tuple[0],
@@ -1332,18 +1650,25 @@ def inspect_cognate_candidates(
         if best_asym is None:
             continue
 
-        # Multi-ancestor exact-derivation suppression (Fix 2): if EVERY committed ancestor
-        # above m.taxon_id already derives m_phon with exact 0.0 feature & segmental NED
-        # (including the rare phoneme itself), and either Root is committed or a sister leaf
-        # corroborates the nearest committed ancestor, suppress the already-solved native retention.
+        # Multi-ancestor stress-stripped exact-segmental suppression (Fix 2): if EVERY
+        # committed ancestor above m.taxon_id derives m_phon with exact seg_ned == 0.0 and
+        # stress-stripped feature_ned <= 0.03 (preserving unexplained single-phoneme loans
+        # with seg_ned > 0 such as Case B!), suppress already-solved native retentions.
         committed_anc_projs = [
             item
-            for item in _project_from_all_ancestors(m.taxon_id, m.concept_id)
+            for item in _ensure_m_anc_projs()
             if item[0] in snap.node_proto_lexicons
         ]
         if committed_anc_projs and all(
-            round(sequence_feature_ned(pred_p, m_phon), 6) == 0.0
-            and _segmental_ned(pred_p, m_phon) == 0.0
+            _segmental_ned(pred_p, m_phon) == 0.0
+            and round(
+                sequence_feature_ned(
+                    tuple(c for tok in pred_p if (c := strip_stress_marks(tok))),
+                    m_phon_norm,
+                ),
+                6,
+            )
+            <= 0.03
             for _aid, _ps, pred_p, _apps in committed_anc_projs
         ):
             corroborated_native = any(aid == "Root" for aid, *_ in committed_anc_projs)
@@ -1379,7 +1704,7 @@ def inspect_cognate_candidates(
             if corroborated_native:
                 continue
 
-        d_ned, _, seg, rec_forms, rec_toks, rec_freq, donor_rf, d_toks, d_freq = best_asym
+        d_ned, _, seg, rec_forms, rec_toks, rec_freq, donor_rf, d_toks, d_freq, via_sprachbund = best_asym
         cg_m = form_to_cluster.get(m.form_id)
         cg_id = cg_m.cluster_id if cg_m is not None else m.concept_id
         other_for_pmi = (
@@ -1403,8 +1728,13 @@ def inspect_cognate_candidates(
             if pred_segs is not None
             else None
         )
+        signal_prefix = (
+            "sprachbund donor-phoneme enrichment loan signal"
+            if via_sprachbund
+            else "asymmetric donor-phoneme loan signal"
+        )
         asym_reason = (
-            f"asymmetric donor-phoneme loan signal on '{seg}': occurs in {rec_forms} form(s) "
+            f"{signal_prefix} on '{seg}': occurs in {rec_forms} form(s) "
             f"({rec_toks} tok, {100.0 * rec_freq:.2f}%) in {m.taxon_id} vs "
             f"{d_toks} tok ({100.0 * d_freq:.2f}%) in donor {donor_rf.taxon_id}, "
             f"matching {donor_rf.form_id} '{''.join(donor_rf.phonetic_segments)}' "
@@ -1430,30 +1760,160 @@ def inspect_cognate_candidates(
         emitted_outlier_fids.add(m.form_id)
 
     # (b.2) Cognate-cluster forward-derivation & PMI outlier scan (Tiers 1b, 2, 3)
+    anc_fails_root_cache: dict[tuple[str, str], bool] = {}
+
+    def _ancestor_fails_root(anc_id: str, proj_cid: str) -> bool:
+        if anc_id == "Root":
+            return False
+        ck = (anc_id, proj_cid)
+        cached = anc_fails_root_cache.get(ck)
+        if cached is not None:
+            return cached
+        root_segs = proto_by_node.get("Root", {}).get(proj_cid)
+        anc_segs = proto_by_node.get(anc_id, {}).get(proj_cid)
+        if not root_segs or not anc_segs:
+            anc_fails_root_cache[ck] = False
+            return False
+        r_path = _lineage_path(snap, "Root", anc_id)
+        if r_path is None:
+            anc_fails_root_cache[ck] = False
+            return False
+        r_comp = _compiled_path_rules(r_path)
+        tr = engine.apply_cascade(r_comp, root_segs, concept_id=proj_cid)
+        pred_anc = tuple(
+            t for t in tr.predicted_segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        )
+        obs_anc = tuple(
+            t for t in anc_segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+        )
+        fails = _is_failed_forward_fit(
+            _stress_adjusted_fned(pred_anc, obs_anc),
+            _segmental_ned(pred_anc, obs_anc),
+        )
+        anc_fails_root_cache[ck] = fails
+        return fails
+
     def _best_member_projection(
         m: ResolvedNodeForm,
         cluster_concept_id: str,
-    ) -> tuple[tuple[str, ...], float, float] | None:
-        """Project ``m`` on ``m.concept_id`` (and ``cluster_concept_id`` when different),
-        picking whichever projection yields the smaller ``sequence_feature_ned``."""
+    ) -> tuple[
+        tuple[str, ...],
+        float,
+        float,
+        tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]],
+        bool,
+    ] | None:
+        """Project ``m`` on ``m.concept_id`` (and ``cluster_concept_id`` when different).
+
+        Also checks ``Root`` when the nearest ancestor derives ``m`` cleanly yet itself
+        fails ``Root`` derivation (exposing clade-absorbed loans). Returns
+        ``(pred_phon, feature_ned, segmental_ned, raw_proj, failed_nearest)``.
+        """
         concept_candidates = (
             (m.concept_id,)
             if m.concept_id == cluster_concept_id
             else (m.concept_id, cluster_concept_id)
         )
-        best: tuple[tuple[str, ...], float, float] | None = None
+        best: tuple[
+            tuple[str, ...],
+            float,
+            float,
+            tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]],
+            bool,
+        ] | None = None
         for proj_cid in concept_candidates:
-            proj = _project_from_nearest_ancestor(m.taxon_id, proj_cid)
-            if proj is None:
+            all_projs = _project_from_all_ancestors(m.taxon_id, proj_cid)
+            if not all_projs:
                 continue
-            _, _, pred_phon_cand, _ = proj
-            f_ned_cand = round(
-                sequence_feature_ned(pred_phon_cand, m.phonetic_segments), 6
-            )
+            proj = all_projs[0]
+            anc_id, _, pred_phon_cand, _ = proj
+            f_ned_cand = _stress_adjusted_fned(pred_phon_cand, m.phonetic_segments)
             s_ned_cand = _segmental_ned(pred_phon_cand, m.phonetic_segments)
+            failed_nearest = _is_failed_forward_fit(f_ned_cand, s_ned_cand)
+            if (
+                anc_id != "Root"
+                and _is_regular_forward_fit(f_ned_cand, s_ned_cand)
+                and _ancestor_fails_root(anc_id, proj_cid)
+            ):
+                root_proj = next((p for p in all_projs if p[0] == "Root"), None)
+                if root_proj is not None:
+                    r_pred = root_proj[2]
+                    r_fned = _stress_adjusted_fned(r_pred, m.phonetic_segments)
+                    r_sned = _segmental_ned(r_pred, m.phonetic_segments)
+                    if _is_failed_forward_fit(r_fned, r_sned):
+                        proj = root_proj
+                        pred_phon_cand = r_pred
+                        f_ned_cand = r_fned
+                        s_ned_cand = r_sned
             if best is None or (f_ned_cand, s_ned_cand) < (best[1], best[2]):
-                best = (pred_phon_cand, f_ned_cand, s_ned_cand)
+                best = (pred_phon_cand, f_ned_cand, s_ned_cand, proj, failed_nearest)
         return best
+
+    def _detect_rule_skipping_internal_loan(
+        m: ResolvedNodeForm,
+        raw_proj: tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]],
+        fwd_ned: float,
+        fwd_sned: float,
+        m_cluster: CognateClusterState | None,
+    ) -> tuple[float, ResolvedNodeForm, tuple[str, ...]] | None:
+        """Detect 1-rule-skipping same-etymon internal loans (0 < fwd_ned < 0.30, seg_ned > 0)
+        matching a non-sister regular donor at d_ned < 0.5 * fwd_ned."""
+        if not (0.0 < fwd_ned < OUTLIER_FORWARD_NED_THRESHOLD and fwd_sned > 0.0):
+            return None
+        skipped_rules = _provably_skipped_branch_rules(
+            raw_proj, m.phonetic_segments, m.taxon_id, m.concept_id, m.form_id
+        )
+        if not skipped_rules:
+            # Also check higher committed ancestors (e.g., clade-level rule on Root->N1
+            # skipped by leaf L1 even when N1->L1 itself has 0 rules!).
+            for anc_proj in _project_from_all_ancestors(m.taxon_id, m.concept_id):
+                if anc_proj[0] == raw_proj[0]:
+                    continue
+                skipped_rules = _provably_skipped_branch_rules(
+                    anc_proj, m.phonetic_segments, m.taxon_id, m.concept_id, m.form_id
+                )
+                if skipped_rules:
+                    break
+        if not skipped_rules:
+            return None
+        m_norm = tuple(
+            c for tok in m.phonetic_segments if (c := strip_stress_marks(tok))
+        )
+        best_hit: tuple[float, ResolvedNodeForm, tuple[str, ...]] | None = None
+        for other in by_concept.get(m.concept_id, ()):
+            if other.taxon_id == m.taxon_id or not other.phonetic_segments:
+                continue
+            if _is_direct_sister(m.taxon_id, other.taxon_id):
+                continue
+            if _should_skip_semantic_shift_sister(
+                m, m_cluster, other_taxon_id=other.taxon_id, other_form=other
+            ):
+                continue
+            o_norm = tuple(
+                c for tok in other.phonetic_segments if (c := strip_stress_marks(tok))
+            )
+            d_ned = round(sequence_feature_ned(m_norm, o_norm), 6)
+            if d_ned >= 0.5 * fwd_ned:
+                continue
+            if _segmental_ned(m_norm, o_norm) > 0.34:
+                continue
+            # Require donor D to be regular in its own lineage (no skipped rules).
+            d_proj = _project_from_nearest_ancestor(other.taxon_id, m.concept_id)
+            if d_proj is not None:
+                d_fned = _stress_adjusted_fned(d_proj[2], other.phonetic_segments)
+                d_sned = _segmental_ned(d_proj[2], other.phonetic_segments)
+                if not _is_regular_forward_fit(d_fned, d_sned):
+                    continue
+                if _provably_skipped_branch_rules(
+                    d_proj, other.phonetic_segments, other.taxon_id, m.concept_id, other.form_id
+                ):
+                    continue
+            if best_hit is None or (d_ned, other.form_id) < (
+                best_hit[0],
+                best_hit[1].form_id,
+            ):
+                best_hit = (d_ned, other, skipped_rules)
+        return best_hit
 
     for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
         if cg.concept_id not in target_set:
@@ -1468,8 +1928,53 @@ def inspect_cognate_candidates(
             best_proj = _best_member_projection(m, cg.concept_id)
             if best_proj is None:
                 continue
-            pred_phon, fwd_ned, fwd_sned = best_proj
+            pred_phon, fwd_ned, fwd_sned, raw_proj, _failed_nearest = best_proj
             if not _is_failed_forward_fit(fwd_ned, fwd_sned):
+                rs_hit = _detect_rule_skipping_internal_loan(
+                    m, raw_proj, fwd_ned, fwd_sned, cg
+                )
+                if rs_hit is not None:
+                    d_ned, donor_rf, skipped_rids = rs_hit
+                    other_concept_forms = [
+                        o for o in by_concept.get(cg.concept_id, []) if o.form_id != m.form_id
+                    ]
+                    mean_pmi = (
+                        round(
+                            sum(
+                                scorer.score_forms(m.form_id, o.form_id)
+                                for o in other_concept_forms
+                            )
+                            / float(len(other_concept_forms)),
+                            6,
+                        )
+                        if other_concept_forms
+                        else 0.0
+                    )
+                    outliers_raw.append(
+                        (
+                            (1, 1, d_ned, -fwd_ned, cg.concept_id, m.form_id),
+                            ClusterOutlierCandidate(
+                                concept_id=cg.concept_id,
+                                cluster_id=cg.cluster_id,
+                                form_id=m.form_id,
+                                taxon_id=m.taxon_id,
+                                segments=m.phonetic_segments,
+                                mean_cluster_pmi=mean_pmi,
+                                forward_predicted_segments=pred_phon,
+                                forward_feature_ned=fwd_ned,
+                                recommended_action="check_loan_stratum",
+                                reason=(
+                                    f"rule-skipping internal loan candidate: skipped active branch "
+                                    f"rule(s) {list(skipped_rids)} (predicted '{''.join(pred_phon)}' "
+                                    f"vs observed '{''.join(m.phonetic_segments)}', fwd_NED={fwd_ned:.3f}) "
+                                    f"while matching non-sister regular donor "
+                                    f"{donor_rf.taxon_id}:{donor_rf.form_id} "
+                                    f"'{''.join(donor_rf.phonetic_segments)}' at NED={d_ned:.3f}"
+                                ),
+                            ),
+                        )
+                    )
+                    emitted_outlier_fids.add(m.form_id)
                 continue
 
             is_loan_candidate, donor_rank_ned, best_ext_ned, donor_reasons = (
@@ -1543,7 +2048,16 @@ def inspect_cognate_candidates(
             emitted_outlier_fids.add(m.form_id)
             continue
 
-        fwd_by_fid: dict[str, tuple[tuple[str, ...], float, float]] = {}
+        fwd_by_fid: dict[
+            str,
+            tuple[
+                tuple[str, ...],
+                float,
+                float,
+                tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]],
+                bool,
+            ],
+        ] = {}
         for m in members:
             best_proj = _best_member_projection(m, cg.concept_id)
             if best_proj is not None:
@@ -1567,17 +2081,148 @@ def inspect_cognate_candidates(
             pred_segs: tuple[str, ...] | None = None
             fwd_ned: float | None = None
             fwd_sned: float | None = None
+            raw_proj_m: (
+                tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None
+            ) = None
+            failed_nearest_m = False
             if m.form_id in fwd_by_fid:
-                pred_segs, fwd_ned, fwd_sned = fwd_by_fid[m.form_id]
+                pred_segs, fwd_ned, fwd_sned, raw_proj_m, failed_nearest_m = fwd_by_fid[
+                    m.form_id
+                ]
 
             low_pmi = mean_pmi < OUTLIER_MAX_MEAN_PMI
-            bad_forward = (
+            failed_fwd_m = (
                 fwd_ned is not None
                 and fwd_sned is not None
                 and _is_failed_forward_fit(fwd_ned, fwd_sned)
-                and any_member_regular
             )
+            bad_forward = failed_fwd_m and any_member_regular
+
+            # Rule-skipping internal-loan detector on multi-member clusters (0 < fwd_ned < 0.30)
+            if (
+                not bad_forward
+                and not low_pmi
+                and raw_proj_m is not None
+                and fwd_ned is not None
+                and fwd_sned is not None
+            ):
+                rs_hit = _detect_rule_skipping_internal_loan(
+                    m, raw_proj_m, fwd_ned, fwd_sned, cg
+                )
+                if rs_hit is not None:
+                    d_ned, donor_rf, skipped_rids = rs_hit
+                    outliers_raw.append(
+                        (
+                            (1, 1, d_ned, -fwd_ned, cg.concept_id, m.form_id),
+                            ClusterOutlierCandidate(
+                                concept_id=cg.concept_id,
+                                cluster_id=cg.cluster_id,
+                                form_id=m.form_id,
+                                taxon_id=m.taxon_id,
+                                segments=m.phonetic_segments,
+                                mean_cluster_pmi=mean_pmi,
+                                forward_predicted_segments=pred_segs,
+                                forward_feature_ned=fwd_ned,
+                                recommended_action="check_loan_stratum",
+                                reason=(
+                                    f"rule-skipping internal loan candidate: skipped active branch "
+                                    f"rule(s) {list(skipped_rids)} (predicted '{''.join(pred_segs or ())}' "
+                                    f"vs observed '{''.join(m.phonetic_segments)}', fwd_NED={fwd_ned:.3f}) "
+                                    f"while matching non-sister regular donor "
+                                    f"{donor_rf.taxon_id}:{donor_rf.form_id} "
+                                    f"'{''.join(donor_rf.phonetic_segments)}' at NED={d_ned:.3f}"
+                                ),
+                            ),
+                        )
+                    )
+                    emitted_outlier_fids.add(m.form_id)
+                    continue
+
+            # Failed multi-member cluster (not any_member_regular): evaluate non-sister peers
+            # via bidirectional donor/rule-skipping asymmetry (strictly requiring seg_ned <= 0.50
+            # or verified stratum match so unrelated false cognates stay eject_false_cognate!).
             if not (low_pmi or bad_forward):
+                if failed_fwd_m and not any_member_regular and fwd_ned is not None:
+                    close_peer_tids = sorted(
+                        {
+                            o.taxon_id
+                            for o in others
+                            if o.taxon_id != m.taxon_id
+                            and not _is_direct_sister(m.taxon_id, o.taxon_id)
+                            and _segmental_ned(m.phonetic_segments, o.phonetic_segments)
+                            <= 0.50
+                            and _stress_adjusted_fned(
+                                m.phonetic_segments, o.phonetic_segments
+                            )
+                            <= 0.25
+                        }
+                    )
+                    if close_peer_tids:
+                        from cognate_reconstruction.workspace.contact import check_loan_stratum
+
+                        peer_stratum = check_loan_stratum(
+                            workspace,
+                            form_id=m.form_id,
+                            candidate_donor_ids=tuple(close_peer_tids),
+                        )
+                        top_p = (
+                            peer_stratum.candidates[0]
+                            if peer_stratum.candidates
+                            else None
+                        )
+                        top_p_sned = (
+                            _segmental_ned(
+                                m.phonetic_segments,
+                                top_p.predicted_recipient_segments,
+                            )
+                            if top_p is not None
+                            else 1.0
+                        )
+                        is_asym_borrower = (
+                            peer_stratum.direction_verdict == "forward_supported"
+                            and peer_stratum.suggested_donor in close_peer_tids
+                            and top_p is not None
+                            and top_p.feature_ned <= 0.18
+                            and top_p_sned <= 0.50
+                        )
+                        is_disjunct_contact = (
+                            peer_stratum.direction_verdict == "ambiguous_symmetric"
+                            and failed_nearest_m
+                            and top_p is not None
+                            and top_p.feature_ned <= 0.18
+                            and top_p_sned <= 0.50
+                        )
+                        if is_asym_borrower or is_disjunct_contact:
+                            assert top_p is not None
+                            skipped_txt = (
+                                f", skipped={list(top_p.recipient_rules_skipped)}"
+                                if top_p.recipient_rules_skipped
+                                else ""
+                            )
+                            outliers_raw.append(
+                                (
+                                    (1, 1, top_p.feature_ned, -fwd_ned, cg.concept_id, m.form_id),
+                                    ClusterOutlierCandidate(
+                                        concept_id=cg.concept_id,
+                                        cluster_id=cg.cluster_id,
+                                        form_id=m.form_id,
+                                        taxon_id=m.taxon_id,
+                                        segments=m.phonetic_segments,
+                                        mean_cluster_pmi=mean_pmi,
+                                        forward_predicted_segments=pred_segs,
+                                        forward_feature_ned=fwd_ned,
+                                        recommended_action="check_loan_stratum",
+                                        reason=(
+                                            f"non-Root cluster peer contact asymmetry "
+                                            f"({peer_stratum.direction_verdict}; predicted "
+                                            f"'{''.join(pred_segs or ())}' vs observed "
+                                            f"'{''.join(m.phonetic_segments)}', fwd_NED={fwd_ned:.2f}); "
+                                            f"peer donor={top_p.donor_id} (NED={top_p.feature_ned:.2f}{skipped_txt})"
+                                        ),
+                                    ),
+                                )
+                            )
+                            emitted_outlier_fids.add(m.form_id)
                 continue
 
             is_loan_candidate = False
@@ -1652,24 +2297,69 @@ def inspect_cognate_candidates(
         for _sk, cand in outliers_raw
         if _cand_has_forward_mismatch(cand)
     }
-    if fwd_mismatch_fids:
+
+    # Identify multi-taxon clusters whose members ALL fail Root derivation so:
+    # (1) their substrate phonemes/clusters never pollute inherited_fids / reg_segs_family, and
+    # (2) multi-taxon (>= 2) substrate/wanderwort clusters can be promoted cleanly in b.3!
+    root_failing_multi_clusters: list[
+        tuple[CognateClusterState, list[tuple[ResolvedNodeForm, tuple[str, ...], float]]]
+    ] = []
+    root_failing_cluster_fids: set[str] = set()
+    if "Root" in proto_by_node:
+        for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+            cg_members = [by_fid[fid] for fid in cg.form_ids if fid in by_fid]
+            if len({rf.taxon_id for rf in cg_members}) < 2:
+                continue
+            member_root_fails: list[tuple[ResolvedNodeForm, tuple[str, ...], float]] = []
+            all_checked_fail = True
+            checked_any = False
+            for rf in cg_members:
+                r_projs = _project_from_all_ancestors(rf.taxon_id, cg.concept_id)
+                r_proj = next((p for p in r_projs if p[0] == "Root"), None)
+                if r_proj is None:
+                    continue
+                checked_any = True
+                r_fned = _stress_adjusted_fned(r_proj[2], rf.phonetic_segments)
+                r_sned = _segmental_ned(r_proj[2], rf.phonetic_segments)
+                if _is_failed_forward_fit(r_fned, r_sned):
+                    member_root_fails.append((rf, r_proj[2], r_fned))
+                else:
+                    all_checked_fail = False
+                    break
+            if checked_any and all_checked_fail and member_root_fails:
+                root_failing_cluster_fids.update(rf.form_id for rf, _, _ in member_root_fails)
+                if cg.concept_id in target_set:
+                    root_failing_multi_clusters.append((cg, member_root_fails))
+
+    if fwd_mismatch_fids or root_failing_multi_clusters:
         # Build inherited family baseline strictly from accepted multi-taxon cognate clusters
-        # (excluding forward-mismatch outliers) so singleton non-cognate substrate forms cannot
-        # masquerade as inherited family phonemes or clusters.
+        # (excluding forward-mismatch outliers AND clusters failing Root derivation) so
+        # singleton or multi-taxon substrate/wanderwort loans never pollute inherited phonemes.
         inherited_fids: set[str] = set()
         for cg in snap.cognate_clusters.values():
             cg_members = [by_fid[fid] for fid in cg.form_ids if fid in by_fid]
             if len({rf.taxon_id for rf in cg_members}) >= 2:
                 for rf in cg_members:
-                    if rf.form_id not in fwd_mismatch_fids:
+                    if (
+                        rf.form_id not in fwd_mismatch_fids
+                        and rf.form_id not in root_failing_cluster_fids
+                    ):
                         inherited_fids.add(rf.form_id)
         if not inherited_fids:
-            inherited_fids = {fid for fid in by_fid if fid not in fwd_mismatch_fids}
+            inherited_fids = {
+                fid
+                for fid in by_fid
+                if fid not in fwd_mismatch_fids and fid not in root_failing_cluster_fids
+            }
 
         reg_segs_family: Counter[str] = Counter()
         reg_clusters_family: Counter[tuple[str, str]] = Counter()
         for fid in inherited_fids:
-            p = by_fid[fid].phonetic_segments
+            p = tuple(
+                c
+                for tok in by_fid[fid].phonetic_segments
+                if (c := strip_stress_marks(tok))
+            )
             reg_segs_family.update(p)
             for idx in range(len(p) - 1):
                 if is_consonant_segment(p[idx]) and is_consonant_segment(p[idx + 1]):
@@ -1696,7 +2386,11 @@ def inspect_cognate_candidates(
             cluster_to_indices: dict[tuple[str, str], list[int]] = defaultdict(list)
             cluster_pos_to_indices: dict[tuple[tuple[str, str], str], list[int]] = defaultdict(list)
             for o_idx in idx_list:
-                p = outliers_raw[o_idx][1].segments
+                p = tuple(
+                    c
+                    for tok in outliers_raw[o_idx][1].segments
+                    if (c := strip_stress_marks(tok))
+                )
                 for seg in set(p):
                     if reg_segs_family[seg] == 0:
                         seg_to_indices[seg].append(o_idx)
@@ -1761,6 +2455,103 @@ def inspect_cognate_candidates(
                     }
                 ),
             )
+
+        # Promote multi-taxon (>= 2) Root-failing substrate / wanderwort clusters carrying
+        # non-inherited exotic segments or consonant clusters (absent from reg_segs_family).
+        if root_failing_multi_clusters:
+            # Count how many distinct Root-failing multi-taxon concepts carry each alien marker
+            multi_seg_concepts: dict[str, set[str]] = defaultdict(set)
+            multi_cl_concepts: dict[tuple[str, str], set[str]] = defaultdict(set)
+            for cg, m_fails in root_failing_multi_clusters:
+                for rf, _, _ in m_fails:
+                    p = tuple(
+                        c
+                        for tok in rf.phonetic_segments
+                        if (c := strip_stress_marks(tok))
+                    )
+                    for seg in set(p):
+                        if reg_segs_family[seg] == 0:
+                            multi_seg_concepts[seg].add(cg.concept_id)
+                    for c_i in range(len(p) - 1):
+                        if is_consonant_segment(p[c_i]) and is_consonant_segment(p[c_i + 1]):
+                            cl = (p[c_i], p[c_i + 1])
+                            if reg_clusters_family[cl] == 0:
+                                multi_cl_concepts[cl].add(cg.concept_id)
+
+            for cg, m_fails in root_failing_multi_clusters:
+                # If a member of cg was already emitted as a directed internal-loan borrower
+                # in b.0/b.1/b.2, do not turn around and accuse its remaining peer(s) here!
+                if any(rf.form_id in emitted_outlier_fids for rf, _, _ in m_fails):
+                    continue
+                unemitted = [
+                    (rf, r_pred, r_fned)
+                    for rf, r_pred, r_fned in m_fails
+                    if rf.form_id not in emitted_outlier_fids
+                    and rf.form_id not in protected_donor_fids
+                ]
+                if not unemitted:
+                    continue
+                cluster_taxa = {rf.taxon_id for rf, _, _ in m_fails}
+                # Check if cluster spans >= 2 taxa with an exotic non-inherited segment/cluster
+                for rf, r_pred, r_fned in unemitted:
+                    p = tuple(
+                        c
+                        for tok in rf.phonetic_segments
+                        if (c := strip_stress_marks(tok))
+                    )
+                    alien_segs = sorted(
+                        seg
+                        for seg in set(p)
+                        if reg_segs_family[seg] == 0
+                        and len(multi_seg_concepts[seg]) >= 2
+                    )
+                    alien_cls = sorted(
+                        "".join(cl)
+                        for c_i in range(len(p) - 1)
+                        if is_consonant_segment(p[c_i])
+                        and is_consonant_segment(p[c_i + 1])
+                        and reg_clusters_family[(p[c_i], p[c_i + 1])] == 0
+                        and len(multi_cl_concepts[(p[c_i], p[c_i + 1])]) >= 2
+                        for cl in ((p[c_i], p[c_i + 1]),)
+                    )
+                    if not (alien_segs or alien_cls):
+                        continue
+                    marker_bits = [f"segment '{s}'" for s in alien_segs[:3]] + [
+                        f"cluster '{c}'" for c in alien_cls[:2]
+                    ]
+                    other_c = [o for o in by_concept.get(cg.concept_id, ()) if o.form_id != rf.form_id]
+                    mean_pmi_m = (
+                        round(
+                            sum(scorer.score_forms(rf.form_id, o.form_id) for o in other_c)
+                            / float(len(other_c)),
+                            6,
+                        )
+                        if other_c
+                        else 0.0
+                    )
+                    outliers_raw.append(
+                        (
+                            (1, 1, 0.25, -r_fned, cg.concept_id, rf.form_id),
+                            ClusterOutlierCandidate(
+                                concept_id=cg.concept_id,
+                                cluster_id=cg.cluster_id,
+                                form_id=rf.form_id,
+                                taxon_id=rf.taxon_id,
+                                segments=rf.phonetic_segments,
+                                mean_cluster_pmi=mean_pmi_m,
+                                forward_predicted_segments=r_pred,
+                                forward_feature_ned=r_fned,
+                                recommended_action="check_loan_stratum",
+                                reason=(
+                                    f"multi-taxon ({len(cluster_taxa)} taxa) external-substrate/wanderwort "
+                                    f"cluster failing Root derivation (predicted '{''.join(r_pred)}' vs "
+                                    f"observed '{''.join(rf.phonetic_segments)}', NED={r_fned:.2f}); "
+                                    f"non-inherited exotic marker(s): {', '.join(marker_bits[:3])}"
+                                ),
+                            ),
+                        )
+                    )
+                    emitted_outlier_fids.add(rf.form_id)
 
     outliers_raw.sort(key=lambda item: item[0])
     cluster_outliers = tuple(item[1] for item in outliers_raw[:limit])

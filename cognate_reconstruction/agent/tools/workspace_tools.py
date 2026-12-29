@@ -29,6 +29,7 @@ from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
     expand_stress_for_display,
     reattach_standalone_stress_tokens,
+    strip_stress_marks,
 )
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
@@ -531,14 +532,23 @@ def read_lexicon_slice(
 
     def _matches_filters(segs: tuple[str, ...]) -> bool:
         phon = tuple(t for t in segs if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
-        if starts_with_norm and (
-            len(phon) < len(starts_with_norm) or phon[: len(starts_with_norm)] != starts_with_norm
-        ):
-            return False
-        if ends_with_norm and (
-            len(phon) < len(ends_with_norm) or phon[-len(ends_with_norm) :] != ends_with_norm
-        ):
-            return False
+        phon_nostress = tuple(s for t in phon if (s := strip_stress_marks(t)))
+        if starts_with_norm:
+            sw_has_stress = any(ch in tok for tok in starts_with_norm for ch in STRESS_MARKS)
+            target_phon = phon if sw_has_stress else phon_nostress
+            if (
+                len(target_phon) < len(starts_with_norm)
+                or target_phon[: len(starts_with_norm)] != starts_with_norm
+            ):
+                return False
+        if ends_with_norm:
+            ew_has_stress = any(ch in tok for tok in ends_with_norm for ch in STRESS_MARKS)
+            target_phon = phon if ew_has_stress else phon_nostress
+            if (
+                len(target_phon) < len(ends_with_norm)
+                or target_phon[-len(ends_with_norm) :] != ends_with_norm
+            ):
+                return False
         if contains_norm is not None:
             if contains_norm in MORPHOLOGICAL_BOUNDARY_TOKENS:
                 if contains_norm not in segs:
@@ -546,8 +556,11 @@ def read_lexicon_slice(
             elif contains_norm in STRESS_MARKS:
                 if not any(contains_norm in tok for tok in phon):
                     return False
-            elif contains_norm not in phon:
-                return False
+            else:
+                cn_has_stress = any(ch in contains_norm for ch in STRESS_MARKS)
+                target_phon = phon if cn_has_stress else phon_nostress
+                if contains_norm not in target_phon:
+                    return False
         return True
 
     matching_rows: list[str] = []
@@ -788,8 +801,11 @@ def finalize_reconstruction(
 
     prev_rates_raw = getattr(context, "last_finalize_branch_exact_rates", None)
     prev_residuals_raw = getattr(context, "last_finalize_branch_residual_counts", None)
+    has_prior_empirical_shortfalls = (
+        isinstance(prev_rates_raw, Mapping) and len(prev_rates_raw) > 0
+    )
     prev_rates: Mapping[str, float] | None = (
-        prev_rates_raw if isinstance(prev_rates_raw, Mapping) and prev_rates_raw else None
+        prev_rates_raw if has_prior_empirical_shortfalls else None
     )
     prev_residuals: Mapping[str, int] = (
         prev_residuals_raw if isinstance(prev_residuals_raw, Mapping) else {}
@@ -819,21 +835,48 @@ def finalize_reconstruction(
             if prior_rejections >= 2:
                 allow_downgrade = True
             elif prior_rejections == 1:
-                if prev_rates is None or f.edge_key is None:
-                    allow_downgrade = True
+                if prev_rates is None:
+                    # Attempt #1 failed purely on structural defects with 0 empirical shortfalls:
+                    # never downgrade brand-new empirical shortfalls on Attempt #2!
+                    allow_downgrade = False
+                    if f.edge_key is not None:
+                        unimproved_attempt2_edges.append(f.edge_key)
+                elif f.edge_key is None:
+                    allow_downgrade = any_failing_branch_improved_residuals
+                elif f.edge_key not in prev_rates:
+                    # Brand-new empirical shortfall introduced after Attempt #1 (regressed < 0.50).
+                    allow_downgrade = False
+                    unimproved_attempt2_edges.append(f.edge_key)
                 else:
                     cur_rate = current_blocking_rates.get(f.edge_key, 0.0)
-                    prev_rate = float(prev_rates.get(f.edge_key, 0.50))
-                    branch_rate_improved = cur_rate > prev_rate + 1e-6
-                    allow_downgrade = (
-                        branch_rate_improved or any_failing_branch_improved_residuals
+                    prev_rate = float(prev_rates[f.edge_key])
+                    cur_res = current_blocking_residuals.get(f.edge_key)
+                    prev_res = prev_residuals.get(f.edge_key)
+                    branch_regressed = cur_rate < prev_rate - 1e-6 and (
+                        prev_res is None
+                        or cur_res is None
+                        or cur_res > prev_res
                     )
+                    if branch_regressed:
+                        allow_downgrade = False
+                    else:
+                        branch_rate_improved = cur_rate > prev_rate + 1e-6
+                        allow_downgrade = (
+                            branch_rate_improved or any_failing_branch_improved_residuals
+                        )
                     if not allow_downgrade:
                         unimproved_attempt2_edges.append(f.edge_key)
             else:
                 allow_downgrade = False
             if allow_downgrade:
-                effective_findings.append(f.model_copy(update={"severity": "advisory"}))
+                effective_findings.append(
+                    f.model_copy(
+                        update={
+                            "severity": "advisory",
+                            "evidence": {**f.evidence, "downgraded_post_repair": True},
+                        }
+                    )
+                )
                 downgraded_count += 1
             else:
                 effective_findings.append(f)

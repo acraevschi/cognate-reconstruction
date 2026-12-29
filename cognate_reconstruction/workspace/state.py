@@ -339,6 +339,8 @@ class FamilyWorkspace:
         self._alignment_overlays: dict[str, tuple[WorkspaceAlignmentOverlayRecord, ...]] = {}
         self._node_beam_candidates: dict[str, dict[str, list[tuple[tuple[str, ...], float]]]] = {}
         self._node_anomalies: dict[str, tuple[Any, ...]] = {}
+        # O(1) rev-scoped live branch forward-fit cache populated by verify_branch_derivation
+        self._live_branch_fit_cache: dict[tuple[int, str], float] = {}
         # Lazy read-only promotion dossier / Stage-2 subsession checkpoint caches (0 prompt tokens)
         self._promoted_clade_dossiers: dict[str, Any] = {}
         self._subsession_checkpoint_cache: dict[str, Any] = {}
@@ -947,6 +949,34 @@ class FamilyWorkspace:
             summary=f"Shifted WorkingBoard focus to {', '.join(unique_ids)}",
         )
 
+    def record_live_branch_fit(self, rev: int, edge_key: str, rate: float) -> None:
+        """Cache a rev-scoped live (stress-adjusted) branch forward exact-match rate in O(1)."""
+        clean_rev = int(rev)
+        clamped = max(0.0, min(1.0, float(rate)))
+        self._live_branch_fit_cache[(clean_rev, edge_key)] = clamped
+        min_keep_rev = clean_rev - 2
+        stale_keys = [k for k in self._live_branch_fit_cache if k[0] < min_keep_rev]
+        for k in stale_keys:
+            self._live_branch_fit_cache.pop(k, None)
+
+    def _live_forward_fit_by_node(self, rev: int) -> dict[str, float]:
+        """Compute O(1) mean cached branch forward-fit rate per parent node for ``rev``."""
+        snap = self.current_snapshot
+        rates_by_parent: dict[str, list[float]] = {}
+        for (cached_rev, edge_key), rate in self._live_branch_fit_cache.items():
+            if cached_rev != rev or "->" not in edge_key:
+                continue
+            parent_id, _, child_id = edge_key.partition("->")
+            parent_node = snap.nodes.get(parent_id)
+            if parent_node is None or child_id not in parent_node.children:
+                continue
+            rates_by_parent.setdefault(parent_id, []).append(rate)
+        return {
+            parent_id: round(sum(vals) / len(vals), 6)
+            for parent_id, vals in rates_by_parent.items()
+            if vals
+        }
+
     def render_working_board(
         self,
         *,
@@ -957,12 +987,14 @@ class FamilyWorkspace:
         compaction_count: int = 0,
     ) -> WorkingBoard:
         """Project a fresh deterministic Two-Tier WorkingBoard (<= 3,500 tokens)."""
+        live_fit = self._live_forward_fit_by_node(self.rev)
         return self.board_renderer.render(
             self.current_snapshot,
             dataset_id=self.dataset_id,
             taxa_by_id=self.taxa_by_id,
             total_concepts=len(self.wordlist_input.concept_ids),
             forms_by_id=self.forms_by_id,
+            live_forward_fit_by_node=live_fit or None,
             context_tokens_used=context_tokens_used,
             context_ceiling_tokens=context_ceiling_tokens,
             soft_compaction_watermark_tokens=soft_compaction_watermark_tokens,
@@ -1012,13 +1044,36 @@ class FamilyWorkspace:
                         }
                     )
         elif kind == "borrowings":
+            scope_is_internal = (
+                scope is not None
+                and scope in snap.nodes
+                and not snap.nodes[scope].is_leaf
+            )
+            scope_desc_leaves = (
+                self.descendant_leaves(scope)
+                if scope_is_internal and scope is not None
+                else frozenset()
+            )
             for b in sorted(snap.borrowings.values(), key=lambda x: x.borrowing_id):
-                if (
-                    scope
-                    and scope not in (b.taxon_id, b.donor, b.concept_id, b.form_id)
-                    and resolved_scope_fid != b.form_id
-                ):
-                    continue
+                if scope:
+                    matches_direct = (
+                        scope
+                        in (
+                            b.taxon_id,
+                            b.donor,
+                            b.concept_id,
+                            b.form_id,
+                            b.recipient_node_id,
+                        )
+                        or resolved_scope_fid == b.form_id
+                    )
+                    matches_clade = scope_is_internal and (
+                        b.recipient_node_id == scope
+                        or b.taxon_id in scope_desc_leaves
+                        or b.donor == scope
+                    )
+                    if not (matches_direct or matches_clade):
+                        continue
                 if unresolved_only and not (b.status == "borrowed" and b.donor == "?"):
                     continue
                 items.append(b.model_dump(mode="json"))
