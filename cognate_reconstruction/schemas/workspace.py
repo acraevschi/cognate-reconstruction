@@ -561,6 +561,7 @@ class WorkspaceEvent(WorkbenchModel):
         "tool_called",
         "workspace_mutated",
         "board_snapshot",
+        "provider_retry",
         "compaction_triggered",
         "compaction_prespill_paused",
         "compaction_completed",

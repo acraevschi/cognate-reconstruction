@@ -48,12 +48,16 @@ from cognate_reconstruction.agent.orchestrator import (
     AgentOrchestrator,
     ProtocolStallError,
     RunBudgetExceeded,
+    RunCancelled,
     _MessageLog,
     _estimate_prompt_tokens,
     _message_utf8_bytes,
 )
 from cognate_reconstruction.agent.providers.protocol import LLMProvider
-from cognate_reconstruction.agent.providers.errors import ProviderError
+from cognate_reconstruction.agent.providers.errors import (
+    ProviderError,
+    normalized_provider_error,
+)
 from cognate_reconstruction.agent.providers.litellm_provider import (
     strip_model_control_markup,
 )
@@ -936,6 +940,13 @@ class FamilySessionOrchestrator:
         max_tool_calls_explicit: bool = False,
         max_total_cost_usd: float | None = None,
         max_run_seconds: float | None = None,
+        max_retries: int = 6,
+        retry_backoff_seconds: float = 10.0,
+        max_retry_seconds: float = 300.0,
+        retry_max_delay_seconds: float = 60.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        jitter_fn: Callable[[float], float] = lambda _: 0.0,
         max_repeated_tool_failures: int = 3,
         stall_window_calls: int | None = None,
         max_truncated_responses: int = 3,
@@ -977,6 +988,26 @@ class FamilySessionOrchestrator:
         )
         self.max_total_cost_usd = max_total_cost_usd
         self.max_run_seconds = max_run_seconds
+        if (
+            isinstance(max_retries, bool)
+            or max_retries < 0
+            or isinstance(retry_backoff_seconds, bool)
+            or not math.isfinite(retry_backoff_seconds)
+            or retry_backoff_seconds < 0
+        ):
+            raise ValueError("retry controls must be finite and non-negative")
+        if any(
+            isinstance(v, bool) or not math.isfinite(v) or v <= 0
+            for v in (max_retry_seconds, retry_max_delay_seconds)
+        ):
+            raise ValueError("retry time bounds must be finite and positive")
+        self.max_retries = int(max_retries)
+        self.retry_backoff_seconds = float(retry_backoff_seconds)
+        self.max_retry_seconds = float(max_retry_seconds)
+        self.retry_max_delay_seconds = float(retry_max_delay_seconds)
+        self.sleep_fn = sleep_fn
+        self.clock_fn = clock_fn
+        self.jitter_fn = jitter_fn
         self.max_repeated_tool_failures = max_repeated_tool_failures
         self.stall_window_calls = (
             stall_window_calls
@@ -1043,7 +1074,7 @@ class FamilySessionOrchestrator:
         self._tool_call_count: int = 0
         self._total_cost_usd: float = 0.0
         self._prior_elapsed_seconds: float = 0.0
-        self._started_monotonic: float = time.monotonic()
+        self._started_monotonic: float = self.clock_fn()
         self._usage_totals: SessionUsageTotals = SessionUsageTotals()
         self._journal_attempt: int = 0
         self._latest_prompt_tokens: int = _estimate_prompt_tokens(self._messages.prompt)
@@ -1082,7 +1113,7 @@ class FamilySessionOrchestrator:
 
     def _elapsed_seconds(self) -> float:
         return self._prior_elapsed_seconds + max(
-            0.0, time.monotonic() - self._started_monotonic
+            0.0, self.clock_fn() - self._started_monotonic
         )
 
     def _sync_context_telemetry(self) -> None:
@@ -1216,66 +1247,164 @@ class FamilySessionOrchestrator:
             self._human_shield_min_clear_turn = min_turn
         return recorded
 
-    def _complete_provider_turn(
+    def _check_retry_not_stopped(self) -> None:
+        if (
+            self.intervention_queue is not None
+            and self.intervention_queue.stop_requested
+        ):
+            raise RunCancelled("Family session stopped during provider retry backoff")
+
+    def _wait_for_retry(
+        self, delay: float, *, deadline: float, error: ProviderError
+    ) -> None:
+        remaining = delay
+        while remaining > 0:
+            self._check_retry_not_stopped()
+            self._check_run_budget()
+            if self.clock_fn() >= deadline:
+                error.stop_reason = "retry_elapsed_limit"
+                raise error
+            interval = min(remaining, 0.25)
+            self.sleep_fn(interval)
+            remaining -= interval
+        self._check_retry_not_stopped()
+        self._check_run_budget()
+
+    def _complete_with_retry(
         self,
         definitions: tuple[LLMToolDefinition, ...],
         *,
         tool_choice: str = "auto",
     ) -> ProviderResponse:
-        self._check_run_budget()
-        effective_choice = (
-            "auto"
-            if (tool_choice == "none" and self._tool_choice_none_refused)
-            else tool_choice
-        )
-        self._journal_attempt += 1
-        attempt_num = self._journal_attempt
-        req_started = time.monotonic()
-        if self.request_journal is not None:
-            self.request_journal.record(
-                "request_start",
-                node_id="Root",
-                trajectory_id=self.run_id,
-                attempt=attempt_num,
-            )
-        try:
-            response = self.provider.complete(
-                list(self._messages.prompt),
-                definitions,
-                tool_choice=effective_choice,
-            )
-        except Exception as error:
+        request_started = self.clock_fn()
+        last_error: ProviderError | None = None
+        for retry_index in range(self.max_retries + 1):
+            self._check_retry_not_stopped()
+            self._check_run_budget()
             if (
-                effective_choice == "none"
-                and (
-                    (
-                        isinstance(error, ProviderError)
-                        and AgentOrchestrator._is_forced_tool_choice_rejection(error)
-                    )
-                    or not isinstance(error, (RunBudgetExceeded, ProviderError))
-                )
+                last_error is not None
+                and self.clock_fn() - request_started >= self.max_retry_seconds
             ):
-                self._tool_choice_none_refused = True
+                last_error.stop_reason = "retry_elapsed_limit"
+                raise last_error
+            self._journal_attempt += 1
+            attempt_num = self._journal_attempt
+            if self.request_journal is not None:
+                self.request_journal.record(
+                    "request_start",
+                    node_id="Root",
+                    trajectory_id=self.run_id,
+                    attempt=attempt_num,
+                )
+            attempt_started = self.clock_fn()
+            try:
                 try:
-                    response = self.provider.complete(
+                    request_options: dict[str, Any] = {"tool_choice": tool_choice}
+                    if getattr(self.provider, "supports_timeout_override", False):
+                        remaining_timeout = self.max_retry_seconds - (
+                            self.clock_fn() - request_started
+                        )
+                        if self.max_run_seconds is not None:
+                            remaining_timeout = min(
+                                remaining_timeout,
+                                self.max_run_seconds - self._elapsed_seconds(),
+                            )
+                        request_options["timeout_override"] = max(
+                            0.001, remaining_timeout
+                        )
+                    raw_response = self.provider.complete(
                         list(self._messages.prompt),
                         definitions,
-                        tool_choice="auto",
+                        **request_options,
                     )
-                except Exception:
+                except (TimeoutError, ConnectionError) as error:
+                    raise normalized_provider_error(error) from error
+                except ProviderError:
+                    raise
+                except (Exception, KeyboardInterrupt):
                     if self.request_journal is not None:
                         self.request_journal.record(
                             "request_end",
                             node_id="Root",
                             trajectory_id=self.run_id,
                             attempt=attempt_num,
-                            outcome="error",
-                            duration_seconds=max(0.0, time.monotonic() - req_started),
-                            response_state="unknown",
-                            retryable=False,
+                            outcome="abandoned",
+                            duration_seconds=max(
+                                0.0, self.clock_fn() - attempt_started
+                            ),
                         )
                     raise
-            else:
+                response = (
+                    raw_response
+                    if isinstance(raw_response, ProviderResponse)
+                    else ProviderResponse(message=raw_response)
+                )
+                req_duration = max(0.0, self.clock_fn() - attempt_started)
+                usage = response.metadata.usage
+                self._usage_totals = self._usage_totals.record_turn(usage)
+                if usage is not None:
+                    if usage.cost_usd is not None:
+                        self._total_cost_usd += float(usage.cost_usd)
+                    if usage.input_tokens is not None:
+                        observed_in = int(usage.input_tokens)
+                        if (
+                            self._last_observed_input_tokens is not None
+                            and self._pending_tool_bytes_since_last_request > 0
+                        ):
+                            delta_in = observed_in - self._last_observed_input_tokens
+                            if delta_in > 0:
+                                self.tool_bpt_tracker.update(
+                                    self._pending_tool_bytes_since_last_request,
+                                    delta_in,
+                                )
+                        self._last_observed_input_tokens = observed_in
+                        self._latest_prompt_tokens = observed_in
+                        self._pending_tool_bytes_since_last_request = 0
+                    else:
+                        self._latest_prompt_tokens = _estimate_prompt_tokens(
+                            self._messages.prompt
+                        )
+                else:
+                    self._latest_prompt_tokens = _estimate_prompt_tokens(
+                        self._messages.prompt
+                    )
+                if self.request_journal is not None:
+                    self.request_journal.record(
+                        "request_end",
+                        node_id="Root",
+                        trajectory_id=self.run_id,
+                        attempt=attempt_num,
+                        outcome="response",
+                        duration_seconds=req_duration,
+                        cost_usd=(
+                            float(usage.cost_usd)
+                            if (usage is not None and usage.cost_usd is not None)
+                            else None
+                        ),
+                        provider_turn_index=self._usage_totals.provider_turn_count,
+                        input_tokens=(
+                            usage.input_tokens if usage is not None else None
+                        ),
+                        cached_input_tokens=(
+                            usage.cached_input_tokens if usage is not None else None
+                        ),
+                        output_tokens=(
+                            usage.output_tokens if usage is not None else None
+                        ),
+                        reasoning_output_tokens=(
+                            usage.reasoning_output_tokens
+                            if usage is not None
+                            else None
+                        ),
+                        total_tokens=(
+                            usage.total_tokens if usage is not None else None
+                        ),
+                    )
+                self._sync_context_telemetry()
+                return response
+            except ProviderError as error:
+                last_error = error
+                metadata = error.metadata
                 if self.request_journal is not None:
                     self.request_journal.record(
                         "request_end",
@@ -1283,62 +1412,99 @@ class FamilySessionOrchestrator:
                         trajectory_id=self.run_id,
                         attempt=attempt_num,
                         outcome="error",
-                        duration_seconds=max(0.0, time.monotonic() - req_started),
-                        response_state="unknown",
-                        retryable=False,
+                        duration_seconds=max(0.0, self.clock_fn() - attempt_started),
+                        response_state=metadata.response_state,
+                        retryable=metadata.retryable,
                     )
-                raise
-
-        req_duration = max(0.0, time.monotonic() - req_started)
-        usage = response.metadata.usage
-        self._usage_totals = self._usage_totals.record_turn(usage)
-        if usage is not None:
-            if usage.cost_usd is not None:
-                self._total_cost_usd += float(usage.cost_usd)
-            if usage.input_tokens is not None:
-                observed_in = int(usage.input_tokens)
+                elapsed = max(0.0, self.clock_fn() - request_started)
+                remaining = self.max_retry_seconds - elapsed
+                if self.max_run_seconds is not None:
+                    remaining = min(
+                        remaining, self.max_run_seconds - self._elapsed_seconds()
+                    )
+                base = min(
+                    self.retry_max_delay_seconds,
+                    self.retry_backoff_seconds * (2 ** min(retry_index, 32)),
+                )
+                jitter = self.jitter_fn(base)
                 if (
-                    self._last_observed_input_tokens is not None
-                    and self._pending_tool_bytes_since_last_request > 0
+                    isinstance(jitter, bool)
+                    or not math.isfinite(jitter)
+                    or jitter < 0
                 ):
-                    delta_in = observed_in - self._last_observed_input_tokens
-                    if delta_in > 0:
-                        self.tool_bpt_tracker.update(
-                            self._pending_tool_bytes_since_last_request, delta_in
-                        )
-                self._last_observed_input_tokens = observed_in
-                self._latest_prompt_tokens = observed_in
-                self._pending_tool_bytes_since_last_request = 0
-            else:
-                self._latest_prompt_tokens = _estimate_prompt_tokens(self._messages.prompt)
-        else:
-            self._latest_prompt_tokens = _estimate_prompt_tokens(self._messages.prompt)
-        if self.request_journal is not None:
-            self.request_journal.record(
-                "request_end",
-                node_id="Root",
-                trajectory_id=self.run_id,
-                attempt=attempt_num,
-                outcome="response",
-                duration_seconds=req_duration,
-                cost_usd=(
-                    float(usage.cost_usd)
-                    if (usage is not None and usage.cost_usd is not None)
+                    raise ValueError("retry jitter must be finite and non-negative")
+                delay = max(
+                    min(self.retry_max_delay_seconds, base + jitter),
+                    metadata.retry_after_seconds or 0.0,
+                )
+                reason = (
+                    "not_retryable"
+                    if not metadata.retryable
+                    else "attempt_limit"
+                    if retry_index >= self.max_retries
+                    else "retry_elapsed_limit"
+                    if remaining <= 0
+                    else (
+                        "retry_after_exceeds_budget"
+                        if metadata.retry_after_seconds is not None
+                        else "backoff_exceeds_budget"
+                    )
+                    if delay >= remaining
                     else None
-                ),
-                provider_turn_index=self._usage_totals.provider_turn_count,
-                input_tokens=(usage.input_tokens if usage is not None else None),
-                cached_input_tokens=(
-                    usage.cached_input_tokens if usage is not None else None
-                ),
-                output_tokens=(usage.output_tokens if usage is not None else None),
-                reasoning_output_tokens=(
-                    usage.reasoning_output_tokens if usage is not None else None
-                ),
-                total_tokens=(usage.total_tokens if usage is not None else None),
+                )
+                if reason is not None:
+                    error.stop_reason = reason
+                    raise
+                self.workspace.emit_event(
+                    "provider_retry",
+                    summary=(
+                        f"Provider request rejected ({metadata.kind.value}); "
+                        f"retrying {retry_index + 1}/{self.max_retries} in {delay:g}s"
+                    ),
+                    payload_excerpt={
+                        "retry_index": retry_index + 1,
+                        "max_retries": self.max_retries,
+                        "delay_seconds": delay,
+                        "elapsed_seconds": elapsed,
+                        "remaining_seconds": remaining,
+                        "provider_failure": metadata.model_dump(mode="json"),
+                    },
+                )
+                self._wait_for_retry(
+                    delay,
+                    deadline=request_started + self.max_retry_seconds,
+                    error=error,
+                )
+        raise AssertionError("unreachable provider retry loop")
+
+    def _complete_provider_turn(
+        self,
+        definitions: tuple[LLMToolDefinition, ...],
+        *,
+        tool_choice: str = "auto",
+    ) -> ProviderResponse:
+        effective_choice = (
+            "auto"
+            if (tool_choice == "none" and self._tool_choice_none_refused)
+            else tool_choice
+        )
+        try:
+            return self._complete_with_retry(
+                definitions, tool_choice=effective_choice
             )
-        self._sync_context_telemetry()
-        return response
+        except Exception as error:
+            if effective_choice == "none" and (
+                (
+                    isinstance(error, ProviderError)
+                    and AgentOrchestrator._is_forced_tool_choice_rejection(error)
+                )
+                or not isinstance(
+                    error, (RunBudgetExceeded, RunCancelled, ProviderError)
+                )
+            ):
+                self._tool_choice_none_refused = True
+                return self._complete_with_retry(definitions, tool_choice="auto")
+            raise
 
     def _execute_single_tool(
         self,
@@ -1575,7 +1741,7 @@ class FamilySessionOrchestrator:
                     comp_resp.message.content, expected_rev=self.workspace.rev
                 )
                 break
-            except RunBudgetExceeded:
+            except (RunBudgetExceeded, RunCancelled, ProviderError):
                 raise
             except Exception as error:
                 fallback_reason = f"{type(error).__name__}: {error}"
@@ -2403,6 +2569,13 @@ class FamilySessionOrchestrator:
         max_tool_calls_explicit: bool = False,
         max_total_cost_usd: float | None = None,
         max_run_seconds: float | None = None,
+        max_retries: int = 6,
+        retry_backoff_seconds: float = 10.0,
+        max_retry_seconds: float = 300.0,
+        retry_max_delay_seconds: float = 60.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        jitter_fn: Callable[[float], float] = lambda _: 0.0,
         require_explicit_finalize: bool = False,
         max_no_tool_turns: int = 3,
         hitl_drain_fn: HitlDrainFn | None = None,
@@ -2448,6 +2621,13 @@ class FamilySessionOrchestrator:
             max_tool_calls_explicit=max_tool_calls_explicit,
             max_total_cost_usd=max_total_cost_usd,
             max_run_seconds=max_run_seconds,
+            max_retries=max_retries,
+            retry_backoff_seconds=retry_backoff_seconds,
+            max_retry_seconds=max_retry_seconds,
+            retry_max_delay_seconds=retry_max_delay_seconds,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            jitter_fn=jitter_fn,
             require_explicit_finalize=require_explicit_finalize,
             max_no_tool_turns=max_no_tool_turns,
             hitl_drain_fn=hitl_drain_fn,

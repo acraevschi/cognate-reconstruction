@@ -5,8 +5,9 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
+import json
 import math
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -73,6 +74,57 @@ _CODES = {
 }
 # RESOURCE_EXHAUSTED does not distinguish request/token rate from hard quota.
 _AMBIGUOUS_CODES = {"resource_exhausted", "quota_exhausted"}
+_STRUCTURED_JSON_KEYS = ("code", "status", "type", "details")
+
+
+def _extract_embedded_json_body(error: Exception) -> Mapping[str, Any] | None:
+    """Extract a trailing structured JSON payload embedded in an HTTP error message.
+
+    LiteLLM strips VertexAI/Gemini HTTP response bodies and headers on 429/503/500
+    and appends Google's JSON payload (object or 1-element list) to ``error.message``.
+    Only structured JSON objects carrying ``error`` or structured code/detail keys
+    are returned; free-form prose is never matched or retained.
+    """
+    raw_msg = _get(error, "message")
+    if not isinstance(raw_msg, str) or not raw_msg:
+        return None
+    stripped = raw_msg.rstrip()
+    if not stripped or stripped[-1] not in ("}", "]"):
+        return None
+    decoder = json.JSONDecoder()
+    pos = 0
+    length = len(stripped)
+    while pos < length:
+        brace_idx = stripped.find("{", pos)
+        bracket_idx = stripped.find("[", pos)
+        if brace_idx == -1 and bracket_idx == -1:
+            return None
+        if brace_idx == -1:
+            idx = bracket_idx
+        elif bracket_idx == -1:
+            idx = brace_idx
+        else:
+            idx = min(brace_idx, bracket_idx)
+        try:
+            parsed, end = decoder.raw_decode(stripped, idx)
+        except json.JSONDecodeError:
+            pos = idx + 1
+            continue
+        if end == length:
+            if (
+                isinstance(parsed, list)
+                and len(parsed) == 1
+                and isinstance(parsed[0], Mapping)
+            ):
+                parsed = parsed[0]
+            if isinstance(parsed, Mapping) and (
+                isinstance(parsed.get("error"), Mapping)
+                or any(k in parsed for k in _STRUCTURED_JSON_KEYS)
+            ):
+                return parsed
+            return None
+        pos = idx + 1
+    return None
 
 
 def retry_after_seconds(value, *, now: datetime | None = None) -> float | None:
@@ -127,6 +179,8 @@ def classify_provider_error(error: Exception, *, now: datetime | None = None) ->
             body = response.json()
         except Exception:
             body = None
+    if not isinstance(body, Mapping) and status is not None:
+        body = _extract_embedded_json_body(error)
     structured = _get(body, "error", body) if isinstance(body, Mapping) else {}
     if not isinstance(structured, Mapping):
         structured = {}
@@ -145,7 +199,12 @@ def classify_provider_error(error: Exception, *, now: datetime | None = None) ->
                 retry_hint = retry_after_seconds(value[:-1], now=now)
             elif isinstance(value, Mapping):
                 try:
-                    delay = float(value.get("seconds", 0)) + float(value.get("nanos", 0)) / 1_000_000_000
+                    raw_sec = value.get("seconds", 0)
+                    raw_nanos = value.get("nanos", 0)
+                    delay = (
+                        float(0 if raw_sec is None else raw_sec)
+                        + float(0 if raw_nanos is None else raw_nanos) / 1_000_000_000
+                    )
                     retry_hint = retry_after_seconds(delay, now=now)
                 except (TypeError, ValueError):
                     pass

@@ -1172,7 +1172,7 @@ def test_kv_cache_tool_choice_none_handshake_and_4msg_18k_reset() -> None:
                     raise ProviderError(
                         "tool_choice='none' rejected",
                         metadata=ProviderFailureMetadata(
-                            kind=ProviderFailureKind.INVALID_REQUEST,
+                            kind=ProviderFailureKind.AUTH,
                             http_status=400,
                             structured_code="invalid_argument",
                             retryable=False,

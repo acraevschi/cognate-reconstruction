@@ -53,6 +53,11 @@ from cognate_reconstruction.agent.family_orchestrator import (
 from cognate_reconstruction.agent.orchestrator import (
     AgentLoopLimitError,
     RunBudgetExceeded,
+    RunCancelled,
+)
+from cognate_reconstruction.agent.providers.errors import (
+    ProviderError,
+    normalized_provider_error,
 )
 from cognate_reconstruction.agent.providers.protocol import LLMProvider
 from cognate_reconstruction.agent.schemas import (
@@ -829,6 +834,13 @@ class HierarchicalFamilyOrchestrator:
         max_tool_calls_explicit: bool = False,
         max_total_cost_usd: float | None = None,
         max_run_seconds: float | None = None,
+        max_retries: int = 6,
+        retry_backoff_seconds: float = 10.0,
+        max_retry_seconds: float = 300.0,
+        retry_max_delay_seconds: float = 60.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        jitter_fn: Callable[[float], float] = lambda _: 0.0,
         require_explicit_finalize: bool = True,
         max_no_tool_turns: int = 3,
         intervention_queue: InterventionQueue | None = None,
@@ -854,6 +866,19 @@ class HierarchicalFamilyOrchestrator:
             raise ValueError(
                 f"max_parallel_subsessions must be >= 1, got {max_parallel_subsessions}"
             )
+        if (
+            isinstance(max_retries, bool)
+            or max_retries < 0
+            or isinstance(retry_backoff_seconds, bool)
+            or not math.isfinite(retry_backoff_seconds)
+            or retry_backoff_seconds < 0
+        ):
+            raise ValueError("retry controls must be finite and non-negative")
+        if any(
+            isinstance(v, bool) or not math.isfinite(v) or v <= 0
+            for v in (max_retry_seconds, retry_max_delay_seconds)
+        ):
+            raise ValueError("retry time bounds must be finite and positive")
         self.provider = provider
         self.wordlist_input = wordlist_input
         self.hierarchical_threshold = int(hierarchical_threshold)
@@ -868,6 +893,13 @@ class HierarchicalFamilyOrchestrator:
         self.max_tool_calls_explicit = max_tool_calls_explicit
         self.max_total_cost_usd = max_total_cost_usd
         self.max_run_seconds = max_run_seconds
+        self.max_retries = int(max_retries)
+        self.retry_backoff_seconds = float(retry_backoff_seconds)
+        self.max_retry_seconds = float(max_retry_seconds)
+        self.retry_max_delay_seconds = float(retry_max_delay_seconds)
+        self.sleep_fn = sleep_fn
+        self.clock_fn = clock_fn
+        self.jitter_fn = jitter_fn
         self.require_explicit_finalize = bool(require_explicit_finalize)
         self.max_no_tool_turns = max(1, int(max_no_tool_turns))
         self.intervention_queue = intervention_queue
@@ -905,9 +937,121 @@ class HierarchicalFamilyOrchestrator:
             return self.provider_factory(stage, subsession_id, clade_id, sub_input)
         return self.provider
 
+    def _complete_stage1_with_retry(
+        self,
+        triage_provider: LLMProvider,
+        messages: list[LLMMessage],
+        definitions: tuple[Any, ...],
+        *,
+        run_started: float,
+    ) -> Any:
+        def _check_budget() -> None:
+            if (
+                self.intervention_queue is not None
+                and self.intervention_queue.stop_requested
+            ):
+                raise RunCancelled(
+                    "Hierarchical Stage-1 triage stopped during provider retry backoff"
+                )
+            if self.max_run_seconds is not None:
+                elapsed_run = max(0.0, self.clock_fn() - run_started)
+                if elapsed_run >= self.max_run_seconds:
+                    raise RunBudgetExceeded(
+                        f"Hierarchical session exceeded max_run_seconds ({elapsed_run:.1f}s >= {self.max_run_seconds}s)"
+                    )
+
+        request_started = self.clock_fn()
+        last_error: ProviderError | None = None
+        for retry_index in range(self.max_retries + 1):
+            _check_budget()
+            if (
+                last_error is not None
+                and self.clock_fn() - request_started >= self.max_retry_seconds
+            ):
+                last_error.stop_reason = "retry_elapsed_limit"
+                raise last_error
+            try:
+                try:
+                    request_options: dict[str, Any] = {"tool_choice": "auto"}
+                    if getattr(triage_provider, "supports_timeout_override", False):
+                        remaining_timeout = self.max_retry_seconds - (
+                            self.clock_fn() - request_started
+                        )
+                        if self.max_run_seconds is not None:
+                            remaining_timeout = min(
+                                remaining_timeout,
+                                self.max_run_seconds
+                                - max(0.0, self.clock_fn() - run_started),
+                            )
+                        request_options["timeout_override"] = max(
+                            0.001, remaining_timeout
+                        )
+                    return triage_provider.complete(
+                        messages, definitions, **request_options
+                    )
+                except (TimeoutError, ConnectionError) as error:
+                    raise normalized_provider_error(error) from error
+            except ProviderError as error:
+                last_error = error
+                metadata = error.metadata
+                elapsed = max(0.0, self.clock_fn() - request_started)
+                remaining = self.max_retry_seconds - elapsed
+                if self.max_run_seconds is not None:
+                    remaining = min(
+                        remaining,
+                        self.max_run_seconds - max(0.0, self.clock_fn() - run_started),
+                    )
+                base = min(
+                    self.retry_max_delay_seconds,
+                    self.retry_backoff_seconds * (2 ** min(retry_index, 32)),
+                )
+                jitter = self.jitter_fn(base)
+                if (
+                    isinstance(jitter, bool)
+                    or not math.isfinite(jitter)
+                    or jitter < 0
+                ):
+                    raise ValueError("retry jitter must be finite and non-negative")
+                delay = max(
+                    min(self.retry_max_delay_seconds, base + jitter),
+                    metadata.retry_after_seconds or 0.0,
+                )
+                reason = (
+                    "not_retryable"
+                    if not metadata.retryable
+                    else "attempt_limit"
+                    if retry_index >= self.max_retries
+                    else "retry_elapsed_limit"
+                    if remaining <= 0
+                    else (
+                        "retry_after_exceeds_budget"
+                        if metadata.retry_after_seconds is not None
+                        else "backoff_exceeds_budget"
+                    )
+                    if delay >= remaining
+                    else None
+                )
+                if reason is not None:
+                    error.stop_reason = reason
+                    raise
+                deadline = request_started + self.max_retry_seconds
+                rem_sleep = delay
+                while rem_sleep > 0:
+                    _check_budget()
+                    if self.clock_fn() >= deadline:
+                        error.stop_reason = "retry_elapsed_limit"
+                        raise error
+                    interval = min(rem_sleep, 0.25)
+                    self.sleep_fn(interval)
+                    rem_sleep -= interval
+                _check_budget()
+        raise AssertionError("unreachable stage1 provider retry loop")
+
     def _run_stage1_macro_triage(
         self,
         diagnostics: MacroTriageDiagnostics,
+        *,
+        run_started: float | None = None,
     ) -> tuple[MacroTriagePartition, int, int, float, SessionUsageTotals]:
         """Run Stage-1 Macro-Triage (bounded fresh LLM session or deterministic UPGMA)."""
         sub_prefix = "s" if self.recursion_depth == 0 else f"d{self.recursion_depth + 1}_s"
@@ -947,9 +1091,17 @@ class HierarchicalFamilyOrchestrator:
         stage1_usage = SessionUsageTotals()
         max_stage1_turns = 4
 
+        effective_run_started = (
+            self.clock_fn() if run_started is None else run_started
+        )
         for _ in range(max_stage1_turns):
             turns += 1
-            response = triage_provider.complete(messages, definitions, tool_choice="auto")
+            response = self._complete_stage1_with_retry(
+                triage_provider,
+                messages,
+                definitions,
+                run_started=effective_run_started,
+            )
             usage = getattr(getattr(response, "metadata", None), "usage", None)
             stage1_usage = stage1_usage.record_turn(usage)
             if usage is not None and getattr(usage, "cost_usd", None) is not None:
@@ -1028,6 +1180,13 @@ class HierarchicalFamilyOrchestrator:
             max_tool_calls_explicit=self.max_tool_calls_explicit,
             max_total_cost_usd=self.max_total_cost_usd,
             max_run_seconds=self.max_run_seconds,
+            max_retries=self.max_retries,
+            retry_backoff_seconds=self.retry_backoff_seconds,
+            max_retry_seconds=self.max_retry_seconds,
+            retry_max_delay_seconds=self.retry_max_delay_seconds,
+            sleep_fn=self.sleep_fn,
+            clock_fn=self.clock_fn,
+            jitter_fn=self.jitter_fn,
             require_explicit_finalize=self.require_explicit_finalize,
             max_no_tool_turns=self.max_no_tool_turns,
             enable_ask_linguist=self.enable_ask_linguist,
@@ -1111,7 +1270,7 @@ class HierarchicalFamilyOrchestrator:
 
     def run(self) -> HierarchicalSessionResult:
         """Execute single-session reconstruction (<= threshold) or 3-Stage hierarchical scaling (> threshold)."""
-        started = time.monotonic()
+        started = self.clock_fn()
 
         # --- Fast Path: <= hierarchical_threshold delegates straight to FamilySessionOrchestrator ---
         if len(self.wordlist_input.taxa) <= self.hierarchical_threshold:
@@ -1127,6 +1286,13 @@ class HierarchicalFamilyOrchestrator:
                 max_tool_calls_explicit=self.max_tool_calls_explicit,
                 max_total_cost_usd=self.max_total_cost_usd,
                 max_run_seconds=self.max_run_seconds,
+                max_retries=self.max_retries,
+                retry_backoff_seconds=self.retry_backoff_seconds,
+                max_retry_seconds=self.max_retry_seconds,
+                retry_max_delay_seconds=self.retry_max_delay_seconds,
+                sleep_fn=self.sleep_fn,
+                clock_fn=self.clock_fn,
+                jitter_fn=self.jitter_fn,
                 require_explicit_finalize=self.require_explicit_finalize,
                 max_no_tool_turns=self.max_no_tool_turns,
                 intervention_queue=self.intervention_queue,
@@ -1182,7 +1348,7 @@ class HierarchicalFamilyOrchestrator:
                 total_turn_count=single_res.turn_count,
                 total_tool_call_count=single_res.tool_call_count,
                 total_cost_usd=single_res.total_cost_usd,
-                elapsed_seconds=round(time.monotonic() - started, 4),
+                elapsed_seconds=round(max(0.0, self.clock_fn() - started), 4),
                 usage_totals=single_res.usage_totals,
                 checkpoint_path=cp_path_str,
                 submission_path=sub_path_str,
@@ -1202,7 +1368,7 @@ class HierarchicalFamilyOrchestrator:
         # Stage 1: Macro-Triage
         diagnostics = compute_macro_triage_diagnostics(self.wordlist_input)
         partition, s1_turns, s1_calls, s1_cost, s1_usage = self._run_stage1_macro_triage(
-            diagnostics
+            diagnostics, run_started=started
         )
         partition.validate_covers_taxa(self.wordlist_input.taxon_ids)
         self.triage_partition = partition
@@ -1298,6 +1464,13 @@ class HierarchicalFamilyOrchestrator:
                 max_tool_calls_explicit=self.max_tool_calls_explicit,
                 max_total_cost_usd=self.max_total_cost_usd,
                 max_run_seconds=self.max_run_seconds,
+                max_retries=self.max_retries,
+                retry_backoff_seconds=self.retry_backoff_seconds,
+                max_retry_seconds=self.max_retry_seconds,
+                retry_max_delay_seconds=self.retry_max_delay_seconds,
+                sleep_fn=self.sleep_fn,
+                clock_fn=self.clock_fn,
+                jitter_fn=self.jitter_fn,
                 enable_ask_linguist=self.enable_ask_linguist,
                 ask_linguist_responder=self.ask_linguist_responder,
                 max_ask_linguist_calls=self.max_ask_linguist_calls,
@@ -1332,6 +1505,13 @@ class HierarchicalFamilyOrchestrator:
                 max_tool_calls_explicit=self.max_tool_calls_explicit,
                 max_total_cost_usd=self.max_total_cost_usd,
                 max_run_seconds=self.max_run_seconds,
+                max_retries=self.max_retries,
+                retry_backoff_seconds=self.retry_backoff_seconds,
+                max_retry_seconds=self.max_retry_seconds,
+                retry_max_delay_seconds=self.retry_max_delay_seconds,
+                sleep_fn=self.sleep_fn,
+                clock_fn=self.clock_fn,
+                jitter_fn=self.jitter_fn,
                 require_explicit_finalize=self.require_explicit_finalize,
                 max_no_tool_turns=self.max_no_tool_turns,
                 intervention_queue=self.intervention_queue,
@@ -1398,7 +1578,7 @@ class HierarchicalFamilyOrchestrator:
         audit_path_str: str | None = None
         manifest_path_str: str | None = None
 
-        elapsed_total = round(max(0.0, time.monotonic() - started), 4)
+        elapsed_total = round(max(0.0, self.clock_fn() - started), 4)
         if out_dir is not None:
             cp_path = out_dir / "checkpoint.json"
             _save_workspace_v4_checkpoint(
