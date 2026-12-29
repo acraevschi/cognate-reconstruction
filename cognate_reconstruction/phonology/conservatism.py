@@ -351,11 +351,15 @@ def _prev_vowel_before_penult(word: Sequence[str]) -> str | None:
 
 def _is_predictable_paragoge_peer(cleaned_forms: Sequence[tuple[str, ...]]) -> bool:
     """Return True iff ``cleaned_forms`` exhibits uniform or echo-vowel paragoge word-finally."""
+    n_nonempty = 0
     final_v_counts: Counter[str] = Counter()
     echo_hits = 0
     echo_eligible = 0
     for w in cleaned_forms:
-        if not w or not is_vowel_segment(w[-1]):
+        if not w:
+            continue
+        n_nonempty += 1
+        if not is_vowel_segment(w[-1]):
             continue
         final_v_counts[w[-1]] += 1
         if len(w) >= 3 and is_consonant_segment(w[-2]):
@@ -365,11 +369,23 @@ def _is_predictable_paragoge_peer(cleaned_forms: Sequence[tuple[str, ...]]) -> b
                 if pv == w[-1]:
                     echo_hits += 1
     n_vf = sum(final_v_counts.values())
+    if n_nonempty == 0 or (n_vf / float(n_nonempty)) < 0.70:
+        return False
     if n_vf >= 4 and (max(final_v_counts.values()) / float(n_vf)) >= 0.80:
         return True
     if echo_eligible >= 4 and (echo_hits / float(echo_eligible)) >= 0.78:
         return True
     return False
+
+
+def _edge_aware_dist(a: Sequence[str], b: Sequence[str]) -> float:
+    """Minimum feature NED allowing a single word-final segment drop on either form."""
+    d = sequence_feature_ned(a, b)
+    if len(b) >= 2:
+        d = min(d, sequence_feature_ned(a, b[:-1]))
+    if len(a) >= 2:
+        d = min(d, sequence_feature_ned(a[:-1], b))
+    return d
 
 
 def _are_comparable_length(a: Sequence[str], b: Sequence[str]) -> bool:
@@ -394,7 +410,7 @@ def _is_apocope_exposed_pair(self_w: Sequence[str], peer_w: Sequence[str]) -> bo
     ned_trim = sequence_feature_ned(self_w, peer_trim)
     ned_full = sequence_feature_ned(self_w, peer_w)
     ned_coda_drop = sequence_feature_ned(self_w[:-1], peer_w)
-    if not (ned_trim < ned_full and ned_trim < ned_coda_drop and ned_trim <= 0.40):
+    if not (ned_trim < ned_full and ned_trim < ned_coda_drop and ned_trim <= 0.25):
         return False
     # Require plausible pre-edge stem overlap so unrelated lexical replacements don't false-match.
     if len(peer_w) >= 3:
@@ -460,14 +476,6 @@ def _match_form_pairs_blind(
     nb = len(forms_b)
     if na == 0 or nb == 0:
         return []
-
-    def _edge_aware_dist(a: tuple[str, ...], b: tuple[str, ...]) -> float:
-        d = sequence_feature_ned(a, b)
-        if len(b) >= 2:
-            d = min(d, sequence_feature_ned(a, b[:-1]))
-        if len(a) >= 2:
-            d = min(d, sequence_feature_ned(a[:-1], b))
-        return d
 
     # Fast path: equal-length parallel concept lists (standard across internal callers & tests).
     if na == nb:
@@ -595,12 +603,17 @@ def compute_child_conservatism_reports(
         for tid in ordered_taxa
     }
     shared_slots_by_taxon: dict[str, set[object]] = {tid: set() for tid in ordered_taxa}
+    cog_slots_by_taxon: dict[str, set[object]] = {tid: set() for tid in ordered_taxa}
     apoc_slots_by_taxon: dict[str, set[object]] = {tid: set() for tid in ordered_taxa}
     coda_loss_slots_by_taxon: dict[str, set[object]] = {tid: set() for tid in ordered_taxa}
     anaptyxis_slots_by_taxon: dict[str, set[object]] = {tid: set() for tid in ordered_taxa}
     anaptyxis_peers_by_taxon: dict[str, set[str]] = {tid: set() for tid in ordered_taxa}
     pair_apoc_rate: dict[tuple[str, str], float] = {}
     pair_coda_loss_rate: dict[tuple[str, str], float] = {}
+    pair_cond_apoc_rate: dict[tuple[str, str], float] = {}
+    pair_n_apoc: dict[tuple[str, str], int] = {}
+    pair_n_cog: dict[tuple[str, str], int] = {}
+    pair_non_apoc_codas: dict[tuple[str, str], Counter[str]] = {}
 
     if len(ordered_taxa) >= 2:
         cleaned_by_concept: dict[str, dict[str, tuple[str, ...]]] | None = None
@@ -633,8 +646,11 @@ def compute_child_conservatism_reports(
                         )
                     ]
                 n_comp = 0
+                n_cog = 0
                 n_apoc = 0
                 n_closs = 0
+                n_pvf_cog = 0
+                non_apoc_codas: Counter[str] = Counter()
                 peer_is_paragogic = paragogic_peer.get(peer, False)
                 pair_anap_slots: set[object] = set()
                 pair_anap_v_counts: Counter[str] = Counter()
@@ -645,10 +661,20 @@ def compute_child_conservatism_reports(
                         continue
                     n_comp += 1
                     shared_slots_by_taxon[tid].add(slot_key)
-                    if not peer_is_paragogic and _is_apocope_exposed_pair(wa, wb):
+                    is_apoc = (not peer_is_paragogic) and _is_apocope_exposed_pair(wa, wb)
+                    is_closs = _is_coda_loss_pair(wa, wb)
+                    is_cog = is_apoc or is_closs or (_edge_aware_dist(wa, wb) <= 0.25)
+                    if is_cog:
+                        n_cog += 1
+                        cog_slots_by_taxon[tid].add(slot_key)
+                        if not peer_is_paragogic and is_vowel_segment(wb[-1]):
+                            n_pvf_cog += 1
+                        if not is_apoc and is_consonant_segment(wa[-1]):
+                            non_apoc_codas[wa[-1]] += 1
+                    if is_apoc:
                         n_apoc += 1
                         apoc_slots_by_taxon[tid].add(slot_key)
-                    if _is_coda_loss_pair(wa, wb):
+                    if is_closs:
                         n_closs += 1
                         coda_loss_slots_by_taxon[tid].add(slot_key)
                     ins_vowels = _extract_medial_anaptyxis_vowels(wa, wb)
@@ -660,8 +686,17 @@ def compute_child_conservatism_reports(
                                 pair_anap_echo_elig += 1
                                 if is_echo:
                                     pair_anap_echo_hits += 1
-                pair_apoc_rate[(tid, peer)] = (n_apoc / float(n_comp)) if n_comp > 0 else 0.0
-                pair_coda_loss_rate[(tid, peer)] = (n_closs / float(n_comp)) if n_comp > 0 else 0.0
+                denom = n_cog if n_cog >= min(n_comp, 4) else n_comp
+                pair_apoc_rate[(tid, peer)] = (n_apoc / float(denom)) if denom > 0 else 0.0
+                pair_coda_loss_rate[(tid, peer)] = (n_closs / float(denom)) if denom > 0 else 0.0
+                pair_cond_apoc_rate[(tid, peer)] = (
+                    (n_apoc / float(n_pvf_cog))
+                    if (n_pvf_cog >= 6 and n_apoc >= 3)
+                    else 0.0
+                )
+                pair_n_apoc[(tid, peer)] = n_apoc
+                pair_n_cog[(tid, peer)] = n_cog
+                pair_non_apoc_codas[(tid, peer)] = non_apoc_codas
                 # Mirror _is_predictable_paragoge_peer: only treat medial cluster-breaking
                 # against ``peer`` as epenthetic anaptyxis when the inserted medial vowels
                 # show predictable quality (>= 70% single epenthetic vowel or >= 70% adjacent
@@ -916,19 +951,59 @@ def compute_child_conservatism_reports(
     # any peer whose surface codas were exposed by final-vowel apocope globally (even when
     # comparing against an equal-length syncopated sister where pairwise apocope is 0.0).
     final_apocope_rate_by_taxon: dict[str, float] = {}
+    final_cond_apocope_rate_by_taxon: dict[str, float] = {}
     final_coda_loss_by_taxon: dict[str, float] = {}
+    non_apoc_coda_ent_by_taxon: dict[str, float | None] = {}
     for tid in ordered_taxa:
         n_shared_tid = len(shared_slots_by_taxon[tid])
-        final_apocope_rate_by_taxon[tid] = (
-            (len(apoc_slots_by_taxon[tid]) / float(n_shared_tid))
-            if n_shared_tid > 0
+        n_cog_tid = len(cog_slots_by_taxon[tid])
+        union_denom = n_cog_tid if n_cog_tid >= min(n_shared_tid, 4) else n_shared_tid
+        union_apoc = (
+            (len(apoc_slots_by_taxon[tid]) / float(union_denom))
+            if union_denom > 0
             else 0.0
+        )
+        max_peer_apoc = max(
+            (
+                pair_apoc_rate[(tid, p)]
+                for p in ordered_taxa
+                if p != tid
+                and (pair_n_apoc.get((tid, p), 0) >= 3 or pair_n_cog.get((tid, p), 0) < 8)
+            ),
+            default=0.0,
+        )
+        final_apocope_rate_by_taxon[tid] = max(union_apoc, max_peer_apoc)
+        final_cond_apocope_rate_by_taxon[tid] = max(
+            (pair_cond_apoc_rate.get((tid, p), 0.0) for p in ordered_taxa if p != tid),
+            default=0.0,
         )
         final_coda_loss_by_taxon[tid] = (
-            (len(coda_loss_slots_by_taxon[tid]) / float(n_shared_tid))
-            if n_shared_tid > 0
+            (len(coda_loss_slots_by_taxon[tid]) / float(union_denom))
+            if union_denom > 0
             else 0.0
         )
+        apoc_peers = [
+            p for p in ordered_taxa if p != tid and pair_n_apoc.get((tid, p), 0) >= 3
+        ]
+        if apoc_peers:
+            # Prefer a confirmed vowel-retaining peer (pair_cond_apoc_rate >= 0.40)
+            # over a coda-deleting peer whose eroded vowel-final words inflate raw
+            # n_apoc at lower conditional apocope rate.
+            best_apoc_peer = max(
+                apoc_peers,
+                key=lambda p: (
+                    1 if pair_cond_apoc_rate.get((tid, p), 0.0) >= 0.40 else 0,
+                    pair_cond_apoc_rate.get((tid, p), 0.0)
+                    if pair_cond_apoc_rate.get((tid, p), 0.0) >= 0.40
+                    else pair_apoc_rate.get((tid, p), 0.0),
+                    pair_n_apoc[(tid, p)],
+                ),
+            )
+            non_apoc_coda_ent_by_taxon[tid] = _shannon_entropy(
+                pair_non_apoc_codas[(tid, best_apoc_peer)]
+            )
+        else:
+            non_apoc_coda_ent_by_taxon[tid] = None
 
     min_anap_corrob_peers = max(2, (len(ordered_taxa) - 1) // 3)
     raw_scores: dict[str, float] = {}
@@ -937,6 +1012,8 @@ def compute_child_conservatism_reports(
         p_ent = phoneme_ent_by_taxon[tid]
         eff_p_ent = eff_phoneme_ent_by_taxon[tid]
         c_ent = coda_ent_by_taxon[tid]
+        non_apoc_c_ent = non_apoc_coda_ent_by_taxon[tid]
+        eff_c_ent = min(c_ent, non_apoc_c_ent) if non_apoc_c_ent is not None else c_ent
         c_types = coda_types_by_taxon[tid]
         c_rate = coda_rate_by_taxon[tid]
         m_len = mean_len_by_taxon[tid]
@@ -948,6 +1025,7 @@ def compute_child_conservatism_reports(
         n_apoc_slots = len(apoc_slots_by_taxon[tid])
         n_anap_slots = len(anaptyxis_slots_by_taxon[tid])
         final_apocope_rate = final_apocope_rate_by_taxon[tid]
+        final_cond_apoc = final_cond_apocope_rate_by_taxon[tid]
         final_coda_loss = final_coda_loss_by_taxon[tid]
         raw_medial_anaptyxis_rate = (n_anap_slots / float(n_shared)) if n_shared > 0 else 0.0
         # Gate medial anaptyxis against a single syncopating outlier when K >= 3:
@@ -980,6 +1058,10 @@ def compute_child_conservatism_reports(
                 pair_apoc_rate.get((peer, tid), 0.0),
                 final_apocope_rate_by_taxon[peer],
             )
+            peer_cond_apoc = max(
+                pair_cond_apoc_rate.get((peer, tid), 0.0),
+                final_cond_apocope_rate_by_taxon[peer],
+            )
             peer_eff_cr = max(0.0, coda_rate_by_taxon[peer] - peer_apoc)
             if not (
                 coda_rate_by_taxon[peer] >= 0.20
@@ -1003,6 +1085,7 @@ def compute_child_conservatism_reports(
                     (pair_closs >= 0.20 and pair_closs > peer_apoc)
                     or (
                         peer_apoc < 0.20
+                        and peer_cond_apoc < 0.40
                         and pair_apoc_rate.get((tid, peer), 0.0) < 0.20
                         and m_len <= mean_len_by_taxon[peer] + 0.05
                         and m_v <= mean_v_by_taxon[peer] + 0.15
@@ -1011,9 +1094,14 @@ def compute_child_conservatism_reports(
                             and mean_c_by_taxon[peer] <= m_c + 0.10
                         )
                         and (
-                            eff_cr < 0.75 * peer_eff_cr
+                            (
+                                eff_cr < 0.75 * peer_eff_cr
+                                and pair_closs >= 0.12
+                                and pair_closs > peer_apoc
+                            )
                             or (
-                                rec_coda_types_by_taxon[peer] >= 4
+                                peer_apoc < 0.10
+                                and rec_coda_types_by_taxon[peer] >= 4
                                 and rec_coda_types_by_taxon[tid]
                                 <= int(0.65 * rec_coda_types_by_taxon[peer])
                             )
@@ -1039,8 +1127,14 @@ def compute_child_conservatism_reports(
         # Edge-aligned final-vowel apocope: taxon ends in ...C# where >= 1 non-paragogic
         # sibling ends in matching ...C' V# (unaffected by CVV>CV monophthongization,
         # medial syncope, compounding, prothesis, or paragoge).
-        is_vowel_apocope = (n_apoc_slots >= 3 and final_apocope_rate >= 0.25) or (
-            0 < n_shared < 8 and n_apoc_slots >= 2 and final_apocope_rate >= 0.40
+        is_vowel_apocope = (
+            (n_apoc_slots >= 3 and final_apocope_rate >= 0.25)
+            or (0 < n_shared < 8 and n_apoc_slots >= 2 and final_apocope_rate >= 0.40)
+            or (
+                n_apoc_slots >= 5
+                and final_apocope_rate >= 0.12
+                and final_cond_apoc >= 0.40
+            )
         )
         if is_vowel_apocope:
             flags.append("vowel_apocope")
@@ -1054,12 +1148,19 @@ def compute_child_conservatism_reports(
             if c_rate > 0.0
             else 0.0
         )
+        if is_vowel_apocope:
+            coda_apocope_scale *= max(0.0, 1.0 - final_cond_apoc) ** 2
 
         # Evidence-gated consonant/vowel length credit:
         # - Preserve full 0.45 weight on retained consonants AND vowels (so vowel apocope is
         #   properly penalized relative to vowel-retaining sisters), while attenuating surplus
         #   consonants only by apocope exposure and surplus vowels by medial anaptyxis/paragoge.
-        m_c_eff = m_c - max(0.0, m_c - med_c) * min(1.0, final_apocope_rate / 0.25)
+        apoc_c_atten = (
+            min(1.0, max(final_apocope_rate / 0.25, final_cond_apoc / 0.50))
+            if is_vowel_apocope
+            else min(1.0, final_apocope_rate / 0.25)
+        )
+        m_c_eff = m_c - max(0.0, m_c - med_c) * apoc_c_atten
         v_ins_signal = (
             1.0
             if paragogic_peer.get(tid, False)
@@ -1072,7 +1173,7 @@ def compute_child_conservatism_reports(
 
         score = (
             eff_p_ent
-            + 0.85 * coda_apocope_scale * c_ent
+            + 0.85 * coda_apocope_scale * eff_c_ent
             + 0.45 * (m_c_eff + m_v_eff)
             - 2.2 * collapse
             - 0.35 * len(flags)

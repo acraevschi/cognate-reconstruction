@@ -509,11 +509,15 @@ def test_substance_critic_emits_eroding_witness_when_strictly_cleaner_sister_exi
 
 
 def test_substance_critic_replay_run1_and_run2_eroding_residue_witness() -> None:
-    """Run 1 Root clears bogus eroding_residue_witness; Run 2 Root keeps genuine clean-L02 advisory."""
+    """Run 1 Root detects apocopated Proto_East recommending clean L08; Run 2 Root keeps clean-L02 advisory."""
     ws1, _ = _load_v2_workspace("run1_v2_div1_fusional_iso_10l")
     rep1 = evaluate_real_run_substance_v2(ws1)
     erw1 = [f for f in rep1.findings if f.check_kind == "eroding_residue_witness"]
-    assert erw1 == []
+    assert len(erw1) == 1
+    assert erw1[0].node_id == "Root"
+    assert erw1[0].subject_id == "Proto_East"
+    assert erw1[0].evidence["selected_erosion_flags"] == ["vowel_apocope"]
+    assert erw1[0].evidence["recommended_witness"] == "L08"
 
     ws2, _ = _load_v2_workspace("run2_v2_div2_sprachbund_10l")
     rep2 = evaluate_real_run_substance_v2(ws2)
