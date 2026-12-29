@@ -3033,6 +3033,25 @@ def propose_clade(
         if consistency["alternative_clade_suggestions"]
         else None
     )
+    net_w = round(
+        consistency["consistent_weighted_score"]
+        - consistency["conflicting_weighted_score"],
+        2,
+    )
+    if net_w > 0.0:
+        consistency_verdict = "net_positive"
+        consistency_advisory = (
+            "Positive net synapomorphy support (net_weighted_score > 0). "
+            "Verify with test_clade_consistency before committing its proto-lexicon."
+        )
+    else:
+        consistency_verdict = "conflict_dominated"
+        consistency_advisory = (
+            "Cross-branch conflicts outweigh or equal consistent synapomorphies "
+            "(net_weighted_score <= 0). Run test_clade_consistency to check whether "
+            "unquarantined borrowings explain the conflicts; otherwise call "
+            "dissolve_clade immediately and preserve an honest polytomy."
+        )
     quick_preview = {
         "consistent_synapomorphy_count": len(consistency["consistent_synapomorphies"]),
         "consistent_witness_count": consistency["consistent_witness_total"],
@@ -3040,11 +3059,9 @@ def propose_clade(
         "cross_branch_conflict_count": consistency["total_cross_branch_conflict_patterns"],
         "conflicting_witness_count": consistency["conflicting_witness_total"],
         "conflicting_weighted_score": consistency["conflicting_weighted_score"],
-        "net_weighted_score": round(
-            consistency["consistent_weighted_score"]
-            - consistency["conflicting_weighted_score"],
-            2,
-        ),
+        "net_weighted_score": net_w,
+        "consistency_verdict": consistency_verdict,
+        "consistency_advisory": consistency_advisory,
         "chronology_violation_count": len(consistency["chronology_prefix_violations"]),
         "top_suggested_partition": top_alt,
     }
@@ -3326,6 +3343,9 @@ def _audit_single_clade(
     conflicting_weighted_total = round(
         sum(x["weighted_specificity"] * x["support"] for x in conflicts), 2
     )
+    net_weighted_total = round(
+        consistent_weighted_total - conflicting_weighted_total, 2
+    )
 
     return {
         "rev": snap.rev,
@@ -3340,8 +3360,148 @@ def _audit_single_clade(
         "conflicts_truncated": len(conflicts) > max_conflicts,
         "conflicting_witness_total": conflicting_witness_total,
         "conflicting_weighted_score": conflicting_weighted_total,
+        "net_weighted_score": net_weighted_total,
         "chronology_prefix_violations": chronology_violations,
         "alternative_clade_suggestions": alternatives,
+    }
+
+
+def _score_candidate_clade_exact(
+    ingroup_tips: frozenset[str],
+    outgroup_tips: frozenset[str],
+    tip_to_direct_child: Mapping[str, str],
+    patterns: Sequence[_CorrespondencePattern],
+) -> dict[str, Any]:
+    """Score a candidate clade with exact Buneman conflict and 3-regime Fitch synapomorphy logic.
+
+    Matches ``_audit_single_clade`` 1-for-1 so candidate net scores at ``Root`` align exactly
+    with the audit produced after ``propose_clade``.
+    """
+    n_total_tips = max(1, len(ingroup_tips) + len(outgroup_tips))
+    consistent_witness_total = 0
+    consistent_weighted_sum = 0.0
+    conflicting_witness_total = 0
+    conflicting_weighted_sum = 0.0
+    fitch_savings_total = 0
+    coverage_weighted_sum = 0.0
+    supporting_patterns: list[tuple[float, int, str]] = []
+
+    for pat in patterns:
+        in_att_nn = frozenset(
+            t for t in ingroup_tips if pat.reflexes.get(t) is not None
+        )
+        out_att_nn = frozenset(
+            t for t in outgroup_tips if pat.reflexes.get(t) is not None
+        )
+        if len(in_att_nn) < 2 or len(out_att_nn) < 1:
+            continue
+
+        in_non_null = {pat.reflexes[t] for t in in_att_nn if pat.reflexes[t] is not None}
+        out_non_null = {pat.reflexes[t] for t in out_att_nn if pat.reflexes[t] is not None}
+
+        if len(in_non_null | out_non_null) <= 1:
+            continue
+
+        shared_states = in_non_null & out_non_null
+        if len(shared_states) >= 2:
+            conf_spec = round(pat.specificity_bits, 2)
+            conflicting_witness_total += pat.support
+            conflicting_weighted_sum += conf_spec * pat.support
+            continue
+
+        if not shared_states:
+            in_direct_children = {tip_to_direct_child[t] for t in in_att_nn}
+            if len(in_direct_children) < 2:
+                continue
+
+            c_in = Counter(
+                pat.reflexes[t] for t in in_att_nn if pat.reflexes[t] is not None
+            )
+            c_out = Counter(
+                pat.reflexes[t] for t in out_att_nn if pat.reflexes[t] is not None
+            )
+            max_i = max(c_in.values())
+            max_o = max(c_out.values())
+            delta_fitch = max(0, max_i + max_o - 1 - max(max_i, max_o))
+
+            mode_states = [s for s, cnt in c_in.items() if cnt == max_i]
+            mode_spans_2_children = any(
+                len(
+                    {
+                        tip_to_direct_child[t]
+                        for t in in_att_nn
+                        if pat.reflexes[t] == ms
+                    }
+                )
+                >= 2
+                for ms in mode_states
+            )
+
+            in_len_stripped = {_strip_length_mark(s) for s in in_non_null}
+            out_len_stripped = {_strip_length_mark(s) for s in out_non_null}
+            is_close_alloph = (
+                len(in_non_null) >= 2
+                and _are_close_allophones(in_non_null)
+                and not (in_len_stripped & out_len_stripped)
+            )
+            eff_delta_fitch = (
+                max(delta_fitch, max(0, min(len(in_att_nn), max_o) - 1))
+                if is_close_alloph
+                else delta_fitch
+            )
+
+            admitted = False
+            is_unpolarized_single_outgroup = False
+            if (delta_fitch >= 1 and mode_spans_2_children) or (
+                is_close_alloph and eff_delta_fitch >= 1
+            ):
+                admitted = True
+                is_unpolarized_single_outgroup = False
+            elif len(outgroup_tips) == 1 and (len(in_non_null) == 1 or is_close_alloph):
+                admitted = True
+                is_unpolarized_single_outgroup = False
+            elif (
+                len(outgroup_tips) >= 2
+                and len(out_att_nn) == 1
+                and len(in_non_null) == 1
+            ):
+                admitted = True
+                is_unpolarized_single_outgroup = True
+
+            if not admitted:
+                continue
+
+            eff_spec = round(
+                pat.specificity_bits * (0.25 if is_unpolarized_single_outgroup else 1.0),
+                2,
+            )
+            pat_weight = eff_spec * pat.support
+            consistent_witness_total += pat.support
+            consistent_weighted_sum += pat_weight
+            fitch_savings_total += (
+                eff_delta_fitch
+                if is_unpolarized_single_outgroup
+                else max(1, eff_delta_fitch)
+            ) * pat.support
+            coverage = (len(in_att_nn) + len(out_att_nn)) / float(n_total_tips)
+            coverage_weighted_sum += coverage * pat.support
+            supporting_patterns.append((pat_weight, pat.support, pat.pattern_id))
+
+    cons_w = round(consistent_weighted_sum, 2)
+    conf_w = round(conflicting_weighted_sum, 2)
+    net_w = round(cons_w - conf_w, 2)
+    mean_cov = round(coverage_weighted_sum / max(1, consistent_witness_total), 3)
+    supporting_patterns.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    supporting_pids = [pid for _, _, pid in supporting_patterns]
+    return {
+        "consistent_weighted_score": cons_w,
+        "conflicting_weighted_score": conf_w,
+        "net_weighted_score": net_w,
+        "consistent_witness_count": consistent_witness_total,
+        "conflicting_witness_count": conflicting_witness_total,
+        "fitch_savings_total": fitch_savings_total,
+        "mean_coverage": mean_cov,
+        "supporting_pattern_ids": supporting_pids,
     }
 
 
@@ -3352,11 +3512,14 @@ def _discover_root_candidate_clades(
     collapsed_subclades: Sequence[str] = (),
     only_direct_root_children: bool = False,
 ) -> list[dict[str, Any]]:
-    """Rank ungrouped candidate clades at 'Root' by Fitch step-savings & coverage normalization.
+    """Rank ungrouped candidate clades at 'Root' by exact net-Fitch score.
 
-    Scores ALL non-majority non-null states across ``by_state.items()`` (never breaking on
-    the first state, strictly excluding ``None``), operating over collapsed committed
-    subclades + remaining leaves.
+    Harvests nontrivial bipartitions across ALL non-null states (including majority
+    states and close-allophone complements), enforces ``2 <= |C| <= K - 2`` for
+    ``K >= 4`` and ``|C| == 2`` for ``K == 3`` (never admitting trivial ``(K-1) | 1``
+    pendant splits on ``K >= 4``), deduplicates canonical bipartitions, scores each
+    candidate using exact Buneman conflict + 3-regime synapomorphy logic, filters
+    strictly to ``net_weighted_score > 0.0``, and returns the top 5 candidates.
     """
     snap = workspace.current_snapshot
     root_children = snap.nodes["Root"].children
@@ -3383,10 +3546,47 @@ def _discover_root_candidate_clades(
         _collect_root_tips(rc, rc)
 
     operational_tips = frozenset(tip_to_root_child.keys())
-    n_total_tips = max(1, len(operational_tips))
     root_children_set = frozenset(root_children)
+    k_units = len(root_children_set) if only_direct_root_children else len(operational_tips)
+    if k_units < 3:
+        return []
 
-    split_tally: dict[tuple[tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
+    candidate_bipartitions: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+
+    def _record_raw_split(
+        raw_group: frozenset[str],
+        raw_comp: frozenset[str],
+    ) -> None:
+        if only_direct_root_children:
+            cand_units = frozenset(tip_to_root_child[t] for t in raw_group)
+            comp_att_units = frozenset(tip_to_root_child[t] for t in raw_comp)
+            if cand_units & comp_att_units:
+                return
+            other_units = root_children_set - cand_units
+        else:
+            cand_units = raw_group
+            other_units = operational_tips - cand_units
+
+        if k_units == 3:
+            if len(cand_units) == 2 and len(other_units) == 1:
+                canon = (tuple(sorted(cand_units)), tuple(sorted(other_units)))
+            elif len(cand_units) == 1 and len(other_units) == 2:
+                canon = (tuple(sorted(other_units)), tuple(sorted(cand_units)))
+            else:
+                return
+        else:
+            if len(cand_units) < 2 or len(other_units) < 2:
+                return
+            sa = tuple(sorted(cand_units))
+            sb = tuple(sorted(other_units))
+            if len(sa) < len(sb):
+                canon = (sa, sb)
+            elif len(sb) < len(sa):
+                canon = (sb, sa)
+            else:
+                canon = (sa, sb) if sa < sb else (sb, sa)
+        candidate_bipartitions.add(canon)
+
     for pat in patterns:
         if pat.specificity_bits <= 0.0:
             continue
@@ -3399,100 +3599,143 @@ def _discover_root_candidate_clades(
         if len(by_state) < 2 or len(att_nn) < 3:
             continue
 
-        max_state_cnt = max(len(ts) for ts in by_state.values())
-        largest_states = [s for s, ts in by_state.items() if len(ts) == max_state_cnt]
-        if len(largest_states) == 1:
-            candidate_states = [
-                s for s, ts in by_state.items() if s != largest_states[0] and len(ts) >= 2
-            ]
-        else:
-            candidate_states = [s for s, ts in by_state.items() if len(ts) >= 2]
-
-        coverage = len(att_nn) / float(n_total_tips)
-        for sv in sorted(candidate_states):
-            cand_taxa = frozenset(by_state[sv])
+        for sv in sorted(by_state.keys()):
+            ts = by_state[sv]
+            cand_taxa = frozenset(ts)
             comp_taxa = frozenset(att_nn - cand_taxa)
             if not comp_taxa:
                 continue
+
             max_i = len(cand_taxa)
             max_o = max((len(by_state[s]) for s in by_state if s != sv), default=0)
             delta_fitch = max(0, min(max_i, max_o) - 1)
-            if delta_fitch < 1 and not (n_total_tips == 3 and max_i == 2 and max_o == 1):
-                continue
 
-            if only_direct_root_children:
-                cand_rc = frozenset(tip_to_root_child[t] for t in cand_taxa)
-                comp_rc = frozenset(tip_to_root_child[t] for t in comp_taxa)
-                if cand_rc & comp_rc:
-                    continue
-                if len(cand_rc) < 2 or len(cand_rc) >= len(root_children_set):
-                    continue
-                sa = tuple(sorted(cand_rc))
-                sb = tuple(sorted(root_children_set - cand_rc))
-            else:
-                sa = tuple(sorted(cand_taxa))
-                sb = tuple(sorted(operational_tips - cand_taxa))
-                if len(sa) < 2 or len(sb) < 1:
-                    continue
-
-            if len(sa) < len(sb):
-                canon = (sa, sb)
-            elif len(sb) < len(sa):
-                canon = (sb, sa)
-            else:
-                canon = (sa, sb) if sa < sb else (sb, sa)
-
-            entry = split_tally.setdefault(
-                canon,
-                {
-                    "side_a": canon[0],
-                    "side_b": canon[1],
-                    "witness_count": 0,
-                    "weighted_specificity": 0.0,
-                    "fitch_savings_total": 0,
-                    "coverage_weighted_sum": 0.0,
-                    "pattern_ids": [],
-                },
+            comp_states = {s for s in by_state if s != sv}
+            comp_is_close_alloph = (
+                len(comp_taxa) >= 2
+                and len(comp_states) >= 2
+                and _are_close_allophones(comp_states)
+                and not (
+                    {_strip_length_mark(sv)}
+                    & {_strip_length_mark(s) for s in comp_states}
+                )
             )
-            if pat.pattern_id not in entry["pattern_ids"]:
-                entry["witness_count"] += pat.support
-                entry["weighted_specificity"] += pat.specificity_bits * pat.support * coverage
-                entry["fitch_savings_total"] += max(1, delta_fitch) * pat.support
-                entry["coverage_weighted_sum"] += coverage * pat.support
-                entry["pattern_ids"].append(pat.pattern_id)
+            comp_eff_delta_fitch = (
+                max(0, min(len(comp_taxa), max_i) - 1)
+                if comp_is_close_alloph
+                else 0
+            )
+
+            if len(cand_taxa) >= 2 and (
+                delta_fitch >= 1
+                or k_units == 3
+                or (comp_is_close_alloph and comp_eff_delta_fitch >= 1)
+            ):
+                _record_raw_split(cand_taxa, comp_taxa)
+
+            if comp_is_close_alloph and (
+                comp_eff_delta_fitch >= 1 or k_units == 3
+            ):
+                _record_raw_split(comp_taxa, cand_taxa)
+
+    tip_to_direct_child_for_scoring = (
+        tip_to_root_child
+        if only_direct_root_children
+        else {t: t for t in operational_tips}
+    )
+
+    def _side_tips(side: tuple[str, ...]) -> frozenset[str]:
+        if only_direct_root_children:
+            side_set = frozenset(side)
+            return frozenset(
+                t for t in operational_tips if tip_to_root_child[t] in side_set
+            )
+        return frozenset(side)
+
+    scored_candidates: list[dict[str, Any]] = []
+    for side_a, side_b in sorted(candidate_bipartitions):
+        in_a = _side_tips(side_a)
+        out_a = operational_tips - in_a
+        score_a = _score_candidate_clade_exact(
+            in_a, out_a, tip_to_direct_child_for_scoring, patterns
+        )
+        chosen_clade = side_a
+        chosen_outgroup = side_b
+        chosen_score = score_a
+
+        if k_units >= 4 and len(side_a) == len(side_b):
+            in_b = _side_tips(side_b)
+            out_b = operational_tips - in_b
+            score_b = _score_candidate_clade_exact(
+                in_b, out_b, tip_to_direct_child_for_scoring, patterns
+            )
+            if (
+                score_b["net_weighted_score"],
+                score_b["consistent_weighted_score"],
+            ) > (
+                score_a["net_weighted_score"],
+                score_a["consistent_weighted_score"],
+            ):
+                chosen_clade = side_b
+                chosen_outgroup = side_a
+                chosen_score = score_b
+
+        if chosen_score["net_weighted_score"] <= 0.0:
+            continue
+
+        scored_candidates.append(
+            {
+                "chosen_clade": chosen_clade,
+                "chosen_outgroup": chosen_outgroup,
+                **chosen_score,
+            }
+        )
+
+    scored_candidates.sort(
+        key=lambda x: (
+            -x["net_weighted_score"],
+            -x["consistent_weighted_score"],
+            -x["fitch_savings_total"],
+            len(x["chosen_clade"]),
+            x["chosen_clade"],
+        )
+    )
 
     suggestions: list[dict[str, Any]] = []
-    for part in sorted(
-        split_tally.values(),
-        key=lambda x: (
-            -x["weighted_specificity"],
-            -x["fitch_savings_total"],
-            -x["witness_count"],
-            x["side_a"],
-        ),
-    )[:5]:
-        sa = ", ".join(part["side_a"])
-        sb = ", ".join(part["side_b"])
-        pids = ", ".join(part["pattern_ids"][:6])
-        mean_cov = round(
-            part["coverage_weighted_sum"] / max(1, part["witness_count"]), 3
-        )
+    for part in scored_candidates[:5]:
+        chosen_clade = part["chosen_clade"]
+        chosen_outgroup = part["chosen_outgroup"]
+        sa = ", ".join(chosen_clade)
+        sb = ", ".join(chosen_outgroup)
+        pids = ", ".join(part["supporting_pattern_ids"][:6])
+        cons_w = part["consistent_weighted_score"]
+        conf_w = part["conflicting_weighted_score"]
+        net_w = part["net_weighted_score"]
+        cons_wit = part["consistent_witness_count"]
+        conf_wit = part["conflicting_witness_count"]
+        mean_cov = part["mean_coverage"]
         prefix = (
             "Candidate super-clade"
             if only_direct_root_children
             else "Ungrouped flat-polytomy split"
         )
         item: dict[str, Any] = {
-            "partition": [list(part["side_a"]), list(part["side_b"])],
-            "candidate_clade": list(part["side_a"]),
-            "resolves_conflicting_witnesses": part["witness_count"],
-            "weighted_specificity_score": round(part["weighted_specificity"], 2),
+            "partition": [list(chosen_clade), list(chosen_outgroup)],
+            "candidate_clade": list(chosen_clade),
+            "consistent_weighted_score": cons_w,
+            "conflicting_weighted_score": conf_w,
+            "net_weighted_score": net_w,
+            "consistent_witness_count": cons_wit,
+            "conflicting_witness_count": conf_wit,
             "fitch_savings_total": part["fitch_savings_total"],
             "mean_coverage": mean_cov,
-            "supporting_pattern_ids": part["pattern_ids"],
+            "supporting_pattern_ids": part["supporting_pattern_ids"],
+            "weighted_specificity_score": net_w,
+            "resolves_conflicting_witnesses": cons_wit,
             "summary": (
-                f"{prefix} ({sa}) vs. ({sb}) supported by {part['witness_count']} "
-                f"Fitch-informative witnesses ({pids}; mean_cov={mean_cov:.2f})."
+                f"{prefix} ({sa}) vs. ({sb}): net=+{net_w:.2f} "
+                f"(syn={cons_w:.2f} [{cons_wit}w], conf={conf_w:.2f} [{conf_wit}w]; "
+                f"{pids}; mean_cov={mean_cov:.2f})."
             ),
         }
         if only_direct_root_children:
@@ -3607,8 +3850,8 @@ def test_clade_consistency(
         )
         all_alts.sort(
             key=lambda x: (
-                -x["weighted_specificity_score"],
-                -x["resolves_conflicting_witnesses"],
+                -x.get("net_weighted_score", x["weighted_specificity_score"]),
+                -x.get("consistent_witness_count", x["resolves_conflicting_witnesses"]),
                 x.get("for_clade_id", ""),
                 tuple(tuple(side) for side in x["partition"]),
             )
@@ -3617,6 +3860,12 @@ def test_clade_consistency(
             r["total_cross_branch_conflict_patterns"] for r in per_clade.values()
         )
         returned_conf = all_conf[:max_conflicts]
+        total_consistent_weighted = round(
+            sum(r["consistent_weighted_score"] for r in per_clade.values()), 2
+        )
+        total_conflicting_weighted = round(
+            sum(r["conflicting_weighted_score"] for r in per_clade.values()), 2
+        )
         return {
             "rev": snap.rev,
             "node_id": "Root",
@@ -3625,21 +3874,20 @@ def test_clade_consistency(
             "audited_clade_ids": internal_clades,
             "consistent_synapomorphies": all_syn,
             "consistent_witness_total": sum(r["consistent_witness_total"] for r in per_clade.values()),
-            "consistent_weighted_score": round(
-                sum(r["consistent_weighted_score"] for r in per_clade.values()), 2
-            ),
+            "consistent_weighted_score": total_consistent_weighted,
             "cross_branch_conflicts": returned_conf,
             "total_cross_branch_conflict_patterns": total_conflict_patterns,
             "conflicts_truncated": total_conflict_patterns > len(returned_conf),
             "conflicting_witness_total": sum(r["conflicting_witness_total"] for r in per_clade.values()),
-            "conflicting_weighted_score": round(
-                sum(r["conflicting_weighted_score"] for r in per_clade.values()), 2
+            "conflicting_weighted_score": total_conflicting_weighted,
+            "net_weighted_score": round(
+                total_consistent_weighted - total_conflicting_weighted, 2
             ),
             "chronology_prefix_violations": all_chron,
             "alternative_clade_suggestions": all_alts[:5],
         }
 
-    # Flat root polytomy (rev=0, no clades yet): score all non-majority states by Fitch savings & coverage
+    # Flat root polytomy (rev=0, no clades yet): rank nontrivial splits by exact net-Fitch score
     suggestions = _discover_root_candidate_clades(
         workspace,
         raw_patterns,
@@ -3661,6 +3909,7 @@ def test_clade_consistency(
         "conflicts_truncated": False,
         "conflicting_witness_total": 0,
         "conflicting_weighted_score": 0.0,
+        "net_weighted_score": 0.0,
         "chronology_prefix_violations": [],
         "alternative_clade_suggestions": suggestions,
     }
