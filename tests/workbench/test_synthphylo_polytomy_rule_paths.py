@@ -474,8 +474,9 @@ def test_shared_prefix_rule_deduplication_no_double_fp_and_parallel_matches() ->
     assert ov_b.precision == pytest.approx(0.0)
     assert rep_bogus.rules_chronology.per_operation["substitute"].false_positives == 1
 
-    # 2b. Shared-prefix rule matching parallel innovations on BOTH N01->tL02 AND N01->tL03:
-    #     1 submitted rule matches 2 true parallel rules -> P=1.0, R=1.0, F1=1.0, TP=2, FP=0, FN=0.
+    # 2b. Shared-prefix rule on false clade Proto_13 against two independent parallel
+    #     innovations (N01->tL02 and N01->tL03): pinned to at most 1 true rule so a false
+    #     homoplasy clade cannot claim 2x recall from 1 rule -> P=1.0, R=0.5, F1=2/3, TP=1, FP=0, FN=1.
     parallel_rules = (
         SynthPhyloBranchRule(
             rule_id="R_PAR_L02",
@@ -521,11 +522,11 @@ def test_shared_prefix_rule_deduplication_no_double_fp_and_parallel_matches() ->
     rep_par = evaluate_synthphylo_reconstruction(truth_par, par_sub)
     ov_p = rep_par.rules_chronology.rule_extension_overall
     assert ov_p.precision == pytest.approx(1.0)
-    assert ov_p.recall == pytest.approx(1.0)
-    assert ov_p.f1 == pytest.approx(1.0)
-    assert ov_p.true_positives == 2
+    assert ov_p.recall == pytest.approx(0.5)
+    assert ov_p.f1 == pytest.approx(2.0 / 3.0)
+    assert ov_p.true_positives == 1
     assert ov_p.false_positives == 0
-    assert ov_p.false_negatives == 0
+    assert ov_p.false_negatives == 1
     for op_prf in rep_par.rules_chronology.per_operation.values():
         assert 0.0 <= op_prf.precision <= 1.0
         assert 0.0 <= op_prf.recall <= 1.0

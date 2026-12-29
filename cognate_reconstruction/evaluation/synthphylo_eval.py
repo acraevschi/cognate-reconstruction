@@ -34,6 +34,8 @@ from cognate_reconstruction.evaluation.synthphylo_rules import (
     PrecisionRecallF1,
     RuleChronologyEvaluation,
     RuleFormChange,
+    _effective_truth_rules_and_extensions,
+    _extract_step_changes,
     compute_prf,
     evaluate_branch_rules_axis,
     feature_normalized_edit_distance,
@@ -152,6 +154,7 @@ class SynthPhyloRunSubmission(WorkbenchModel):
     dataset_id: NonEmptyStr
     inferred_newick: NonEmptyStr
     root_ambiguity_declared: bool = False
+    declared_ambiguities: tuple[str, ...] = ()
     branch_rules: tuple[InferredBranchRule, ...] = ()
     node_proto_forms: dict[NonEmptyStr, dict[NonEmptyStr, tuple[NonEmptyStr, ...]]] = (
         Field(default_factory=dict)
@@ -176,6 +179,13 @@ class SynthPhyloRunSubmission(WorkbenchModel):
     orthography_emendations: tuple[InferredOrthographyEmendation, ...] = ()
     promoted_proto_revisions: tuple[InferredPromotedProtoRevision, ...] = ()
     include_paradigms: bool = False
+
+    @field_validator("declared_ambiguities", mode="before")
+    @classmethod
+    def _coerce_declared_ambiguities(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            return tuple(value)
+        return value
 
     @field_validator("node_proto_forms", "forward_leaf_predictions", mode="after")
     @classmethod
@@ -1392,6 +1402,10 @@ def _evaluate_branch_rules_with_chains(
                 )
                 composed_pos += 1
 
+    chain_orig_key_map: dict[tuple[str, str], tuple[str, str, str]] = {
+        k: (ir.parent_id, ir.child_id, ir.rule_id)
+        for k, ir in synth_to_orig.items()
+    }
     raw_eval = evaluate_branch_rules_axis(
         truth=truth,
         inferred_rules=tuple(composed_rules),
@@ -1400,6 +1414,7 @@ def _evaluate_branch_rules_with_chains(
         matched_node_map=matched_node_map,
         forward_leaf_predictions=forward_leaf_predictions,
         match_threshold=match_threshold,
+        chain_orig_key_map=chain_orig_key_map,
     )
 
     # Map synthetic composed matches back to original submission edges/IDs and deduplicate
@@ -1493,24 +1508,11 @@ def _evaluate_branch_rules_with_chains(
                 f"{orig_branch_str}:{orig_ir.rule_id}", mapped_t
             )
 
-    unobservable_true_keys: set[tuple[str, str]] = set()
-    if truth.rule_extensions is not None:
-        ext_map = {
-            (rec.branch_id, rec.rule_id): rec
-            for rec in truth.rule_extensions.rule_extensions
-        }
-        unobservable_true_keys = {
-            (tr.branch_id, tr.rule_id)
-            for tr in truth.branch_rules.rules
-            if (
-                (rec := ext_map.get((tr.branch_id, tr.rule_id))) is not None
-                and rec.citation_extension_triples is not None
-                and len(rec.citation_extension_triples) == 0
-            )
-        }
+    eff_truth = _effective_truth_rules_and_extensions(truth)
+    unobservable_true_keys: set[tuple[str, str]] = set(eff_truth.unobservable_true_keys)
     all_true_keys = {
         (tr.branch_id, tr.rule_id)
-        for tr in truth.branch_rules.rules
+        for tr in eff_truth.rules
         if (tr.branch_id, tr.rule_id) not in unobservable_true_keys
     }
     seg_orig_inferred = [
@@ -1527,7 +1529,7 @@ def _evaluate_branch_rules_with_chains(
     )
 
     true_by_op: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    for tr in truth.branch_rules.rules:
+    for tr in eff_truth.rules:
         if (tr.branch_id, tr.rule_id) not in unobservable_true_keys:
             true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
     inf_by_op: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
@@ -1546,14 +1548,14 @@ def _evaluate_branch_rules_with_chains(
 
     nat_f1_mean = statistics.fmean(nat_class_f1s) if nat_class_f1s else None
 
-    # Remap post-Hungarian coalesced matches and constituent rule maps back to original submission edges/IDs
-    remapped_coalesced_matches: list[CoalescedRuleMatch] = []
-    coalesced_matched_true_keys: set[tuple[str, str]] = set()
-    coalesced_matched_orig_inf_keys: set[tuple[str, str, str]] = set()
-    coalesced_distinct_units: set[frozenset[tuple[str, str, str]]] = set()
-    best_c_qual_map: dict[str, tuple[float, str]] = {}
-    best_c_bare_map: dict[str, tuple[float, str]] = {}
-
+    # Remap post-Hungarian coalesced matches and constituent rule maps back to original submission
+    # edges/IDs, deduplicating exact (true_branch, true_rule_id, orig_unit_keys) entries across
+    # shared ancestor chains and preventing any orig_key overlap across distinct units for the
+    # same (true_branch, true_rule_id) so no orig_key is double-counted in coalesced_distinct_units.
+    dedup_coalesced: dict[
+        tuple[str, str, frozenset[tuple[str, str, str]]],
+        tuple[CoalescedRuleMatch, list[tuple[InferredBranchRule, int]]],
+    ] = {}
     for cm in raw_eval.coalesced_matches:
         mapped_constituents: list[tuple[InferredBranchRule, int]] = []
         for synth_rid, ord_idx in zip(
@@ -1577,25 +1579,91 @@ def _evaluate_branch_rules_with_chains(
                 "constituent_orders": orig_orders,
             }
         )
-        remapped_coalesced_matches.append(remapped_cm)
-        t_key = (cm.true_branch, cm.true_rule_id)
-        coalesced_matched_true_keys.add(t_key)
         unit_keys = frozenset(
             (ir.parent_id, ir.child_id, ir.rule_id) for ir, _ in mapped_constituents
         )
+        c_dedup_key = (cm.true_branch, cm.true_rule_id, unit_keys)
+        existing_c = dedup_coalesced.get(c_dedup_key)
+        if existing_c is None or (
+            remapped_cm.similarity > existing_c[0].similarity
+            or (
+                remapped_cm.similarity == existing_c[0].similarity
+                and (remapped_cm.constituent_orders, remapped_cm.inferred_branch)
+                < (existing_c[0].constituent_orders, existing_c[0].inferred_branch)
+            )
+        ):
+            dedup_coalesced[c_dedup_key] = (remapped_cm, mapped_constituents)
+
+    by_true_target: dict[
+        tuple[str, str],
+        list[
+            tuple[
+                frozenset[tuple[str, str, str]],
+                CoalescedRuleMatch,
+                list[tuple[InferredBranchRule, int]],
+            ]
+        ],
+    ] = defaultdict(list)
+    for (tb, tr_id, u_keys), (r_cm, m_const) in dedup_coalesced.items():
+        by_true_target[(tb, tr_id)].append((u_keys, r_cm, m_const))
+
+    kept_coalesced_entries: list[
+        tuple[
+            frozenset[tuple[str, str, str]],
+            CoalescedRuleMatch,
+            list[tuple[InferredBranchRule, int]],
+        ]
+    ] = []
+    for _t_key, entries in sorted(by_true_target.items()):
+        entries.sort(
+            key=lambda item: (
+                -round(item[1].similarity, 12),
+                -len(item[0]),
+                tuple(sorted(item[0])),
+                item[1].inferred_branch,
+            )
+        )
+        used_orig_for_t: set[tuple[str, str, str]] = set()
+        for u_keys, r_cm, m_const in entries:
+            if not u_keys.isdisjoint(used_orig_for_t):
+                continue
+            used_orig_for_t.update(u_keys)
+            kept_coalesced_entries.append((u_keys, r_cm, m_const))
+
+    kept_coalesced_entries.sort(
+        key=lambda item: (
+            item[1].inferred_branch,
+            item[1].true_order,
+            item[1].true_branch,
+            item[1].true_rule_id,
+            item[1].constituent_orders,
+        )
+    )
+
+    remapped_coalesced_matches: list[CoalescedRuleMatch] = []
+    coalesced_matched_true_keys: set[tuple[str, str]] = set()
+    coalesced_matched_orig_inf_keys: set[tuple[str, str, str]] = set()
+    coalesced_distinct_units: set[frozenset[tuple[str, str, str]]] = set()
+    best_c_qual_map: dict[str, tuple[float, str]] = {}
+    best_c_bare_map: dict[str, tuple[float, str]] = {}
+
+    for unit_keys, remapped_cm, mapped_constituents in kept_coalesced_entries:
+        remapped_coalesced_matches.append(remapped_cm)
+        t_key = (remapped_cm.true_branch, remapped_cm.true_rule_id)
+        coalesced_matched_true_keys.add(t_key)
         coalesced_matched_orig_inf_keys.update(unit_keys)
         coalesced_distinct_units.add(unit_keys)
 
-        true_target_str = f"{cm.true_branch}:{cm.true_rule_id}"
+        true_target_str = f"{remapped_cm.true_branch}:{remapped_cm.true_rule_id}"
         for orig_ir, _ in mapped_constituents:
             orig_branch_str = f"{orig_ir.parent_id}->{orig_ir.child_id}"
             qual_key = f"{orig_branch_str}:{orig_ir.rule_id}"
             prev_q = best_c_qual_map.get(qual_key)
-            if prev_q is None or cm.similarity >= prev_q[0]:
-                best_c_qual_map[qual_key] = (cm.similarity, true_target_str)
+            if prev_q is None or remapped_cm.similarity >= prev_q[0]:
+                best_c_qual_map[qual_key] = (remapped_cm.similarity, true_target_str)
             prev_b = best_c_bare_map.get(orig_ir.rule_id)
-            if prev_b is None or cm.similarity >= prev_b[0]:
-                best_c_bare_map[orig_ir.rule_id] = (cm.similarity, true_target_str)
+            if prev_b is None or remapped_cm.similarity >= prev_b[0]:
+                best_c_bare_map[orig_ir.rule_id] = (remapped_cm.similarity, true_target_str)
 
     coalesced_inferred_to_true_rule_map: dict[str, str] = {}
     for bare_id, (_, t_str) in best_c_bare_map.items():
@@ -3400,6 +3468,16 @@ def _infer_rule_change_segments(
                 src = " ".join(b_seg) if b_seg else "Ø"
                 tgt = " ".join(a_seg) if a_seg else "Ø"
                 return src, tgt
+            if step_op not in {
+                ForwardRuleOperation.COALESCE,
+                ForwardRuleOperation.COMPENSATORY_LENGTHENING,
+            }:
+                b_tone = [t for t in b_slice if is_tone_token(t)]
+                a_tone = [t for t in a_slice if is_tone_token(t)]
+                if b_tone != a_tone and (b_tone or a_tone):
+                    src_t = " ".join(b_tone) if b_tone else "Ø"
+                    tgt_t = " ".join(a_tone) if a_tone else "Ø"
+                    return src_t, tgt_t
         first = locs[0]
         start = getattr(first, "start_token", None)
         end = getattr(first, "end_token", None)
@@ -3590,18 +3668,25 @@ def workspace_to_synthphylo_submission(
                                 respect_compound_boundary=parsed.respect_compound_boundary,
                                 syllable_grammar=edge_grammar,
                             )
-                        src_seg, tgt_seg = _infer_rule_change_segments(
-                            step.input_segments, step.output_segments, step
+                        step_pairs = list(
+                            dict.fromkeys(_extract_step_changes(step, parsed))
                         )
-                        changes.append(
-                            RuleFormChange(
-                                concept_id=cid,
-                                before_tokens=step.input_segments,
-                                after_tokens=step.output_segments,
-                                source_segment=src_seg,
-                                target_segment=tgt_seg,
+                        if not step_pairs:
+                            src_seg, tgt_seg = _infer_rule_change_segments(
+                                step.input_segments, step.output_segments, step
                             )
-                        )
+                            if src_seg != tgt_seg:
+                                step_pairs = [(src_seg, tgt_seg)]
+                        for src_seg, tgt_seg in step_pairs:
+                            changes.append(
+                                RuleFormChange(
+                                    concept_id=cid,
+                                    before_tokens=step.input_segments,
+                                    after_tokens=step.output_segments,
+                                    source_segment=src_seg,
+                                    target_segment=tgt_seg,
+                                )
+                            )
                         cur_forms[cid] = next_segs
 
             inferred_rules.append(
@@ -3766,6 +3851,11 @@ def workspace_to_synthphylo_submission(
         dataset_id=workspace.dataset_id,
         inferred_newick=inferred_newick,
         root_ambiguity_declared=workspace.root_ambiguity_declared,
+        declared_ambiguities=tuple(
+            getattr(workspace, "declared_ambiguities", ())
+            or getattr(snap, "declared_ambiguities", ())
+            or ()
+        ),
         branch_rules=tuple(inferred_rules),
         node_proto_forms=node_proto_forms,
         node_proto_candidates=node_proto_candidates,

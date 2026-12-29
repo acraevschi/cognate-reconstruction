@@ -8,7 +8,8 @@ Kendall's tau-b, and a self-contained 28-feature BIPA phonological distance metr
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
+from dataclasses import dataclass
 import json
 import logging
 import math
@@ -52,6 +53,14 @@ from cognate_reconstruction.phonology.prosody import (
     SyllableGrammar,
     analyze_prosodic_word,
     normalize_stress_to_nucleus,
+)
+from cognate_reconstruction.phonology.tonal import (
+    ToneConstraintConfig,
+    extract_nucleus_docked_tones,
+    identify_affix_token_roles,
+    is_chao_tone_token,
+    reconcile_and_constrain_tones,
+    serialize_bare_with_docked_tones,
 )
 from cognate_reconstruction.rules.forward_engine import (
     ForwardRuleEngine,
@@ -1551,11 +1560,770 @@ def _parse_dsl_with_forward_engine(
         return None, str(err)
 
 
+def _is_tone_change_triple(triple: tuple[str, str, str]) -> bool:
+    """Return True iff ``(concept_id, before, after)`` represents a tone-tier mutation."""
+    _cid, bef, aft = triple
+    bef_toks = [t for t in bef.split() if t not in _GAP_LITERALS]
+    aft_toks = [t for t in aft.split() if t not in _GAP_LITERALS]
+    if not bef_toks and not aft_toks:
+        return False
+    return all(is_tone_token(t) for t in (*bef_toks, *aft_toks))
+
+
+def _select_dual_channel_true_ext(
+    inferred_ext: frozenset[tuple[str, str, str]],
+    true_seg_ext: frozenset[tuple[str, str, str]],
+    true_tone_ext: frozenset[tuple[str, str, str]],
+) -> frozenset[tuple[str, str, str]]:
+    """Select segmental, tonal, or combined truth extension for dual-channel rules.
+
+    Preserves 100% parity for purely segmental inferred rules (scored strictly against
+    ``true_seg_ext``), scores purely tonal inferred rules against ``true_tone_ext``,
+    and scores mixed segmental+tonal inferred rules against ``true_seg_ext | true_tone_ext``.
+    """
+    if not true_tone_ext or not inferred_ext:
+        return true_seg_ext
+    has_tone = any(_is_tone_change_triple(t) for t in inferred_ext)
+    has_seg = any(not _is_tone_change_triple(t) for t in inferred_ext)
+    if has_tone and has_seg:
+        return true_seg_ext | true_tone_ext
+    if has_tone:
+        return true_tone_ext
+    return true_seg_ext
+
+
+@dataclass(frozen=True)
+class _EffectiveTruthRulesAndExtensions:
+    """Unified ground-truth rules, extensions, dual-channel tone extensions, and observability."""
+
+    rules: tuple[SynthPhyloBranchRule, ...]
+    rule_ext_by_branch_rule: dict[tuple[str, str], SynthPhyloRuleExtensionRecord]
+    tone_ext_by_branch_rule: dict[tuple[str, str], frozenset[tuple[str, str, str]]]
+    unobservable_true_keys: frozenset[tuple[str, str]]
+
+
+def _derive_tone_drift_chao_map(
+    ev: SynthPhyloSimulationEvent,
+    prev_tmap: Mapping[str, str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(chao_map, new_tmap)`` for one ``tone_drift`` event."""
+    details = ev.details or {}
+    parsed_new_tmap = _normalize_str_map_field(details.get("tone_map_json"))
+    if parsed_new_tmap is None and isinstance(details.get("tone_map"), Mapping):
+        parsed_new_tmap = _normalize_str_map_field(details.get("tone_map"))
+    new_tmap: dict[str, str] = (
+        dict(parsed_new_tmap) if parsed_new_tmap is not None else dict(prev_tmap)
+    )
+
+    chao_map: dict[str, str] = {}
+    kind = str(details.get("kind") or "").strip().lower()
+    if kind == "contour_shift":
+        cat = str(details.get("category") or "").strip()
+        old_ch = str(details.get("old_chao") or (prev_tmap.get(cat) if cat else "") or "").strip()
+        new_ch = str(details.get("new_chao") or (new_tmap.get(cat) if cat else "") or "").strip()
+        if old_ch and new_ch and old_ch != new_ch:
+            chao_map[unicodedata.normalize("NFC", old_ch)] = unicodedata.normalize("NFC", new_ch)
+            if cat and parsed_new_tmap is None:
+                new_tmap[cat] = unicodedata.normalize("NFC", new_ch)
+    elif kind == "flip_flop":
+        cat_a = str(details.get("cat_a") or "").strip()
+        cat_b = str(details.get("cat_b") or "").strip()
+        new_a = str(details.get("new_a") or (new_tmap.get(cat_a) if cat_a else "") or "").strip()
+        new_b = str(details.get("new_b") or (new_tmap.get(cat_b) if cat_b else "") or "").strip()
+        old_a = str((prev_tmap.get(cat_a) if cat_a else "") or new_b or "").strip()
+        old_b = str((prev_tmap.get(cat_b) if cat_b else "") or new_a or "").strip()
+        if old_a and new_a and old_a != new_a:
+            chao_map[unicodedata.normalize("NFC", old_a)] = unicodedata.normalize("NFC", new_a)
+            if cat_a and parsed_new_tmap is None:
+                new_tmap[cat_a] = unicodedata.normalize("NFC", new_a)
+        if old_b and new_b and old_b != new_b:
+            chao_map[unicodedata.normalize("NFC", old_b)] = unicodedata.normalize("NFC", new_b)
+            if cat_b and parsed_new_tmap is None:
+                new_tmap[cat_b] = unicodedata.normalize("NFC", new_b)
+    elif details.get("merged_from") is not None and details.get("merged_into") is not None:
+        src_cat = str(details["merged_from"]).strip()
+        dst_cat = str(details["merged_into"]).strip()
+        old_src = str(prev_tmap.get(src_cat) or "").strip()
+        new_dst = str(details.get("surface_chao") or new_tmap.get(dst_cat) or "").strip()
+        if old_src and new_dst and old_src != new_dst:
+            chao_map[unicodedata.normalize("NFC", old_src)] = unicodedata.normalize("NFC", new_dst)
+        if parsed_new_tmap is None:
+            new_tmap.pop(src_cat, None)
+            if dst_cat and new_dst:
+                new_tmap[dst_cat] = unicodedata.normalize("NFC", new_dst)
+        if bool(details.get("demoted_to_simple")) and prev_tmap and new_tmap:
+            for cat, prev_ch in sorted(prev_tmap.items()):
+                if cat == src_cat:
+                    continue
+                nxt_ch = new_tmap.get(cat)
+                if nxt_ch and prev_ch != nxt_ch:
+                    chao_map.setdefault(
+                        unicodedata.normalize("NFC", prev_ch),
+                        unicodedata.normalize("NFC", nxt_ch),
+                    )
+    else:
+        for cat, prev_ch in sorted(prev_tmap.items()):
+            nxt_ch = new_tmap.get(cat)
+            if nxt_ch and prev_ch != nxt_ch:
+                chao_map.setdefault(
+                    unicodedata.normalize("NFC", prev_ch),
+                    unicodedata.normalize("NFC", nxt_ch),
+                )
+
+    return chao_map, new_tmap
+
+
+def _effective_truth_rules_and_extensions(
+    truth: SynthPhyloTruthBundle,
+) -> _EffectiveTruthRulesAndExtensions:
+    """Return effective truth rules (including virtual ``tone_drift`` rules) & extensions.
+
+    Shared by both :func:`evaluate_branch_rules_axis` and
+    :func:`_evaluate_branch_rules_with_chains` so ``all_true_keys``,
+    ``unobservable_true_keys``, and ``true_by_op`` can never desync.
+
+    When a bundle has 0 ``tone_drift`` events and 0 ``tonogenesis_coda`` /
+    ``registrogenesis_onset`` rules (all atonal families), returns exact original
+    ``truth.branch_rules.rules`` and ``truth.rule_extensions`` with zero overhead
+    and 100% bit-for-bit parity.
+    """
+    base_rules = tuple(truth.branch_rules.rules)
+    rule_ext_by_branch_rule: dict[tuple[str, str], SynthPhyloRuleExtensionRecord] = {}
+    if truth.rule_extensions is not None:
+        for rec in truth.rule_extensions.rule_extensions:
+            rule_ext_by_branch_rule[(rec.branch_id, rec.rule_id)] = rec
+
+    tone_drift_events = [
+        ev for ev in truth.events.events if ev.event_kind == "tone_drift"
+    ]
+    dual_channel_rules = [
+        tr
+        for tr in base_rules
+        if tr.operation in ("tonogenesis_coda", "registrogenesis_onset")
+    ]
+    if not tone_drift_events and not dual_channel_rules:
+        unobs_atonal = frozenset(
+            (tr.branch_id, tr.rule_id)
+            for tr in base_rules
+            if _is_truth_rule_unobservable_in_scope(
+                rule_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
+            )
+        )
+        return _EffectiveTruthRulesAndExtensions(
+            rules=base_rules,
+            rule_ext_by_branch_rule=rule_ext_by_branch_rule,
+            tone_ext_by_branch_rule={},
+            unobservable_true_keys=unobs_atonal,
+        )
+
+    tone_ext_by_branch_rule: dict[tuple[str, str], frozenset[tuple[str, str, str]]] = {}
+    branches_needing_replay: set[str] = {ev.branch_id for ev in tone_drift_events}
+    for tr in dual_channel_rules:
+        key = (tr.branch_id, tr.rule_id)
+        ext_rec = rule_ext_by_branch_rule.get(key)
+        if ext_rec is not None and ext_rec.citation_tone_extension_triples is not None:
+            tone_ext_by_branch_rule[key] = frozenset(
+                (
+                    truth.strip_family_prefix(cid),
+                    strip_stress_marks(bef),
+                    strip_stress_marks(aft),
+                )
+                for cid, bef, aft in ext_rec.citation_tone_extension_triples
+                if strip_stress_marks(bef) != strip_stress_marks(aft)
+            )
+        else:
+            branches_needing_replay.add(tr.branch_id)
+
+    effective_rules: list[SynthPhyloBranchRule] = list(base_rules)
+    existing_rule_keys: set[tuple[str, str]] = {
+        (tr.branch_id, tr.rule_id) for tr in base_rules
+    }
+
+    if branches_needing_replay:
+        catalog = _build_class_catalog(truth)
+        family_segments: set[str] = set()
+        for inv in truth.proto_lexicons.node_inventories.values():
+            family_segments.update(inv)
+        for pf in truth.proto_lexicons.proto_forms:
+            family_segments.update(
+                t for t in pf.tokens if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            )
+        for row in truth.cldf_truth.forms_loans:
+            family_segments.update(
+                t for t in row.segments if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            )
+        eng = _build_forward_engine_for_catalog(
+            catalog,
+            candidate_inventory=sorted(family_segments) if family_segments else None,
+        )
+
+        node_stress_systems = truth.proto_lexicons.node_stress_systems
+        proto_by_node: dict[str, dict[str, tuple[str, ...]]] = defaultdict(dict)
+        for pf in truth.proto_lexicons.proto_forms:
+            raw_node_stress = (
+                node_stress_systems.get(pf.node_id)
+                or node_stress_systems.get(truth.strip_family_prefix(pf.node_id))
+            )
+            norm_det_stress = _normalize_deterministic_stress_policy(raw_node_stress)
+            node_gram = _resolve_node_syllable_grammar(truth, pf.node_id)
+            if (
+                norm_det_stress is not None
+                and "+" in pf.tokens
+                and not pf.stressed_vowel_indices
+                and not pf.stressed_syllable_indices
+            ):
+                seeded = pf.tokens
+            elif (
+                isinstance(raw_node_stress, str)
+                and raw_node_stress.strip().lower() == "none"
+            ):
+                seeded = pf.tokens
+            else:
+                seeded = seed_proto_form_stress_marks(pf, syllable_grammar=node_gram)
+            proto_by_node[pf.node_id][truth.strip_family_prefix(pf.concept_id)] = seeded
+
+        leaf_by_node: dict[str, dict[str, tuple[str, ...]]] = defaultdict(dict)
+        for row in truth.cldf_truth.forms_loans:
+            if not row.segments:
+                continue
+            cid_s = truth.strip_family_prefix(row.parameter_id)
+            if row.raw_form_id.endswith("_citation") or cid_s not in leaf_by_node[row.raw_language_id]:
+                leaf_by_node[row.raw_language_id][cid_s] = tuple(row.segments)
+
+        bundle_uses_citation_suffix = any(
+            "_citation" in pf.form_id for pf in truth.proto_lexicons.proto_forms
+        ) or any(
+            "_citation" in row.raw_form_id for row in truth.cldf_truth.forms_loans
+        )
+
+        rules_by_branch: dict[str, list[SynthPhyloBranchRule]] = defaultdict(list)
+        for tr in base_rules:
+            rules_by_branch[tr.branch_id].append(tr)
+        evs_by_branch: dict[str, list[SynthPhyloSimulationEvent]] = defaultdict(list)
+        for ev in truth.events.events:
+            evs_by_branch[ev.branch_id].append(ev)
+
+        for bid in sorted(branches_needing_replay):
+            p_node = bid.split("->", 1)[0].strip() if "->" in bid else ""
+            c_node = bid.split("->", 1)[1].strip() if "->" in bid else ""
+            cur_forms: dict[str, tuple[str, ...]] = dict(proto_by_node.get(p_node, {}))
+            child_forms: Mapping[str, tuple[str, ...]] = (
+                proto_by_node.get(c_node) or leaf_by_node.get(c_node, {})
+            )
+            cur_tmap: dict[str, str] = dict(
+                _resolve_node_tone_inventory(truth, p_node) or {}
+            )
+            cur_cfg_dict: dict[str, Any] | None = _resolve_node_tone_constraint_config(
+                truth, p_node
+            )
+            cur_gram: SyllableGrammar = (
+                _resolve_branch_syllable_grammar(truth, bid, fallback_node_id=p_node)
+                or DEFAULT_SYLLABLE_GRAMMAR
+            )
+            cur_stress: str | None = _resolve_node_stress_policy(truth, p_node)
+            if cur_stress in _DETERMINISTIC_STRESS_POLICIES and cur_forms:
+                cur_forms = {
+                    cid: (
+                        eng._apply_stress_policy_to_segments(
+                            toks,
+                            cur_stress,
+                            syllable_grammar=cur_gram,
+                        )
+                        if toks and not any(has_stress_mark(t) for t in toks)
+                        else toks
+                    )
+                    for cid, toks in cur_forms.items()
+                }
+
+            ev_by_rule_id: dict[str, SynthPhyloSimulationEvent] = {
+                ev.rule_id: ev
+                for ev in evs_by_branch.get(bid, ())
+                if ev.rule_id is not None
+            }
+
+            # Build chronological timeline for this branch.
+            timeline: list[tuple[int, float, int, str, str, Any]] = []
+            for tr in rules_by_branch.get(bid, ()):
+                timeline.append(
+                    (tr.step_order, float(tr.time_from_root_ky), 0, tr.rule_id, "rule", tr)
+                )
+            for ev in evs_by_branch.get(bid, ()):
+                if ev.event_kind in (
+                    "tone_drift",
+                    "tone_loss",
+                    "prosody_shift",
+                    "semantic_shift",
+                    "lexical_replacement",
+                    "borrowing",
+                    "morphology",
+                ):
+                    pri = (
+                        1
+                        if ev.event_kind in ("tone_drift", "tone_loss", "prosody_shift")
+                        else 2
+                    )
+                    timeline.append(
+                        (
+                            ev.step_order,
+                            float(ev.time_from_root_ky),
+                            pri,
+                            ev.event_id,
+                            ev.event_kind,
+                            ev,
+                        )
+                    )
+            timeline.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+            # Precompute tone transformations along timeline so flip_flop inverse lookup
+            # from child_forms accurately inverts downstream tone_drift and register splits.
+            parsed_rule_cache: dict[str, ParsedForwardRule | None] = {}
+            pre_tmap_sim = dict(cur_tmap)
+            pre_cfg_sim = dict(cur_cfg_dict) if cur_cfg_dict is not None else None
+            timeline_tone_ops: list[tuple[str, Any]] = []
+            for _so, _t, _pri, _item_id, kind, obj in timeline:
+                if kind == "rule":
+                    tr_s: SynthPhyloBranchRule = obj
+                    p_tr, _ = _parse_dsl_with_forward_engine(
+                        eng,
+                        tr_s.dsl_projection,
+                        tr_s.operation,
+                        explicit_mapping=tr_s.explicit_mapping,
+                        rule_id=tr_s.rule_id,
+                    )
+                    parsed_rule_cache[tr_s.rule_id] = p_tr
+                    if (
+                        tr_s.operation == "registrogenesis_onset"
+                        and p_tr is not None
+                        and (p_tr.tone_split_high or p_tr.tone_split_low)
+                    ):
+                        timeline_tone_ops.append(
+                            ("reg_split", (dict(p_tr.tone_split_high), dict(p_tr.tone_split_low)))
+                        )
+                        reg_ev = ev_by_rule_id.get(tr_s.rule_id)
+                        if reg_ev is not None:
+                            pre_cfg_sim = _merge_tone_constraint_event_details(
+                                pre_cfg_sim, reg_ev
+                            )
+                            ev_tm = _normalize_str_map_field(
+                                (reg_ev.details or {}).get("tone_map_json")
+                            )
+                            if ev_tm is not None:
+                                pre_tmap_sim = dict(ev_tm)
+                            else:
+                                cfg_obj_s = (
+                                    ToneConstraintConfig.from_mapping(pre_cfg_sim)
+                                    if pre_cfg_sim
+                                    else None
+                                )
+                                pre_tmap_sim = eng._evolve_tone_inventory_for_register_split(
+                                    pre_tmap_sim,
+                                    p_tr,
+                                    checked_tone_categories=(
+                                        cfg_obj_s.checked_tone_categories
+                                        if cfg_obj_s is not None
+                                        else None
+                                    ),
+                                )
+                        else:
+                            cfg_obj_s = (
+                                ToneConstraintConfig.from_mapping(pre_cfg_sim)
+                                if pre_cfg_sim
+                                else None
+                            )
+                            pre_tmap_sim = eng._evolve_tone_inventory_for_register_split(
+                                pre_tmap_sim,
+                                p_tr,
+                                checked_tone_categories=(
+                                    cfg_obj_s.checked_tone_categories
+                                    if cfg_obj_s is not None
+                                    else None
+                                ),
+                            )
+                    else:
+                        timeline_tone_ops.append(("none", None))
+                        if tr_s.operation == "tonogenesis_coda":
+                            t_ev = ev_by_rule_id.get(tr_s.rule_id)
+                            if t_ev is not None:
+                                pre_cfg_sim = _merge_tone_constraint_event_details(
+                                    pre_cfg_sim, t_ev
+                                )
+                                ev_tm = _normalize_str_map_field(
+                                    (t_ev.details or {}).get("tone_map_json")
+                                )
+                                if ev_tm is not None:
+                                    pre_tmap_sim = dict(ev_tm)
+                elif kind == "tone_drift":
+                    cm_s, nxt_tm_s = _derive_tone_drift_chao_map(obj, pre_tmap_sim)
+                    timeline_tone_ops.append(("tone_drift", cm_s))
+                    pre_tmap_sim = nxt_tm_s
+                    pre_cfg_sim = _merge_tone_constraint_event_details(pre_cfg_sim, obj)
+                elif kind == "tone_loss":
+                    timeline_tone_ops.append(("tone_loss", None))
+                    pre_tmap_sim = {}
+                    pre_cfg_sim = None
+                else:
+                    timeline_tone_ops.append(("none", None))
+
+            replaced_cids: set[str] = set()
+            for t_pos, (_so, _t, _pri, _item_id, kind, obj) in enumerate(timeline):
+                if kind in ("semantic_shift", "lexical_replacement", "borrowing", "morphology"):
+                    for c_raw in obj.affected_concept_ids:
+                        replaced_cids.add(truth.strip_family_prefix(c_raw))
+                    continue
+                if kind == "prosody_shift":
+                    prev_g = cur_gram
+                    cur_gram, cur_stress, raw_new_s = _apply_prosody_event_to_state(
+                        obj, cur_gram, cur_stress
+                    )
+                    cur_cfg_dict = _merge_tone_constraint_event_details(cur_cfg_dict, obj)
+                    if raw_new_s in (*_DETERMINISTIC_STRESS_POLICIES, "none") and cur_forms:
+                        cur_forms = {
+                            cid: eng._apply_stress_policy_to_segments(
+                                toks, raw_new_s, syllable_grammar=cur_gram
+                            )
+                            for cid, toks in cur_forms.items()
+                        }
+                    elif cur_gram != prev_g and cur_stress in _DETERMINISTIC_STRESS_POLICIES:
+                        cur_forms = {
+                            cid: (
+                                eng._apply_stress_policy_to_segments(
+                                    toks, cur_stress, syllable_grammar=cur_gram
+                                )
+                                if toks and any(has_stress_mark(tok) for tok in toks)
+                                else toks
+                            )
+                            for cid, toks in cur_forms.items()
+                        }
+                    continue
+                if kind == "tone_loss":
+                    cur_tmap = {}
+                    cur_cfg_dict = None
+                    cur_forms = {
+                        cid: tuple(tok for tok in toks if not is_tone_token(tok))
+                        for cid, toks in cur_forms.items()
+                    }
+                    continue
+                if kind == "rule":
+                    tr_cur: SynthPhyloBranchRule = obj
+                    parsed_cur = parsed_rule_cache.get(tr_cur.rule_id)
+                    if parsed_cur is None:
+                        continue
+                    tr_key = (tr_cur.branch_id, tr_cur.rule_id)
+                    need_retro_tone = (
+                        tr_cur.operation in ("registrogenesis_onset", "tonogenesis_coda")
+                        and tr_key not in tone_ext_by_branch_rule
+                    )
+                    retro_tone_triples: set[tuple[str, str, str]] = set()
+                    next_forms: dict[str, tuple[str, ...]] = {}
+                    for cid, toks in cur_forms.items():
+                        step = eng.apply_rule(
+                            parsed_cur,
+                            toks,
+                            syllable_grammar=cur_gram,
+                            tone_inventory=cur_tmap or None,
+                            tone_constraint_config=cur_cfg_dict,
+                            active_stress_policy=cur_stress,
+                        )
+                        next_forms[cid] = step.output_segments
+                        if need_retro_tone and step.applied:
+                            for bef_s, aft_s in _extract_step_changes(step, parsed_cur):
+                                bef_c = strip_stress_marks(bef_s)
+                                aft_c = strip_stress_marks(aft_s)
+                                triple = (cid, bef_c, aft_c)
+                                if bef_c != aft_c and _is_tone_change_triple(triple):
+                                    retro_tone_triples.add(triple)
+                    cur_forms = next_forms
+                    if need_retro_tone:
+                        tone_ext_by_branch_rule[tr_key] = frozenset(retro_tone_triples)
+                    if tr_cur.operation == "registrogenesis_onset" and (
+                        parsed_cur.tone_split_high or parsed_cur.tone_split_low
+                    ):
+                        prev_tm = dict(cur_tmap)
+                        cfg_obj_c = (
+                            ToneConstraintConfig.from_mapping(cur_cfg_dict)
+                            if cur_cfg_dict
+                            else None
+                        )
+                        cur_tmap = eng._evolve_tone_inventory_for_register_split(
+                            prev_tm,
+                            parsed_cur,
+                            checked_tone_categories=(
+                                cfg_obj_c.checked_tone_categories
+                                if cfg_obj_c is not None
+                                else None
+                            ),
+                        )
+                        reg_ev_c = ev_by_rule_id.get(tr_cur.rule_id)
+                        if reg_ev_c is not None:
+                            cur_cfg_dict = _merge_tone_constraint_event_details(
+                                cur_cfg_dict, reg_ev_c
+                            )
+                            ev_tm_c = _normalize_str_map_field(
+                                (reg_ev_c.details or {}).get("tone_map_json")
+                            )
+                            if ev_tm_c is not None:
+                                cur_tmap = dict(ev_tm_c)
+                    elif tr_cur.operation == "tonogenesis_coda":
+                        t_ev_c = ev_by_rule_id.get(tr_cur.rule_id)
+                        if t_ev_c is not None:
+                            cur_cfg_dict = _merge_tone_constraint_event_details(
+                                cur_cfg_dict, t_ev_c
+                            )
+                            ev_tm_c = _normalize_str_map_field(
+                                (t_ev_c.details or {}).get("tone_map_json")
+                            )
+                            if ev_tm_c is not None:
+                                cur_tmap = dict(ev_tm_c)
+                    continue
+
+                if kind == "tone_drift":
+                    ev_td: SynthPhyloSimulationEvent = obj
+                    td_details = ev_td.details or {}
+                    chao_map, new_tmap = _derive_tone_drift_chao_map(ev_td, cur_tmap)
+
+                    # 1. Explicit citation_tone_triples_json (new SynthPhylo bundles)
+                    explicit_cit_triples: list[tuple[str, str, str]] | None = None
+                    raw_cit_json = td_details.get("citation_tone_triples_json")
+                    if isinstance(raw_cit_json, str):
+                        try:
+                            parsed_cit = json.loads(raw_cit_json)
+                        except ValueError:
+                            parsed_cit = None
+                        if isinstance(parsed_cit, list):
+                            explicit_cit_triples = []
+                            for item in parsed_cit:
+                                if isinstance(item, (list, tuple)) and len(item) == 3:
+                                    c_s = unicodedata.normalize("NFC", str(item[0]).strip())
+                                    b_s = unicodedata.normalize("NFC", str(item[1]).strip())
+                                    a_s = unicodedata.normalize("NFC", str(item[2]).strip())
+                                    if c_s and b_s != a_s:
+                                        explicit_cit_triples.append((c_s, b_s, a_s))
+
+                    if explicit_cit_triples is not None:
+                        cit_triples = tuple(dict.fromkeys(explicit_cit_triples))
+                    else:
+                        # 2. Retroactive reconstruction from cur_tmap + cur_forms (+ child_forms for lexrep flip-flops)
+                        aff_cids = {
+                            truth.strip_family_prefix(c) for c in ev_td.affected_concept_ids
+                        }
+                        if ev_td.affected_form_ids and bundle_uses_citation_suffix:
+                            cit_fids = [
+                                fid for fid in ev_td.affected_form_ids if "_citation" in fid
+                            ]
+                            target_cids: set[str] = {
+                                cid_cand
+                                for cid_cand in aff_cids
+                                if any(f"_{cid_cand}_" in f"_{fid}_" for fid in cit_fids)
+                            }
+                        else:
+                            target_cids = set(aff_cids) if aff_cids else set(cur_forms)
+
+                        # Build descendant-tone -> (old_chao, new_chao) inverse map across
+                        # downstream tone events on this branch for multi-pair (flip-flop) lexrep recovery.
+                        desc_to_ev_pair: dict[str, tuple[str, str]] = {}
+                        if len(chao_map) >= 2:
+                            ev_val_to_desc: dict[str, set[str]] = {
+                                new_v: {new_v} for new_v in chao_map.values()
+                            }
+                            for fut_kind, fut_data in timeline_tone_ops[t_pos + 1 :]:
+                                if fut_kind == "tone_drift" and isinstance(fut_data, Mapping):
+                                    for ev_v in list(ev_val_to_desc):
+                                        ev_val_to_desc[ev_v] = {
+                                            fut_data.get(tok, tok)
+                                            for tok in ev_val_to_desc[ev_v]
+                                        }
+                                elif fut_kind == "reg_split" and isinstance(fut_data, tuple):
+                                    sh_map, sl_map = fut_data
+                                    for ev_v in list(ev_val_to_desc):
+                                        nxt_set: set[str] = set()
+                                        for tok in ev_val_to_desc[ev_v]:
+                                            matched_any = False
+                                            for smap in (sh_map, sl_map):
+                                                if tok in smap:
+                                                    nxt_set.add(smap[tok])
+                                                    matched_any = True
+                                                elif f"{tok}@checked" in smap:
+                                                    nxt_set.add(smap[f"{tok}@checked"])
+                                                    matched_any = True
+                                            if not matched_any:
+                                                nxt_set.add(tok)
+                                        ev_val_to_desc[ev_v] = nxt_set
+                                elif fut_kind == "tone_loss":
+                                    ev_val_to_desc = {ev_v: set() for ev_v in ev_val_to_desc}
+                                    break
+                            inv_chao = {v: k for k, v in chao_map.items()}
+                            desc_owners: dict[str, set[str]] = defaultdict(set)
+                            for ev_v, d_set in ev_val_to_desc.items():
+                                for d_tok in d_set:
+                                    desc_owners[d_tok].add(ev_v)
+                            for d_tok, owners in desc_owners.items():
+                                if len(owners) == 1:
+                                    sole_ev_v = next(iter(owners))
+                                    if sole_ev_v in inv_chao:
+                                        desc_to_ev_pair[d_tok] = (
+                                            inv_chao[sole_ev_v],
+                                            sole_ev_v,
+                                        )
+
+                        recon_triples: list[tuple[str, str, str]] = []
+                        for cid in sorted(target_cids):
+                            toks = cur_forms.get(cid)
+                            hit_cur = False
+                            if toks is not None and cid not in replaced_cids:
+                                for tok in toks:
+                                    if tok in chao_map:
+                                        recon_triples.append((cid, tok, chao_map[tok]))
+                                        hit_cur = True
+                            if not hit_cur and (cid in replaced_cids or toks is None):
+                                if len(chao_map) == 1:
+                                    oc, nc = next(iter(chao_map.items()))
+                                    recon_triples.append((cid, oc, nc))
+                                elif len(chao_map) >= 2 and cid in child_forms:
+                                    for c_tok in child_forms[cid]:
+                                        pair_hit = desc_to_ev_pair.get(c_tok)
+                                        if pair_hit is not None:
+                                            recon_triples.append(
+                                                (cid, pair_hit[0], pair_hit[1])
+                                            )
+                        cit_triples = tuple(dict.fromkeys(recon_triples))
+
+                    # Synthesize virtual SynthPhyloBranchRule + extension record for this tone_drift event.
+                    pairs = sorted(
+                        (
+                            unicodedata.normalize("NFC", k),
+                            unicodedata.normalize("NFC", v),
+                        )
+                        for k, v in chao_map.items()
+                        if k and v and k != v
+                    )
+                    if not pairs and cit_triples:
+                        pairs = sorted(
+                            {
+                                (
+                                    unicodedata.normalize("NFC", b),
+                                    unicodedata.normalize("NFC", a),
+                                )
+                                for _, b, a in cit_triples
+                                if b and a and b != a
+                            }
+                        )
+                    if len(pairs) == 1:
+                        dsl_proj = f"{pairs[0][0]} > {pairs[0][1]}"
+                    elif len(pairs) >= 2:
+                        lhs_s = ", ".join(k for k, _ in pairs)
+                        rhs_s = ", ".join(v for _, v in pairs)
+                        dsl_proj = f"{{{lhs_s}}} > {{{rhs_s}}}"
+                    else:
+                        dsl_proj = "³³ > ³³"
+
+                    cit_cids_sorted = tuple(sorted({c for c, _, _ in cit_triples}))
+                    td_key = (ev_td.branch_id, ev_td.event_id)
+                    if td_key not in existing_rule_keys:
+                        existing_rule_keys.add(td_key)
+                        effective_rules.append(
+                            SynthPhyloBranchRule(
+                                rule_id=ev_td.event_id,
+                                branch_id=ev_td.branch_id,
+                                step_order=ev_td.step_order,
+                                time_from_root_ky=ev_td.time_from_root_ky,
+                                rule_family="tone_drift",
+                                operation="substitute",
+                                target_symbols=tuple(dict.fromkeys(k for k, _ in pairs)),
+                                explicit_mapping=dict(pairs),
+                                dsl_projection=dsl_proj,
+                                affected_form_count=len(cit_cids_sorted),
+                                caused_merger=(
+                                    "merged_from" in td_details
+                                    or str(td_details.get("kind") or "").strip().lower()
+                                    == "merger"
+                                ),
+                            )
+                        )
+                        rule_ext_by_branch_rule[td_key] = SynthPhyloRuleExtensionRecord(
+                            branch_id=ev_td.branch_id,
+                            rule_id=ev_td.event_id,
+                            step_order=ev_td.step_order,
+                            operation="substitute",
+                            affected_concept_ids=cit_cids_sorted,
+                            extension_triples=cit_triples,
+                            citation_affected_concept_ids=cit_cids_sorted,
+                            citation_extension_triples=cit_triples,
+                        )
+
+                    # Advance branch tonal state & cur_forms for downstream rules/events.
+                    cur_tmap = dict(new_tmap)
+                    cur_cfg_dict = _merge_tone_constraint_event_details(
+                        cur_cfg_dict, ev_td
+                    )
+                    cur_cfg_obj = (
+                        ToneConstraintConfig.from_mapping(cur_cfg_dict)
+                        if cur_cfg_dict
+                        else None
+                    )
+                    if chao_map and cur_forms and (
+                        explicit_cit_triples is None or len(explicit_cit_triples) > 0
+                    ):
+                        stress_is_pos = bool(
+                            cur_stress and cur_stress in _DETERMINISTIC_STRESS_POLICIES
+                        )
+                        next_td_forms: dict[str, tuple[str, ...]] = {}
+                        for cid, toks in cur_forms.items():
+                            remapped = tuple(
+                                chao_map.get(tok, tok) if is_chao_tone_token(tok) else tok
+                                for tok in toks
+                            )
+                            if cur_cfg_obj is not None and remapped != toks:
+                                pros = analyze_prosodic_word(
+                                    remapped, syllable_grammar=cur_gram
+                                )
+                                bare, _orig, docked, was_chk, _ht, _bp = (
+                                    extract_nucleus_docked_tones(remapped, pros)
+                                )
+                                tones_in = {nid: (None, ch) for nid, ch in docked.items()}
+                                aff_r = identify_affix_token_roles(
+                                    bare,
+                                    docked_tone_by_idx=tones_in,
+                                    stress_is_positional=stress_is_pos,
+                                )
+                                tones_out = reconcile_and_constrain_tones(
+                                    bare,
+                                    tones_in,
+                                    was_checked_by_nuc=was_chk,
+                                    tone_map=cur_tmap,
+                                    config=cur_cfg_obj,
+                                    syllable_grammar=cur_gram,
+                                    affix_roles=aff_r,
+                                    stress_is_positional=stress_is_pos,
+                                )
+                                remapped = serialize_bare_with_docked_tones(
+                                    bare,
+                                    {nid: ch for nid, (_, ch) in tones_out.items()},
+                                    syllable_grammar=cur_gram,
+                                )
+                            next_td_forms[cid] = remapped
+                        cur_forms = next_td_forms
+
+    unobservable_true_keys = frozenset(
+        (tr.branch_id, tr.rule_id)
+        for tr in effective_rules
+        if _is_truth_rule_unobservable_in_scope(
+            rule_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
+        )
+        and not tone_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
+    )
+    return _EffectiveTruthRulesAndExtensions(
+        rules=tuple(effective_rules),
+        rule_ext_by_branch_rule=rule_ext_by_branch_rule,
+        tone_ext_by_branch_rule=tone_ext_by_branch_rule,
+        unobservable_true_keys=unobservable_true_keys,
+    )
+
+
 def _extract_step_changes(
     step: ForwardFormStep,
     parsed_rule: ParsedForwardRule,
 ) -> list[tuple[str, str]]:
-    """Extract segmental ``(before, after)`` change pairs from one ``ForwardFormStep``."""
+    """Extract segmental and explicit tonal ``(before, after)`` change pairs from one ``ForwardFormStep``."""
     if (
         is_stress_shift_rule(parsed_rule)
         or is_syllable_grammar_rule(parsed_rule)
@@ -1567,7 +2335,25 @@ def _extract_step_changes(
     in_segs = step.input_segments
     out_segs = step.output_segments
     targets_explicit_tone = ForwardRuleEngine._rule_targets_explicit_tone(parsed_rule)
-    skip_tones = not targets_explicit_tone
+    replaces_explicit_tone = ForwardRuleEngine._rule_replaces_explicit_tone(parsed_rule)
+    is_chao_tonogenesis = (
+        parsed_rule.operation == ForwardRuleOperation.TONOGENESIS_CODA
+        and parsed_rule.coupled_tone_value is not None
+        and _is_chao_tone(parsed_rule.coupled_tone_value)
+    )
+    is_chao_registrogenesis = (
+        parsed_rule.operation == ForwardRuleOperation.REGISTROGENESIS_ONSET
+        and bool(parsed_rule.tone_split_high or parsed_rule.tone_split_low)
+    )
+    skip_tones = not (
+        targets_explicit_tone
+        or replaces_explicit_tone
+        or is_chao_tonogenesis
+        or is_chao_registrogenesis
+    )
+    split_dual_channels = (not skip_tones) and (
+        is_chao_tonogenesis or is_chao_registrogenesis
+    )
     in_cursor = 0
     out_cursor = 0
     changes: list[tuple[str, str]] = []
@@ -1593,6 +2379,50 @@ def _extract_step_changes(
         in_cursor = loc.end_token
         out_cursor += rep_len
         if not bef_clean and not aft_clean:
+            continue
+        if split_dual_channels:
+            bef_seg = [t for t in bef_clean if not is_tone_token(t)]
+            aft_seg = [t for t in aft_clean if not is_tone_token(t)]
+            if bef_seg or aft_seg:
+                min_b_s = 0 if parsed_rule.operation == ForwardRuleOperation.EPENTHESIS else 1
+                min_a_s = (
+                    0
+                    if parsed_rule.operation
+                    in (ForwardRuleOperation.DELETE, ForwardRuleOperation.TONOGENESIS_CODA)
+                    else 1
+                )
+                while (
+                    len(bef_seg) > min_b_s
+                    and len(aft_seg) > min_a_s
+                    and bef_seg[0] == aft_seg[0]
+                ):
+                    bef_seg.pop(0)
+                    aft_seg.pop(0)
+                while (
+                    len(bef_seg) > min_b_s
+                    and len(aft_seg) > min_a_s
+                    and bef_seg[-1] == aft_seg[-1]
+                ):
+                    bef_seg.pop()
+                    aft_seg.pop()
+                bs_str = " ".join(bef_seg) if bef_seg else "Ø"
+                as_str = " ".join(aft_seg) if aft_seg else "Ø"
+                if bs_str != as_str:
+                    changes.append((bs_str, as_str))
+
+            bef_tone = [t for t in bef_clean if is_tone_token(t)]
+            aft_tone = [t for t in aft_clean if is_tone_token(t)]
+            while bef_tone and aft_tone and bef_tone[0] == aft_tone[0]:
+                bef_tone.pop(0)
+                aft_tone.pop(0)
+            while bef_tone and aft_tone and bef_tone[-1] == aft_tone[-1]:
+                bef_tone.pop()
+                aft_tone.pop()
+            if bef_tone or aft_tone:
+                bt_str = " ".join(bef_tone) if bef_tone else "Ø"
+                at_str = " ".join(aft_tone) if aft_tone else "Ø"
+                if bt_str != at_str:
+                    changes.append((bt_str, at_str))
             continue
         # Trim unchanged common prefix/suffix tokens when stress transfer widens
         # MatchLocation (e.g. `ˈu a -> w ˈa` => `('u', 'w')`), while preserving
@@ -1802,6 +2632,8 @@ def _residual_absorption_pass(
     hungarian_true_to_sim: Mapping[int, float],
     match_threshold: float = 0.50,
     subset_precision_threshold: float = 0.70,
+    true_tone_exts: Sequence[frozenset[tuple[str, str, str]]] | None = None,
+    blocked_inf_indices_for_true: Mapping[int, AbstractSet[int]] | None = None,
 ) -> dict[int, tuple[tuple[int, ...], float]]:
     """Run deterministic post-Hungarian residual absorption for split series rules.
 
@@ -1827,25 +2659,46 @@ def _residual_absorption_pass(
         matched_ext[t_idx] = inf_exts[i_idx]
         matched_sim[t_idx] = float(hungarian_true_to_sim[t_idx])
 
+    def _tone_ext_for(t_idx: int) -> frozenset[tuple[str, str, str]]:
+        if true_tone_exts is not None and t_idx < len(true_tone_exts):
+            return true_tone_exts[t_idx]
+        return frozenset()
+
+    def _is_blocked(t_idx: int, i_idx: int) -> bool:
+        return bool(
+            blocked_inf_indices_for_true is not None
+            and i_idx in blocked_inf_indices_for_true.get(t_idx, ())
+        )
+
     # Pass 1: Expand already 1-to-1 matched truth rules with disjoint high-precision residuals.
     while available_unmatched and matched_groups:
         best_expand: tuple[float, float, int, int, float] | None = None
         for t_idx in sorted(matched_groups):
             if t_idx not in observable_true_indices:
                 continue
-            ext_t = true_exts[t_idx]
-            if not ext_t:
+            ext_t_seg = true_exts[t_idx]
+            ext_t_tone = _tone_ext_for(t_idx)
+            if not ext_t_seg and not ext_t_tone:
                 continue
             cur_ext = matched_ext[t_idx]
-            cur_dice = max(_extension_dice(cur_ext, ext_t), matched_sim[t_idx])
+            cur_eff_t = _select_dual_channel_true_ext(cur_ext, ext_t_seg, ext_t_tone)
+            cur_dice = max(_extension_dice(cur_ext, cur_eff_t), matched_sim[t_idx])
             for i_idx in sorted(available_unmatched):
+                if _is_blocked(t_idx, i_idx):
+                    continue
                 ext_u = inf_exts[i_idx]
                 if not ext_u or not ext_u.isdisjoint(cur_ext):
                     continue
-                subset_prec = len(ext_u & ext_t) / len(ext_u)
+                combined_ext = cur_ext | ext_u
+                eff_t = _select_dual_channel_true_ext(
+                    combined_ext, ext_t_seg, ext_t_tone
+                )
+                if not eff_t:
+                    continue
+                subset_prec = len(ext_u & eff_t) / len(ext_u)
                 if subset_prec + 1e-12 < subset_precision_threshold:
                     continue
-                new_dice = _extension_dice(cur_ext | ext_u, ext_t)
+                new_dice = _extension_dice(combined_ext, eff_t)
                 dice_gain = new_dice - cur_dice
                 if dice_gain <= 1e-12:
                     continue
@@ -1864,47 +2717,80 @@ def _residual_absorption_pass(
     unmatched_obs_true = sorted(
         t_idx
         for t_idx in observable_true_indices
-        if t_idx not in matched_groups and len(true_exts[t_idx]) >= 1
+        if t_idx not in matched_groups
+        and (len(true_exts[t_idx]) >= 1 or len(_tone_ext_for(t_idx)) >= 1)
     )
     while len(available_unmatched) >= 2 and unmatched_obs_true:
         best_rescue: tuple[float, float, int, list[int]] | None = None
         for t_idx in unmatched_obs_true:
             if t_idx in matched_groups:
                 continue
-            ext_t = true_exts[t_idx]
-            cur_ext: frozenset[tuple[str, str, str]] = frozenset()
-            cur_dice = 0.0
-            group: list[int] = []
-            prec_sum = 0.0
-            pool = set(available_unmatched)
-            while pool:
-                best_step: tuple[float, float, int, float, float] | None = None
-                for i_idx in sorted(pool):
-                    ext_u = inf_exts[i_idx]
-                    if not ext_u or not ext_u.isdisjoint(cur_ext):
-                        continue
-                    subset_prec = len(ext_u & ext_t) / len(ext_u)
-                    if subset_prec + 1e-12 < subset_precision_threshold:
-                        continue
-                    new_dice = _extension_dice(cur_ext | ext_u, ext_t)
-                    dice_gain = new_dice - cur_dice
-                    if dice_gain <= 1e-12:
-                        continue
-                    step = (-subset_prec, -dice_gain, i_idx, subset_prec, new_dice)
-                    if best_step is None or step[:3] < best_step[:3]:
-                        best_step = step
-                if best_step is None:
-                    break
-                _, _, chosen_i, chosen_prec, chosen_dice = best_step
-                group.append(chosen_i)
-                cur_ext = cur_ext | inf_exts[chosen_i]
-                cur_dice = chosen_dice
-                prec_sum += chosen_prec
-                pool.remove(chosen_i)
-            if len(group) >= 2 and cur_dice + 1e-12 >= match_threshold:
-                rescue_cand = (cur_dice, prec_sum / len(group), -t_idx, group)
-                if best_rescue is None or rescue_cand[:3] > best_rescue[:3]:
-                    best_rescue = rescue_cand
+            ext_t_seg = true_exts[t_idx]
+            ext_t_tone = _tone_ext_for(t_idx)
+            # Candidate channels: single channel when no dual-channel tone ext;
+            # pure-seg, pure-tone, and mixed channels when dual-channel tone ext exists.
+            channel_specs: list[tuple[str, frozenset[tuple[str, str, str]]]] = []
+            if not ext_t_tone:
+                if ext_t_seg:
+                    channel_specs.append(("any", ext_t_seg))
+            else:
+                if ext_t_seg:
+                    channel_specs.append(("seg", ext_t_seg))
+                channel_specs.append(("tone", ext_t_tone))
+                if ext_t_seg:
+                    channel_specs.append(("mixed", ext_t_seg | ext_t_tone))
+
+            for ch_mode, ext_t in channel_specs:
+                cur_ext: frozenset[tuple[str, str, str]] = frozenset()
+                cur_dice = 0.0
+                group: list[int] = []
+                prec_sum = 0.0
+                pool = {
+                    i_idx
+                    for i_idx in available_unmatched
+                    if not _is_blocked(t_idx, i_idx)
+                }
+                while pool:
+                    best_step: tuple[float, float, int, float, float] | None = None
+                    for i_idx in sorted(pool):
+                        ext_u = inf_exts[i_idx]
+                        if not ext_u or not ext_u.isdisjoint(cur_ext):
+                            continue
+                        if ch_mode == "seg" and any(
+                            _is_tone_change_triple(tr) for tr in ext_u
+                        ):
+                            continue
+                        if ch_mode == "tone" and any(
+                            not _is_tone_change_triple(tr) for tr in ext_u
+                        ):
+                            continue
+                        subset_prec = len(ext_u & ext_t) / len(ext_u)
+                        if subset_prec + 1e-12 < subset_precision_threshold:
+                            continue
+                        new_dice = _extension_dice(cur_ext | ext_u, ext_t)
+                        dice_gain = new_dice - cur_dice
+                        if dice_gain <= 1e-12:
+                            continue
+                        step = (-subset_prec, -dice_gain, i_idx, subset_prec, new_dice)
+                        if best_step is None or step[:3] < best_step[:3]:
+                            best_step = step
+                    if best_step is None:
+                        break
+                    _, _, chosen_i, chosen_prec, chosen_dice = best_step
+                    group.append(chosen_i)
+                    cur_ext = cur_ext | inf_exts[chosen_i]
+                    cur_dice = chosen_dice
+                    prec_sum += chosen_prec
+                    pool.remove(chosen_i)
+                if len(group) >= 2 and cur_dice + 1e-12 >= match_threshold:
+                    if ch_mode == "mixed":
+                        has_t = any(_is_tone_change_triple(tr) for tr in cur_ext)
+                        has_s = any(not _is_tone_change_triple(tr) for tr in cur_ext)
+                        if not (has_t and has_s):
+                            continue
+                    rescue_cand = (cur_dice, prec_sum / len(group), -t_idx, group)
+                    if best_rescue is None or rescue_cand[:3] > best_rescue[:3]:
+                        best_rescue = rescue_cand
         if best_rescue is None:
             break
         rescue_dice, _, neg_t, rescue_group = best_rescue
@@ -2019,6 +2905,23 @@ def _rules_empirically_interact(
     if p_a is None or p_b is None:
         return bool(alphabet_interaction and (concepts_a & concepts_b))
 
+    # Pure tone_drift rules operate strictly on the tonal tier and cannot empirically
+    # interact with purely segmental rules (preventing pre/post tone_inventory clamping
+    # or asymmetric sandhi artifacts in counterfactual reverse-order checks).
+    a_is_td = r_a.rule_family == "tone_drift"
+    b_is_td = r_b.rule_family == "tone_drift"
+    if a_is_td or b_is_td:
+        if a_is_td and b_is_td:
+            if not alphabet_overlap:
+                return False
+        else:
+            other_r, other_p = (r_b, p_b) if a_is_td else (r_a, p_a)
+            if other_r.operation not in (
+                "tonogenesis_coda",
+                "registrogenesis_onset",
+            ) and not ForwardRuleEngine._rule_references_explicit_tone(other_p):
+                return False
+
     def _is_prosody_or_tone_coupled(pr: ParsedForwardRule) -> bool:
         return bool(
             pr.coupled_tone_value
@@ -2042,11 +2945,21 @@ def _rules_empirically_interact(
         return bool(alphabet_interaction and (concepts_a & concepts_b))
 
     gram_b = syllable_grammar_b if syllable_grammar_b is not None else syllable_grammar
-    tone_inv_b = tone_inventory_b if tone_inventory_b is not None else tone_inventory
-    tone_cfg_b = (
-        tone_constraint_config_b
-        if tone_constraint_config_b is not None
-        else tone_constraint_config
+    tone_inv_a_eff = None if a_is_td else tone_inventory
+    tone_cfg_a_eff = None if a_is_td else tone_constraint_config
+    tone_inv_b_eff = (
+        None
+        if b_is_td
+        else (tone_inventory_b if tone_inventory_b is not None else tone_inventory)
+    )
+    tone_cfg_b_eff = (
+        None
+        if b_is_td
+        else (
+            tone_constraint_config_b
+            if tone_constraint_config_b is not None
+            else tone_constraint_config
+        )
     )
     stress_b = (
         active_stress_policy_b
@@ -2064,8 +2977,8 @@ def _rules_empirically_interact(
             engine=eng,
             parsed_rule=p_a,
             syllable_grammar=syllable_grammar,
-            tone_inventory=tone_inventory,
-            tone_constraint_config=tone_constraint_config,
+            tone_inventory=tone_inv_a_eff,
+            tone_constraint_config=tone_cfg_a_eff,
             active_stress_policy=active_stress_policy,
         )
         ba_mid, _ = _apply_dsl_rule_to_tokens(
@@ -2077,8 +2990,8 @@ def _rules_empirically_interact(
             engine=eng,
             parsed_rule=p_b,
             syllable_grammar=gram_b,
-            tone_inventory=tone_inv_b,
-            tone_constraint_config=tone_cfg_b,
+            tone_inventory=tone_inv_b_eff,
+            tone_constraint_config=tone_cfg_b_eff,
             active_stress_policy=stress_b,
         )
         if ab_mid == toks and ba_mid == toks:
@@ -2095,8 +3008,8 @@ def _rules_empirically_interact(
                 engine=eng,
                 parsed_rule=p_b,
                 syllable_grammar=gram_b,
-                tone_inventory=tone_inv_b,
-                tone_constraint_config=tone_cfg_b,
+                tone_inventory=tone_inv_b_eff,
+                tone_constraint_config=tone_cfg_b_eff,
                 active_stress_policy=stress_b,
             )[0]
         )
@@ -2112,8 +3025,8 @@ def _rules_empirically_interact(
                 engine=eng,
                 parsed_rule=p_a,
                 syllable_grammar=syllable_grammar,
-                tone_inventory=tone_inventory,
-                tone_constraint_config=tone_constraint_config,
+                tone_inventory=tone_inv_a_eff,
+                tone_constraint_config=tone_cfg_a_eff,
                 active_stress_policy=active_stress_policy,
             )[0]
         )
@@ -2423,6 +3336,36 @@ def _reconstruct_loan_entry_from_branch_end(
     return cur_tokens, unreversed_outputs
 
 
+@dataclass
+class _ChainEvalState:
+    """Intermediate per-chain state between Phase 1 (Hungarian) and Phase 1b/2 (pinning & chronology)."""
+
+    inf_branch: tuple[str, str]
+    true_path: tuple[str, ...]
+    path_true_rules: list[SynthPhyloBranchRule]
+    true_exts: list[frozenset[tuple[str, str, str]]]
+    true_tone_exts: list[frozenset[tuple[str, str, str]]]
+    true_concepts_list: list[frozenset[str]]
+    true_alphas: list[tuple[frozenset[str], frozenset[str], frozenset[str]]]
+    stage_forms_before_rule: list[dict[str, tuple[str, ...]]]
+    true_rule_eval_ctx: list[
+        tuple[
+            SyllableGrammar,
+            Sequence[str] | Mapping[str, str] | None,
+            Mapping[str, Any] | None,
+            str | None,
+            ParsedForwardRule | None,
+        ]
+    ]
+    seg_inf_rules: list[InferredBranchRule]
+    inf_exts: list[frozenset[tuple[str, str, str]]]
+    inf_concepts_list: list[frozenset[str]]
+    observable_true_indices: set[int]
+    true_idx_to_inf_idx: dict[int, int]
+    true_idx_to_sim: dict[int, float]
+    coalesced_true_to_inf: dict[int, tuple[tuple[int, ...], float]]
+
+
 def evaluate_branch_rules_axis(
     *,
     truth: SynthPhyloTruthBundle,
@@ -2433,6 +3376,7 @@ def evaluate_branch_rules_axis(
     forward_leaf_predictions: Mapping[str, Mapping[str, Sequence[str]]] = (),  # type: ignore[assignment]
     match_threshold: float = 0.50,
     node_tone_inventories: Mapping[str, Sequence[str] | Mapping[str, str]] | None = None,
+    chain_orig_key_map: Mapping[tuple[str, str], tuple[str, str, str]] | None = None,
 ) -> RuleChronologyEvaluation:
     """Evaluate Axis 2: Hungarian rule extension matching, relative chronology & forward derivation.
 
@@ -2554,25 +3498,18 @@ def evaluate_branch_rules_axis(
     for bc_key in borrowing_times_by_branch_concept:
         borrowing_times_by_branch_concept[bc_key].sort()
 
-    # Index exact ground-truth rule extensions when truth/rule_extensions.json is present
-    rule_ext_by_branch_rule: dict[tuple[str, str], SynthPhyloRuleExtensionRecord] = {}
-    if truth.rule_extensions is not None:
-        for rec in truth.rule_extensions.rule_extensions:
-            rule_ext_by_branch_rule[(rec.branch_id, rec.rule_id)] = rec
-
-    unobservable_true_keys: set[tuple[str, str]] = {
-        (tr.branch_id, tr.rule_id)
-        for tr in truth.branch_rules.rules
-        if _is_truth_rule_unobservable_in_scope(
-            rule_ext_by_branch_rule.get((tr.branch_id, tr.rule_id))
-        )
-    }
+    # Index exact ground-truth rule extensions & virtual tone_drift rules via shared helper
+    eff_truth = _effective_truth_rules_and_extensions(truth)
+    effective_true_rules = eff_truth.rules
+    rule_ext_by_branch_rule = eff_truth.rule_ext_by_branch_rule
+    tone_ext_by_branch_rule = eff_truth.tone_ext_by_branch_rule
+    unobservable_true_keys: set[tuple[str, str]] = set(eff_truth.unobservable_true_keys)
 
     # Group true rules by branch_id in chronological order
     true_rules_by_branch: dict[str, list[SynthPhyloBranchRule]] = defaultdict(list)
     true_rules_by_norm_branch: dict[str, list[SynthPhyloBranchRule]] = defaultdict(list)
     true_rule_time_map: dict[str, float] = {}
-    for tr in truth.branch_rules.rules:
+    for tr in effective_true_rules:
         true_rules_by_branch[tr.branch_id].append(tr)
         true_rules_by_norm_branch[_normalize_branch_id_for_truth(tr.branch_id, truth)].append(tr)
         true_rule_time_map[f"{tr.branch_id}:{tr.rule_id}"] = tr.time_from_root_ky
@@ -2619,6 +3556,7 @@ def evaluate_branch_rules_axis(
     loan_strat_pair_records: dict[
         tuple[str, str, str, str], tuple[str, int, int]
     ] = {}
+    chain_states: list[_ChainEvalState] = []
 
     for inf_branch, true_path in sorted(branch_to_true_path.items()):
         inf_parent, inf_child = inf_branch
@@ -2665,6 +3603,7 @@ def evaluate_branch_rules_axis(
             for tr in path_true_rules
         )
         true_exts: list[frozenset[tuple[str, str, str]]] = []
+        true_tone_exts: list[frozenset[tuple[str, str, str]]] = []
         true_concepts_list: list[frozenset[str]] = []
         true_alphas: list[tuple[frozenset[str], frozenset[str], frozenset[str]]] = []
         track_interact_stages = len(path_true_rules) >= 2
@@ -2942,20 +3881,32 @@ def evaluate_branch_rules_axis(
                         )[0]
                         for cid, toks in cur_true_forms.items()
                     }
+                t_tone_ext = tone_ext_by_branch_rule.get(
+                    (tr.branch_id, tr.rule_id), frozenset()
+                )
+                if t_tone_ext:
+                    ev_cids = set(ev_cids) | {cid for cid, _, _ in t_tone_ext}
                 true_exts.append(ext)
+                true_tone_exts.append(t_tone_ext)
                 true_concepts_list.append(frozenset(ev_cids))
                 true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
                 continue
             if truth.rule_extensions is not None and tr.affected_form_count == 0:
+                t_tone_ext = tone_ext_by_branch_rule.get(
+                    (tr.branch_id, tr.rule_id), frozenset()
+                )
                 ev_cids = set(
                     event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ())
-                )
+                ) | {cid for cid, _, _ in t_tone_ext}
                 true_exts.append(frozenset())
+                true_tone_exts.append(t_tone_ext)
                 true_concepts_list.append(frozenset(ev_cids))
                 true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
                 continue
 
             ext = set()
+            fallback_tone_ext: set[tuple[str, str, str]] = set()
+            is_dual_op = tr.operation in ("tonogenesis_coda", "registrogenesis_onset")
             ev_cids = set(event_concepts_by_branch_rule.get((tr.branch_id, tr.rule_id), ()))
             parsed_tr = parsed_tr_stage
             tr_err = parsed_tr_err
@@ -2980,10 +3931,21 @@ def evaluate_branch_rules_axis(
                     )
                     next_forms[cid] = new_toks
                     for bef, aft in changes:
-                        ext.add((cid, strip_stress_marks(bef), strip_stress_marks(aft)))
+                        triple = (cid, strip_stress_marks(bef), strip_stress_marks(aft))
+                        if is_dual_op and _is_tone_change_triple(triple):
+                            fallback_tone_ext.add(triple)
+                        else:
+                            ext.add(triple)
                         ev_cids.add(cid)
                 cur_true_forms = next_forms
+            t_tone_ext = (
+                tone_ext_by_branch_rule.get((tr.branch_id, tr.rule_id), frozenset())
+                | frozenset(fallback_tone_ext)
+            )
+            if t_tone_ext:
+                ev_cids |= {cid for cid, _, _ in t_tone_ext}
             true_exts.append(frozenset(ext))
+            true_tone_exts.append(t_tone_ext)
             true_concepts_list.append(frozenset(ev_cids))
             true_alphas.append(_extract_true_rule_alphabets(tr, catalog, family_seg_set))
 
@@ -3157,10 +4119,12 @@ def evaluate_branch_rules_axis(
             visited_true_keys.add(t_key)
             if t_key not in unobservable_true_keys:
                 observable_true_indices.add(t_idx)
-                if len(true_alphas[t_idx][0]) >= 2 and len(true_exts[t_idx]) > 0:
+                if len(true_alphas[t_idx][0]) >= 2 and (
+                    len(true_exts[t_idx]) > 0 or len(true_tone_exts[t_idx]) > 0
+                ):
                     multi_target_true_keys.add(t_key)
 
-        # Build threshold-gated similarity matrix & run pure-Python Hungarian matching
+        # Phase 1: Build threshold-gated dual-channel similarity matrix & run pure-Python Hungarian matching
         true_idx_to_inf_idx: dict[int, int] = {}
         true_idx_to_sim: dict[int, float] = {}
         if seg_inf_rules and path_true_rules:
@@ -3171,9 +4135,14 @@ def evaluate_branch_rules_axis(
                     if (tr.branch_id, tr.rule_id) in unobservable_true_keys:
                         row_sims.append(0.0)
                         continue
-                    sim = _rule_extension_similarity(
+                    eff_true_ext = _select_dual_channel_true_ext(
                         inf_exts[i_idx],
                         true_exts[t_idx],
+                        true_tone_exts[t_idx],
+                    )
+                    sim = _rule_extension_similarity(
+                        inf_exts[i_idx],
+                        eff_true_ext,
                         inf_concepts_list[i_idx],
                         true_concepts_list[t_idx],
                         ir.operation,
@@ -3188,55 +4157,250 @@ def evaluate_branch_rules_axis(
             for i_idx, t_idx, sim in assignments:
                 if sim < match_threshold:
                     continue
-                ir = seg_inf_rules[i_idx]
-                tr = path_true_rules[t_idx]
                 true_idx_to_inf_idx[t_idx] = i_idx
                 true_idx_to_sim[t_idx] = sim
-                matched_true_keys.add((tr.branch_id, tr.rule_id))
-                matched_inferred_keys.add((inf_parent, inf_child, ir.rule_id))
-                matched_true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
-                matched_inferred_by_op[ir.operation].add((inf_parent, inf_child, ir.rule_id))
-                inferred_to_true_rule_map[ir.rule_id] = f"{tr.branch_id}:{tr.rule_id}"
-                inferred_to_true_rule_map[f"{inf_parent}->{inf_child}:{ir.rule_id}"] = (
-                    f"{tr.branch_id}:{tr.rule_id}"
-                )
 
-                # Natural-class generalization F1 for concerted natural-class rules
-                true_targets = true_alphas[t_idx][0]
-                inf_targets = _extract_inferred_rule_target_class(ir, catalog)
-                nc_f1: float | None = None
-                if len(true_targets) >= 2 or len(inf_targets) >= 2 or ir.referenced_class_ids:
-                    if true_targets and inf_targets:
-                        inter = len(true_targets & inf_targets)
-                        nc_f1 = (2.0 * inter) / (len(true_targets) + len(inf_targets))
-                        nat_class_f1s.append(nc_f1)
-
-                matched_pairs.append(
-                    MatchedRulePair(
-                        inferred_rule_id=ir.rule_id,
-                        true_rule_id=tr.rule_id,
-                        inferred_branch=f"{inf_parent}->{inf_child}",
-                        true_branch=tr.branch_id,
-                        true_operation=tr.operation,
-                        similarity=sim,
-                        inferred_order=i_idx,
-                        true_order=t_idx,
-                        true_time_from_root_ky=tr.time_from_root_ky,
-                        natural_class_f1=nc_f1,
-                    )
-                )
-
-        # Post-Hungarian deterministic residual absorption pass (strict 1-to-1 metrics stay unchanged!)
-        coalesced_true_to_inf: dict[int, tuple[tuple[int, ...], float]] = {}
-        if seg_inf_rules and path_true_rules:
-            coalesced_true_to_inf = _residual_absorption_pass(
+        chain_states.append(
+            _ChainEvalState(
+                inf_branch=inf_branch,
+                true_path=true_path,
+                path_true_rules=path_true_rules,
                 true_exts=true_exts,
+                true_tone_exts=true_tone_exts,
+                true_concepts_list=true_concepts_list,
+                true_alphas=true_alphas,
+                stage_forms_before_rule=stage_forms_before_rule,
+                true_rule_eval_ctx=true_rule_eval_ctx,
+                seg_inf_rules=seg_inf_rules,
                 inf_exts=inf_exts,
+                inf_concepts_list=inf_concepts_list,
                 observable_true_indices=observable_true_indices,
-                hungarian_true_to_inf=true_idx_to_inf_idx,
-                hungarian_true_to_sim=true_idx_to_sim,
-                match_threshold=match_threshold,
+                true_idx_to_inf_idx=true_idx_to_inf_idx,
+                true_idx_to_sim=true_idx_to_sim,
+                coalesced_true_to_inf={},
             )
+        )
+
+    def _orig_key_for(state: _ChainEvalState, i_idx: int) -> tuple[str, str, str]:
+        inf_p, inf_c = state.inf_branch
+        ir = state.seg_inf_rules[i_idx]
+        if chain_orig_key_map is None:
+            return (inf_p, inf_c, ir.rule_id)
+        return chain_orig_key_map.get(
+            (f"{inf_p}->{inf_c}", ir.rule_id),
+            (inf_p, inf_c, ir.rule_id),
+        )
+
+    # Step A (Cross-chain 1-to-1 Hungarian pinning when chain_orig_key_map is supplied):
+    # Pin each original submission rule orig_key to AT MOST ONE winning (true_branch, true_rule_id)
+    # target T*, retaining all chains that share the SAME winning T* (e.g. shared ancestor branch)
+    # while eliminating divergent cross-chain duplicate matches.
+    pinned_orig_to_true: dict[tuple[str, str, str], tuple[str, str]] = {}
+    if chain_orig_key_map is not None:
+        # orig_key -> t_key -> list[(sim, inf_order, true_order)]
+        p1_candidates: dict[
+            tuple[str, str, str],
+            dict[tuple[str, str], list[tuple[float, int, int]]],
+        ] = defaultdict(lambda: defaultdict(list))
+        for st in chain_states:
+            for t_idx, i_idx in st.true_idx_to_inf_idx.items():
+                tr = st.path_true_rules[t_idx]
+                orig_k = _orig_key_for(st, i_idx)
+                t_key = (tr.branch_id, tr.rule_id)
+                p1_candidates[orig_k][t_key].append(
+                    (st.true_idx_to_sim[t_idx], i_idx, t_idx)
+                )
+        for orig_k, targets_map in p1_candidates.items():
+            winning_t_key = max(
+                targets_map.keys(),
+                key=lambda tk: (
+                    round(max(rec[0] for rec in targets_map[tk]), 12),
+                    len(targets_map[tk]),
+                    -min(rec[1] for rec in targets_map[tk]),
+                    -min(rec[2] for rec in targets_map[tk]),
+                    tk[0],
+                    tk[1],
+                ),
+            )
+            pinned_orig_to_true[orig_k] = winning_t_key
+        for st in chain_states:
+            for t_idx in list(st.true_idx_to_inf_idx.keys()):
+                i_idx = st.true_idx_to_inf_idx[t_idx]
+                tr = st.path_true_rules[t_idx]
+                orig_k = _orig_key_for(st, i_idx)
+                win_t = pinned_orig_to_true.get(orig_k)
+                if win_t is not None and (tr.branch_id, tr.rule_id) != win_t:
+                    del st.true_idx_to_inf_idx[t_idx]
+                    st.true_idx_to_sim.pop(t_idx, None)
+
+    # Step B (Per-chain residual absorption + cross-chain rescue/expansion pinning):
+    for st in chain_states:
+        if st.seg_inf_rules and st.path_true_rules:
+            blocked_for_true: dict[int, set[int]] | None = None
+            if chain_orig_key_map is not None and pinned_orig_to_true:
+                blocked_for_true = {}
+                for t_idx, tr in enumerate(st.path_true_rules):
+                    t_key = (tr.branch_id, tr.rule_id)
+                    b_set = {
+                        i_idx
+                        for i_idx in range(len(st.seg_inf_rules))
+                        if (
+                            (win_t := pinned_orig_to_true.get(_orig_key_for(st, i_idx)))
+                            is not None
+                            and win_t != t_key
+                        )
+                    }
+                    if b_set:
+                        blocked_for_true[t_idx] = b_set
+            st.coalesced_true_to_inf = _residual_absorption_pass(
+                true_exts=st.true_exts,
+                inf_exts=st.inf_exts,
+                observable_true_indices=st.observable_true_indices,
+                hungarian_true_to_inf=st.true_idx_to_inf_idx,
+                hungarian_true_to_sim=st.true_idx_to_sim,
+                match_threshold=match_threshold,
+                true_tone_exts=st.true_tone_exts,
+                blocked_inf_indices_for_true=blocked_for_true,
+            )
+
+    if chain_orig_key_map is not None:
+        # Resolve any cross-chain residual absorption conflict where a previously unpinned
+        # orig_key was absorbed/rescued into multiple distinct true targets T_a != T_b.
+        p1b_candidates: dict[
+            tuple[str, str, str],
+            dict[tuple[str, str], list[tuple[float, int, int]]],
+        ] = defaultdict(lambda: defaultdict(list))
+        for st in chain_states:
+            for t_idx, (inf_indices, c_sim) in st.coalesced_true_to_inf.items():
+                tr = st.path_true_rules[t_idx]
+                t_key = (tr.branch_id, tr.rule_id)
+                for i_idx in inf_indices:
+                    orig_k = _orig_key_for(st, i_idx)
+                    if orig_k in pinned_orig_to_true:
+                        continue
+                    p1b_candidates[orig_k][t_key].append((c_sim, i_idx, t_idx))
+
+        p1b_winners: dict[tuple[str, str, str], tuple[str, str]] = {}
+        for orig_k, targets_map in p1b_candidates.items():
+            if len(targets_map) > 1:
+                p1b_winners[orig_k] = max(
+                    targets_map.keys(),
+                    key=lambda tk: (
+                        round(max(rec[0] for rec in targets_map[tk]), 12),
+                        len(targets_map[tk]),
+                        -min(rec[1] for rec in targets_map[tk]),
+                        -min(rec[2] for rec in targets_map[tk]),
+                        tk[0],
+                        tk[1],
+                    ),
+                )
+
+        if p1b_winners:
+            for st in chain_states:
+                for t_idx in list(st.coalesced_true_to_inf.keys()):
+                    inf_indices, _c_sim = st.coalesced_true_to_inf[t_idx]
+                    tr = st.path_true_rules[t_idx]
+                    t_key = (tr.branch_id, tr.rule_id)
+                    kept_indices = tuple(
+                        i_idx
+                        for i_idx in inf_indices
+                        if (
+                            (win_t := p1b_winners.get(_orig_key_for(st, i_idx))) is None
+                            or win_t == t_key
+                        )
+                    )
+                    if len(kept_indices) == len(inf_indices):
+                        continue
+                    if not kept_indices:
+                        del st.coalesced_true_to_inf[t_idx]
+                        continue
+                    if t_idx in st.true_idx_to_inf_idx:
+                        if len(kept_indices) == 1:
+                            new_sim = st.true_idx_to_sim[t_idx]
+                        else:
+                            union_ext = frozenset().union(
+                                *(st.inf_exts[i] for i in kept_indices)
+                            )
+                            eff_t = _select_dual_channel_true_ext(
+                                union_ext,
+                                st.true_exts[t_idx],
+                                st.true_tone_exts[t_idx],
+                            )
+                            new_sim = max(
+                                _extension_dice(union_ext, eff_t),
+                                st.true_idx_to_sim[t_idx],
+                            )
+                        st.coalesced_true_to_inf[t_idx] = (kept_indices, new_sim)
+                    else:
+                        union_ext = frozenset().union(
+                            *(st.inf_exts[i] for i in kept_indices)
+                        )
+                        eff_t = _select_dual_channel_true_ext(
+                            union_ext,
+                            st.true_exts[t_idx],
+                            st.true_tone_exts[t_idx],
+                        )
+                        new_sim = _extension_dice(union_ext, eff_t)
+                        if new_sim + 1e-12 >= match_threshold:
+                            st.coalesced_true_to_inf[t_idx] = (kept_indices, new_sim)
+                        else:
+                            del st.coalesced_true_to_inf[t_idx]
+
+    # Step C: Emit pinned Phase 1 / Phase 1b matches & run Phase 2 chronology strictly over pinned matches.
+    for st in chain_states:
+        inf_parent, inf_child = st.inf_branch
+        true_path = st.true_path
+        path_true_rules = st.path_true_rules
+        true_concepts_list = st.true_concepts_list
+        true_alphas = st.true_alphas
+        stage_forms_before_rule = st.stage_forms_before_rule
+        true_rule_eval_ctx = st.true_rule_eval_ctx
+        seg_inf_rules = st.seg_inf_rules
+        true_idx_to_inf_idx = st.true_idx_to_inf_idx
+        true_idx_to_sim = st.true_idx_to_sim
+        coalesced_true_to_inf = st.coalesced_true_to_inf
+
+        for i_idx, t_idx in sorted(
+            ((i_val, t_val) for t_val, i_val in true_idx_to_inf_idx.items())
+        ):
+            sim = true_idx_to_sim[t_idx]
+            ir = seg_inf_rules[i_idx]
+            tr = path_true_rules[t_idx]
+            matched_true_keys.add((tr.branch_id, tr.rule_id))
+            matched_inferred_keys.add((inf_parent, inf_child, ir.rule_id))
+            matched_true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
+            matched_inferred_by_op[ir.operation].add((inf_parent, inf_child, ir.rule_id))
+            inferred_to_true_rule_map[ir.rule_id] = f"{tr.branch_id}:{tr.rule_id}"
+            inferred_to_true_rule_map[f"{inf_parent}->{inf_child}:{ir.rule_id}"] = (
+                f"{tr.branch_id}:{tr.rule_id}"
+            )
+
+            # Natural-class generalization F1 for concerted natural-class rules
+            true_targets = true_alphas[t_idx][0]
+            inf_targets = _extract_inferred_rule_target_class(ir, catalog)
+            nc_f1: float | None = None
+            if len(true_targets) >= 2 or len(inf_targets) >= 2 or ir.referenced_class_ids:
+                if true_targets and inf_targets:
+                    inter = len(true_targets & inf_targets)
+                    nc_f1 = (2.0 * inter) / (len(true_targets) + len(inf_targets))
+                    nat_class_f1s.append(nc_f1)
+
+            matched_pairs.append(
+                MatchedRulePair(
+                    inferred_rule_id=ir.rule_id,
+                    true_rule_id=tr.rule_id,
+                    inferred_branch=f"{inf_parent}->{inf_child}",
+                    true_branch=tr.branch_id,
+                    true_operation=tr.operation,
+                    similarity=sim,
+                    inferred_order=i_idx,
+                    true_order=t_idx,
+                    true_time_from_root_ky=tr.time_from_root_ky,
+                    natural_class_f1=nc_f1,
+                )
+            )
+
+        if coalesced_true_to_inf:
             inf_branch_str = f"{inf_parent}->{inf_child}"
             for t_idx, (inf_indices, c_sim) in sorted(coalesced_true_to_inf.items()):
                 tr = path_true_rules[t_idx]
@@ -3584,7 +4748,7 @@ def evaluate_branch_rules_axis(
                 coalesced_tau_values.append(c_tau)
 
     # Include multi-target observable truth rules on any unaligned true branches in series_generalization_rate
-    for tr in truth.branch_rules.rules:
+    for tr in effective_true_rules:
         t_key = (tr.branch_id, tr.rule_id)
         if t_key in visited_true_keys or t_key in unobservable_true_keys:
             continue
@@ -3598,14 +4762,16 @@ def evaluate_branch_rules_axis(
                 if ext_rec.citation_extension_triples is not None
                 else ext_rec.extension_triples
             )
-            has_nonempty_ext = len(triples) > 0
+            has_nonempty_ext = len(triples) > 0 or bool(
+                tone_ext_by_branch_rule.get(t_key)
+            )
         elif truth.rule_extensions is not None and tr.affected_form_count == 0:
-            has_nonempty_ext = False
+            has_nonempty_ext = bool(tone_ext_by_branch_rule.get(t_key))
         elif tr.affected_form_count > 0 or bool(event_concepts_by_branch_rule.get(t_key)):
             has_nonempty_ext = True
         else:
-            has_nonempty_ext = False
-            if "->" in tr.branch_id:
+            has_nonempty_ext = bool(tone_ext_by_branch_rule.get(t_key))
+            if not has_nonempty_ext and "->" in tr.branch_id:
                 p_node = tr.branch_id.split("->", 1)[0].strip()
                 p_forms = true_proto_by_node.get(p_node, {})
                 if p_forms:
@@ -3638,7 +4804,7 @@ def evaluate_branch_rules_axis(
     # and excluding 0-citation-hit unobservable truth rules from citation-scope denominators).
     all_true_keys = {
         (tr.branch_id, tr.rule_id)
-        for tr in truth.branch_rules.rules
+        for tr in effective_true_rules
         if (tr.branch_id, tr.rule_id) not in unobservable_true_keys
     }
     segmental_inferred_rules = [
@@ -3684,7 +4850,7 @@ def evaluate_branch_rules_axis(
     )
 
     true_by_op: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    for tr in truth.branch_rules.rules:
+    for tr in effective_true_rules:
         if (tr.branch_id, tr.rule_id) not in unobservable_true_keys:
             true_by_op[tr.operation].add((tr.branch_id, tr.rule_id))
     inf_by_op: dict[str, set[tuple[str, str, str]]] = defaultdict(set)

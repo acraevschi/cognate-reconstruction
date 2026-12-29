@@ -2165,6 +2165,7 @@ class SynthPhyloRuleExtensionRecord(_SynthPhyloSidecarModel):
     extension_triples: tuple[tuple[NonEmptyStr, NonEmptyStr, NonEmptyStr], ...] = ()
     citation_affected_concept_ids: tuple[NonEmptyStr, ...] | None = None
     citation_extension_triples: tuple[tuple[str, str, str], ...] | None = None
+    citation_tone_extension_triples: tuple[tuple[str, str, str], ...] | None = None
 
     @field_validator("extension_triples", mode="after")
     @classmethod
@@ -2181,7 +2182,11 @@ class SynthPhyloRuleExtensionRecord(_SynthPhyloSidecarModel):
             for cid, bef, aft in value
         )
 
-    @field_validator("citation_extension_triples", mode="after")
+    @field_validator(
+        "citation_extension_triples",
+        "citation_tone_extension_triples",
+        mode="after",
+    )
     @classmethod
     def _nfc_citation_extension_triples(
         cls,
