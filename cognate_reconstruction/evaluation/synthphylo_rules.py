@@ -837,6 +837,30 @@ def _parse_dsl_parts(
     return lhs_slots, rhs_tokens, left_ctx, right_ctx, word_initial, word_final
 
 
+_STANDALONE_ENV_ANCHOR_RE = re.compile(
+    r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?)(?:\[[^\]]*\])?$"
+)
+
+
+def _parse_standalone_env_anchor(tok: str) -> str | None:
+    """Return normalized standalone prosodic environment anchor, or None for prefixed token matchers.
+
+    Accepts ``@<anchor>`` and ``@syllable_type:<anchor>`` (with optional trailing
+    ``[key=val]`` grammar override brackets), while returning ``None`` for prefixed
+    token matchers such as ``@coda:t``, ``@initial_syllable:a``, or ``@stressed:$VOWEL``.
+    """
+    m = _STANDALONE_ENV_ANCHOR_RE.match(tok.strip())
+    if not m:
+        return None
+    raw_a = m.group(1).strip().lower()
+    if ":" in raw_a:
+        prefix, rest = raw_a.split(":", 1)
+        if prefix == "syllable_type" and rest and ":" not in rest:
+            return rest
+        return None
+    return raw_a
+
+
 def _parse_dsl_parts_with_prosody(
     dsl: str,
     catalog: Mapping[str, frozenset[str]],
@@ -907,23 +931,30 @@ def _parse_dsl_parts_with_prosody(
         for tok in _tokenize_dsl_expr(l_env):
             if tok == "#":
                 word_initial = True
-            elif tok.startswith("@") and ":" not in tok.split("[", 1)[0]:
-                raw_a = tok[1:].split("[", 1)[0].strip().lower()
-                env_anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
             else:
-                _stem, anc, _feats = _extract_slot_anchor_and_atom(tok)
-                left_ctx.append(_expand_dsl_atom(tok, catalog))
-                left_anchors.append(anc)
+                standalone_anc = _parse_standalone_env_anchor(tok)
+                if standalone_anc is not None:
+                    env_anchor = standalone_anc
+                else:
+                    _stem, anc, _feats = _extract_slot_anchor_and_atom(tok)
+                    left_ctx.append(_expand_dsl_atom(tok, catalog))
+                    left_anchors.append(anc)
         for tok in _tokenize_dsl_expr(r_env):
             if tok == "#":
                 word_final = True
-            elif tok.startswith("@") and ":" not in tok.split("[", 1)[0]:
-                raw_a = tok[1:].split("[", 1)[0].strip().lower()
-                env_anchor = raw_a.split(":", 1)[1] if raw_a.startswith("syllable_type:") else raw_a
             else:
-                _stem, anc, _feats = _extract_slot_anchor_and_atom(tok)
-                right_ctx.append(_expand_dsl_atom(tok, catalog))
-                right_anchors.append(anc)
+                standalone_anc = _parse_standalone_env_anchor(tok)
+                if standalone_anc is not None:
+                    env_anchor = standalone_anc
+                else:
+                    _stem, anc, _feats = _extract_slot_anchor_and_atom(tok)
+                    right_ctx.append(_expand_dsl_atom(tok, catalog))
+                    right_anchors.append(anc)
+    elif env_clean:
+        for tok in _tokenize_dsl_expr(env_clean):
+            standalone_anc = _parse_standalone_env_anchor(tok)
+            if standalone_anc is not None:
+                env_anchor = standalone_anc
     return (
         lhs_slots,
         rhs_tokens,
@@ -2928,7 +2959,11 @@ def _rules_empirically_interact(
             or pr.tone_split_high
             or pr.tone_split_low
             or pr.coupled_register_value
-            or pr.environment_prosodic_anchor
+            or pr.environment_prosodic_anchor != "any"
+            or any(
+                m.prosodic_slot != "any"
+                for m in (*pr.targets, *pr.left_context, *pr.right_context)
+            )
             or pr.syllable_grammar_overrides
         )
 

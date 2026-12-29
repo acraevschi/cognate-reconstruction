@@ -1899,13 +1899,19 @@ def test_live_replay_runs_1_to_5_invariants_and_deltas() -> None:
             assert len(t_set) == 1, f"{label} coalesced duplicate for {orig_k}: {t_set}"
 
         if label == "Run1":
-            # Atonal run with zero false-clade duplicates: 100% bit-for-bit JSON identical!
-            assert json.loads(new_report.model_dump_json()) == old_report
+            # Atonal run with zero false-clade duplicates: 100% bit-for-bit JSON identical
+            # except for the 8 spurious cross-stress-policy restamping pairs eliminated by
+            # tightening `_is_prosody_or_tone_coupled` (`environment_prosodic_anchor != "any"`).
+            assert nr.interacting_pair_count == 159
+            new_json = json.loads(new_report.model_dump_json())
+            expected_old = json.loads(json.dumps(old_report))
+            expected_old["rules_chronology"]["interacting_pair_count"] = 159
+            assert new_json == expected_old
         elif label == "Run3":
-            # Tonal run lifts CoalF1 and CRS cleanly above pre-Fix-5 baseline (0.31614) while keeping interacting pairs clean (46->48, 0 matched)
+            # Tonal run lifts CoalF1 and CRS cleanly above pre-Fix-5 baseline (0.31614) while keeping interacting pairs clean (47 after eliminating 1 spurious sandhi-config restamping pair)
             assert nr.coalesced_extensional_f1 > 0.18
             assert new_report.comparative_reconstruction.crs > 0.3162
-            assert nr.interacting_pair_count == 48
+            assert nr.interacting_pair_count == 47
             assert any(
                 cm.true_rule_id.startswith("EVT_TDRIFT_") for cm in nr.coalesced_matches
             )

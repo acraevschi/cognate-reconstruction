@@ -115,7 +115,7 @@ _PROSODIC_PREFIX_RE = re.compile(
     r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?)(?:\[([^\]]+)\])?:(.+)$"
 )
 _PROSODIC_STANDALONE_RE = re.compile(
-    r"^@([a-zA-Z_]+(?::[a-zA-Z_]+)?)(?:\[([^\]]+)\])?$"
+    r"^@((?:(?i:syllable_type):)?[a-zA-Z_]+)(?:\[([^\]]+)\])?$"
 )
 _CLASS_WITH_FEATS_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]$")
 _CLASS_ONLY_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)$")
@@ -135,6 +135,9 @@ _VALID_PROSODIC_ANCHORS: frozenset[str] = frozenset(
         "checked_stop_coda",
         "sonorant_coda",
         "open",
+        "initial_syllable",
+        "final_syllable",
+        "penultimate_syllable",
     }
 )
 
@@ -1560,6 +1563,8 @@ class ForwardRuleEngine:
         anchor: SyllablePositionAnchor,
         prosody: ProsodicWordStructure,
         token_index: int,
+        *,
+        respect_compound_boundary: bool = True,
     ) -> bool:
         if anchor == "any":
             return True
@@ -1577,6 +1582,37 @@ class ForwardRuleEngine:
             return not syl.stressed
         if anchor in {"checked_stop_coda", "sonorant_coda", "open"}:
             return syl.syllable_type == anchor
+        if anchor in {"initial_syllable", "final_syllable", "penultimate_syllable"}:
+            if respect_compound_boundary and "+" in prosody.segments:
+                dom_lo, dom_hi = self._compound_domain_bounds(
+                    prosody.segments, token_index, True
+                )
+                dom_syls = [
+                    s
+                    for s in prosody.syllables
+                    if any(dom_lo <= i < dom_hi for i in s.all_indices)
+                ]
+            else:
+                dom_syls = list(prosody.syllables)
+            if not dom_syls:
+                return False
+            local_idx = next(
+                (
+                    i
+                    for i, s in enumerate(dom_syls)
+                    if s.syllable_index == syl.syllable_index
+                ),
+                None,
+            )
+            if local_idx is None:
+                return False
+            n_syl = len(dom_syls)
+            if anchor == "initial_syllable":
+                return local_idx == 0
+            if anchor == "final_syllable":
+                return local_idx == n_syl - 1
+            if anchor == "penultimate_syllable":
+                return n_syl >= 2 and local_idx == n_syl - 2
         return False
 
     def _matches_token(
@@ -1585,6 +1621,8 @@ class ForwardRuleEngine:
         token: str,
         prosody: ProsodicWordStructure | None = None,
         token_index: int | None = None,
+        *,
+        respect_compound_boundary: bool = True,
     ) -> bool:
         if token in MORPHOLOGICAL_BOUNDARY_TOKENS:
             return matcher.kind == "literal" and token in matcher.literals
@@ -1592,7 +1630,12 @@ class ForwardRuleEngine:
             matcher.prosodic_slot != "any"
             and prosody is not None
             and token_index is not None
-            and not self._matches_prosodic(matcher.prosodic_slot, prosody, token_index)
+            and not self._matches_prosodic(
+                matcher.prosodic_slot,
+                prosody,
+                token_index,
+                respect_compound_boundary=respect_compound_boundary,
+            )
         ):
             return False
 
@@ -1691,8 +1734,18 @@ class ForwardRuleEngine:
                 l_idx = span_start - 1
                 while l_idx >= dom_start and segments[l_idx] == "-":
                     l_idx -= 1
-                right_ok = r_idx < dom_end and self._matches_prosodic(env_anchor, prosody, r_idx)
-                left_ok = l_idx >= dom_start and self._matches_prosodic(env_anchor, prosody, l_idx)
+                right_ok = r_idx < dom_end and self._matches_prosodic(
+                    env_anchor,
+                    prosody,
+                    r_idx,
+                    respect_compound_boundary=rule.respect_compound_boundary,
+                )
+                left_ok = l_idx >= dom_start and self._matches_prosodic(
+                    env_anchor,
+                    prosody,
+                    l_idx,
+                    respect_compound_boundary=rule.respect_compound_boundary,
+                )
                 if rule.environment_prosodic_side == "right":
                     if not right_ok:
                         return False
@@ -1701,32 +1754,66 @@ class ForwardRuleEngine:
                         return False
                 elif not (right_ok or left_ok):
                     return False
-            elif env_anchor in {"stressed", "unstressed", "checked_stop_coda", "sonorant_coda", "open"}:
+            elif env_anchor in {
+                "stressed",
+                "unstressed",
+                "checked_stop_coda",
+                "sonorant_coda",
+                "open",
+                "initial_syllable",
+                "final_syllable",
+                "penultimate_syllable",
+            }:
                 if not any(
-                    self._matches_prosodic(env_anchor, prosody, idx)
+                    self._matches_prosodic(
+                        env_anchor,
+                        prosody,
+                        idx,
+                        respect_compound_boundary=rule.respect_compound_boundary,
+                    )
                     for idx in range(span_start, span_end)
                 ):
                     return False
             elif env_anchor == "coda":
                 span_len = span_end - span_start
                 if span_len == 1:
-                    if not self._matches_prosodic("coda", prosody, span_start):
+                    if not self._matches_prosodic(
+                        "coda",
+                        prosody,
+                        span_start,
+                        respect_compound_boundary=rule.respect_compound_boundary,
+                    ):
                         return False
                 else:
                     # For 2-token rules: either last matched token is coda (e.g. $VOWEL $STOP in CL)
                     # OR token immediately following the span is coda (e.g. $LIQUID $VOWEL before @coda in metathesis).
-                    last_is_coda = self._matches_prosodic("coda", prosody, span_end - 1)
+                    last_is_coda = self._matches_prosodic(
+                        "coda",
+                        prosody,
+                        span_end - 1,
+                        respect_compound_boundary=rule.respect_compound_boundary,
+                    )
                     next_idx = span_end
                     while next_idx < dom_end and (
                         segments[next_idx] == "-" or is_tone_token(segments[next_idx])
                     ):
                         next_idx += 1
-                    next_is_coda = next_idx < dom_end and self._matches_prosodic("coda", prosody, next_idx)
+                    next_is_coda = next_idx < dom_end and self._matches_prosodic(
+                        "coda",
+                        prosody,
+                        next_idx,
+                        respect_compound_boundary=rule.respect_compound_boundary,
+                    )
                     if not (last_is_coda or next_is_coda):
                         return False
             else:
                 if not any(
-                    self._matches_prosodic(env_anchor, prosody, idx)
+                    self._matches_prosodic(
+                        env_anchor,
+                        prosody,
+                        idx,
+                        respect_compound_boundary=rule.respect_compound_boundary,
+                    )
                     for idx in range(span_start, span_end)
                 ):
                     return False
@@ -1746,7 +1833,13 @@ class ForwardRuleEngine:
                 or (skip_tones and is_tone_token(segments[cursor]))
             ):
                 cursor -= 1
-            if cursor < dom_start or not self._matches_token(matcher, segments[cursor], prosody, cursor):
+            if cursor < dom_start or not self._matches_token(
+                matcher,
+                segments[cursor],
+                prosody,
+                cursor,
+                respect_compound_boundary=rule.respect_compound_boundary,
+            ):
                 return False
             cursor -= 1
         if rule.word_initial:
@@ -1774,7 +1867,13 @@ class ForwardRuleEngine:
                 or (skip_tones and is_tone_token(segments[cursor]))
             ):
                 cursor += 1
-            if cursor >= dom_end or not self._matches_token(matcher, segments[cursor], prosody, cursor):
+            if cursor >= dom_end or not self._matches_token(
+                matcher,
+                segments[cursor],
+                prosody,
+                cursor,
+                respect_compound_boundary=rule.respect_compound_boundary,
+            ):
                 return False
             cursor += 1
         if rule.word_final:
@@ -1956,7 +2055,13 @@ class ForwardRuleEngine:
                     cursor += 1
             if cursor >= dom_end or segments[cursor] == "+":
                 return None
-            if not self._matches_token(matcher, segments[cursor], prosody, cursor):
+            if not self._matches_token(
+                matcher,
+                segments[cursor],
+                prosody,
+                cursor,
+                respect_compound_boundary=rule.respect_compound_boundary,
+            ):
                 return None
             matched.append(segments[cursor])
             cursor += 1
@@ -2049,7 +2154,23 @@ class ForwardRuleEngine:
             if progressive:
                 for pos in range(1, len(vowel_indices)):
                     curr_idx = vowel_indices[pos]
-                    if not self._matches_token(target_matcher, out[curr_idx], prosody, curr_idx):
+                    if not self._matches_token(
+                        target_matcher,
+                        out[curr_idx],
+                        prosody,
+                        curr_idx,
+                        respect_compound_boundary=rule.respect_compound_boundary,
+                    ):
+                        continue
+                    if (
+                        rule.environment_prosodic_anchor != "any"
+                        and not self._matches_prosodic(
+                            rule.environment_prosodic_anchor,
+                            prosody,
+                            curr_idx,
+                            respect_compound_boundary=rule.respect_compound_boundary,
+                        )
+                    ):
                         continue
                     rep = self._materialize_replacement(rule, (out[curr_idx],))
                     if len(rep) != 1 or rep[0] == out[curr_idx]:
@@ -2058,7 +2179,13 @@ class ForwardRuleEngine:
                         triggered = False
                         for scan_pos in range(pos - 1, -1, -1):
                             prev_idx = vowel_indices[scan_pos]
-                            if self._matches_token(trigger_matcher, out[prev_idx], prosody, prev_idx):
+                            if self._matches_token(
+                                trigger_matcher,
+                                out[prev_idx],
+                                prosody,
+                                prev_idx,
+                                respect_compound_boundary=rule.respect_compound_boundary,
+                            ):
                                 triggered = True
                                 break
                             if not _is_neutral_harmony_vowel(prev_idx):
@@ -2076,7 +2203,23 @@ class ForwardRuleEngine:
             else:
                 for pos in range(len(vowel_indices) - 2, -1, -1):
                     curr_idx = vowel_indices[pos]
-                    if not self._matches_token(target_matcher, out[curr_idx], prosody, curr_idx):
+                    if not self._matches_token(
+                        target_matcher,
+                        out[curr_idx],
+                        prosody,
+                        curr_idx,
+                        respect_compound_boundary=rule.respect_compound_boundary,
+                    ):
+                        continue
+                    if (
+                        rule.environment_prosodic_anchor != "any"
+                        and not self._matches_prosodic(
+                            rule.environment_prosodic_anchor,
+                            prosody,
+                            curr_idx,
+                            respect_compound_boundary=rule.respect_compound_boundary,
+                        )
+                    ):
                         continue
                     rep = self._materialize_replacement(rule, (out[curr_idx],))
                     if len(rep) != 1 or rep[0] == out[curr_idx]:
@@ -2085,7 +2228,13 @@ class ForwardRuleEngine:
                         triggered = False
                         for scan_pos in range(pos + 1, len(vowel_indices)):
                             next_idx = vowel_indices[scan_pos]
-                            if self._matches_token(trigger_matcher, out[next_idx], prosody, next_idx):
+                            if self._matches_token(
+                                trigger_matcher,
+                                out[next_idx],
+                                prosody,
+                                next_idx,
+                                respect_compound_boundary=rule.respect_compound_boundary,
+                            ):
                                 triggered = True
                                 break
                             if not _is_neutral_harmony_vowel(next_idx):
@@ -2818,7 +2967,11 @@ class ForwardRuleEngine:
                     matched_indices: list[int] = []
                     for idx in reversed(syl.coda_indices):
                         if self._matches_token(
-                            target_matcher, bare_segs[idx], bare_prosody, idx
+                            target_matcher,
+                            bare_segs[idx],
+                            bare_prosody,
+                            idx,
+                            respect_compound_boundary=rule.respect_compound_boundary,
                         ) and self._environment_matches(
                             rule, bare_segs, bare_prosody, idx, idx + 1
                         ):
@@ -2847,7 +3000,11 @@ class ForwardRuleEngine:
                             has_implosive = True
                             continue
                         if self._matches_token(
-                            target_matcher, bare_segs[idx], bare_prosody, idx
+                            target_matcher,
+                            bare_segs[idx],
+                            bare_prosody,
+                            idx,
+                            respect_compound_boundary=rule.respect_compound_boundary,
                         ) and self._environment_matches(
                             rule, bare_segs, bare_prosody, idx, idx + 1
                         ):
@@ -3061,7 +3218,11 @@ class ForwardRuleEngine:
                 # Scan codas right-to-left matching SynthPhylo's apply_coda_tonogenesis_to_form.
                 for idx in reversed(candidate_indices):
                     if self._matches_token(
-                        target_matcher, segments[idx], prosody, idx
+                        target_matcher,
+                        segments[idx],
+                        prosody,
+                        idx,
+                        respect_compound_boundary=rule.respect_compound_boundary,
                     ) and self._environment_matches(rule, segments, prosody, idx, idx + 1):
                         matched_indices.append(idx)
                         break
@@ -3071,7 +3232,11 @@ class ForwardRuleEngine:
                     idx
                     for idx in candidate_indices
                     if self._matches_token(
-                        target_matcher, segments[idx], prosody, idx
+                        target_matcher,
+                        segments[idx],
+                        prosody,
+                        idx,
+                        respect_compound_boundary=rule.respect_compound_boundary,
                     )
                     and self._environment_matches(rule, segments, prosody, idx, idx + 1)
                 ]

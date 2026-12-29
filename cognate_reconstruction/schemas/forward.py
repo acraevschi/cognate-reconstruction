@@ -49,6 +49,9 @@ SyllablePositionAnchor = Literal[
     "checked_stop_coda",
     "sonorant_coda",
     "open",
+    "initial_syllable",
+    "final_syllable",
+    "penultimate_syllable",
 ]
 
 
