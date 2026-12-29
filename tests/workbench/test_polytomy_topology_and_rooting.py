@@ -747,8 +747,8 @@ def test_propose_test_dissolve_proto_ac_archives_conflict() -> None:
             # True clade (A, B): f vs p
             segs = {"A": ("f", "a", coda, "a"), "B": ("f", "a", coda, "a"), "C": ("p", "a", coda, "a"), "D": ("p", "a", coda, "a")}
         else:
-            # 4 loans in A borrowed from C's innovative s- (A:s, B:f, C:s, D:p) -> creates 4-gamete conflict against Proto_AB!
-            segs = {"A": ("s", "a", coda, "a"), "B": ("f", "a", coda, "a"), "C": ("s", "a", coda, "a"), "D": ("p", "a", coda, "a")}
+            # 4 loans in A borrowed from C's innovative s- (A:s, B:p, C:s, D:p) -> genuine 2-state {s, p} 4-gamete conflict against Proto_AB!
+            segs = {"A": ("s", "a", coda, "a"), "B": ("p", "a", coda, "a"), "C": ("s", "a", coda, "a"), "D": ("p", "a", coda, "a")}
         for tid, s_tuple in segs.items():
             loan_forms.append(
                 InputForm(form_id=f"{tid}:{cid}:1", taxon_id=tid, concept_id=cid, segments=s_tuple)

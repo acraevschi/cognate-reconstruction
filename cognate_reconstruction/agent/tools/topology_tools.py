@@ -610,8 +610,10 @@ def topology_tool_specs() -> tuple[ToolSpec, ...]:
             name="test_clade_consistency",
             description=(
                 "Read-only diagnostic projecting active non-borrowed, overlay-applied correspondence patterns "
-                "onto node_id (or 'Root' for a whole-tree audit). Reports weighted synapomorphies, 4-gamete "
-                "cross-branch homoplasy conflicts, relative-chronology prefix violations, and alternative splits."
+                "(collapsing committed descendant subclades into their proto-forms) onto node_id, or 'Root' "
+                "for a whole-tree audit and Fitch-ranked ungrouped candidate-clade discovery. Reports "
+                "weighted Fitch synapomorphies, multistate 4-gamete cross-branch conflicts, relative-chronology "
+                "prefix violations, and alternative splits."
             ),
             args_model=TestCladeConsistencyArgs,
             handler=test_clade_consistency_tool,

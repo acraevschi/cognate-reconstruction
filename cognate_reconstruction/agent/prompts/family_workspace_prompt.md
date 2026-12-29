@@ -78,16 +78,18 @@ Follow this structured bottom-up workflow using exact tool parameter names (reme
    - Merge under-clustered divergent cognates or eject non-cognates via `edit_cognate_clusters(rationale=..., concept_id=..., action="merge_forms"|"split_form"|"eject_false_cognate", form_ids=[...], target_cluster_id=...)`.
    - Strip recurring systematic affixes across a language via `apply_morpheme_pattern(rationale=..., language_id=..., pattern_kind=..., affix_segments=[...], dry_run=True)` followed by `dry_run=False` once verified.
 
-### Phase 2 — Polytomy Subgrouping & Merger-Asymmetry Rooting
-1. Call `survey_node_dossier(node_id="Root")` to inspect family-wide `P*` correspondence patterns, `ChildConservatismReport`s, and structural alerts.
-2. Propose innovation-supported clades via `propose_clade(rationale=..., parent_id="Root", children=[...], proposed_node_id=...)` and audit immediately via `test_clade_consistency(node_id=...)` (dissolving any falsified clade cleanly via `dissolve_clade`).
-3. Evaluate root polarity with `diagnose_root_asymmetries()` and apply `reroot_tree(rationale=..., asymmetry_evidence_summary=..., target_mode="split_edge"|"promote_node_to_root", ...)` only when comparative asymmetry supports rerooting (or set `declare_root_ambiguous=True` when top placements genuinely tie).
+### Phase 2 — Iterative Polytomy Subgrouping (Shallow Cherries First)
+1. Call `survey_node_dossier(node_id="Root")` and `test_clade_consistency(node_id="Root")` in parallel to inspect family-wide `P*` correspondence patterns, `ChildConservatismReport`s, structural alerts, and Fitch-ranked ungrouped candidate clades before mutating the tree.
+2. Start by proposing the highest-confidence **shallow cherries / primary clades** supported by positive shared innovations via `propose_clade(rationale=..., parent_id="Root", children=[...], proposed_node_id=...)` and audit immediately via `test_clade_consistency(node_id=...)` (dissolving any falsified clade cleanly via `dissolve_clade` rather than forcing uncertain deep splits from raw leaves).
 
-### Phase 3 — Bottom-Up Subclade Proto-Lexicon Commit (Subclades BEFORE `Root`)
-For every internal subclade (e.g. `Proto_East`, working strictly bottom-up before `Root`):
-1. Run `survey_node_dossier(node_id="Proto_East")` and call `polarize(node_id="Proto_East", pattern_id="P1")` on key non-identical correspondences to leverage outgroup witnesses and directional naturalness. Note `ChildConservatismReport.recommended_witness`.
-2. Preview the proto-lexicon via `test_proto_assembly(node_id="Proto_East", shared_claims=[{"pattern_id": "P1", "proto_segment": "t"}, ...], residue_policy="retain_from_witness", residue_witness_child_id="<recommended_witness>")`, which returns a compact hypothesis handle `hypothesis_id="hK"` (if `residue_witness_child_id` is omitted, the tool automatically defaults to the conservative recommended witness).
-3. Commit immediately via `commit_node_proto_lexicon(rationale=..., node_id="Proto_East", hypothesis_id="hK")`.
+### Phase 3 — Bottom-Up Subclade Proto-Lexicon Commit, Agglomerative Super-Clade Pass & Rooting
+Repeat this bottom-up agglomerative loop until no further innovation-supported clades remain under `Root` (committing every subclade strictly BEFORE `Root`):
+1. **Commit current-level subclade proto-lexicons:** For each uncommitted internal subclade (e.g. `Proto_East`, working strictly bottom-up):
+   - Run `survey_node_dossier(node_id="Proto_East")` and call `polarize(node_id="Proto_East", pattern_id="P1")` on key non-identical correspondences to leverage outgroup witnesses and directional naturalness. Note `ChildConservatismReport.recommended_witness`.
+   - Preview the proto-lexicon via `test_proto_assembly(node_id="Proto_East", shared_claims=[{"pattern_id": "P1", "proto_segment": "t"}, ...], residue_policy="retain_from_witness", residue_witness_child_id="<recommended_witness>")`, which returns a compact hypothesis handle `hypothesis_id="hK"` (if `residue_witness_child_id` is omitted, the tool automatically defaults to the conservative recommended witness).
+   - Commit immediately via `commit_node_proto_lexicon(rationale=..., node_id="Proto_East", hypothesis_id="hK")`.
+2. **Agglomerative super-clade check over collapsed committed subclades:** Once shallow cherries have committed proto-lexicons, re-run `test_clade_consistency(node_id="Root")` (which collapses committed subclades into their proto-forms alongside remaining leaves so daughter-private drift no longer masks deeper shared innovations). If positive shared innovations unite a committed subclade with another subclade or leaf under `Root`, propose the nested super-clade (`propose_clade` or `move_subclade`), audit it with `test_clade_consistency(node_id=...)`, and commit its proto-lexicon in Step 1 before advancing to `Root`.
+3. **Comparative rooting after clade convergence:** Once unrooted subgrouping has converged, run `diagnose_root_asymmetries()` and apply `reroot_tree(rationale=..., asymmetry_evidence_summary=..., target_mode="split_edge"|"promote_node_to_root", ...)` only when comparative asymmetry supports rerooting (or set `declare_root_ambiguous=True` when top placements genuinely tie). If any clade is refined afterward, re-run `diagnose_root_asymmetries()`.
 
 ### Phase 4 — `Root` Proto-Lexicon Commit
 With all child subclade proto-lexicons committed, repeat the dossier -> assembly -> commit sequence at `Root`:
