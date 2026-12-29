@@ -40,6 +40,7 @@ from cognate_reconstruction.alignment.correspondence_sets import (
 )
 from cognate_reconstruction.forward.synthesizer import (
     is_node_within_subtree,
+    resolve_leaf_active_forms,
     resolve_node_forms,
     segments_match_target,
     taxon_has_explicit_stress,
@@ -47,7 +48,15 @@ from cognate_reconstruction.forward.synthesizer import (
 from cognate_reconstruction.phonology.conservatism import (
     compute_child_conservatism_reports,
 )
-from cognate_reconstruction.rules.forward_engine import ForwardRuleEngine
+from cognate_reconstruction.phonology.prosody import (
+    DEFAULT_SYLLABLE_GRAMMAR,
+    SyllableGrammar,
+)
+from cognate_reconstruction.rules.forward_engine import (
+    ForwardRuleEngine,
+    is_stress_shift_rule,
+    is_syllable_grammar_rule,
+)
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.forward import (
     VerifyBranchDerivationResult,
@@ -251,7 +260,7 @@ def _build_engine_for_workspace(workspace: FamilyWorkspace) -> ForwardRuleEngine
     phoneme_classes = (
         {
             cls_spec.class_id: cls_spec.members
-            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.classes
+            for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
         }
         if workspace.wordlist_input.leaf_phoneme_classes is not None
         else None
@@ -629,6 +638,81 @@ def evaluate_node_substance_v2_advisories(
     )
 
 
+def _compute_e2e_rule_application_counts(
+    workspace: FamilyWorkspace,
+    engine: ForwardRuleEngine,
+    compiled_by_edge: Mapping[str, tuple[Any, ...]],
+    edges_bfs: Sequence[tuple[str, str]],
+) -> tuple[dict[tuple[str, str], int], set[str]]:
+    """Compute end-to-end Root->...->Leaf application counts per ``(edge_key, rule_id)``."""
+    snap = workspace.current_snapshot
+    if "Root" not in snap.node_proto_lexicons:
+        return {}, set()
+    root_forms, _ = resolve_node_forms(workspace, "Root", observer_node_id="Root")
+    if not root_forms:
+        return {}, set()
+
+    leaf_ids = [nid for nid, node in snap.nodes.items() if node.is_leaf]
+    leaf_cids: dict[str, set[str]] = {}
+    for lid in leaf_ids:
+        l_forms, _ = resolve_node_forms(
+            workspace,
+            lid,
+            exclude_borrowed=True,
+            apply_morpheme_patterns=True,
+            apply_semantic_shifts=True,
+            observer_node_id="Root",
+        )
+        leaf_cids[lid] = set(l_forms.keys())
+
+    desc_leaves_by_node: dict[str, set[str]] = {
+        nid: set(workspace.descendant_leaves(nid)) for nid in snap.nodes
+    }
+
+    e2e_counts: dict[tuple[str, str], int] = defaultdict(int)
+    traversed_edges: set[str] = set()
+
+    for cid, root_flist in sorted(root_forms.items()):
+        if not root_flist:
+            continue
+        attested_leaves = {lid for lid, cset in leaf_cids.items() if cid in cset}
+        if not attested_leaves:
+            continue
+        node_state: dict[str, tuple[tuple[str, ...], SyllableGrammar, str | None]] = {
+            "Root": (root_flist[0].segments, DEFAULT_SYLLABLE_GRAMMAR, None)
+        }
+        for p_id, c_id in edges_bfs:
+            p_st = node_state.get(p_id)
+            if p_st is None:
+                continue
+            if not (desc_leaves_by_node.get(c_id, set()) & attested_leaves):
+                continue
+            edge_key = f"{p_id}->{c_id}"
+            traversed_edges.add(edge_key)
+            p_segs, p_gram, p_stress = p_st
+            edge_rules = compiled_by_edge.get(edge_key, ())
+            trace = engine.apply_cascade(
+                edge_rules,
+                p_segs,
+                concept_id=cid,
+                syllable_grammar=p_gram,
+                active_stress_policy=p_stress,
+            )
+            for step in trace.steps:
+                if step.applied:
+                    e2e_counts[(edge_key, step.rule_id)] += 1
+            c_gram = p_gram
+            c_stress = p_stress
+            for er in edge_rules:
+                if is_syllable_grammar_rule(er):
+                    c_gram = c_gram.with_overrides(er.syllable_grammar_overrides)
+                elif is_stress_shift_rule(er):
+                    c_stress = er.replacements[0].literal
+            node_state[c_id] = (trace.predicted_segments, c_gram, c_stress)
+
+    return dict(e2e_counts), traversed_edges
+
+
 def evaluate_real_run_substance_v2(
     workspace: FamilyWorkspace,
     *,
@@ -643,7 +727,10 @@ def evaluate_real_run_substance_v2(
 ) -> RealRunSubstanceV2Report:
     """Run all 7 ``R07 real_run_substance_v2`` linguistic-substance checks over ``FamilyWorkspace``."""
     from cognate_reconstruction.agent.error_codes import ToolInputError
-    from cognate_reconstruction.forward.verifier import verify_branch_derivation
+    from cognate_reconstruction.forward.verifier import (
+        resolve_branch_inherited_concepts,
+        verify_branch_derivation,
+    )
     from cognate_reconstruction.workspace.topology import test_clade_consistency
 
     snap = workspace.current_snapshot
@@ -756,38 +843,62 @@ def evaluate_real_run_substance_v2(
             except ToolInputError:
                 continue
 
-        # Evaluate isolated rule application counts to distinguish:
+        # Evaluate isolated rule application counts on the exact same filtered inherited
+        # concept set as verify_branch_derivation (observer_node_id=parent_id, excluding
+        # confirmed lexical replacements and leveling masks) to distinguish:
         # - vacuous in isolation -> Check 4 (forward_cascade_residual_mismatch)
         # - applies in isolation but 0 in cascade -> Check 5 (100%-bled vacuous rule)
-        raw_rules = snap.branch_rules.get(edge_key, ())
-        parent_forms, _ = resolve_node_forms(workspace, parent_id)
-        child_forms, _ = resolve_node_forms(workspace, child_id, apply_semantic_shifts=True)
-        shared_cids = sorted(set(parent_forms) & set(child_forms))
+        vacuous_stats = [
+            st for st in br_res.rule_stats if st.flag == "vacuous_zero_applications"
+        ]
         isolated_applied_by_rule: dict[str, int] = {}
-        for r in raw_rules:
-            try:
-                parsed = engine.parse(
-                    r.dsl,
-                    operation=r.operation,
-                    rule_id=r.rule_id,
-                    tier=r.tier,
-                    notes=r.notes,
-                )
-            except ValueError:
-                isolated_applied_by_rule[r.rule_id] = 0
-                continue
-            iso_hits = 0
-            for cid in shared_cids:
-                step = engine.apply_rule(
-                    parsed,
-                    parent_forms[cid][0].segments,
-                    form_id=parent_forms[cid][0].form_id,
-                )
-                if step.applied:
-                    iso_hits += 1
-            isolated_applied_by_rule[r.rule_id] = iso_hits
+        if vacuous_stats:
+            raw_rules = snap.branch_rules.get(edge_key, ())
+            parsed_by_id: dict[str, Any] = {}
+            parsed_seq: list[Any] = []
+            for r in raw_rules:
+                try:
+                    pr = engine.parse(
+                        r.dsl,
+                        operation=r.operation,
+                        rule_id=r.rule_id,
+                        tier=r.tier,
+                        notes=r.notes,
+                    )
+                    parsed_by_id[r.rule_id] = pr
+                    parsed_seq.append(pr)
+                except ValueError:
+                    pass
+            paired_eval, lvl_forms, lvl_concepts = resolve_branch_inherited_concepts(
+                workspace,
+                parent_id,
+                child_id,
+                engine=engine,
+                parsed_rules=parsed_seq,
+            )
+            unmasked_eval = [
+                (cid, pf)
+                for cid, pf, cfs in paired_eval
+                if cid not in lvl_concepts
+                and not any(cf.form_id in lvl_forms for cf in cfs)
+            ]
+            for st in vacuous_stats:
+                parsed = parsed_by_id.get(st.rule_id)
+                if parsed is None:
+                    isolated_applied_by_rule[st.rule_id] = 0
+                    continue
+                iso_hits = 0
+                for _cid, pf in unmasked_eval:
+                    step = engine.apply_rule(
+                        parsed,
+                        pf.segments,
+                        form_id=pf.form_id,
+                    )
+                    if step.applied:
+                        iso_hits += 1
+                isolated_applied_by_rule[st.rule_id] = iso_hits
 
-        for st in br_res.rule_stats:
+        for st in vacuous_stats:
             if st.flag == "vacuous_zero_applications":
                 iso_hits = isolated_applied_by_rule.get(st.rule_id, 0)
                 if iso_hits > 0:
@@ -1007,33 +1118,90 @@ def evaluate_real_run_substance_v2(
             )
 
         # Unapplied beneficial counterbleeding/feeding swap -> Check 5
+        # Guard against swap-to-vacuous trap: if swapping only helps by bleeding r_i or r_j
+        # to 0 applications, emit a Check 4 remove/refine advisory instead of an action='reorder' blocker!
         for diag in br_res.ordering_diagnostics:
             if diag.exact_match_delta > 0:
-                findings.append(
-                    SubstanceV2Finding(
-                        check_kind="chronology_ordering_inconsistency",
-                        severity="blocking",
-                        node_id=child_id,
-                        edge_key=edge_key,
-                        subject_id=f"{diag.rule_a_id}<->{diag.rule_b_id}",
-                        summary=(
-                            f"Unapplied {diag.interaction_kind} swap on {edge_key}: reordering "
-                            f"{list(diag.current_order)} -> {list(diag.swapped_order)} gains "
-                            f"+{diag.exact_match_delta} exact matches."
-                        ),
-                        evidence={
-                            "interaction_kind": diag.interaction_kind,
-                            "current_order": list(diag.current_order),
-                            "swapped_order": list(diag.swapped_order),
-                            "exact_match_delta": diag.exact_match_delta,
-                            "improved_concept_ids": list(diag.improved_concept_ids),
-                        },
-                        remediation=(
-                            f"Reorder {edge_key} via edit_branch_rules(action='reorder', ...) "
-                            f"putting {diag.rule_b_id} before {diag.rule_a_id}."
-                        ),
+                if diag.causes_vacuous_rule_ids:
+                    vac_ids = list(diag.causes_vacuous_rule_ids)
+                    findings.append(
+                        SubstanceV2Finding(
+                            check_kind="forward_cascade_residual_mismatch",
+                            severity="advisory",
+                            node_id=child_id,
+                            edge_key=edge_key,
+                            subject_id=f"over_applying_rule:{','.join(vac_ids)}",
+                            summary=(
+                                f"Over-applying rule(s) {vac_ids} on {edge_key}: moving "
+                                f"{diag.rule_b_id} before {diag.rule_a_id} gains +{diag.exact_match_delta} "
+                                f"exact match(es) only by bleeding {vac_ids} to 0 applications (vacuous); "
+                                f"remove or refine {vac_ids} rather than reordering."
+                            ),
+                            evidence={
+                                "interaction_kind": diag.interaction_kind,
+                                "current_order": list(diag.current_order),
+                                "swapped_order": list(diag.swapped_order),
+                                "exact_match_delta": diag.exact_match_delta,
+                                "causes_vacuous_rule_ids": vac_ids,
+                                "improved_concept_ids": list(diag.improved_concept_ids),
+                            },
+                            remediation=(
+                                f"Remove or refine {vac_ids} on {edge_key} via "
+                                f"edit_branch_rules(parent_id={parent_id!r}, child_id={child_id!r}, "
+                                "action='remove' or 'replace') instead of action='reorder'."
+                            ),
+                        )
+                    )
+                else:
+                    findings.append(
+                        SubstanceV2Finding(
+                            check_kind="chronology_ordering_inconsistency",
+                            severity="blocking",
+                            node_id=child_id,
+                            edge_key=edge_key,
+                            subject_id=f"{diag.rule_a_id}<->{diag.rule_b_id}",
+                            summary=(
+                                f"Unapplied {diag.interaction_kind} swap on {edge_key}: reordering "
+                                f"{list(diag.current_order)} -> {list(diag.swapped_order)} gains "
+                                f"+{diag.exact_match_delta} exact matches."
+                            ),
+                            evidence={
+                                "interaction_kind": diag.interaction_kind,
+                                "current_order": list(diag.current_order),
+                                "swapped_order": list(diag.swapped_order),
+                                "exact_match_delta": diag.exact_match_delta,
+                                "improved_concept_ids": list(diag.improved_concept_ids),
+                            },
+                            remediation=(
+                                f"Reorder {edge_key} via edit_branch_rules(action='reorder', ...) "
+                                f"putting {diag.rule_b_id} before {diag.rule_a_id}."
+                            ),
+                        )
+                    )
+
+    # Pre-compile all branch rules once for Check 5c end-to-end tracking & Check 6b.
+    compiled_by_edge: dict[str, tuple[Any, ...]] = {}
+    for edge_key, raw_rules in snap.branch_rules.items():
+        parsed_list = []
+        for r in raw_rules:
+            try:
+                parsed_list.append(
+                    engine.parse(
+                        r.dsl,
+                        operation=r.operation,
+                        rule_id=r.rule_id,
+                        tier=r.tier,
+                        notes=r.notes,
                     )
                 )
+            except ValueError:
+                parsed_list = []
+                break
+        compiled_by_edge[edge_key] = tuple(parsed_list)
+
+    e2e_app_counts, e2e_traversed_edges = _compute_e2e_rule_application_counts(
+        workspace, engine, compiled_by_edge, edges_bfs
+    )
 
     # Check 5c: Clade rule causally ordered after daughter-private rule (prefix violations)
     for nid in internal_node_ids:
@@ -1082,6 +1250,11 @@ def evaluate_real_run_substance_v2(
                 )
             else:
                 viol_severity = "blocking"
+            e2e_app_count: int | None = (
+                e2e_app_counts.get((daughter_edge, daughter_rule_id), 0)
+                if daughter_edge in e2e_traversed_edges
+                else None
+            )
             findings.append(
                 SubstanceV2Finding(
                     check_kind="chronology_ordering_inconsistency",
@@ -1100,6 +1273,7 @@ def evaluate_real_run_substance_v2(
                         "violation_kind": violation_kind,
                         "witness_count": witness_count,
                         "daughter_application_count": daughter_app_count,
+                        "e2e_application_count": e2e_app_count,
                     },
                     remediation=(
                         f"Move shared rule {clade_rule_id} onto daughter branches or dissolve/re-group "
@@ -1107,6 +1281,53 @@ def evaluate_real_run_substance_v2(
                     ),
                 )
             )
+
+    # Check 5c (e2e-bled daughter rule advisory): surface daughter rules that apply locally
+    # from a stale intermediate proto-lexicon but 0 times end-to-end from Root.
+    for parent_id, child_id in edges_bfs:
+        if parent_id == "Root":
+            continue
+        edge_key = f"{parent_id}->{child_id}"
+        if edge_key not in e2e_traversed_edges:
+            continue
+        br_res = branch_results.get(edge_key)
+        if br_res is None:
+            continue
+        compiled_edge_by_id = {
+            pr.rule_id: pr for pr in compiled_by_edge.get(edge_key, ())
+        }
+        for st in br_res.rule_stats:
+            if st.application_count <= 0:
+                continue
+            pr_obj = compiled_edge_by_id.get(st.rule_id)
+            if pr_obj is not None and is_syllable_grammar_rule(pr_obj):
+                continue
+            if e2e_app_counts.get((edge_key, st.rule_id), 0) == 0:
+                findings.append(
+                    SubstanceV2Finding(
+                        check_kind="chronology_ordering_inconsistency",
+                        severity="advisory",
+                        node_id=child_id,
+                        edge_key=edge_key,
+                        subject_id=f"e2e_bled:{st.rule_id}",
+                        summary=(
+                            f"Daughter rule {st.rule_id} ({st.dsl}) on {edge_key} fires "
+                            f"{st.application_count} time(s) locally from {parent_id}, but 0 times "
+                            "end-to-end from Root (bled by upstream clade rules or stale intermediate proto-lexicon)."
+                        ),
+                        evidence={
+                            "rule_id": st.rule_id,
+                            "dsl": st.dsl,
+                            "edge_key": edge_key,
+                            "local_application_count": st.application_count,
+                            "e2e_application_count": 0,
+                        },
+                        remediation=(
+                            f"Check upstream clade rules above {parent_id!r} and reconcile {parent_id!r}'s "
+                            f"proto-lexicon or remove/revise e2e-bled rule {st.rule_id} on {edge_key}."
+                        ),
+                    )
+                )
 
     # Check 5d: Zero-innovation / single-rule agent-proposed internal subclade audit
     def _non_vacuous_rule_count(ek: str) -> int:
@@ -1489,24 +1710,56 @@ def evaluate_real_run_substance_v2(
                     )
 
     # 6b. Unsupported zero-evidence loan tag on a form that already fits regular inherited derivation
-    compiled_by_edge: dict[str, tuple[Any, ...]] = {}
-    for edge_key, raw_rules in snap.branch_rules.items():
-        parsed_list = []
-        for r in raw_rules:
-            try:
-                parsed_list.append(
-                    engine.parse(
-                        r.dsl,
-                        operation=r.operation,
-                        rule_id=r.rule_id,
-                        tier=r.tier,
-                        notes=r.notes,
-                    )
-                )
-            except ValueError:
-                parsed_list = []
-                break
-        compiled_by_edge[edge_key] = tuple(parsed_list)
+    active_leaf_forms_by_fid_cache: dict[str, dict[str, Any]] = {}
+
+    def _get_active_leaf_form(taxon_id: str, fid: str) -> Any | None:
+        cached = active_leaf_forms_by_fid_cache.get(taxon_id)
+        if cached is None:
+            resolved_map, _ = resolve_leaf_active_forms(
+                workspace,
+                taxon_id,
+                exclude_borrowed=False,
+                apply_morpheme_patterns=True,
+                include_relic_archaisms=True,
+            )
+            cached = {
+                rf.form_id: rf
+                for flist in resolved_map.values()
+                for rf in flist
+            }
+            active_leaf_forms_by_fid_cache[taxon_id] = cached
+        return cached.get(fid)
+
+    def _cascade_path_with_prosody(
+        start_segs: tuple[str, ...],
+        prefix_edges_for_prosody: Sequence[str],
+        exec_edges: Sequence[str],
+        concept_id: str,
+    ) -> tuple[str, ...]:
+        cur_gram: SyllableGrammar = DEFAULT_SYLLABLE_GRAMMAR
+        cur_stress: str | None = None
+        for pre_ek in prefix_edges_for_prosody:
+            for er in compiled_by_edge.get(pre_ek, ()):
+                if is_syllable_grammar_rule(er):
+                    cur_gram = cur_gram.with_overrides(er.syllable_grammar_overrides)
+                elif is_stress_shift_rule(er):
+                    cur_stress = er.replacements[0].literal
+        segs = start_segs
+        for ek in exec_edges:
+            e_rules = compiled_by_edge.get(ek, ())
+            segs = engine.apply_cascade(
+                e_rules,
+                segs,
+                concept_id=concept_id,
+                syllable_grammar=cur_gram,
+                active_stress_policy=cur_stress,
+            ).predicted_segments
+            for er in e_rules:
+                if is_syllable_grammar_rule(er):
+                    cur_gram = cur_gram.with_overrides(er.syllable_grammar_overrides)
+                elif is_stress_shift_rule(er):
+                    cur_stress = er.replacements[0].literal
+        return segs
 
     for form_id, b_ann in sorted(snap.borrowings.items()):
         if b_ann.status != "borrowed":
@@ -1553,6 +1806,7 @@ def evaluate_real_run_substance_v2(
         nearest_ancestor: str | None = None
         ancestor_proto: tuple[str, ...] | None = None
         path_edges: list[str] = []
+        prefix_edges_above_ancestor: list[str] = []
         for idx_e, (parent, ek) in enumerate(full_edges_rev):
             if rec_node is not None and is_node_within_subtree(workspace, parent, rec_node):
                 continue
@@ -1563,25 +1817,37 @@ def evaluate_real_run_substance_v2(
                 nearest_ancestor = parent
                 ancestor_proto = p_lex.proto_forms_by_concept[raw_form.concept_id]
                 path_edges = [e_key for _p, e_key in reversed(full_edges_rev[: idx_e + 1])]
+                prefix_edges_above_ancestor = [
+                    e_key for _p, e_key in reversed(full_edges_rev[idx_e + 1 :])
+                ]
                 break
         if ancestor_proto is None or nearest_ancestor is None:
             continue
 
-        cur_segs = ancestor_proto
-        for ek in path_edges:
-            e_rules = compiled_by_edge.get(ek, ())
-            cur_segs = engine.apply_cascade(
-                e_rules, cur_segs, concept_id=raw_form.concept_id
-            ).predicted_segments
+        cur_segs = _cascade_path_with_prosody(
+            ancestor_proto,
+            prefix_edges_above_ancestor,
+            path_edges,
+            raw_form.concept_id,
+        )
 
-        # Compare predicted inherited surface tokens against the form's active (emended/segmented) tokens
-        em = snap.orthography_emendations.get(form_id)
-        obs_segs = em.emended_segments if em is not None else raw_form.segments
-        obs_phon = tuple(t for t in obs_segs if t not in {"+", "-"})
+        # Compare predicted inherited surface tokens against the form's full active surface
+        # (including promoted_proto_revisions, orthography_emendations, segmentation overlays,
+        # and active MorphemePatternRules).
+        active_rf = _get_active_leaf_form(leaf_id, form_id)
+        if active_rf is not None:
+            obs_phon = active_rf.phonetic_segments
+            obs_ambig = active_rf.ambiguous_slots
+        else:
+            em = snap.orthography_emendations.get(form_id)
+            obs_segs = em.emended_segments if em is not None else raw_form.segments
+            obs_phon = tuple(t for t in obs_segs if t not in {"+", "-"})
+            obs_ambig = raw_form.ambiguous_slots
         leaf_stress = taxon_has_explicit_stress(workspace, leaf_id)
         fits_regular, _ = segments_match_target(
             cur_segs,
             obs_phon,
+            ambiguous_slots=obs_ambig,
             target_stress_transcribed=leaf_stress,
         )
 
@@ -1591,15 +1857,16 @@ def evaluate_real_run_substance_v2(
             root_lex = snap.node_proto_lexicons.get("Root")
             if root_lex is not None and raw_form.concept_id in root_lex.proto_forms_by_concept:
                 root_path_edges = [e_key for _p, e_key in reversed(full_edges_rev)]
-                root_cur = root_lex.proto_forms_by_concept[raw_form.concept_id]
-                for ek in root_path_edges:
-                    e_rules = compiled_by_edge.get(ek, ())
-                    root_cur = engine.apply_cascade(
-                        e_rules, root_cur, concept_id=raw_form.concept_id
-                    ).predicted_segments
+                root_cur = _cascade_path_with_prosody(
+                    root_lex.proto_forms_by_concept[raw_form.concept_id],
+                    (),
+                    root_path_edges,
+                    raw_form.concept_id,
+                )
                 fits_from_root, _ = segments_match_target(
                     root_cur,
                     obs_phon,
+                    ambiguous_slots=obs_ambig,
                     target_stress_transcribed=leaf_stress,
                 )
                 if not fits_from_root:

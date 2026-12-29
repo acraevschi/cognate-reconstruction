@@ -134,6 +134,7 @@ class RuleApplicationStats(WorkbenchModel):
     dsl: NonEmptyStr
     application_count: int = Field(ge=0)
     eligible_form_count: int = Field(ge=0)
+    target_present_form_count: int | None = Field(default=None, ge=0)
     would_empty_count: int = Field(default=0, ge=0)
     flag: Literal["ok", "vacuous_zero_applications", "single_etymon_only"] = "ok"
 
@@ -163,6 +164,7 @@ class OrderingSwapDiagnostic(WorkbenchModel):
     mean_feature_ned_delta: float
     improved_concept_ids: tuple[NonEmptyStr, ...] = ()
     regressed_concept_ids: tuple[NonEmptyStr, ...] = ()
+    causes_vacuous_rule_ids: tuple[NonEmptyStr, ...] = ()
     example_traces: tuple[str, ...] = ()
     summary: NonEmptyStr
 
@@ -241,6 +243,7 @@ class FamilyBranchRollup(WorkbenchModel):
     stress_only_residual_count: int = Field(default=0, ge=0)
     tone_only_residual_count: int = Field(default=0, ge=0)
     vacuous_rule_ids: tuple[NonEmptyStr, ...] = ()
+    e2e_vacuous_rule_ids: tuple[NonEmptyStr, ...] = ()
     beneficial_swap_count: int = Field(default=0, ge=0)
 
 
@@ -266,13 +269,16 @@ class VerifyFamilyDerivationResult(WorkbenchModel):
     excluded_borrowed_count: int = Field(default=0, ge=0)
     end_to_end_exact_match_count: int = Field(ge=0)
     end_to_end_residual_count: int = Field(ge=0)
+    stress_only_residual_count: int = Field(default=0, ge=0)
     end_to_end_exact_match_rate: float = Field(ge=0.0, le=1.0)
+    segmental_end_to_end_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     end_to_end_mean_feature_ned: float = Field(ge=0.0, le=1.0)
     failures_only: bool = True
     omitted_passing_count: int = Field(default=0, ge=0)
     truncated_residual_count: int = Field(default=0, ge=0)
     branch_rollups: tuple[FamilyBranchRollup, ...] = ()
     leaf_attributions: tuple[LeafResidualAttribution, ...] = ()
+    residuals_by_first_diverging_branch: dict[str, int] = Field(default_factory=dict)
     open_residual_concept_ids: tuple[NonEmptyStr, ...] = ()
     advisories: tuple[str, ...] = ()
 

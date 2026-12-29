@@ -20,8 +20,13 @@ from cognate_reconstruction.agent.error_codes import ToolInputError
 from cognate_reconstruction.agent.tools.registry import ToolRegistry, ToolSpec
 from cognate_reconstruction.agent.tools.topology_tools import OrderedSoundRuleSpec
 from cognate_reconstruction.alignment.short_ids import validate_branch_rule_id
-from cognate_reconstruction.forward.synthesizer import resolve_node_forms
+from cognate_reconstruction.forward.synthesizer import (
+    resolve_node_forms,
+    taxon_has_explicit_stress,
+)
 from cognate_reconstruction.forward.verifier import (
+    _best_target_match,
+    _rule_references_stress,
     verify_branch_derivation as run_verify_branch_derivation,
     verify_family_derivation as run_verify_family_derivation,
 )
@@ -33,6 +38,7 @@ from cognate_reconstruction.phonology.features import (
 from cognate_reconstruction.rules.forward_engine import (
     ForwardRuleEngine,
     is_chao_tone_token,
+    is_stress_shift_rule,
 )
 from cognate_reconstruction.schemas.common import (
     MinLen12Str,
@@ -139,6 +145,7 @@ class EditBranchRulesResult(WorkbenchModel):
     edge_key: NonEmptyStr
     action: Literal["append", "insert_at", "replace", "remove", "reorder", "batch_set"]
     rule_ids: tuple[NonEmptyStr, ...] = ()
+    refreshed_backfill_nodes: tuple[NonEmptyStr, ...] = ()
     reconciled_borrowing_refs: tuple[str, ...] = ()
     advisories: tuple[str, ...] = ()
     summary: NonEmptyStr
@@ -162,6 +169,20 @@ class WorkspaceTestSoundLawArgs(WorkbenchModel):
         default=ProsodicTier.SEGMENTAL,
         description="Prosodic/segmental tier scope.",
     )
+    child_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional target child node_id to evaluate stress-adjusted before/after "
+            "branch exact-match delta, helped_concepts, and hurt_concepts against."
+        ),
+    )
+    after_existing_branch_rules: bool = Field(
+        default=True,
+        description=(
+            "When child_id is supplied and node_id->child_id has existing branch rules, "
+            "apply existing branch rules first before testing this candidate rule."
+        ),
+    )
     concept_ids: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description="Optional concept_id filter.",
@@ -181,11 +202,18 @@ class WorkspaceTestSoundLawResult(WorkbenchModel):
 
     rev: int = Field(ge=0)
     node_id: NonEmptyStr
+    child_id: NonEmptyStr | None = None
     operation: ForwardRuleOperation
     dsl: NonEmptyStr
     total_forms: int = Field(ge=0)
     applied_count: int = Field(ge=0)
     would_empty_count: int = Field(default=0, ge=0)
+    branch_exact_match_delta: int | None = None
+    branch_segmental_exact_match_delta: int | None = None
+    before_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    after_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    helped_concepts: tuple[NonEmptyStr, ...] = ()
+    hurt_concepts: tuple[NonEmptyStr, ...] = ()
     changed_samples: tuple[SoundLawSampleDiff, ...] = ()
     advisories: tuple[str, ...] = ()
 
@@ -209,6 +237,20 @@ class WorkspaceTestRuleCascadeArgs(WorkbenchModel):
         min_length=1,
         description="Ordered forward sound-change rules to preview.",
     )
+    child_id: NonEmptyStr | None = Field(
+        default=None,
+        description=(
+            "Optional target child node_id to evaluate stress-adjusted before/after "
+            "branch exact-match delta, helped_concepts, and hurt_concepts against."
+        ),
+    )
+    after_existing_branch_rules: bool = Field(
+        default=True,
+        description=(
+            "When child_id is supplied and node_id->child_id has existing branch rules, "
+            "apply existing branch rules first before testing this candidate cascade."
+        ),
+    )
     concept_ids: tuple[NonEmptyStr, ...] = ()
     max_samples: int = Field(default=15, ge=1, le=50)
 
@@ -218,11 +260,20 @@ class WorkspaceTestRuleCascadeResult(WorkbenchModel):
 
     rev: int = Field(ge=0)
     node_id: NonEmptyStr
+    child_id: NonEmptyStr | None = None
     rule_ids: tuple[NonEmptyStr, ...]
     total_forms: int = Field(ge=0)
     changed_form_count: int = Field(ge=0)
+    would_empty_count: int = Field(default=0, ge=0)
     applications_by_rule: dict[str, int] = Field(default_factory=dict)
+    branch_exact_match_delta: int | None = None
+    branch_segmental_exact_match_delta: int | None = None
+    before_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    after_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    helped_concepts: tuple[NonEmptyStr, ...] = ()
+    hurt_concepts: tuple[NonEmptyStr, ...] = ()
     changed_samples: tuple[SoundLawSampleDiff, ...] = ()
+    advisories: tuple[str, ...] = ()
 
 
 def _resolve_workspace(context: Any) -> FamilyWorkspace:
@@ -245,6 +296,54 @@ def _workspace_phoneme_classes(
         cls_spec.class_id: cls_spec.members
         for cls_spec in workspace.wordlist_input.leaf_phoneme_classes.resolved_classes()
     }
+
+
+def _workspace_candidate_inventory(workspace: FamilyWorkspace) -> list[str]:
+    """Build full workspace candidate inventory (attested + proto tokens) matching verifier."""
+    snap = workspace.current_snapshot
+    return sorted(
+        {tok for f in workspace.wordlist_input.forms for tok in f.segments}
+        | {
+            tok
+            for lp in snap.node_proto_lexicons.values()
+            for segs in lp.proto_forms_by_concept.values()
+            for tok in segs
+        }
+    )
+
+
+def _preview_candidate_inventory(
+    workspace: FamilyWorkspace,
+    parent_forms_by_c: Mapping[str, Sequence[Any]],
+    *,
+    node_id: str,
+    child_id: str | None,
+    concept_ids: Sequence[str] = (),
+) -> list[str]:
+    """Match ``verify_branch_derivation`` inventory when ``child_id`` is set, else full workspace inventory."""
+    if child_id is not None:
+        child_forms_by_c, _ = resolve_node_forms(
+            workspace,
+            child_id,
+            concept_ids=concept_ids,
+            exclude_borrowed=True,
+            apply_morpheme_patterns=True,
+            apply_semantic_shifts=True,
+            observer_node_id=node_id,
+        )
+        branch_inv = sorted(
+            {
+                tok
+                for cid in (set(parent_forms_by_c) & set(child_forms_by_c))
+                for tok in (
+                    *(t for f in parent_forms_by_c[cid] for t in f.segments),
+                    *(t for cf in child_forms_by_c[cid] for t in cf.segments),
+                )
+            }
+        )
+        if branch_inv:
+            return branch_inv
+    return _workspace_candidate_inventory(workspace)
 
 
 _EXPLICIT_VOWEL_TIER_RE = re.compile(r"\[\s*tier\s*=\s*vowel\s*\]", re.IGNORECASE)
@@ -380,8 +479,8 @@ def _reconcile_borrowings_for_branch_edit(
     new_edge_rules: Sequence[OrderedSoundRule],
     target_rule_id: str | None,
 ) -> tuple[dict[str, Any] | None, list[str], list[str]]:
-    """Reconcile ``snap.borrowings`` ``after_rule``/``before_rule`` refs after ``replace``/``remove``/``batch_set``."""
-    if action not in {"replace", "remove", "batch_set"} or not cur_snap.borrowings:
+    """Reconcile ``snap.borrowings`` ``after_rule``/``before_rule`` refs after ``replace``/``remove``/``reorder``/``batch_set``."""
+    if action not in {"replace", "remove", "reorder", "batch_set"} or not cur_snap.borrowings:
         return None, [], []
 
     old_edge_ids = [r.rule_id for r in old_edge_rules]
@@ -566,10 +665,24 @@ def _reconcile_borrowings_for_branch_edit(
             and new_before in new_rec_idx
             and new_rec_idx[new_after] >= new_rec_idx[new_before]
         ):
+            orig_after_inv = new_after
+            orig_before_inv = new_before
             if new_after != b_ann.after_rule:
                 new_after = None
+                changes_for_ann.append(
+                    f"after_rule:{orig_after_inv}->None(stratum_inverted)"
+                )
             else:
                 new_before = None
+                changes_for_ann.append(
+                    f"before_rule:{orig_before_inv}->None(stratum_inverted)"
+                )
+            advisories.append(
+                f"borrowing_stratum_inverted: {action} on {edge_key} inverted borrowing "
+                f"{b_ann.borrowing_id} ({fid}) stratum bounds "
+                f"(after_rule={orig_after_inv!r} >= before_rule={orig_before_inv!r}); "
+                "cleared inverted bound and recommend re-verifying via check_loan_stratum."
+            )
 
         if new_after != b_ann.after_rule or new_before != b_ann.before_rule:
             updated_borrowings[fid] = b_ann.model_copy(
@@ -854,14 +967,18 @@ def edit_branch_rules(
         r.rule_id for r in workspace.current_snapshot.branch_rules.get(edge_key, ())
     )
     all_advisories = tuple(dict.fromkeys([*edit_advisories, *reconcile_advisories_holder]))
+    summary_txt = f"Branch {edge_key} updated via {args.action}: rule order = {list(final_ids)}"
+    if refreshed_nodes_holder:
+        summary_txt += f"; refreshed backfilled proto-lexicons on {refreshed_nodes_holder}"
     return EditBranchRulesResult(
         rev=commit.rev,
         edge_key=edge_key,
         action=args.action,
         rule_ids=final_ids,
+        refreshed_backfill_nodes=tuple(refreshed_nodes_holder),
         reconciled_borrowing_refs=tuple(reconciled_borrowing_refs_holder),
         advisories=all_advisories,
-        summary=f"Branch {edge_key} updated via {args.action}: rule order = {list(final_ids)}",
+        summary=summary_txt,
         board_delta=commit.board_delta,
     )
 
@@ -905,6 +1022,137 @@ def verify_family_derivation_tool(
     )
 
 
+def _compile_existing_branch_prefix_rules(
+    workspace: FamilyWorkspace,
+    engine: ForwardRuleEngine,
+    parent_id: str,
+    child_id: str,
+) -> tuple[ParsedForwardRule, ...]:
+    """Compile existing committed branch rules on ``parent_id->child_id`` if any."""
+    edge_key = f"{parent_id}->{child_id}"
+    raw_rules = workspace.current_snapshot.branch_rules.get(edge_key, ())
+    if not raw_rules:
+        return ()
+    compiled: list[ParsedForwardRule] = []
+    for r in raw_rules:
+        compiled.append(
+            engine.parse(
+                r.dsl,
+                operation=r.operation,
+                rule_id=r.rule_id,
+                tier=r.tier,
+                notes=r.notes,
+            )
+        )
+    return tuple(compiled)
+
+
+def _evaluate_preview_target_delta(
+    workspace: FamilyWorkspace,
+    engine: ForwardRuleEngine,
+    *,
+    parent_id: str,
+    child_id: str,
+    parent_forms_by_c: Mapping[str, Sequence[Any]],
+    prefix_rules: Sequence[ParsedForwardRule],
+    preview_rules: Sequence[ParsedForwardRule],
+    concept_ids: Sequence[str] = (),
+) -> tuple[int, int, float, float, tuple[str, ...], tuple[str, ...]]:
+    """Compute stress-adjusted before/after exact-match delta, helped, and hurt concepts against ``child_id``."""
+    child_forms_by_c, _ = resolve_node_forms(
+        workspace,
+        child_id,
+        concept_ids=concept_ids,
+        exclude_borrowed=True,
+        apply_morpheme_patterns=True,
+        apply_semantic_shifts=True,
+        observer_node_id=parent_id,
+    )
+    shared_cids = sorted(set(parent_forms_by_c) & set(child_forms_by_c))
+    paired = [
+        (cid, parent_forms_by_c[cid][0], child_forms_by_c[cid])
+        for cid in shared_cids
+        if parent_forms_by_c[cid] and child_forms_by_c[cid]
+    ]
+    if not paired:
+        return 0, 0, 1.0, 1.0, (), ()
+
+    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
+    child_stress = taxon_has_explicit_stress(workspace, child_id)
+    all_rules = (*prefix_rules, *preview_rules)
+    any_stress_rule = any(
+        is_stress_shift_rule(r) or _rule_references_stress(r) for r in all_rules
+    )
+    use_seg_stress_adj = (
+        not parent_has_stress and child_stress and not any_stress_rule
+    )
+
+    before_eff_n = 0
+    after_eff_n = 0
+    before_seg_n = 0
+    after_seg_n = 0
+    helped: list[str] = []
+    hurt: list[str] = []
+
+    for cid, pf, cfs in paired:
+        before_segs = (
+            engine.apply_cascade(
+                prefix_rules,
+                pf.segments,
+                concept_id=cid,
+                parent_form_id=pf.form_id,
+            ).predicted_segments
+            if prefix_rules
+            else pf.segments
+        )
+        after_segs = engine.apply_cascade(
+            all_rules,
+            pf.segments,
+            concept_id=cid,
+            parent_form_id=pf.form_id,
+        ).predicted_segments
+
+        _, before_raw_ok, _, _ = _best_target_match(
+            before_segs, cfs, target_stress_transcribed=child_stress
+        )
+        _, after_raw_ok, _, _ = _best_target_match(
+            after_segs, cfs, target_stress_transcribed=child_stress
+        )
+        if child_stress:
+            _, before_seg_ok, _, _ = _best_target_match(
+                before_segs, cfs, target_stress_transcribed=False
+            )
+            _, after_seg_ok, _, _ = _best_target_match(
+                after_segs, cfs, target_stress_transcribed=False
+            )
+        else:
+            before_seg_ok = before_raw_ok
+            after_seg_ok = after_raw_ok
+
+        before_seg_n += int(before_seg_ok)
+        after_seg_n += int(after_seg_ok)
+        eff_before = before_seg_ok if use_seg_stress_adj else before_raw_ok
+        eff_after = after_seg_ok if use_seg_stress_adj else after_raw_ok
+        before_eff_n += int(eff_before)
+        after_eff_n += int(eff_after)
+        if not eff_before and eff_after:
+            helped.append(cid)
+        elif eff_before and not eff_after:
+            hurt.append(cid)
+
+    total_n = float(len(paired))
+    before_rate = round(before_eff_n / total_n, 6)
+    after_rate = round(after_eff_n / total_n, 6)
+    return (
+        after_eff_n - before_eff_n,
+        after_seg_n - before_seg_n,
+        before_rate,
+        after_rate,
+        tuple(helped),
+        tuple(hurt),
+    )
+
+
 def workspace_test_sound_law(
     raw_arguments: WorkbenchModel,
     context: Any,
@@ -920,6 +1168,20 @@ def workspace_test_sound_law(
             code="unknown-node",
             remediation=f"Choose a valid node from {sorted(workspace.current_snapshot.nodes)}.",
         )
+    if args.child_id is not None:
+        if args.child_id not in workspace.current_snapshot.nodes:
+            raise ToolInputError(
+                f"Unknown child_id {args.child_id!r} in test_sound_law.",
+                code="unknown-node",
+                remediation=f"Choose a valid node from {sorted(workspace.current_snapshot.nodes)}.",
+            )
+        if args.child_id not in workspace.current_snapshot.nodes[args.node_id].children:
+            raise ToolInputError(
+                f"Branch '{args.node_id}->{args.child_id}' does not exist in current tree "
+                f"(children of {args.node_id}: {list(workspace.current_snapshot.nodes[args.node_id].children)}).",
+                code="invalid-topology-operation",
+                remediation=f"Pass a direct child of {args.node_id!r} as child_id.",
+            )
     forms_by_c, _ = resolve_node_forms(
         workspace,
         args.node_id,
@@ -945,6 +1207,13 @@ def workspace_test_sound_law(
     engine = ForwardRuleEngine(
         phoneme_classes=phoneme_classes,
         tone_inventory=attested_tones or None,
+        candidate_inventory=_preview_candidate_inventory(
+            workspace,
+            forms_by_c,
+            node_id=args.node_id,
+            child_id=args.child_id,
+            concept_ids=args.concept_ids,
+        ),
     )
     try:
         parsed = engine.parse(args.dsl, operation=args.operation, rule_id="preview", tier=args.tier)
@@ -967,6 +1236,19 @@ def workspace_test_sound_law(
     if vh_adv is not None:
         test_advisories.append(vh_adv)
 
+    prefix_rules: tuple[ParsedForwardRule, ...] = ()
+    if args.child_id is not None and args.after_existing_branch_rules:
+        try:
+            prefix_rules = _compile_existing_branch_prefix_rules(
+                workspace, engine, args.node_id, args.child_id
+            )
+        except ValueError as err:
+            raise ToolInputError(
+                f"Invalid existing branch rule DSL on {args.node_id}->{args.child_id}: {err}",
+                code="dsl-parse-error",
+                remediation="Fix the existing branch rule syntax via edit_branch_rules.",
+            ) from err
+
     applied = 0
     would_empty = 0
     total = 0
@@ -974,7 +1256,17 @@ def workspace_test_sound_law(
     for cid, flist in sorted(forms_by_c.items()):
         for f in flist:
             total += 1
-            step = engine.apply_rule(parsed, f.segments, form_id=f.form_id)
+            in_segs = (
+                engine.apply_cascade(
+                    prefix_rules,
+                    f.segments,
+                    concept_id=cid,
+                    parent_form_id=f.form_id,
+                ).predicted_segments
+                if prefix_rules
+                else f.segments
+            )
+            step = engine.apply_rule(parsed, in_segs, form_id=f.form_id)
             if step.applied:
                 applied += 1
                 if len(samples) < args.max_samples:
@@ -989,14 +1281,46 @@ def workspace_test_sound_law(
             elif step.status.value == "would_empty_form":
                 would_empty += 1
 
+    delta_exact: int | None = None
+    delta_seg: int | None = None
+    before_rate: float | None = None
+    after_rate: float | None = None
+    helped: tuple[str, ...] = ()
+    hurt: tuple[str, ...] = ()
+    if args.child_id is not None:
+        (
+            delta_exact,
+            delta_seg,
+            before_rate,
+            after_rate,
+            helped,
+            hurt,
+        ) = _evaluate_preview_target_delta(
+            workspace,
+            engine,
+            parent_id=args.node_id,
+            child_id=args.child_id,
+            parent_forms_by_c=forms_by_c,
+            prefix_rules=prefix_rules,
+            preview_rules=(parsed,),
+            concept_ids=args.concept_ids,
+        )
+
     return WorkspaceTestSoundLawResult(
         rev=workspace.rev,
         node_id=args.node_id,
+        child_id=args.child_id,
         operation=parsed.operation,
         dsl=parsed.dsl,
         total_forms=total,
         applied_count=applied,
         would_empty_count=would_empty,
+        branch_exact_match_delta=delta_exact,
+        branch_segmental_exact_match_delta=delta_seg,
+        before_exact_match_rate=before_rate,
+        after_exact_match_rate=after_rate,
+        helped_concepts=helped,
+        hurt_concepts=hurt,
         changed_samples=tuple(samples),
         advisories=tuple(test_advisories),
     )
@@ -1017,6 +1341,20 @@ def workspace_test_rule_cascade(
             code="unknown-node",
             remediation=f"Choose a valid node from {sorted(workspace.current_snapshot.nodes)}.",
         )
+    if args.child_id is not None:
+        if args.child_id not in workspace.current_snapshot.nodes:
+            raise ToolInputError(
+                f"Unknown child_id {args.child_id!r} in test_rule_cascade.",
+                code="unknown-node",
+                remediation=f"Choose a valid node from {sorted(workspace.current_snapshot.nodes)}.",
+            )
+        if args.child_id not in workspace.current_snapshot.nodes[args.node_id].children:
+            raise ToolInputError(
+                f"Branch '{args.node_id}->{args.child_id}' does not exist in current tree "
+                f"(children of {args.node_id}: {list(workspace.current_snapshot.nodes[args.node_id].children)}).",
+                code="invalid-topology-operation",
+                remediation=f"Pass a direct child of {args.node_id!r} as child_id.",
+            )
     forms_by_c, _ = resolve_node_forms(
         workspace,
         args.node_id,
@@ -1039,17 +1377,35 @@ def workspace_test_rule_cascade(
             if is_chao_tone_token(tok)
         }
     )
+    phoneme_classes = _workspace_phoneme_classes(workspace)
     engine = ForwardRuleEngine(
-        phoneme_classes=_workspace_phoneme_classes(workspace),
+        phoneme_classes=phoneme_classes,
         tone_inventory=attested_tones or None,
+        candidate_inventory=_preview_candidate_inventory(
+            workspace,
+            forms_by_c,
+            node_id=args.node_id,
+            child_id=args.child_id,
+            concept_ids=args.concept_ids,
+        ),
     )
-    parsed_rules = []
+    parsed_rules: list[ParsedForwardRule] = []
+    test_advisories: list[str] = []
     for idx, spec in enumerate(args.rules, start=1):
         rid = spec.rule_id or f"p{idx}"
         try:
-            parsed_rules.append(
-                engine.parse(spec.dsl, operation=spec.operation, rule_id=rid, tier=spec.tier)
+            pr = engine.parse(spec.dsl, operation=spec.operation, rule_id=rid, tier=spec.tier)
+            parsed_rules.append(pr)
+            vh_adv = _vowel_harmony_consonant_advisory(
+                dsl=spec.dsl,
+                requested_operation=spec.operation,
+                requested_tier=spec.tier,
+                parsed=pr,
+                phoneme_classes=phoneme_classes,
+                rule_label=rid,
             )
+            if vh_adv is not None:
+                test_advisories.append(vh_adv)
         except ValueError as err:
             raise ToolInputError(
                 f"Invalid cascade rule DSL on rules[{idx - 1}] ({spec.dsl!r}): {err}",
@@ -1057,17 +1413,48 @@ def workspace_test_rule_cascade(
                 remediation="Fix the rule syntax and retry.",
             ) from err
 
+    prefix_rules: tuple[ParsedForwardRule, ...] = ()
+    if args.child_id is not None and args.after_existing_branch_rules:
+        try:
+            prefix_rules = _compile_existing_branch_prefix_rules(
+                workspace, engine, args.node_id, args.child_id
+            )
+        except ValueError as err:
+            raise ToolInputError(
+                f"Invalid existing branch rule DSL on {args.node_id}->{args.child_id}: {err}",
+                code="dsl-parse-error",
+                remediation="Fix the existing branch rule syntax via edit_branch_rules.",
+            ) from err
+
     apps_by_rule: dict[str, int] = {r.rule_id: 0 for r in parsed_rules}
     total = 0
     changed = 0
+    would_empty = 0
     samples: list[SoundLawSampleDiff] = []
     for cid, flist in sorted(forms_by_c.items()):
         for f in flist:
             total += 1
-            trace = engine.apply_cascade(parsed_rules, f.segments, concept_id=cid, parent_form_id=f.form_id)
+            in_segs = (
+                engine.apply_cascade(
+                    prefix_rules,
+                    f.segments,
+                    concept_id=cid,
+                    parent_form_id=f.form_id,
+                ).predicted_segments
+                if prefix_rules
+                else f.segments
+            )
+            trace = engine.apply_cascade(
+                parsed_rules,
+                in_segs,
+                concept_id=cid,
+                parent_form_id=f.form_id,
+            )
             for step in trace.steps:
                 if step.applied:
                     apps_by_rule[step.rule_id] += 1
+                elif step.status.value == "would_empty_form":
+                    would_empty += 1
             if trace.predicted_segments != trace.input_segments:
                 changed += 1
                 if len(samples) < args.max_samples:
@@ -1080,14 +1467,48 @@ def workspace_test_rule_cascade(
                         )
                     )
 
+    delta_exact: int | None = None
+    delta_seg: int | None = None
+    before_rate: float | None = None
+    after_rate: float | None = None
+    helped: tuple[str, ...] = ()
+    hurt: tuple[str, ...] = ()
+    if args.child_id is not None:
+        (
+            delta_exact,
+            delta_seg,
+            before_rate,
+            after_rate,
+            helped,
+            hurt,
+        ) = _evaluate_preview_target_delta(
+            workspace,
+            engine,
+            parent_id=args.node_id,
+            child_id=args.child_id,
+            parent_forms_by_c=forms_by_c,
+            prefix_rules=prefix_rules,
+            preview_rules=parsed_rules,
+            concept_ids=args.concept_ids,
+        )
+
     return WorkspaceTestRuleCascadeResult(
         rev=workspace.rev,
         node_id=args.node_id,
+        child_id=args.child_id,
         rule_ids=tuple(r.rule_id for r in parsed_rules),
         total_forms=total,
         changed_form_count=changed,
+        would_empty_count=would_empty,
         applications_by_rule=apps_by_rule,
+        branch_exact_match_delta=delta_exact,
+        branch_segmental_exact_match_delta=delta_seg,
+        before_exact_match_rate=before_rate,
+        after_exact_match_rate=after_rate,
+        helped_concepts=helped,
+        hurt_concepts=hurt,
         changed_samples=tuple(samples),
+        advisories=tuple(dict.fromkeys(test_advisories)),
     )
 
 

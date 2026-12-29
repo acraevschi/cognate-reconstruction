@@ -41,6 +41,7 @@ from cognate_reconstruction.schemas.forward import (
     LeafResidualAttribution,
     OrderingSwapDiagnostic,
     ParsedForwardRule,
+    ProsodicTier,
     ResidualCluster,
     RuleApplicationStats,
     VerifyBranchDerivationResult,
@@ -159,20 +160,24 @@ def _evaluate_rule_sequence(
     dict[str, int],
     dict[str, int],
     dict[str, int],
+    dict[str, int],
     int,
     int,
     int,
     list[float],
+    list[bool],
 ]:
     """Run ``parsed_rules`` in order across ``paired_concepts`` and collect full metrics."""
     app_counts: dict[str, int] = {r.rule_id: 0 for r in parsed_rules}
     elig_counts: dict[str, int] = {r.rule_id: 0 for r in parsed_rules}
+    target_present_counts: dict[str, int] = {r.rule_id: 0 for r in parsed_rules}
     empty_counts: dict[str, int] = {r.rule_id: 0 for r in parsed_rules}
     items: list[BranchDerivationItem] = []
     masked_count = 0
     stress_only_residual_count = 0
     tone_only_residual_count = 0
     segmental_neds: list[float] = []
+    stress_only_flags: list[bool] = []
 
     for cid, parent_form, child_forms in paired_concepts:
         trace = engine.apply_cascade(
@@ -185,6 +190,12 @@ def _evaluate_rule_sequence(
         step_trace: list[str] = ["".join(parent_form.segments)]
         for step in trace.steps:
             if step.status != ApplicationStatus.TARGET_ABSENT:
+                target_present_counts[step.rule_id] += 1
+            if step.status not in (
+                ApplicationStatus.TARGET_ABSENT,
+                ApplicationStatus.CONTEXT_MISMATCH,
+                ApplicationStatus.ANCHOR_MISMATCH,
+            ):
                 elig_counts[step.rule_id] += 1
             if step.status == ApplicationStatus.WOULD_EMPTY_FORM:
                 empty_counts[step.rule_id] += 1
@@ -204,6 +215,7 @@ def _evaluate_rule_sequence(
         )
         is_suspect = target_form.form_id in suspect_loan_form_ids
         item_flags: tuple[str, ...] = ("[suspect-loan]",) if is_suspect else ()
+        is_stress_only = False
         if is_masked:
             masked_count += 1
             # Executable MORPHOLOGICAL_LEVELING mask: excluded from sound-law residual fit.
@@ -215,7 +227,6 @@ def _evaluate_rule_sequence(
             pred_has_stress = any(
                 ch in tok for tok in trace.predicted_segments for ch in STRESS_MARKS
             )
-            is_stress_only = False
             if (
                 target_stress_transcribed is True
                 and not exact
@@ -255,6 +266,7 @@ def _evaluate_rule_sequence(
                         tone_only_residual_count += 1
                         break
         segmental_neds.append(seg_ned)
+        stress_only_flags.append(is_stress_only)
 
         items.append(
             BranchDerivationItem(
@@ -277,11 +289,13 @@ def _evaluate_rule_sequence(
         items,
         app_counts,
         elig_counts,
+        target_present_counts,
         empty_counts,
         masked_count,
         stress_only_residual_count,
         tone_only_residual_count,
         segmental_neds,
+        stress_only_flags,
     )
 
 
@@ -289,9 +303,14 @@ def _build_residual_clusters(
     items: Sequence[BranchDerivationItem],
     *,
     target_stress_transcribed: bool = False,
+    exclude_concept_ids: frozenset[str] = frozenset(),
 ) -> tuple[ResidualCluster, ...]:
     """Cluster systematic residuals by predicted-vs-observed diff signature."""
-    residuals = [it for it in items if not it.exact_match]
+    residuals = [
+        it
+        for it in items
+        if not it.exact_match and it.concept_id not in exclude_concept_ids
+    ]
     if not residuals:
         return ()
 
@@ -326,7 +345,26 @@ def _build_residual_clusters(
             extra = "".join(obs[: len(obs) - len(pred)])
             sig = f"extra_prefix:{extra}-"
         else:
-            sig = f"shape:{len(pred)}vs{len(obs)}:{''.join(pred[-1:])}->{''.join(obs[-1:])}"
+            min_len = min(len(pred), len(obs))
+            lcp = 0
+            while lcp < min_len and pred[lcp] == obs[lcp]:
+                lcp += 1
+            lcs = 0
+            while (
+                lcs < (min_len - lcp)
+                and pred[len(pred) - 1 - lcs] == obs[len(obs) - 1 - lcs]
+            ):
+                lcs += 1
+            p_mid = "".join(pred[lcp : len(pred) - lcs]) or "Ø"
+            o_mid = "".join(obs[lcp : len(obs) - lcs]) or "Ø"
+            if lcs == 0 and lcp > 0:
+                sig = f"suffix:{p_mid}->{o_mid}"
+            elif lcp == 0 and lcs > 0:
+                sig = f"prefix:{p_mid}->{o_mid}"
+            elif lcp > 0 and lcs > 0:
+                sig = f"medial:{p_mid}->{o_mid}"
+            else:
+                sig = f"diff:{p_mid}->{o_mid}"
         buckets[sig].append(it)
 
     clusters: list[ResidualCluster] = []
@@ -387,14 +425,42 @@ _INTERACTION_VERB: dict[InteractionKind, str] = {
 }
 
 
+def _rule_references_stress(rule: ParsedForwardRule) -> bool:
+    """Return True if ``rule`` shifts, targets, produces, or conditions on stress."""
+    if is_stress_shift_rule(rule) or rule.tier == ProsodicTier.SYLLABLE:
+        return True
+    if rule.environment_prosodic_anchor in ("stressed", "unstressed"):
+        return True
+    for matcher in (*rule.targets, *rule.left_context, *rule.right_context):
+        if matcher.prosodic_slot in ("stressed", "unstressed"):
+            return True
+        if any(ch in lit for lit in matcher.literals for ch in STRESS_MARKS):
+            return True
+        if any("stress" in pred.lower() for pred in matcher.feature_predicates):
+            return True
+    for rep in rule.replacements:
+        if rep.literal and any(ch in rep.literal for ch in STRESS_MARKS):
+            return True
+        if any(
+            ch in k or ch in v
+            for k, v in rep.set_map
+            for ch in STRESS_MARKS
+        ):
+            return True
+        if any("stress" in d.lower() for d in rep.feature_deltas):
+            return True
+    return False
+
+
 def _rules_directly_interact_on_forms(
     engine: ForwardRuleEngine,
     rule_i: ParsedForwardRule,
     rule_j: ParsedForwardRule,
     input_forms: Sequence[tuple[str, tuple[str, ...]]],
-) -> bool:
+) -> tuple[bool, int, int, int, int, set[str]]:
     """Test whether isolated ``[rule_i, rule_j]`` vs ``[rule_j, rule_i]`` genuinely non-commute.
 
+    Returns ``(interacts, apps_i_ij, apps_j_ij, apps_i_ji, apps_j_ji, direct_diff_cids)``.
     Eliminates false non-adjacent blame on vacuous or phonologically disjoint rules
     (e.g. ``V1`` with 0 applications or ``S1`` on disjoint segments) when intervening
     rules actually caused a cascade delta.
@@ -403,7 +469,7 @@ def _rules_directly_interact_on_forms(
     apps_j_ij = 0
     apps_i_ji = 0
     apps_j_ji = 0
-    any_diff = False
+    direct_diff_cids: set[str] = set()
 
     for cid, segs in input_forms:
         t_ij = engine.apply_cascade((rule_i, rule_j), segs, concept_id=cid)
@@ -417,13 +483,14 @@ def _rules_directly_interact_on_forms(
         if t_ji.steps[1].applied:
             apps_i_ji += 1
         if t_ij.predicted_segments != t_ji.predicted_segments:
-            any_diff = True
+            direct_diff_cids.add(cid)
 
     # Both rules must actually fire in at least one order of the isolated pair,
     # AND flipping them must alter either an output form or an application count.
     if max(apps_i_ij, apps_i_ji) == 0 or max(apps_j_ij, apps_j_ji) == 0:
-        return False
-    return any_diff or apps_i_ij != apps_i_ji or apps_j_ij != apps_j_ji
+        return False, apps_i_ij, apps_j_ij, apps_i_ji, apps_j_ji, direct_diff_cids
+    interacts = bool(direct_diff_cids) or apps_i_ij != apps_i_ji or apps_j_ij != apps_j_ji
+    return interacts, apps_i_ij, apps_j_ij, apps_i_ji, apps_j_ji, direct_diff_cids
 
 
 def _detect_ordering_swaps(
@@ -436,6 +503,7 @@ def _detect_ordering_swaps(
     leveling_form_ids: set[str],
     leveling_concept_ids: set[str],
     target_stress_transcribed: bool | None = None,
+    parent_has_stress: bool = False,
 ) -> tuple[OrderingSwapDiagnostic, ...]:
     """Probe rule-pair order swaps and classify feeding/bleeding/counterbleeding interactions."""
     k = len(parsed_rules)
@@ -447,6 +515,29 @@ def _detect_ordering_swaps(
     base_ned = sum(it.feature_ned for it in unmasked_base) / float(len(unmasked_base))
     base_by_cid = {it.concept_id: it for it in unmasked_base}
     unmasked_cids = set(base_by_cid.keys())
+
+    has_branch_stress_rule = any(is_stress_shift_rule(r) for r in parsed_rules)
+    can_use_seg_stress_adj = (
+        not parent_has_stress
+        and target_stress_transcribed is True
+        and not has_branch_stress_rule
+    )
+    seg_base_exact_by_cid: dict[str, bool] = {}
+    seg_base_exact_total = base_exact
+    seg_base_ned_mean = base_ned
+    if can_use_seg_stress_adj:
+        child_forms_by_cid = {cid: cfs for cid, _pf, cfs in paired_concepts}
+        seg_neds: list[float] = []
+        for it in unmasked_base:
+            _tf, seg_ok, _amb, seg_ned_val = _best_target_match(
+                it.predicted_segments,
+                child_forms_by_cid[it.concept_id],
+                target_stress_transcribed=False,
+            )
+            seg_base_exact_by_cid[it.concept_id] = seg_ok
+            seg_neds.append(seg_ned_val)
+        seg_base_exact_total = sum(1 for ok in seg_base_exact_by_cid.values() if ok)
+        seg_base_ned_mean = sum(seg_neds) / float(len(unmasked_base))
 
     # Precompute intermediate segments entering each step t (0..k-1) on unmasked forms
     # so we can verify direct non-commutativity of (r_i, r_j) before full-cascade attribution.
@@ -467,8 +558,22 @@ def _detect_ordering_swaps(
         r_i = parsed_rules[i]
         for j in range(i + 1, min(k, i + 1 + max_gap)):
             r_j = parsed_rules[j]
-            if not _rules_directly_interact_on_forms(engine, r_i, r_j, inputs_at_step[i]):
+            (
+                interacts,
+                iso_i_ij,
+                iso_j_ij,
+                iso_i_ji,
+                iso_j_ji,
+                direct_diff_cids,
+            ) = _rules_directly_interact_on_forms(engine, r_i, r_j, inputs_at_step[i])
+            if not interacts:
                 continue
+
+            use_seg_scoring = (
+                can_use_seg_stress_adj
+                and not _rule_references_stress(r_i)
+                and not _rule_references_stress(r_j)
+            )
 
             # Flip (r_i, r_j) by moving r_j immediately before r_i while preserving
             # relative order among unrelated intermediate rules.
@@ -478,13 +583,15 @@ def _detect_ordering_swaps(
                 + list(parsed_rules[i:j])
                 + list(parsed_rules[j + 1 :])
             )
-            swap_all_items, swap_apps, _, _, _, _, _, _ = _evaluate_rule_sequence(
+            swap_all_items, swap_apps, _, _, _, _, _, _, _, _ = _evaluate_rule_sequence(
                 engine,
                 swapped,
                 paired_concepts,
                 leveling_form_ids=leveling_form_ids,
                 leveling_concept_ids=leveling_concept_ids,
-                target_stress_transcribed=target_stress_transcribed,
+                target_stress_transcribed=(
+                    False if use_seg_scoring else target_stress_transcribed
+                ),
             )
             swap_items = [it for it in swap_all_items if not it.leveling_masked]
 
@@ -501,32 +608,65 @@ def _detect_ordering_swaps(
             ):
                 continue
 
+            eff_base_exact = seg_base_exact_total if use_seg_scoring else base_exact
+            eff_base_ned = seg_base_ned_mean if use_seg_scoring else base_ned
             swap_exact = sum(1 for it in swap_items if it.exact_match)
             swap_ned = sum(it.feature_ned for it in swap_items) / float(len(swap_items))
-            exact_delta = swap_exact - base_exact
-            ned_delta = round(swap_ned - base_ned, 6)
+            exact_delta = swap_exact - eff_base_exact
+            ned_delta = round(swap_ned - eff_base_ned, 6)
+
+            def _base_ok_for(cid_key: str) -> bool:
+                if use_seg_scoring:
+                    return seg_base_exact_by_cid[cid_key]
+                return base_by_cid[cid_key].exact_match
 
             improved = tuple(
                 sit.concept_id
                 for sit in swap_items
-                if sit.exact_match and not base_by_cid[sit.concept_id].exact_match
+                if sit.exact_match and not _base_ok_for(sit.concept_id)
             )
             regressed = tuple(
                 sit.concept_id
                 for sit in swap_items
-                if not sit.exact_match and base_by_cid[sit.concept_id].exact_match
+                if not sit.exact_match and _base_ok_for(sit.concept_id)
             )
 
-            interaction = _classify_pair_interaction(
-                curr_apps_i=base_apps[r_i.rule_id],
-                curr_apps_j=base_apps[r_j.rule_id],
-                swap_apps_i=swap_apps[r_i.rule_id],
-                swap_apps_j=swap_apps[r_j.rule_id],
-                exact_delta=exact_delta,
-            )
+            # For non-adjacent pairs (j > i + 1), classify interaction from isolated
+            # [r_i, r_j] vs [r_j, r_i] counts on inputs_at_step[i] so intervening rules
+            # cannot pollute interaction_kind or example_traces.
+            if j > i + 1:
+                interaction = _classify_pair_interaction(
+                    curr_apps_i=iso_i_ij,
+                    curr_apps_j=iso_j_ij,
+                    swap_apps_i=iso_i_ji,
+                    swap_apps_j=iso_j_ji,
+                    exact_delta=exact_delta,
+                )
+                trace_pairs = [
+                    (bit, sit)
+                    for bit, sit in changed_outputs
+                    if sit.concept_id in direct_diff_cids
+                ]
+            else:
+                interaction = _classify_pair_interaction(
+                    curr_apps_i=base_apps[r_i.rule_id],
+                    curr_apps_j=base_apps[r_j.rule_id],
+                    swap_apps_i=swap_apps[r_i.rule_id],
+                    swap_apps_j=swap_apps[r_j.rule_id],
+                    exact_delta=exact_delta,
+                )
+                trace_pairs = changed_outputs
+
+            causes_vacuous: tuple[str, ...] = ()
+            if exact_delta > 0:
+                causes_vacuous = tuple(
+                    r.rule_id
+                    for r in (r_i, r_j)
+                    if not is_syllable_grammar_rule(r) and swap_apps[r.rule_id] == 0
+                )
 
             examples: list[str] = []
-            for bit, sit in changed_outputs[:4]:
+            for bit, sit in trace_pairs[:4]:
                 examples.append(
                     f"{sit.concept_id}: *{''.join(bit.parent_segments)} -> "
                     f"[{r_i.rule_id}>>{r_j.rule_id}] {''.join(bit.predicted_segments)} vs "
@@ -534,10 +674,17 @@ def _detect_ordering_swaps(
                     f"(observed {''.join(sit.observed_segments)})"
                 )
 
-            base_rate = base_exact / float(len(unmasked_base))
+            base_rate = eff_base_exact / float(len(unmasked_base))
             swap_rate = swap_exact / float(len(unmasked_base))
             verb = _INTERACTION_VERB[interaction]
-            if exact_delta > 0:
+            if exact_delta > 0 and causes_vacuous:
+                summary = (
+                    f"OVER-APPLYING RULE ({interaction}): Moving {r_j.rule_id} before {r_i.rule_id} "
+                    f"improves fit by +{exact_delta} exact match(es) ({base_rate:.2f} -> {swap_rate:.2f}) "
+                    f"only by bleeding {list(causes_vacuous)} to 0 applications (vacuous); "
+                    f"remove or refine {list(causes_vacuous)} instead of reordering."
+                )
+            elif exact_delta > 0:
                 summary = (
                     f"{interaction.upper()} SWAP: Reordering [{r_i.rule_id}, {r_j.rule_id}] -> "
                     f"[{r_j.rule_id}, {r_i.rule_id}] fixes {len(improved)}/{len(changed_outputs)} "
@@ -562,12 +709,13 @@ def _detect_ordering_swaps(
                 current_order=(r_i.rule_id, r_j.rule_id),
                 swapped_order=(r_j.rule_id, r_i.rule_id),
                 interaction_kind=interaction,
-                current_exact_matches=base_exact,
+                current_exact_matches=eff_base_exact,
                 swapped_exact_matches=swap_exact,
                 exact_match_delta=exact_delta,
                 mean_feature_ned_delta=ned_delta,
                 improved_concept_ids=improved,
                 regressed_concept_ids=regressed,
+                causes_vacuous_rule_ids=causes_vacuous,
                 example_traces=tuple(examples),
                 summary=summary,
             )
@@ -888,6 +1036,78 @@ def _is_confirmed_lexical_replacement(
     return True
 
 
+def resolve_branch_inherited_concepts(
+    workspace: FamilyWorkspace,
+    parent_id: str,
+    child_id: str,
+    *,
+    engine: ForwardRuleEngine,
+    parsed_rules: Sequence[ParsedForwardRule],
+    concept_ids: Sequence[str] = (),
+    child_stress_transcribed: bool | None = None,
+) -> tuple[
+    list[tuple[str, ResolvedNodeForm, list[ResolvedNodeForm]]],
+    set[str],
+    set[str],
+]:
+    """Resolve the exact filtered inherited concept pairs & leveling masks used by ``verify_branch_derivation``."""
+    snap = workspace.current_snapshot
+    parent_forms, _ = resolve_node_forms(
+        workspace,
+        parent_id,
+        concept_ids=concept_ids,
+        observer_node_id=parent_id,
+    )
+    child_forms, _ = resolve_node_forms(
+        workspace,
+        child_id,
+        concept_ids=concept_ids,
+        exclude_borrowed=True,
+        apply_morpheme_patterns=True,
+        apply_semantic_shifts=True,
+        observer_node_id=parent_id,
+    )
+    shared_cids = sorted(set(parent_forms) & set(child_forms))
+    all_paired = [
+        (cid, parent_forms[cid][0], child_forms[cid])
+        for cid in shared_cids
+        if parent_forms[cid] and child_forms[cid]
+    ]
+    eff_child_stress = (
+        taxon_has_explicit_stress(workspace, child_id)
+        if child_stress_transcribed is None
+        else child_stress_transcribed
+    )
+    cognate_paired: list[tuple[str, ResolvedNodeForm, list[ResolvedNodeForm]]] = []
+    for cid, pf, cfs in all_paired:
+        child_cgs_pre = {cf.cognate_set_id for cf in cfs if cf.cognate_set_id is not None}
+        if (
+            pf.cognate_set_id is not None
+            and pf.cognate_set_id in snap.cognate_clusters
+            and child_cgs_pre
+            and pf.cognate_set_id not in child_cgs_pre
+        ):
+            pred_segs = engine.apply_cascade(
+                parsed_rules,
+                pf.segments,
+                concept_id=cid,
+                parent_form_id=pf.form_id,
+            ).predicted_segments
+            if _is_confirmed_lexical_replacement(
+                workspace,
+                child_id,
+                pf,
+                cfs,
+                predicted_segments=pred_segs,
+                target_stress_transcribed=eff_child_stress,
+            ):
+                continue
+        cognate_paired.append((cid, pf, cfs))
+    paired = cognate_paired if len(cognate_paired) >= 3 else all_paired
+    lvl_forms, lvl_concepts = _collect_leveling_masks(workspace, (parent_id, child_id))
+    return paired, lvl_forms, lvl_concepts
+
+
 def verify_branch_derivation(
     workspace: FamilyWorkspace,
     parent_id: str,
@@ -1044,11 +1264,13 @@ def verify_branch_derivation(
         all_items,
         app_counts,
         elig_counts,
+        target_present_counts,
         empty_counts,
         masked_count,
         stress_only_resid_n,
         tone_only_resid_n,
         all_seg_neds,
+        all_stress_only_flags,
     ) = _evaluate_rule_sequence(
         engine,
         parsed_rules,
@@ -1060,13 +1282,16 @@ def verify_branch_derivation(
     )
 
     # Exclude MORPHOLOGICAL_LEVELING masked items from the sound-law fit denominator.
-    unmasked_pairs = [
-        (it, sn)
-        for it, sn in zip(all_items, all_seg_neds, strict=True)
+    unmasked_triples = [
+        (it, sn, is_so)
+        for it, sn, is_so in zip(
+            all_items, all_seg_neds, all_stress_only_flags, strict=True
+        )
         if not it.leveling_masked
     ]
-    unmasked_items = [it for it, _sn in unmasked_pairs]
-    unmasked_seg_neds = [sn for _it, sn in unmasked_pairs]
+    unmasked_items = [it for it, _sn, _so in unmasked_triples]
+    unmasked_seg_neds = [sn for _it, sn, _so in unmasked_triples]
+    unmasked_stress_only_flags = [so for _it, _sn, so in unmasked_triples]
     total_n = len(unmasked_items)
     exact_n = sum(1 for it in unmasked_items if it.exact_match)
     resid_n = total_n - exact_n
@@ -1082,9 +1307,16 @@ def verify_branch_derivation(
         round(sum(unmasked_seg_neds) / float(total_n), 6) if total_n else 0.0
     )
 
+    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
+    deprioritize_stress_only = (
+        not parent_has_stress
+        and child_stress_transcribed
+        and not any(is_stress_shift_rule(r) for r in parsed_rules)
+    )
+
     rule_stats: list[RuleApplicationStats] = []
     advisories: list[str] = []
-    if stress_only_resid_n > 0:
+    if not parent_has_stress and stress_only_resid_n > 0:
         advisories.append(
             f"unassigned_leaf_stress: {stress_only_resid_n}/{total_n} forms on {edge_key} "
             "match segmentally and differ only by leaf stress transcription"
@@ -1127,14 +1359,29 @@ def verify_branch_derivation(
                 dsl=pr.dsl,
                 application_count=ac,
                 eligible_form_count=elig_counts[pr.rule_id],
+                target_present_form_count=target_present_counts[pr.rule_id],
                 would_empty_count=empty_counts[pr.rule_id],
                 flag=flag,  # type: ignore[arg-type]
             )
         )
 
+    stress_only_cids = (
+        frozenset(
+            it.concept_id
+            for it, is_so in zip(
+                unmasked_items, unmasked_stress_only_flags, strict=True
+            )
+            if is_so
+        )
+        if deprioritize_stress_only
+        else frozenset()
+    )
     clusters = _build_residual_clusters(
         unmasked_items,
-        target_stress_transcribed=child_stress_transcribed,
+        target_stress_transcribed=(
+            False if deprioritize_stress_only else child_stress_transcribed
+        ),
+        exclude_concept_ids=stress_only_cids,
     )
     ordering_diags: tuple[OrderingSwapDiagnostic, ...] = ()
     if test_pairwise_order_swaps and len(parsed_rules) >= 2:
@@ -1147,12 +1394,15 @@ def verify_branch_derivation(
             leveling_form_ids=lvl_forms,
             leveling_concept_ids=lvl_concepts,
             target_stress_transcribed=child_stress_transcribed,
+            parent_has_stress=parent_has_stress,
         )
         for diag in ordering_diags:
             if diag.exact_match_delta > 0:
-                advisories.append(f"chronology_ordering_inconsistency: {diag.summary}")
+                if diag.causes_vacuous_rule_ids:
+                    advisories.append(f"over_applying_bled_rule: {diag.summary}")
+                else:
+                    advisories.append(f"chronology_ordering_inconsistency: {diag.summary}")
 
-    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
     use_seg_stress_adj = not parent_has_stress and stress_only_resid_n > 0
     eff_exact_rate = seg_exact_rate if use_seg_stress_adj else exact_rate
     eff_resid_n = (
@@ -1167,8 +1417,30 @@ def verify_branch_derivation(
         )
 
     effective_failures_only = failures_only and not include_passing
+    if deprioritize_stress_only:
+        ordered_indices = sorted(
+            range(len(unmasked_items)),
+            key=lambda idx: (
+                0
+                if (
+                    not unmasked_items[idx].exact_match
+                    and not unmasked_stress_only_flags[idx]
+                )
+                else (
+                    1
+                    if not unmasked_items[idx].exact_match
+                    else 2
+                ),
+                idx,
+            ),
+        )
+    else:
+        ordered_indices = list(range(len(unmasked_items)))
     filtered_summary = filter_derivation_entries_exception_first(
-        [{"exact_match": it.exact_match, "idx": idx} for idx, it in enumerate(unmasked_items)],
+        [
+            {"exact_match": unmasked_items[idx].exact_match, "idx": idx}
+            for idx in ordered_indices
+        ],
         failures_only=failures_only,
         include_passing=include_passing,
         max_residuals=max_residuals,
@@ -1179,6 +1451,9 @@ def verify_branch_derivation(
     filtered_entries = tuple(unmasked_items[idx] for idx in selected_indices)
     omitted_passing = int(filtered_summary["omitted_passing_count"])
     truncated_residuals = max(0, resid_n - len(filtered_summary["residuals"]))
+
+    if total_n > 0 and not concept_ids and hasattr(workspace, "record_live_branch_fit"):
+        workspace.record_live_branch_fit(workspace.rev, edge_key, eff_exact_rate)
 
     return VerifyBranchDerivationResult(
         rev=workspace.rev,
@@ -1300,7 +1575,9 @@ def verify_family_derivation(
                     if st.flag == "vacuous_zero_applications"
                 )
                 beneficial = sum(
-                    1 for d in br_res.ordering_diagnostics if d.exact_match_delta > 0
+                    1
+                    for d in br_res.ordering_diagnostics
+                    if d.exact_match_delta > 0 and not d.causes_vacuous_rule_ids
                 )
                 branch_rollups.append(
                     FamilyBranchRollup(
@@ -1356,7 +1633,10 @@ def verify_family_derivation(
         return path
 
     all_attributions: list[LeafResidualAttribution] = []
+    all_attr_stress_only: list[bool] = []
     residual_concept_counts: Counter[str] = Counter()
+    e2e_applied_cids: dict[tuple[str, str], set[str]] = defaultdict(set)
+    e2e_traversed_edges: set[str] = set()
 
     node_stress_cache: dict[str, bool] = {
         nid: taxon_has_explicit_stress(workspace, nid) for nid in snap.nodes
@@ -1372,7 +1652,16 @@ def verify_family_derivation(
         leaf_stress = node_stress_cache.get(lid, False)
         shared_leaf_cids = sorted(set(root_forms) & set(l_forms))
         leaf_candidates: list[
-            tuple[bool, bool, str, bool, LeafResidualAttribution]
+            tuple[
+                bool,
+                bool,
+                str,
+                bool,
+                bool,
+                LeafResidualAttribution,
+                list[tuple[str, str]],
+                list[str],
+            ]
         ] = []
         for cid in shared_leaf_cids:
             root_form = root_forms[cid][0]
@@ -1382,11 +1671,14 @@ def verify_family_derivation(
             trace_parts: list[str] = [f"Root:{''.join(root_segs)}"]
             first_diverging: str | None = None
             confirmed_clade_repl_cgs: set[str] = set()
+            applied_edge_rules_for_pair: list[tuple[str, str]] = []
+            traversed_edges_for_pair: list[str] = []
 
             cur_path_grammar: SyllableGrammar = DEFAULT_SYLLABLE_GRAMMAR
             cur_path_stress: str | None = None
             for p_id, c_id in path:
                 edge_key = f"{p_id}->{c_id}"
+                traversed_edges_for_pair.append(edge_key)
                 edge_rules = compiled_by_edge.get(edge_key, ())
                 step_trace = engine.apply_cascade(
                     edge_rules,
@@ -1395,6 +1687,9 @@ def verify_family_derivation(
                     syllable_grammar=cur_path_grammar,
                     active_stress_policy=cur_path_stress,
                 )
+                for step in step_trace.steps:
+                    if step.applied:
+                        applied_edge_rules_for_pair.append((edge_key, step.rule_id))
                 for er in edge_rules:
                     if is_syllable_grammar_rule(er):
                         cur_path_grammar = cur_path_grammar.with_overrides(
@@ -1444,10 +1739,22 @@ def verify_family_derivation(
                             if inter_cg is not None:
                                 confirmed_clade_repl_cgs.add(inter_cg)
                             continue
+                        cur_has_stress = any(
+                            ch in tok for tok in cur_segs for ch in STRESS_MARKS
+                        )
+                        eff_inter_stress = (
+                            False
+                            if (
+                                inter_stress
+                                and not cur_has_stress
+                                and cur_path_stress is None
+                            )
+                            else inter_stress
+                        )
                         ok_inter, _ = segments_match_target(
                             cur_segs,
                             expected_inter,
-                            target_stress_transcribed=inter_stress,
+                            target_stress_transcribed=eff_inter_stress,
                         )
                         if not ok_inter:
                             first_diverging = edge_key
@@ -1494,6 +1801,22 @@ def verify_family_derivation(
             is_lvl_masked = (
                 target_form.form_id in lvl_forms or cid in lvl_concepts
             )
+            is_stress_only = False
+            if (
+                not is_lvl_masked
+                and not exact
+                and leaf_stress
+                and not node_stress_cache.get("Root", False)
+                and not any(ch in tok for tok in cur_segs for ch in STRESS_MARKS)
+            ):
+                _seg_tf, seg_exact, _seg_amb, _seg_ned = _best_target_match(
+                    cur_segs,
+                    l_forms[cid],
+                    target_stress_transcribed=False,
+                )
+                if seg_exact:
+                    is_stress_only = True
+
             eff_first_diverging = first_diverging
             if not exact and eff_first_diverging is None and path:
                 eff_first_diverging = f"{path[-1][0]}->{path[-1][1]}"
@@ -1510,32 +1833,134 @@ def verify_family_derivation(
                 path_trace=tuple(trace_parts),
             )
             leaf_candidates.append(
-                (is_lex_repl, is_lvl_masked, cid, exact, attr)
+                (
+                    is_lex_repl,
+                    is_lvl_masked,
+                    cid,
+                    exact,
+                    is_stress_only,
+                    attr,
+                    applied_edge_rules_for_pair,
+                    traversed_edges_for_pair,
+                )
             )
 
         non_repl_candidates = [rec for rec in leaf_candidates if not rec[0]]
         kept_candidates = (
             non_repl_candidates if len(non_repl_candidates) >= 3 else leaf_candidates
         )
-        for _is_lex_repl, is_lvl_masked, cid, exact, attr in kept_candidates:
+        for (
+            _is_lex_repl,
+            is_lvl_masked,
+            cid,
+            exact,
+            is_stress_only,
+            attr,
+            applied_edge_rules_for_pair,
+            traversed_edges_for_pair,
+        ) in kept_candidates:
             if is_lvl_masked:
                 # Exclude executable MORPHOLOGICAL_LEVELING masks from sound-law fit denominator.
                 continue
+            for ek in traversed_edges_for_pair:
+                e2e_traversed_edges.add(ek)
+            for ek, rid in applied_edge_rules_for_pair:
+                e2e_applied_cids[(ek, rid)].add(cid)
             if not exact:
                 residual_concept_counts[cid] += 1
             all_attributions.append(attr)
+            all_attr_stress_only.append(is_stress_only)
+
+    # Populate e2e_vacuous_rule_ids on each FamilyBranchRollup and emit advisories.
+    updated_rollups: list[FamilyBranchRollup] = []
+    for rollup in branch_rollups:
+        ek = rollup.edge_key
+        e2e_vac: tuple[str, ...] = ()
+        if ek in e2e_traversed_edges:
+            e2e_vac = tuple(
+                pr.rule_id
+                for pr in compiled_by_edge.get(ek, ())
+                if not is_syllable_grammar_rule(pr)
+                and len(e2e_applied_cids.get((ek, pr.rule_id), ())) == 0
+            )
+        if e2e_vac:
+            advisories.append(
+                f"e2e_vacuous_rule: Branch {ek} rule(s) {list(e2e_vac)} apply 0 times "
+                "end-to-end from Root (bled by upstream clade rules or stale intermediate proto-lexicon)."
+            )
+            updated_rollups.append(
+                rollup.model_copy(update={"e2e_vacuous_rule_ids": e2e_vac})
+            )
+        else:
+            updated_rollups.append(rollup)
+    branch_rollups = updated_rollups
 
     total_pairs = len(all_attributions)
     exact_pairs = sum(1 for a in all_attributions if a.exact_match)
     resid_pairs = total_pairs - exact_pairs
+    e2e_stress_only_count = sum(1 for is_so in all_attr_stress_only if is_so)
     e2e_rate = round(exact_pairs / float(total_pairs), 6) if total_pairs else 1.0
+    seg_e2e_rate = (
+        round((exact_pairs + e2e_stress_only_count) / float(total_pairs), 6)
+        if total_pairs
+        else 1.0
+    )
     e2e_ned = round(
         sum(a.feature_ned for a in all_attributions) / float(total_pairs), 6
     ) if total_pairs else 0.0
 
+    branch_div_counts: Counter[str] = Counter(
+        a.first_diverging_branch
+        for a in all_attributions
+        if not a.exact_match and a.first_diverging_branch is not None
+    )
+    residuals_by_branch = dict(
+        sorted(branch_div_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+
+    # Round-robin / stratified sampling across all leaves with residuals
+    # (prioritizing segmental worst feature_ned per leaf per round) before max_residuals slicing.
+    residuals_by_leaf: dict[str, list[tuple[int, LeafResidualAttribution, bool]]] = defaultdict(list)
+    passing_indices: list[int] = []
+    for idx, (attr, is_so) in enumerate(
+        zip(all_attributions, all_attr_stress_only, strict=True)
+    ):
+        if not attr.exact_match:
+            residuals_by_leaf[attr.leaf_id].append((idx, attr, is_so))
+        else:
+            passing_indices.append(idx)
+    for lid_key in residuals_by_leaf:
+        residuals_by_leaf[lid_key].sort(
+            key=lambda rec: (1 if rec[2] else 0, -rec[1].feature_ned, rec[1].concept_id)
+        )
+    ordered_leaves = sorted(
+        residuals_by_leaf.keys(),
+        key=lambda lid_key: (
+            all(rec[2] for rec in residuals_by_leaf[lid_key]),
+            -len(residuals_by_leaf[lid_key]),
+            lid_key,
+        ),
+    )
+    round_robin_resid_indices: list[int] = []
+    round_idx = 0
+    while len(round_robin_resid_indices) < resid_pairs:
+        added_any = False
+        for lid_key in ordered_leaves:
+            bucket = residuals_by_leaf[lid_key]
+            if round_idx < len(bucket):
+                round_robin_resid_indices.append(bucket[round_idx][0])
+                added_any = True
+        if not added_any:
+            break
+        round_idx += 1
+
+    ordered_filter_indices = round_robin_resid_indices + passing_indices
     effective_failures_only = failures_only and not include_passing
     filtered_summary = filter_derivation_entries_exception_first(
-        [{"exact_match": it.exact_match, "idx": idx} for idx, it in enumerate(all_attributions)],
+        [
+            {"exact_match": all_attributions[idx].exact_match, "idx": idx}
+            for idx in ordered_filter_indices
+        ],
         failures_only=failures_only,
         include_passing=include_passing,
         max_residuals=max_residuals,
@@ -1567,19 +1992,23 @@ def verify_family_derivation(
         excluded_borrowed_count=total_excluded_borrowed,
         end_to_end_exact_match_count=exact_pairs,
         end_to_end_residual_count=resid_pairs,
+        stress_only_residual_count=e2e_stress_only_count,
         end_to_end_exact_match_rate=e2e_rate,
+        segmental_end_to_end_exact_match_rate=seg_e2e_rate,
         end_to_end_mean_feature_ned=e2e_ned,
         failures_only=effective_failures_only,
         omitted_passing_count=omitted_passing,
         truncated_residual_count=truncated_residuals,
         branch_rollups=tuple(branch_rollups),
         leaf_attributions=filtered_attrs,
+        residuals_by_first_diverging_branch=residuals_by_branch,
         open_residual_concept_ids=open_resid_concepts,
         advisories=tuple(dict.fromkeys(advisories)),
     )
 
 
 __all__ = [
+    "resolve_branch_inherited_concepts",
     "verify_branch_derivation",
     "verify_family_derivation",
 ]
