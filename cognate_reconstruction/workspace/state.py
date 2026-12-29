@@ -616,6 +616,14 @@ class FamilyWorkspace:
         return self.current_snapshot.root_ambiguity_declared
 
     @property
+    def declared_ambiguities(self) -> tuple[str, ...]:
+        return self.current_snapshot.declared_ambiguities
+
+    @property
+    def final_summary_notes(self) -> str:
+        return self.current_snapshot.final_summary_notes
+
+    @property
     def leaf_ids(self) -> tuple[str, ...]:
         """Return sorted leaf taxon IDs in the current workspace snapshot."""
         return tuple(

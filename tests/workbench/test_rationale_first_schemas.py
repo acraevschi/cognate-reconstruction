@@ -825,7 +825,12 @@ def test_workspace_and_topology_tool_schemas_enforce_strict_rationale_first_orde
         "finalize_reconstruction": (
             FinalizeReconstructionArgs,
             16,
-            ("rationale", "summary_notes", "declared_ambiguities"),
+            (
+                "rationale",
+                "summary_notes",
+                "declared_ambiguities",
+                "declare_root_ambiguous",
+            ),
         ),
     }
     expected_read_only: dict[str, type[Any]] = {

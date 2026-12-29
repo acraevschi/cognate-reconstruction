@@ -2742,8 +2742,15 @@ def propose_clade(
     quick_preview = {
         "consistent_synapomorphy_count": len(consistency["consistent_synapomorphies"]),
         "consistent_witness_count": consistency["consistent_witness_total"],
-        "cross_branch_conflict_count": len(consistency["cross_branch_conflicts"]),
+        "consistent_weighted_score": consistency["consistent_weighted_score"],
+        "cross_branch_conflict_count": consistency["total_cross_branch_conflict_patterns"],
         "conflicting_witness_count": consistency["conflicting_witness_total"],
+        "conflicting_weighted_score": consistency["conflicting_weighted_score"],
+        "net_weighted_score": round(
+            consistency["consistent_weighted_score"]
+            - consistency["conflicting_weighted_score"],
+            2,
+        ),
         "chronology_violation_count": len(consistency["chronology_prefix_violations"]),
         "top_suggested_partition": top_alt,
     }
@@ -4300,7 +4307,8 @@ def diagnose_root_asymmetries(
                 ambiguity_reason = (
                     f"Top root candidates {top1['candidate_id']} ({top1['total_asymmetry_score']}) "
                     f"and {alt['candidate_id']} ({alt['total_asymmetry_score']}) tie within margin "
-                    f"(gap={score_gap:.3f} < {tie_margin:.3f}); consider declare_root_ambiguous=True or an honest root polytomy."
+                    f"(gap={score_gap:.3f} < {tie_margin:.3f}); pass declare_root_ambiguous=True on "
+                    f"reroot_tree or finalize_reconstruction when retaining an honest root polytomy."
                 )
                 break
     elif len(scored_candidates) == 1:
@@ -4868,6 +4876,8 @@ def revert_workspace(
             "reverted_history_notes": reverted_notes,
             "open_diagnostics": target_snap.open_diagnostics,
             "root_ambiguity_declared": target_snap.root_ambiguity_declared,
+            "declared_ambiguities": target_snap.declared_ambiguities,
+            "final_summary_notes": target_snap.final_summary_notes,
             "active_alignment_overlay_id": target_snap.active_alignment_overlay_id,
             "active_segmentation_overlay_id": next_active_seg_ov_id,
             "segmentation_overlays": merged_seg_overlays,

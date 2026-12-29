@@ -442,6 +442,8 @@ class WorkspaceSnapshot(WorkbenchModel):
     reverted_history_notes: tuple[str, ...] = ()
     open_diagnostics: tuple[str, ...] = ()
     root_ambiguity_declared: bool = False
+    declared_ambiguities: tuple[str, ...] = ()
+    final_summary_notes: str = ""
     active_alignment_overlay_id: NonEmptyStr | None = None
     active_segmentation_overlay_id: NonEmptyStr | None = None
     segmentation_overlays: dict[

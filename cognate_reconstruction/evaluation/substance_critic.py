@@ -332,50 +332,58 @@ def _check_node_conservatism_and_prosody_and_dispositions(
             )
             rep_by_id = {r.taxon_id: r for r in cons_reports}
             w_rep = rep_by_id.get(res_witness)
-            best_rep = next((r for r in cons_reports if r.recommended_witness), None)
-            if (
-                w_rep is not None
-                and best_rep is not None
-                and best_rep.taxon_id != res_witness
-                and w_rep.erosion_flags
-                and (
-                    not best_rep.erosion_flags
-                    or best_rep.conservatism_score > w_rep.conservatism_score + 0.05
-                )
-            ):
-                structural_flags = {"coda_erosion", "length_truncation", "vowel_apocope"}
-                is_blocking = bool(
-                    (set(w_rep.erosion_flags) & structural_flags)
-                    and not (set(best_rep.erosion_flags) & structural_flags)
-                    and (best_rep.conservatism_score - w_rep.conservatism_score) >= 0.50
-                )
-                findings.append(
-                    SubstanceV2Finding(
-                        check_kind="eroding_residue_witness",
-                        severity="blocking" if is_blocking else "advisory",
-                        node_id=node_id,
-                        subject_id=res_witness,
-                        summary=(
-                            f"Selected residue witness {res_witness!r} at {node_id} carries erosion flags "
-                            f"{list(w_rep.erosion_flags)} (score={w_rep.conservatism_score:.2f}) while "
-                            f"sister {best_rep.taxon_id!r} is strictly more conservative "
-                            f"(score={best_rep.conservatism_score:.2f})."
-                        ),
-                        evidence={
-                            "selected_witness": res_witness,
-                            "selected_erosion_flags": list(w_rep.erosion_flags),
-                            "selected_conservatism_score": w_rep.conservatism_score,
-                            "recommended_witness": best_rep.taxon_id,
-                            "recommended_conservatism_score": best_rep.conservatism_score,
-                            "unaccounted_column_rate": unaccounted_column_rate,
-                        },
-                        remediation=(
-                            f"Re-run test_proto_assembly(node_id={node_id!r}, "
-                            f"residue_witness_child_id={best_rep.taxon_id!r}) or explicitly commit "
-                            "claims for residue columns instead of falling back to an eroding witness."
+            structural_flags = {"coda_erosion", "length_truncation", "vowel_apocope"}
+            if w_rep is not None and w_rep.erosion_flags:
+                w_flags = set(w_rep.erosion_flags)
+                clean_cands = [
+                    r
+                    for r in cons_reports
+                    if r.taxon_id != res_witness
+                    and set(r.erosion_flags) < w_flags
+                    and not (set(r.erosion_flags) & w_flags & structural_flags)
+                    and r.conservatism_score > w_rep.conservatism_score + 0.05
+                ]
+                if clean_cands:
+                    cand_rep = max(
+                        clean_cands,
+                        key=lambda r: (
+                            not r.erosion_flags,
+                            r.conservatism_score,
+                            r.taxon_id,
                         ),
                     )
-                )
+                    is_blocking = bool(
+                        (w_flags & structural_flags)
+                        and not (set(cand_rep.erosion_flags) & structural_flags)
+                        and (cand_rep.conservatism_score - w_rep.conservatism_score) >= 0.50
+                    )
+                    findings.append(
+                        SubstanceV2Finding(
+                            check_kind="eroding_residue_witness",
+                            severity="blocking" if is_blocking else "advisory",
+                            node_id=node_id,
+                            subject_id=res_witness,
+                            summary=(
+                                f"Selected residue witness {res_witness!r} at {node_id} carries erosion flags "
+                                f"{list(w_rep.erosion_flags)} (score={w_rep.conservatism_score:.2f}) while "
+                                f"sister {cand_rep.taxon_id!r} is strictly more conservative "
+                                f"(score={cand_rep.conservatism_score:.2f})."
+                            ),
+                            evidence={
+                                "selected_witness": res_witness,
+                                "selected_erosion_flags": list(w_rep.erosion_flags),
+                                "selected_conservatism_score": w_rep.conservatism_score,
+                                "recommended_witness": cand_rep.taxon_id,
+                                "recommended_conservatism_score": cand_rep.conservatism_score,
+                                "unaccounted_column_rate": unaccounted_column_rate,
+                            },
+                            remediation=(
+                                f"Re-run test_proto_assembly(node_id={node_id!r}, "
+                                f"residue_witness_child_id={cand_rep.taxon_id!r}) or explicitly commit "
+                                "claims for residue columns instead of falling back to an eroding witness."
+                            ),
+                        )
+                    )
 
     # --- Check 2: unconditioned_prosodic_merger ---
     prosodic_assocs = prosodic_context_association_pairs(

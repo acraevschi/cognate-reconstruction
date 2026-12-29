@@ -1925,6 +1925,15 @@ class FamilySessionOrchestrator:
                                         hard_reserve_watermark_tokens=self.thresholds.hard_reserve_watermark,
                                         compaction_count=self.telemetry.total_compactions,
                                     ),
+                                    payload_excerpt={
+                                        "declared_ambiguities": list(
+                                            self.workspace.declared_ambiguities
+                                        ),
+                                        "final_summary_notes": self.workspace.final_summary_notes,
+                                        "root_ambiguity_declared": (
+                                            self.workspace.root_ambiguity_declared
+                                        ),
+                                    },
                                 )
                                 break
                             # Bulky R07 rejection that would spill breaches Cutpoint 2!

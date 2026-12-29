@@ -9,6 +9,7 @@ Follows strict rationale-first Pydantic field ordering:
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -259,7 +260,12 @@ class FinalizeReconstructionArgs(WorkbenchModel):
 
     model_config = ConfigDict(
         json_schema_extra=order_json_schema_properties(
-            ("rationale", "summary_notes", "declared_ambiguities")
+            (
+                "rationale",
+                "summary_notes",
+                "declared_ambiguities",
+                "declare_root_ambiguous",
+            )
         )
     )
 
@@ -276,6 +282,62 @@ class FinalizeReconstructionArgs(WorkbenchModel):
     declared_ambiguities: tuple[NonEmptyStr, ...] = Field(
         default=(),
         description="Optional list of genuinely underdetermined splits, root ties, or shift directions.",
+    )
+    declare_root_ambiguous: bool = Field(
+        default=False,
+        description=(
+            "Set True when root placement is genuinely underdetermined/tied (e.g. when retaining "
+            "an honest root polytomy without calling reroot_tree)."
+        ),
+    )
+
+
+_ROOT_PLACEMENT_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"not\s+(?:genuinely\s+|truly\s+)?(?:ambigu(?:ous|ity)|uncertain(?:ty)?|underdetermined|unresolved|tied)"
+    r"|unambiguous(?:ly)?"
+    r"|no\s+(?:root(?:\s+(?:placement|position|location|polarity))?\s+)?(?:ambiguity|uncertainty|ties?)"
+    r"|root(?:\s+(?:placement|position|location|polarity))?\s+(?:is|was|remains?)\s+(?:clear(?:ly)?|decisive(?:ly)?|resolved|certain|well-rooted)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ROOT_PLACEMENT_SUBJECT_RE = re.compile(
+    r"\b(?:"
+    r"root\s+(?:placement|position|location|polarity|tie|ties|polytomy|ambiguity|asymmetry|orientation|direction)"
+    r"|rooting"
+    r"|basal\s+root(?:\s+(?:placement|position|location|polarity|split|polytomy|tie|ties|ambiguity|asymmetry))?"
+    r"|honest\s+(?:\d+-way\s+|k-way\s+|multi-way\s+)?root\s+polytomy"
+    r"|root\s+(?:is|was|remains?|appears?)\s+(?:genuinely\s+|truly\s+)?(?:ambigu(?:ous|ity)|underdetermined|uncertain|unresolved|tied|a\s+polytomy)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ROOT_AMBIGUITY_CUE_RE = re.compile(
+    r"\b(?:"
+    r"ambigu(?:ous|ity)"
+    r"|tie|ties|tied"
+    r"|underdetermined"
+    r"|uncertain(?:ty)?"
+    r"|unresolved"
+    r"|equally\s+parsimonious"
+    r"|polytomy"
+    r"|no\s+decisive\s+merger"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _declares_root_placement_ambiguity(text: str) -> bool:
+    """Return True iff ``text`` positively declares root-placement ambiguity, tie, or honest root polytomy."""
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return False
+    if _ROOT_PLACEMENT_NEGATION_RE.search(cleaned):
+        return False
+    return bool(
+        _ROOT_PLACEMENT_SUBJECT_RE.search(cleaned)
+        and _ROOT_AMBIGUITY_CUE_RE.search(cleaned)
     )
 
 
@@ -904,7 +966,19 @@ def finalize_reconstruction(
             nid: lex.model_copy(update={"status": "finalized"})
             for nid, lex in cur_snap.node_proto_lexicons.items()
         }
-        return {"node_proto_lexicons": updated_lex}
+        inferred_root_ambig = any(
+            _declares_root_placement_ambiguity(s) for s in args.declared_ambiguities
+        )
+        return {
+            "node_proto_lexicons": updated_lex,
+            "declared_ambiguities": tuple(args.declared_ambiguities),
+            "final_summary_notes": args.summary_notes,
+            "root_ambiguity_declared": bool(
+                cur_snap.root_ambiguity_declared
+                or args.declare_root_ambiguous
+                or inferred_root_ambig
+            ),
+        }
 
     downgraded_note = (
         f"; {downgraded_count} empirical branch-residual shortfall(s) downgraded to advisory post-repair"
@@ -963,6 +1037,9 @@ def finalize_reconstruction(
                 "backfilled_proto_slot_count": total_backfilled_slots,
                 "backfilled_proto_slots_by_node": backfilled_by_node,
                 "submission_path": submission_path_str,
+                "declared_ambiguities": list(workspace.declared_ambiguities),
+                "final_summary_notes": workspace.final_summary_notes,
+                "root_ambiguity_declared": workspace.root_ambiguity_declared,
             },
         )
 

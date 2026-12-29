@@ -897,6 +897,13 @@ def compute_child_conservatism_reports(
 
     coda_ent_by_taxon = {tid: _shannon_entropy(coda_counts_by_taxon[tid]) for tid in ordered_taxa}
     coda_types_by_taxon = {tid: len(coda_counts_by_taxon[tid]) for tid in ordered_taxa}
+    rec_coda_types_by_taxon: dict[str, int] = {}
+    for tid in ordered_taxa:
+        total_codas_t = sum(coda_counts_by_taxon[tid].values())
+        min_rec_coda = max(2, 0.05 * total_codas_t)
+        rec_coda_types_by_taxon[tid] = sum(
+            1 for cnt in coda_counts_by_taxon[tid].values() if cnt >= min_rec_coda
+        )
 
     max_eff_phoneme_ent = max(eff_phoneme_ent_by_taxon.values(), default=0.0)
     max_mean_len = max(mean_len_by_taxon.values(), default=0.0)
@@ -956,11 +963,15 @@ def compute_child_conservatism_reports(
         )
 
         flags: list[str] = []
+        eff_cr = max(0.0, c_rate - final_apocope_rate)
         # True coda erosion: require peer to actually have substantial non-apocopated codas
         # (coda_rate >= 0.20, non-apocope coda rate >= 0.15, and apocope < 35% of peer's codas)
         # on BOTH branches, using peer_apoc = max(pairwise, global) so an apocopated peer
-        # cannot stamp false coda_erosion onto an equal-length syncopated sister, plus
-        # vowel-deficit guard on the fallback branch.
+        # cannot stamp false coda_erosion onto an equal-length syncopated sister.
+        # Branch 1 detects entropy drop backed by either pairwise coda loss or recurrent
+        # coda-rate/place reduction (filtering singleton noise codas). Branch 2 detects
+        # direct prevalence loss independent of conditional coda entropy (e.g. fusional -s
+        # deletion where residual codas have higher conditional entropy than intact -s!).
         is_true_coda_erosion = False
         for peer in ordered_taxa:
             if peer == tid:
@@ -969,11 +980,17 @@ def compute_child_conservatism_reports(
                 pair_apoc_rate.get((peer, tid), 0.0),
                 final_apocope_rate_by_taxon[peer],
             )
-            if (
+            peer_eff_cr = max(0.0, coda_rate_by_taxon[peer] - peer_apoc)
+            if not (
                 coda_rate_by_taxon[peer] >= 0.20
-                and (coda_rate_by_taxon[peer] - peer_apoc) >= 0.15
+                and peer_eff_cr >= 0.15
                 and peer_apoc < 0.35 * coda_rate_by_taxon[peer]
-                and coda_ent_by_taxon[peer] >= 0.8
+            ):
+                continue
+            pair_closs = pair_coda_loss_rate.get((tid, peer), 0.0)
+            # Branch 1: entropy-drop + actual loss or recurrent place neutralization
+            branch_1 = (
+                coda_ent_by_taxon[peer] >= 0.8
                 and (
                     c_ent < 0.60 * coda_ent_by_taxon[peer]
                     or (
@@ -983,10 +1000,7 @@ def compute_child_conservatism_reports(
                     )
                 )
                 and (
-                    (
-                        pair_coda_loss_rate.get((tid, peer), 0.0) >= 0.20
-                        and pair_coda_loss_rate.get((tid, peer), 0.0) > peer_apoc
-                    )
+                    (pair_closs >= 0.20 and pair_closs > peer_apoc)
                     or (
                         peer_apoc < 0.20
                         and pair_apoc_rate.get((tid, peer), 0.0) < 0.20
@@ -996,9 +1010,24 @@ def compute_child_conservatism_reports(
                             mean_v_by_taxon[peer] < m_v - 0.12
                             and mean_c_by_taxon[peer] <= m_c + 0.10
                         )
+                        and (
+                            eff_cr < 0.75 * peer_eff_cr
+                            or (
+                                rec_coda_types_by_taxon[peer] >= 4
+                                and rec_coda_types_by_taxon[tid]
+                                <= int(0.65 * rec_coda_types_by_taxon[peer])
+                            )
+                        )
                     )
                 )
-            ):
+            )
+            # Branch 2: direct prevalence-loss clause independent of conditional c_ent
+            branch_2 = (
+                pair_closs >= 0.35
+                and pair_closs > peer_apoc + 0.15
+                and eff_cr <= 0.55 * peer_eff_cr
+            )
+            if branch_1 or branch_2:
                 is_true_coda_erosion = True
                 break
         if is_true_coda_erosion:
@@ -1020,7 +1049,6 @@ def compute_child_conservatism_reports(
 
         # Product coda scale: jointly penalize apocope-exposed codas AND sparse secondary codas
         # (so open-syllable families and heavily apocopated sisters get ~0 bonus while true CVC gets 1.0).
-        eff_cr = max(0.0, c_rate - final_apocope_rate)
         coda_apocope_scale = (
             ((eff_cr / max(c_rate, 1e-6)) ** 2) * (min(1.0, eff_cr / 0.25) ** 2)
             if c_rate > 0.0
