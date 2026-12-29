@@ -135,7 +135,8 @@ def extract_naturalness_features(
     # Palatalization before front/high vowel or glide.
     before_front = bool(right and (right in _HIGH_FRONT_VOWELS or (is_vowel_segment(right) and parse_bipa_segment(right).features["front"] == "+")))
     if (
-        fs["dorsal"] == "+"
+        fs["syllabic"] == "-"
+        and fs["dorsal"] == "+"
         and fs["back"] == "+"
         and (fd["coronal"] == "+" or (fd["dorsal"] == "+" and fd["front"] == "+"))
         and (fd["continuant"] == "+" or fd["delayed_release"] == "+")
@@ -145,7 +146,8 @@ def extract_naturalness_features(
         elif right is None:
             feats["palatalization_before_front_high"] = 0.2
     elif (
-        (fs["coronal"] == "+" and fs["anterior"] == "+")
+        fs["syllabic"] == "-"
+        and (fs["coronal"] == "+" and fs["anterior"] == "+")
         and (fd["coronal"] == "+" and fd["anterior"] == "-")
         and before_front
     ):
@@ -162,7 +164,7 @@ def extract_naturalness_features(
         if coda_like:
             feats["coda_final_devoicing"] = 1.0
         else:
-            feats["coda_final_devoicing"] = 0.25
+            feats["coda_final_devoicing"] = 0.0
     elif coda_like and fs["syllabic"] == "-" and fs["sonorant"] == "-" and fs["voice"] == "-" and fd["voice"] == "+":
         feats["unnatural_fortition_reverse_lenition"] = max(feats["unnatural_fortition_reverse_lenition"], 0.9)
 
@@ -192,8 +194,10 @@ def extract_naturalness_features(
 
     # Vowel reduction / harmony / raising-lowering.
     if fs["syllabic"] == "+" and fd["syllabic"] == "+":
-        if dst == "ə" or (fs["long"] == "+" and fd["long"] == "-"):
+        if dst == "ə":
             feats["vowel_reduction_or_harmony"] = 0.8
+        elif fs["long"] == "+" and fd["long"] == "-":
+            feats["vowel_reduction_or_harmony"] = 0.2
         elif left and is_vowel_segment(left):
             fl = parse_bipa_segment(left).features
             if (fl["back"] == fd["back"] and fs["back"] != fd["back"]) or (

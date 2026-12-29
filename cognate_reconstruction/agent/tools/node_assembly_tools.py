@@ -948,39 +948,57 @@ def _align_joint_child_and_outgroup_rows(
     *,
     aligner_kind: Literal["feature_msa", "syllable_tier"] = "feature_msa",
 ) -> dict[str, tuple[str | None, ...]] | None:
-    """Align clade child forms together with outgroup witnesses for one concept."""
-    if not all(cid in child_forms_for_concept for cid in child_ids):
+    """Align present clade child forms together with outgroup witnesses for one concept."""
+    present_child_ids = tuple(cid for cid in child_ids if cid in child_forms_for_concept)
+    if not present_child_ids:
         return None
     if not outgroup_forms_for_concept:
         return None
-    ordered_keys: list[str] = list(child_ids)
+    ordered_keys: list[str] = list(present_child_ids)
     seqs: list[tuple[str, ...]] = [
-        child_forms_for_concept[cid].phonetic_segments for cid in child_ids
+        child_forms_for_concept[cid].phonetic_segments for cid in present_child_ids
     ]
     for og_id, og_segs in outgroup_forms_for_concept:
         if og_segs:
             ordered_keys.append(f"__og__:{og_id}")
             seqs.append(tuple(og_segs))
-    if len(seqs) <= len(child_ids):
+    if len(seqs) <= len(present_child_ids):
         return None
     if aligner_kind == "syllable_tier":
         aligned_rows, _roles, _score = align_sequences_syllable_tier(seqs)
     else:
         aligned_rows, _score = align_sequences_feature_msa(seqs)
-    return {k: tuple(row) for k, row in zip(ordered_keys, aligned_rows, strict=True)}
+    result = {k: tuple(row) for k, row in zip(ordered_keys, aligned_rows, strict=True)}
+    width = len(aligned_rows[0]) if aligned_rows else 0
+    for cid in child_ids:
+        if cid not in result:
+            result[cid] = (None,) * width
+    return result
 
 
-def _collect_homologous_outgroup_tokens(
+def _collect_homologous_outgroup_stats(
     joint_rows_by_concept: Mapping[str, dict[str, tuple[str | None, ...]]],
     child_ids: tuple[str, ...],
     target_reflexes: tuple[str | None, ...],
     concepts: Sequence[str],
     *,
     observed_segs: Sequence[str],
-) -> Counter[str]:
-    """Count outgroup tokens strictly at aligned columns homologous to ``target_reflexes``."""
-    counts: Counter[str] = Counter()
+    branch_groups: Sequence[tuple[str, tuple[str, ...]]] | None = None,
+) -> tuple[Counter[str], dict[str, float]]:
+    """Count raw homologous outgroup hits and independent-branch fractions in ``[0, 1]``."""
+    raw_counts: Counter[str] = Counter()
     obs_set = set(observed_segs)
+    witness_to_branch: dict[str, str] = {}
+    if branch_groups:
+        for br_id, members in branch_groups:
+            for mem in members:
+                witness_to_branch[mem] = br_id
+
+    branch_tok_weights: dict[str, defaultdict[str, float]] = defaultdict(
+        lambda: defaultdict(float)
+    )
+    branch_event_totals: defaultdict[str, float] = defaultdict(float)
+
     for cid in concepts:
         joint = joint_rows_by_concept.get(cid)
         if not joint or not all(ch in joint for ch in child_ids):
@@ -993,6 +1011,7 @@ def _collect_homologous_outgroup_tokens(
             child_col = tuple(joint[ch][c_idx] for ch in child_ids)
             if child_col != target_reflexes:
                 continue
+            per_branch_hits: dict[str, list[str]] = defaultdict(list)
             for ok in og_keys:
                 tok = joint[ok][c_idx]
                 if tok is None or tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
@@ -1004,31 +1023,357 @@ def _collect_homologous_outgroup_tokens(
                     or tok in obs_set
                     or any(feature_distance(tok, s) <= 0.55 for s in obs_set)
                 ):
-                    counts[tok] += 1
-    return counts
+                    raw_counts[tok] += 1
+                    og_id = ok.split("__og__:", 1)[1]
+                    br_id = witness_to_branch.get(og_id, og_id)
+                    per_branch_hits[br_id].append(tok)
+            for br_id, toks in per_branch_hits.items():
+                if not toks:
+                    continue
+                w = 1.0 / float(len(toks))
+                for tok in toks:
+                    branch_tok_weights[br_id][tok] += w
+                branch_event_totals[br_id] += 1.0
+
+    active_branches = [br for br, tot in branch_event_totals.items() if tot > 0.0]
+    og_fracs: dict[str, float] = {}
+    if active_branches:
+        denom = float(len(active_branches))
+        all_toks = {
+            tok for br in active_branches for tok in branch_tok_weights[br]
+        }
+        for tok in all_toks:
+            frac = sum(
+                branch_tok_weights[br].get(tok, 0.0) / branch_event_totals[br]
+                for br in active_branches
+            ) / denom
+            og_fracs[tok] = min(1.0, max(0.0, frac))
+    return raw_counts, og_fracs
+
+
+def _collect_homologous_outgroup_tokens(
+    joint_rows_by_concept: Mapping[str, dict[str, tuple[str | None, ...]]],
+    child_ids: tuple[str, ...],
+    target_reflexes: tuple[str | None, ...],
+    concepts: Sequence[str],
+    *,
+    observed_segs: Sequence[str],
+) -> Counter[str]:
+    """Count outgroup tokens strictly at aligned columns homologous to ``target_reflexes``."""
+    raw_counts, _ = _collect_homologous_outgroup_stats(
+        joint_rows_by_concept,
+        child_ids,
+        target_reflexes,
+        concepts,
+        observed_segs=observed_segs,
+    )
+    return raw_counts
+
+
+def _outgroup_branch_groups_for_node(
+    workspace: FamilyWorkspace,
+    node_id: str,
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Return deduplicated top-level independent external branches outside ``node_id``.
+
+    Each entry is ``(branch_root_id, witness_node_ids)``:
+    - If a sibling/external branch is a leaf or has a committed proto-lexicon,
+      it is represented strictly by itself (NEVER double-counting descendant leaves).
+    - If an external branch is an uncommitted internal clade, its witnesses are the
+      deduplicated committed sub-clades and remaining uncommitted leaves beneath it,
+      grouped under that single top-level branch so leaf count cannot inflate weight.
+    """
+    snap = workspace.current_snapshot
+    if node_id == "Root" or node_id not in snap.nodes:
+        return ()
+
+    def _collect_branch_witnesses(branch_id: str) -> tuple[str, ...]:
+        node = snap.nodes.get(branch_id)
+        if node is None:
+            return ()
+        if node.is_leaf:
+            return (branch_id,)
+        lex = snap.node_proto_lexicons.get(branch_id)
+        if lex is not None and lex.proto_forms_by_concept:
+            return (branch_id,)
+        witnesses: list[str] = []
+        for ch in node.children:
+            for w in _collect_branch_witnesses(ch):
+                if w not in witnesses:
+                    witnesses.append(w)
+        return tuple(witnesses)
+
+    groups: list[tuple[str, tuple[str, ...]]] = []
+    seen_witnesses: set[str] = set()
+    cur = node_id
+    visited_anc: set[str] = {cur}
+    while True:
+        parent_id = snap.nodes[cur].parent_id
+        if parent_id is None or parent_id in visited_anc:
+            break
+        visited_anc.add(parent_id)
+        for sib in snap.nodes[parent_id].children:
+            if sib == cur:
+                continue
+            wits = tuple(w for w in _collect_branch_witnesses(sib) if w not in seen_witnesses)
+            if wits:
+                groups.append((sib, wits))
+                seen_witnesses.update(wits)
+        cur = parent_id
+    return tuple(groups)
 
 
 def _outgroup_witnesses_for_node(
     workspace: FamilyWorkspace,
     node_id: str,
 ) -> tuple[str, ...]:
-    """Return all leaf/sister taxon IDs outside ``node_id``'s subtree."""
-    snap = workspace.current_snapshot
-    if node_id == "Root":
-        return ()
-    inside = workspace.descendant_leaves(node_id)
+    """Return deduplicated top-level independent external witness IDs outside ``node_id``."""
+    groups = _outgroup_branch_groups_for_node(workspace, node_id)
     outgroups: list[str] = []
-    # Prefer direct sisters of node_id (if they have committed proto-lexicons) plus external leaves.
-    parent_id = snap.nodes[node_id].parent_id
-    if parent_id is not None:
-        for sib in snap.nodes[parent_id].children:
-            if sib != node_id:
-                if snap.nodes[sib].is_leaf or sib in snap.node_proto_lexicons:
-                    outgroups.append(sib)
-    for tid in sorted(workspace.taxa_by_id):
-        if tid not in inside and tid not in outgroups:
-            outgroups.append(tid)
+    for _br, wits in groups:
+        for w in wits:
+            if w not in outgroups:
+                outgroups.append(w)
     return tuple(outgroups)
+
+
+def _extract_boundary_fusion_summary(
+    aln_map: MultipleAlignmentMap,
+    child_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Summarize partial width-1 boundary columns (e.g. fused vs explicit '-' suffixes)."""
+    # Key: (side, boundary_tok, affix_shape) -> tracking counts, segmented/fused children, samples.
+    stats: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for aln in aln_map.alignments:
+        members_by_v = {m.variety_id: m for m in aln.members if not m.is_anchor}
+        if not all(cid in members_by_v for cid in child_ids):
+            continue
+        present = tuple(
+            cid
+            for cid in child_ids
+            if not members_by_v[cid].form_id.startswith("missing:")
+            and any(t is not None for t in members_by_v[cid].aligned_segments)
+        )
+        if len(present) < 2:
+            continue
+        by_v = {cid: members_by_v[cid].aligned_segments for cid in present}
+        width = len(by_v[present[0]])
+        for c_idx in range(width):
+            col = [by_v[cid][c_idx] for cid in present]
+            if not all(tok is None or tok in MORPHOLOGICAL_BOUNDARY_TOKENS for tok in col):
+                continue
+            seg_ch = [cid for cid, tok in zip(present, col) if tok in MORPHOLOGICAL_BOUNDARY_TOKENS]
+            fused_ch = [cid for cid, tok in zip(present, col) if tok is None]
+            if not seg_ch or not fused_ch:
+                continue
+            btok = next(tok for tok in col if tok in MORPHOLOGICAL_BOUNDARY_TOKENS)
+            # Check for shared suffix (phonetic tokens to the right in both segmented and fused children).
+            right_seg = [
+                tuple(
+                    t
+                    for t in by_v[cid][c_idx + 1 :]
+                    if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                for cid in seg_ch
+            ]
+            right_fused = [
+                tuple(
+                    t
+                    for t in by_v[cid][c_idx + 1 :]
+                    if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                for cid in fused_ch
+            ]
+            side: str | None = None
+            affix_shape = ""
+            if any(right_seg) and any(right_fused):
+                non_empty_r = ["".join(r) for r in right_seg if r]
+                if non_empty_r:
+                    affix_shape = Counter(non_empty_r).most_common(1)[0][0]
+                    side = "suffix"
+            else:
+                left_seg = [
+                    tuple(
+                        t
+                        for t in by_v[cid][:c_idx]
+                        if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    )
+                    for cid in seg_ch
+                ]
+                left_fused = [
+                    tuple(
+                        t
+                        for t in by_v[cid][:c_idx]
+                        if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    )
+                    for cid in fused_ch
+                ]
+                if any(left_seg) and any(left_fused):
+                    non_empty_l = ["".join(lf) for lf in left_seg if lf]
+                    if non_empty_l:
+                        affix_shape = Counter(non_empty_l).most_common(1)[0][0]
+                        side = "prefix"
+            if side is None or not affix_shape:
+                continue
+            key = (side, btok, affix_shape)
+            entry = stats.setdefault(
+                key,
+                {
+                    "concepts": set(),
+                    "seg_counts": Counter(),
+                    "fused_counts": Counter(),
+                },
+            )
+            entry["concepts"].add(aln.concept_id)
+            for cid in seg_ch:
+                entry["seg_counts"][cid] += 1
+            for cid in fused_ch:
+                entry["fused_counts"][cid] += 1
+
+    if not stats:
+        return ()
+    ranked = sorted(
+        stats.items(),
+        key=lambda kv: (-len(kv[1]["concepts"]), kv[0]),
+    )
+    lines: list[str] = []
+    for (side, btok, shape), entry in ranked[:10]:
+        c_sorted = sorted(entry["concepts"])
+        seg_list = [cid for cid, _ in entry["seg_counts"].most_common(6)]
+        fused_list = [cid for cid, _ in entry["fused_counts"].most_common(6)]
+        label = f"{btok}{shape}" if side == "suffix" else f"{shape}{btok}"
+        lines.append(
+            f"{side} '{label}' ({len(c_sorted)} concepts): segmented in {seg_list}; "
+            f"fused in {fused_list} (samples: {c_sorted[:4]})"
+        )
+    return tuple(lines)
+
+
+def _classify_unaligned_concepts_for_node(
+    workspace: FamilyWorkspace,
+    node_id: str,
+    child_ids: tuple[str, ...],
+    aligned_concept_ids: set[str],
+) -> tuple[dict[str, int], dict[str, tuple[str, ...]]]:
+    """Classify unaligned concepts on ``node_id`` by reason using observer-aware borrowing checks."""
+    snap = workspace.current_snapshot
+    all_concepts = tuple(workspace.wordlist_input.concept_ids)
+    missing_concepts = tuple(cid for cid in all_concepts if cid not in aligned_concept_ids)
+    if not missing_concepts:
+        return {}, {}
+
+    form_to_cluster: dict[str, Any] = {}
+    for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
+        for fid in cg.form_ids:
+            form_to_cluster[fid] = cg
+
+    # Per concept: list of (child_id, form_id, cluster_id, is_excluded_borrowed)
+    entries_by_c: dict[str, list[tuple[str, str, str | None, bool]]] = defaultdict(list)
+    for cid in child_ids:
+        is_leaf_child = snap.nodes[cid].is_leaf
+        if is_leaf_child:
+            all_c_forms, _ = resolve_node_forms(
+                workspace,
+                cid,
+                concept_ids=missing_concepts,
+                exclude_borrowed=False,
+                apply_morpheme_patterns=True,
+            )
+            for c_id in missing_concepts:
+                for rf in all_c_forms.get(c_id, ()):
+                    b_ann = snap.borrowings.get(rf.form_id)
+                    excl = is_borrowing_excluded_for_observer(
+                        workspace, b_ann, observer_node_id=node_id
+                    )
+                    cg = form_to_cluster.get(rf.form_id)
+                    entries_by_c[c_id].append(
+                        (cid, rf.form_id, cg.cluster_id if cg is not None else None, excl)
+                    )
+        else:
+            proto_forms_map, _ = resolve_node_forms(
+                workspace,
+                cid,
+                concept_ids=missing_concepts,
+                exclude_borrowed=False,
+                apply_morpheme_patterns=True,
+            )
+            concepts_needing_desc: list[str] = []
+            for c_id in missing_concepts:
+                if proto_forms_map.get(c_id):
+                    dom_cg = _dominant_cluster_for_internal_child(workspace, cid, c_id)
+                    for rf in proto_forms_map[c_id]:
+                        entries_by_c[c_id].append((cid, rf.form_id, dom_cg, False))
+                else:
+                    concepts_needing_desc.append(c_id)
+            if concepts_needing_desc:
+                desc_cids = tuple(concepts_needing_desc)
+                for lid in sorted(workspace.descendant_leaves(cid)):
+                    leaf_map, _ = resolve_node_forms(
+                        workspace,
+                        lid,
+                        concept_ids=desc_cids,
+                        exclude_borrowed=False,
+                        apply_morpheme_patterns=True,
+                    )
+                    for c_id in desc_cids:
+                        for rf in leaf_map.get(c_id, ()):
+                            b_ann = snap.borrowings.get(rf.form_id)
+                            excl = is_borrowing_excluded_for_observer(
+                                workspace, b_ann, observer_node_id=node_id
+                            )
+                            cg = form_to_cluster.get(rf.form_id)
+                            entries_by_c[c_id].append(
+                                (cid, rf.form_id, cg.cluster_id if cg is not None else None, excl)
+                            )
+
+    reason_counts: Counter[str] = Counter()
+    reason_samples: dict[str, list[str]] = defaultdict(list)
+    for c_id in missing_concepts:
+        c_entries = entries_by_c.get(c_id, ())
+        non_borrowed = [e for e in c_entries if not e[3]]
+        non_borrowed_children = {e[0] for e in non_borrowed}
+        borrowed_children = {e[0] for e in c_entries if e[3]}
+        all_children_present = {e[0] for e in c_entries}
+        shifted_anchors = [
+            snap.cognate_clusters[e[2]].concept_id
+            for e in non_borrowed
+            if e[2] is not None
+            and e[2] in snap.cognate_clusters
+            and snap.cognate_clusters[e[2]].origin == "semantic_shift"
+            and snap.cognate_clusters[e[2]].concept_id != c_id
+        ]
+        if not c_entries:
+            key = "unattested_in_children"
+        elif (
+            len(non_borrowed_children) < 2
+            and bool(borrowed_children)
+            and (len(all_children_present) >= 2 or len(non_borrowed_children) == 0)
+        ):
+            key = "excluded_by_borrowing_quarantine"
+        elif shifted_anchors:
+            key = "linked_to_semantic_shift_anchor"
+        elif len(non_borrowed_children) == 1:
+            key = "single_child_attested"
+        else:
+            has_multi = any(
+                e[2] is not None
+                and e[2] in snap.cognate_clusters
+                and len(snap.cognate_clusters[e[2]].form_ids) >= 2
+                for e in non_borrowed
+            )
+            key = (
+                "split_across_cognate_clusters"
+                if has_multi
+                else "split_across_singleton_cognate_clusters"
+            )
+        reason_counts[key] += 1
+        if len(reason_samples[key]) < 8:
+            reason_samples[key].append(c_id)
+
+    return (
+        {k: reason_counts[k] for k in sorted(reason_counts)},
+        {k: tuple(v) for k, v in sorted(reason_samples.items())},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1089,6 +1434,8 @@ class SurveyNodeDossierResult(WorkbenchModel):
     marginal_segment_profiles: tuple[MarginalSegmentProfile, ...] = ()
     prosodic_associations: tuple[ProsodicContextAssociation, ...] = ()
     reduplicated_concept_ids: tuple[NonEmptyStr, ...] = ()
+    boundary_fusion_summary: tuple[str, ...] = ()
+    unaligned_concept_summary: dict[str, int] = Field(default_factory=dict)
     structural_alerts: tuple[str, ...] = ()
 
 
@@ -1112,22 +1459,37 @@ def survey_node_dossier(
     )
     pattern_sets = inv.recurrence_patterns if inv.recurrence_patterns else inv.sets
 
-    # Sample concepts per pattern reflexes.
+    supports_stress = node_supports_proto_stress(workspace, args.node_id)
+
+    # Sample concepts, genuine-deletion flags, and present-child counts per pattern reflexes.
     concepts_by_reflexes: dict[tuple[str | None, ...], list[str]] = defaultdict(list)
+    has_real_deletion_by_reflexes: dict[tuple[str | None, ...], bool] = defaultdict(bool)
+    present_indices_by_reflexes: dict[tuple[str | None, ...], set[int]] = defaultdict(set)
     for aln in aln_map.alignments:
-        by_v = {m.variety_id: m.aligned_segments for m in aln.members if not m.is_anchor}
-        if not all(cid in by_v for cid in child_ids):
+        members_by_v = {m.variety_id: m for m in aln.members if not m.is_anchor}
+        if not all(cid in members_by_v for cid in child_ids):
             continue
+        by_v = {cid: members_by_v[cid].aligned_segments for cid in child_ids}
+        is_present_child = [
+            not members_by_v[cid].form_id.startswith("missing:") for cid in child_ids
+        ]
         width = len(by_v[child_ids[0]])
         for c_idx in range(width):
             tup = tuple(by_v[cid][c_idx] for cid in child_ids)
+            has_real_deletion_by_reflexes.setdefault(tup, False)
             if len(concepts_by_reflexes[tup]) < 5 and aln.concept_id not in concepts_by_reflexes[tup]:
                 concepts_by_reflexes[tup].append(aln.concept_id)
+            for idx, (seg, present) in enumerate(zip(tup, is_present_child)):
+                if present:
+                    present_indices_by_reflexes[tup].add(idx)
+                    if seg is None:
+                        has_real_deletion_by_reflexes[tup] = True
 
-    # Outgroup reflex hints via homologous aligned columns (never whole-word token scans!).
-    outgroup_ids = _outgroup_witnesses_for_node(workspace, args.node_id)
+    # Outgroup reflex hints via homologous aligned columns over deduplicated independent branches.
+    outgroup_branch_groups = _outgroup_branch_groups_for_node(workspace, args.node_id)
+    outgroup_ids = tuple(w for _br, wits in outgroup_branch_groups for w in wits)
     outgroup_forms_by_c: dict[str, list[tuple[str, tuple[str, ...]]]] = defaultdict(list)
-    for og_id in outgroup_ids[:6]:
+    for og_id in outgroup_ids[:12]:
         og_map, _ = resolve_node_forms(workspace, og_id)
         for concept, flist in og_map.items():
             if flist:
@@ -1156,8 +1518,21 @@ def survey_node_dossier(
     disagreeing: list[DossierPatternEntry] = []
     for cset in pattern_sets:
         non_null = {seg for seg in cset.segments if seg is not None}
+        eff_non_null = (
+            non_null
+            if supports_stress
+            else {
+                strip_stress_marks(seg)
+                for seg in non_null
+                if strip_stress_marks(seg)
+            }
+        )
+        has_real_del = has_real_deletion_by_reflexes.get(
+            cset.segments,
+            any(seg is None for seg in cset.segments),
+        )
         samples = tuple(concepts_by_reflexes.get(cset.segments, ())[:4])
-        if len(non_null) <= 1 and all(seg is not None for seg in cset.segments):
+        if len(eff_non_null) <= 1 and not has_real_del:
             unanimous.append(
                 DossierPatternEntry(
                     pattern_id=cset.set_id,
@@ -1171,16 +1546,72 @@ def survey_node_dossier(
             if outgroup_ids and samples:
                 for sc in samples:
                     _ensure_joint_aligned(sc)
-                og_counts = _collect_homologous_outgroup_tokens(
+                og_counts, og_fracs = _collect_homologous_outgroup_stats(
                     joint_rows_cache,
                     child_ids,
                     cset.segments,
                     samples,
                     observed_segs=sorted(non_null),
+                    branch_groups=outgroup_branch_groups,
                 )
                 if og_counts:
-                    top_s, top_n = og_counts.most_common(1)[0]
-                    og_hint = f"outgroups attest '{top_s}' ({top_n} homologous hits)"
+                    n_present = len(
+                        present_indices_by_reflexes.get(cset.segments) or range(len(child_ids))
+                    )
+                    # Enforce 3-regime subclade parsimony rule for outgroup_hint:
+                    if len(eff_non_null) <= 1:
+                        # Regime 1: all attesting children agree on 1 segment (with a deletion on a present child).
+                        # Never emit an unattested outgroup override; emit ancestor_innovation_cue if outgroups differ.
+                        in_seg = next(iter(sorted(eff_non_null))) if eff_non_null else ""
+                        top_s, top_n = min(
+                            og_counts.items(),
+                            key=lambda kv: (-og_fracs.get(kv[0], 0.0), -kv[1], kv[0]),
+                        )
+                        top_s_eff = top_s if supports_stress else (strip_stress_marks(top_s) or top_s)
+                        if in_seg and top_s_eff != in_seg:
+                            og_hint = (
+                                f"ancestor_innovation_cue: all attesting children agree on '{in_seg}' "
+                                f"(outgroups attest '{top_s}' — likely parent->{args.node_id} shift; "
+                                f"reconstruct *{in_seg} here and *{top_s} at parent)"
+                            )
+                        elif in_seg and top_s_eff == in_seg:
+                            og_hint = f"outgroups attest '{top_s}' ({top_n} homologous hits)"
+                    elif len(eff_non_null) < n_present:
+                        # Regime 2: 2 <= len(eff_non_null_in_clade) < len(present_children):
+                        # restrict outgroup_hint strictly to states attested inside node_id.
+                        in_clade_ranked = sorted(
+                            (
+                                (s, cnt)
+                                for s, cnt in og_counts.items()
+                                if (s if supports_stress else (strip_stress_marks(s) or s)) in eff_non_null
+                            ),
+                            key=lambda kv: (-og_fracs.get(kv[0], 0.0), -kv[1], kv[0]),
+                        )
+                        if in_clade_ranked:
+                            top_s, top_n = in_clade_ranked[0]
+                            og_hint = f"outgroups attest '{top_s}' ({top_n} homologous hits)"
+                    else:
+                        # Regime 3: every present child distinct (len(eff_non_null) == n_present >= 2):
+                        # admit top homologous outgroup state only when in-clade OR exceeding ingroup
+                        # outgroup support OR og_frac >= 0.5.
+                        max_in_frac = max(
+                            (
+                                og_fracs.get(s, 0.0)
+                                for s in og_counts
+                                if (s if supports_stress else (strip_stress_marks(s) or s)) in eff_non_null
+                            ),
+                            default=0.0,
+                        )
+                        ranked_all = sorted(
+                            og_counts.items(),
+                            key=lambda kv: (-og_fracs.get(kv[0], 0.0), -kv[1], kv[0]),
+                        )
+                        for cand_s, cand_n in ranked_all:
+                            c_frac = og_fracs.get(cand_s, 0.0)
+                            cand_eff = cand_s if supports_stress else (strip_stress_marks(cand_s) or cand_s)
+                            if cand_eff in eff_non_null or c_frac > max_in_frac or c_frac >= 0.5:
+                                og_hint = f"outgroups attest '{cand_s}' ({cand_n} homologous hits)"
+                                break
             disagreeing.append(
                 DossierPatternEntry(
                     pattern_id=cset.set_id,
@@ -1284,8 +1715,16 @@ def survey_node_dossier(
         if reorient:
             alerts.append(f"rules_need_reorientation:{edge_key} rules={reorient}")
 
+    aligned_cids = {aln.concept_id for aln in aln_map.alignments}
+    unaligned_counts, unaligned_samples = _classify_unaligned_concepts_for_node(
+        workspace,
+        args.node_id,
+        child_ids,
+        aligned_cids,
+    )
+    boundary_fusion_summary = _extract_boundary_fusion_summary(aln_map, child_ids)
+
     if args.node_id != "Root":
-        aligned_cids = {aln.concept_id for aln in aln_map.alignments}
         og_corrob = _collect_outgroup_corroborated_single_child_concepts(
             workspace,
             args.node_id,
@@ -1300,6 +1739,13 @@ def survey_node_dossier(
                 f"{sample_og} attested in 1 child of {args.node_id} + external outgroup/ancestor "
                 "(automatically retained during test_proto_assembly)."
             )
+    elif unaligned_samples.get("single_child_attested"):
+        sample_root_sc = list(unaligned_samples["single_child_attested"][:6])
+        alerts.append(
+            f"root_single_child_attested:{unaligned_counts['single_child_attested']} concept(s) "
+            f"{sample_root_sc} attested in only 1 direct child of Root "
+            "(inspect via get_alignments; single-lexeme concepts may be retained during assembly)."
+        )
 
     return SurveyNodeDossierResult(
         rev=workspace.rev,
@@ -1317,6 +1763,8 @@ def survey_node_dossier(
         marginal_segment_profiles=marginal_profiles,
         prosodic_associations=prosodic_assocs,
         reduplicated_concept_ids=tuple(sorted(redup_concepts)[:20]),
+        boundary_fusion_summary=boundary_fusion_summary,
+        unaligned_concept_summary=unaligned_counts,
         structural_alerts=tuple(alerts),
     )
 
@@ -1615,12 +2063,16 @@ def workspace_get_alignments(
                 for c_id in missing_concepts:
                     for rf in all_c_forms.get(c_id, ()):
                         b_ann = snap.borrowings.get(rf.form_id)
-                        b_status = b_ann.status if b_ann is not None else None
-                        if b_status == "borrowed":
+                        if b_ann is not None and is_borrowing_excluded_for_observer(
+                            workspace, b_ann, observer_node_id=args.node_id
+                        ):
+                            b_status: str | None = "borrowed"
                             row_badge = f"{base_badge} [borrowed-loan]"
-                        elif b_status == "suspect":
+                        elif b_ann is not None and b_ann.status == "suspect":
+                            b_status = "suspect"
                             row_badge = f"{base_badge} [suspect-loan]"
                         else:
+                            b_status = None
                             row_badge = base_badge
                         cg = form_to_cluster.get(rf.form_id)
                         unaligned_forms_by_concept[c_id].append(
@@ -1671,7 +2123,14 @@ def workspace_get_alignments(
                         for c_id in desc_cids:
                             for rf in leaf_map.get(c_id, ()):
                                 b_ann = snap.borrowings.get(rf.form_id)
-                                b_status = b_ann.status if b_ann is not None else None
+                                if b_ann is not None and is_borrowing_excluded_for_observer(
+                                    workspace, b_ann, observer_node_id=args.node_id
+                                ):
+                                    b_status = "borrowed"
+                                elif b_ann is not None and b_ann.status == "suspect":
+                                    b_status = "suspect"
+                                else:
+                                    b_status = None
                                 tag = (
                                     f" [{b_status}-loan]"
                                     if b_status in ("borrowed", "suspect")
@@ -1733,10 +2192,24 @@ def workspace_get_alignments(
                     "(only 1 direct child attests a non-borrowed form; cannot form multi-child alignment)"
                 )
             else:
-                reason = (
-                    "split_across_singleton_cognate_clusters "
-                    "(inspect for mark_borrowing, link_semantic_shift, or edit_cognate_clusters action='merge_forms')"
+                has_multi_taxon_cluster = any(
+                    cf.cluster_id is not None
+                    and cf.cluster_id in snap.cognate_clusters
+                    and len(snap.cognate_clusters[cf.cluster_id].form_ids) >= 2
+                    for cf in non_borrowed
                 )
+                if has_multi_taxon_cluster:
+                    reason = (
+                        "split_across_cognate_clusters "
+                        "(multiple multi-taxon cognate clusters exist across children; inspect for "
+                        "cross-clade lexical replacement, mark_borrowing, link_semantic_shift, or "
+                        "edit_cognate_clusters action='merge_forms')"
+                    )
+                else:
+                    reason = (
+                        "split_across_singleton_cognate_clusters "
+                        "(inspect for mark_borrowing, link_semantic_shift, or edit_cognate_clusters action='merge_forms')"
+                    )
             unaligned_out.append(
                 WorkspaceUnalignedConcept(
                     concept_id=c_id,
@@ -1784,6 +2257,7 @@ class WorkspacePolarizeArgs(WorkbenchModel):
 class PolarizeCandidateScore(WorkbenchModel):
     candidate_segment: NonEmptyStr
     outgroup_attestation_count: int = Field(ge=0)
+    outgroup_branch_fraction: float = Field(default=0.0, ge=0.0, le=1.0)
     naturalness_log_prior: float
     paradigm_ir_supported: bool = False
     combined_score: float
@@ -1828,19 +2302,56 @@ def workspace_polarize(
         target_reflexes = matched_set.segments
 
     assert target_reflexes is not None
+    supports_stress = node_supports_proto_stress(workspace, args.node_id)
     matched_concepts: list[str] = []
+    # Collect per-present-child flanking phonological contexts (ref, left, right, word_final)
+    # and genuine present-child deletions across all matched occurrences of target_reflexes.
+    contexts_by_child_pos: dict[int, list[tuple[str | None, str | None, str | None, bool]]] = defaultdict(list)
+    has_genuine_deletion = False
     for aln in aln_map.alignments:
-        by_v = {m.variety_id: m.aligned_segments for m in aln.members if not m.is_anchor}
-        if not all(cid in by_v for cid in child_ids):
+        members_by_v = {m.variety_id: m for m in aln.members if not m.is_anchor}
+        if not all(cid in members_by_v for cid in child_ids):
             continue
+        by_v = {cid: members_by_v[cid].aligned_segments for cid in child_ids}
+        is_present_child = [
+            not members_by_v[cid].form_id.startswith("missing:") for cid in child_ids
+        ]
         width = len(by_v[child_ids[0]])
+        matched_in_aln = False
         for c_idx in range(width):
-            if tuple(by_v[cid][c_idx] for cid in child_ids) == target_reflexes:
-                if aln.concept_id not in matched_concepts:
-                    matched_concepts.append(aln.concept_id)
-                break
+            if tuple(by_v[cid][c_idx] for cid in child_ids) != target_reflexes:
+                continue
+            matched_in_aln = True
+            for ch_pos, (ch_id, is_pres) in enumerate(zip(child_ids, is_present_child)):
+                if not is_pres:
+                    continue
+                row = by_v[ch_id]
+                ref_tok = row[c_idx]
+                if ref_tok is None:
+                    has_genuine_deletion = True
+                left_tok: str | None = None
+                for k in range(c_idx - 1, -1, -1):
+                    t_k = row[k]
+                    if t_k is not None and t_k not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                        left_tok = t_k
+                        break
+                right_tok: str | None = None
+                for k in range(c_idx + 1, width):
+                    t_k = row[k]
+                    if t_k is not None and t_k not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                        right_tok = t_k
+                        break
+                contexts_by_child_pos[ch_pos].append(
+                    (ref_tok, left_tok, right_tok, right_tok is None)
+                )
+        if matched_in_aln and aln.concept_id not in matched_concepts:
+            matched_concepts.append(aln.concept_id)
 
-    outgroup_ids = _outgroup_witnesses_for_node(workspace, args.node_id)
+    if not contexts_by_child_pos and any(r is None for r in target_reflexes):
+        has_genuine_deletion = True
+
+    outgroup_branch_groups = _outgroup_branch_groups_for_node(workspace, args.node_id)
+    outgroup_ids = tuple(w for _br, wits in outgroup_branch_groups for w in wits)
     observed_segs = sorted({s for s in target_reflexes if s is not None})
     # Align outgroup witnesses jointly with clade children per matched concept and count
     # ONLY tokens at the homologous aligned column (never unrelated word positions!).
@@ -1869,12 +2380,13 @@ def workspace_polarize(
         if aligned is not None:
             joint_rows_by_concept[cid] = aligned
 
-    outgroup_counts = _collect_homologous_outgroup_tokens(
+    outgroup_counts, outgroup_fracs = _collect_homologous_outgroup_stats(
         joint_rows_by_concept,
         child_ids,
         target_reflexes,
         matched_concepts,
         observed_segs=observed_segs,
+        branch_groups=outgroup_branch_groups,
     )
 
     # Opt-in paradigm internal reconstruction signals (0 CPU when include_paradigms=False!).
@@ -1928,31 +2440,101 @@ def workspace_polarize(
                     if rf.witness_role == "relic_archaism":
                         relic_witness_segs.update(rf.phonetic_segments)
 
-    extra_ambig_pool = {opt for opts in ambig_options_by_child_idx.values() for opt in opts}
-    candidate_pool = sorted(
-        set(observed_segs)
-        | extra_ambig_pool
-        | {s for s, _ in outgroup_counts.most_common(4)}
-        | ir_underlying
+    # 3-regime subclade parsimony rule for candidate pool admission:
+    non_null_in_clade = set(observed_segs)
+    eff_non_null_in_clade = (
+        non_null_in_clade
+        if supports_stress
+        else {strip_stress_marks(s) for s in non_null_in_clade if strip_stress_marks(s)}
     )
+    n_present = len(contexts_by_child_pos) if contexts_by_child_pos else len(target_reflexes)
+    extra_ambig_pool = {opt for opts in ambig_options_by_child_idx.values() for opt in opts}
+    admitted_outgroup_pool: set[str] = set()
+    ancestor_innovation_cue: str | None = None
+
+    if len(eff_non_null_in_clade) <= 1:
+        # Regime 1: unanimous across all attesting children (incl. partial-presence (None,'o','o')).
+        # NEVER inject unattested outgroup overrides; emit explicit ancestor_innovation_cue if outgroups differ.
+        if outgroup_counts and eff_non_null_in_clade:
+            in_seg = next(iter(sorted(eff_non_null_in_clade)))
+            top_og_s, _ = min(
+                outgroup_counts.items(),
+                key=lambda kv: (-outgroup_fracs.get(kv[0], 0.0), -kv[1], kv[0]),
+            )
+            top_og_eff = top_og_s if supports_stress else (strip_stress_marks(top_og_s) or top_og_s)
+            if top_og_eff != in_seg:
+                ancestor_innovation_cue = (
+                    f"ancestor_innovation_cue: all attesting children agree on '{in_seg}' "
+                    f"(outgroups attest '{top_og_s}' — likely parent->{args.node_id} shift; "
+                    f"reconstruct *{in_seg} here and *{top_og_s} at parent)"
+                )
+    elif len(eff_non_null_in_clade) < n_present:
+        # Regime 2: 2 <= len(eff_non_null_in_clade) < len(present_children):
+        # restrict outgroup pool strictly to in-clade reflexes (+ ambiguous_slots / ir_underlying).
+        admitted_outgroup_pool = set()
+    elif len(eff_non_null_in_clade) == n_present and n_present >= 2:
+        # Regime 3: every present child has a distinct reflex (e.g. ('t','d')):
+        # admit top homologous outgroup state(s) only when exceeding ingroup outgroup support
+        # OR og_frac >= 0.5.
+        max_in_og_frac = max(
+            (
+                outgroup_fracs.get(s, 0.0)
+                for s in outgroup_counts
+                if (s if supports_stress else (strip_stress_marks(s) or s)) in eff_non_null_in_clade
+            ),
+            default=0.0,
+        )
+        ranked_og = sorted(
+            outgroup_counts.items(),
+            key=lambda kv: (-outgroup_fracs.get(kv[0], 0.0), -kv[1], kv[0]),
+        )
+        for og_s, _og_n in ranked_og[:4]:
+            o_frac = outgroup_fracs.get(og_s, 0.0)
+            og_eff = og_s if supports_stress else (strip_stress_marks(og_s) or og_s)
+            if og_eff not in eff_non_null_in_clade and (o_frac > max_in_og_frac or o_frac >= 0.5):
+                admitted_outgroup_pool.add(og_s)
+
+    base_pool = set(observed_segs) | extra_ambig_pool | admitted_outgroup_pool | ir_underlying
+    if has_genuine_deletion:
+        base_pool.add("Ø")
+    candidate_pool = sorted(base_pool)
+
     scored_cands: list[PolarizeCandidateScore] = []
     for cand in candidate_pool:
+        cand_src: str | None = None if cand == "Ø" else cand
         nat_log_p = 0.0
-        for ch_pos, ref in enumerate(target_reflexes):
-            if ref is None:
-                continue
-            amb_opts = ambig_options_by_child_idx.get(ch_pos)
-            if amb_opts and cand in amb_opts:
-                nat_log_p += log_naturalness_prior(cand, cand)
-            else:
-                nat_log_p += log_naturalness_prior(cand, ref)
-        og_cnt = outgroup_counts.get(cand, 0)
+        if contexts_by_child_pos:
+            for ch_pos, obs_contexts in sorted(contexts_by_child_pos.items()):
+                amb_opts = ambig_options_by_child_idx.get(ch_pos)
+                col_sum = 0.0
+                for ref_tok, left_tok, right_tok, is_wf in obs_contexts:
+                    if amb_opts and cand_src is not None and cand_src in amb_opts:
+                        col_sum += log_naturalness_prior(cand_src, cand_src)
+                    else:
+                        col_sum += log_naturalness_prior(
+                            cand_src,
+                            ref_tok,
+                            left=left_tok,
+                            right=right_tok,
+                            word_final=is_wf,
+                        )
+                nat_log_p += col_sum / float(len(obs_contexts))
+        else:
+            for ch_pos, ref in enumerate(target_reflexes):
+                amb_opts = ambig_options_by_child_idx.get(ch_pos)
+                if amb_opts and cand_src is not None and cand_src in amb_opts:
+                    nat_log_p += log_naturalness_prior(cand_src, cand_src)
+                else:
+                    nat_log_p += log_naturalness_prior(cand_src, ref)
+        og_cnt = outgroup_counts.get(cand, 0) if cand != "Ø" else 0
+        og_frac = outgroup_fracs.get(cand, 0.0) if cand != "Ø" else 0.0
         ir_hit = cand in ir_underlying
-        combined = round(nat_log_p + 1.5 * og_cnt + (2.5 if ir_hit else 0.0), 4)
+        combined = round(nat_log_p + 3.0 * og_frac + (2.5 if ir_hit else 0.0), 4)
         scored_cands.append(
             PolarizeCandidateScore(
                 candidate_segment=cand,
                 outgroup_attestation_count=og_cnt,
+                outgroup_branch_fraction=round(og_frac, 4),
                 naturalness_log_prior=round(nat_log_p, 4),
                 paradigm_ir_supported=ir_hit,
                 combined_score=combined,
@@ -1962,8 +2544,10 @@ def workspace_polarize(
 
     note = (
         f"Polarized {resolved_pid or target_reflexes} across {len(matched_concepts)} concept(s) "
-        f"with {len(outgroup_ids)} outgroup(s)"
+        f"with {len(outgroup_branch_groups)} independent outgroup branch(es)"
+        + (f" ({len(outgroup_ids)} witness(es))" if len(outgroup_ids) != len(outgroup_branch_groups) else "")
         + (f" and {len(ir_signals)} paradigm IR signal(s)" if ir_signals else "")
+        + (f"; {ancestor_innovation_cue}" if ancestor_innovation_cue else "")
         + (f"; ambiguous_slot options={sorted(extra_ambig_pool)}" if extra_ambig_pool else "")
         + (
             f"; relic_archaism segments={sorted(relic_witness_segs & set(candidate_pool))}"
@@ -2025,6 +2609,7 @@ class WorkspaceTestProtoAssemblyArgs(WorkbenchModel):
     )
     shared_claims: tuple[WorkspaceSharedClaimSpec, ...] = ()
     drop_pattern_ids: tuple[NonEmptyStr, ...] = ()
+    drop_concept_overrides: tuple[NonEmptyStr, ...] = ()
     concept_overrides: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
         default_factory=dict,
         description="Targeted per-concept proto-form overrides (e.g., cross-clade disambiguation).",
@@ -2061,6 +2646,7 @@ class AssembledConceptPreview(WorkbenchModel):
     top_candidates: tuple[tuple[str, ...], ...] = ()
     unaccounted_columns: int = Field(default=0, ge=0)
     changed_from_base: bool = False
+    source_kind: Literal["aligned", "outgroup_single_child", "cross_subtree", "override"] = "aligned"
 
 
 class WorkspaceTestProtoAssemblyResult(WorkbenchModel):
@@ -2082,6 +2668,10 @@ class WorkspaceTestProtoAssemblyResult(WorkbenchModel):
     legacy_rebound_baseline: bool = False
     unaccounted_column_rate: float = Field(ge=0.0, le=1.0)
     tie_break_policy: str
+    residue_witness_child_id: NonEmptyStr | None = None
+    residue_policy: Literal["retain_from_witness", "drop"] | None = None
+    fallback_witness_concept_counts: dict[str, int] = Field(default_factory=dict)
+    top_unaccounted_patterns: tuple[str, ...] = ()
     concepts: tuple[AssembledConceptPreview, ...] = ()
     advisories: tuple[str, ...] = ()
 
@@ -4075,6 +4665,16 @@ def _assemble_aligned_rows(
     adaptive_policy: AdaptiveBeamRetentionPolicy,
     allow_auto_stress: bool = True,
     outgroup_forms: Sequence[tuple[str, ...]] = (),
+    conservatism_rank: Mapping[str, tuple[int, int, float, int]] | None = None,
+    projected_claim_by_present_reflexes: Mapping[
+        tuple[str | None, ...], WorkspaceSharedClaimSpec
+    ]
+    | None = None,
+    projected_norm_claim_by_present_reflexes: Mapping[
+        tuple[str | None, ...], WorkspaceSharedClaimSpec
+    ]
+    | None = None,
+    out_diagnostics: dict[str, Any] | None = None,
 ) -> tuple[tuple[str, ...], list[tuple[tuple[str, ...], float]], int, int]:
     """Assemble top-1 proto-form, adaptive beam, unaccounted count, and width for aligned rows."""
     width = len(by_v[ordered_children[0]]) if ordered_children else 0
@@ -4083,10 +4683,20 @@ def _assemble_aligned_rows(
         tuple(t for t in by_v[ch] if t is not None) for ch in present_children
     ]
 
-    # Pick an effective residue witness index guaranteed to be present in this cognate component.
+    # Pick an effective residue witness index guaranteed to be present in this cognate component,
+    # ranking fallback candidates by conservatism score (never blindly falling back to index 0).
     eff_witness_idx = witness_idx
     if ordered_children[witness_idx] not in present_children and present_indices:
-        eff_witness_idx = present_indices[0]
+        if conservatism_rank is not None:
+            best_present_ch = min(
+                present_children,
+                key=lambda ch: conservatism_rank.get(
+                    ch, (1, 99, 0.0, ordered_children.index(ch))
+                ),
+            )
+            eff_witness_idx = ordered_children.index(best_present_ch)
+        else:
+            eff_witness_idx = present_indices[0]
     eff_witness_ch = ordered_children[eff_witness_idx] if ordered_children else ""
 
     def _maybe_strip(seg: str | None) -> str | None:
@@ -4110,7 +4720,35 @@ def _assemble_aligned_rows(
 
     step_options: list[list[tuple[tuple[str, ...], float]]] = []
     concept_unacc = 0
+    unacc_reflexes_list: list[tuple[str | None, ...]] = []
+    leaked_stress = 0
+    leaked_length = 0
+    leaked_boundary = 0
     col_idx = 0
+
+    def _emit_claim_options(
+        claim_spec: WorkspaceSharedClaimSpec,
+        non_null_vals: Sequence[str],
+    ) -> list[tuple[tuple[str, ...], float]]:
+        # Always preserve stress marks explicitly supplied by the agent in shared_claims!
+        p_tok = () if claim_spec.proto_segment is None else (claim_spec.proto_segment,)
+        opts_out: list[tuple[tuple[str, ...], float]] = [
+            (p_tok, math.log(max(1e-6, claim_spec.confidence)))
+        ]
+        if claim_spec.confidence < 0.99:
+            rem = max(1e-6, 1.0 - claim_spec.confidence)
+            alt_segs = [
+                s_clean
+                for s in dict.fromkeys(non_null_vals)
+                if (s_clean := _maybe_strip(s)) is not None
+                and s_clean != claim_spec.proto_segment
+            ]
+            alt_segs = list(dict.fromkeys(alt_segs))
+            if alt_segs:
+                share = rem / float(len(alt_segs))
+                for alt in alt_segs[:2]:
+                    opts_out.append(((alt,), math.log(share)))
+        return opts_out
 
     while col_idx < width:
         span_info = boundary_spans.get(col_idx)
@@ -4118,6 +4756,11 @@ def _assemble_aligned_rows(
             s_col, e_col, span_kind, affix_children, span_meta = span_info
             span_len = e_col - s_col + 1
             concept_unacc += span_len
+            if out_diagnostics is not None:
+                for sc_i in range(s_col, e_col + 1):
+                    unacc_reflexes_list.append(
+                        tuple(by_v[ch][sc_i] for ch in ordered_children)
+                    )
 
             if residue_policy == "drop":
                 step_options.append([((), math.log(0.25))])
@@ -4216,25 +4859,7 @@ def _assemble_aligned_rows(
 
         claim = claim_by_reflexes.get(reflexes)
         if claim is not None:
-            # Always preserve stress marks explicitly supplied by the agent in shared_claims!
-            p_tok = () if claim.proto_segment is None else (claim.proto_segment,)
-            opts: list[tuple[tuple[str, ...], float]] = [
-                (p_tok, math.log(max(1e-6, claim.confidence)))
-            ]
-            if claim.confidence < 0.99:
-                rem = max(1e-6, 1.0 - claim.confidence)
-                alt_segs = [
-                    s_clean
-                    for s in dict.fromkeys(non_null)
-                    if (s_clean := _maybe_strip(s)) is not None
-                    and s_clean != claim.proto_segment
-                ]
-                alt_segs = list(dict.fromkeys(alt_segs))
-                if alt_segs:
-                    share = rem / float(len(alt_segs))
-                    for alt in alt_segs[:2]:
-                        opts.append(((alt,), math.log(share)))
-            step_options.append(opts)
+            step_options.append(_emit_claim_options(claim, non_null))
             col_idx += 1
             continue
 
@@ -4251,12 +4876,77 @@ def _assemble_aligned_rows(
             col_idx += 1
             continue
 
+        # Partial-presence claim projection: generalize full-node shared_claims onto
+        # disagreeing/gapped partial-presence rows whenever unambiguous.
+        if len(present_children) < len(ordered_children):
+            proj_claim: WorkspaceSharedClaimSpec | None = None
+            if projected_claim_by_present_reflexes is not None:
+                proj_claim = projected_claim_by_present_reflexes.get(present_reflexes)
+            if (
+                proj_claim is None
+                and not allow_auto_stress
+                and projected_norm_claim_by_present_reflexes is not None
+            ):
+                proj_claim = projected_norm_claim_by_present_reflexes.get(
+                    norm_present_reflexes
+                )
+            if proj_claim is not None:
+                step_options.append(_emit_claim_options(proj_claim, non_null))
+                col_idx += 1
+                continue
+
+        # Width-1 '-' boundary-only column (explicit vs fused morpheme boundary):
+        # retain '-' when >= 50% of present children (or >= 2 before a shared suffix)
+        # mark '-', without inflating concept_unacc.
+        if (
+            all(s in (None, "-") for s in present_reflexes)
+            and any(s == "-" for s in present_reflexes)
+        ):
+            n_dash = sum(1 for s in present_reflexes if s == "-")
+            n_pres = len(present_children)
+            dash_children = [
+                ch for ch, s in zip(present_children, present_reflexes) if s == "-"
+            ]
+            fused_children = [
+                ch for ch, s in zip(present_children, present_reflexes) if s is None
+            ]
+            has_shared_suffix = (
+                bool(fused_children)
+                and any(
+                    by_v[ch][k] is not None
+                    and by_v[ch][k] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    for ch in dash_children
+                    for k in range(col_idx + 1, width)
+                )
+                and any(
+                    by_v[ch][k] is not None
+                    and by_v[ch][k] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    for ch in fused_children
+                    for k in range(col_idx + 1, width)
+                )
+            )
+            if 2 * n_dash >= n_pres or (n_dash >= 2 and has_shared_suffix):
+                step_options.append([(("-",), 0.0)])
+            else:
+                step_options.append([((), 0.0)])
+            col_idx += 1
+            continue
+
         # Unaccounted / residue column.
         concept_unacc += 1
+        if out_diagnostics is not None:
+            unacc_reflexes_list.append(reflexes)
         if residue_policy == "drop":
             step_options.append([((), math.log(0.25))])
         else:
             w_seg = _maybe_strip(reflexes[eff_witness_idx])
+            if out_diagnostics is not None and w_seg is not None:
+                if any(m in w_seg for m in STRESS_MARKS):
+                    leaked_stress += 1
+                if "ː" in w_seg:
+                    leaked_length += 1
+                if w_seg in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                    leaked_boundary += 1
             ranked_segs = list(dict.fromkeys([w_seg, *norm_present_reflexes]))
             opts = []
             for r_i, seg in enumerate(ranked_segs[:3]):
@@ -4308,6 +4998,12 @@ def _assemble_aligned_rows(
         (key[0], round(math.exp(min(0.0, sc - lse)), 6))
         for key, sc in retained
     ]
+    if out_diagnostics is not None:
+        out_diagnostics["effective_witness_child_id"] = eff_witness_ch
+        out_diagnostics["unaccounted_reflexes"] = unacc_reflexes_list
+        out_diagnostics["leaked_stress_count"] = leaked_stress
+        out_diagnostics["leaked_length_count"] = leaked_length
+        out_diagnostics["leaked_boundary_count"] = leaked_boundary
     return normalized[0][0], normalized, concept_unacc, width
 
 
@@ -4346,6 +5042,7 @@ def _assemble_node_proto_candidates(
     adaptive_policy: AdaptiveBeamRetentionPolicy,
     resolved_by_child: Mapping[str, Mapping[str, Sequence[ResolvedNodeForm]]] | None = None,
     aligner_kind: Literal["feature_msa", "syllable_tier"] = "feature_msa",
+    assembly_meta: dict[str, Any] | None = None,
 ) -> tuple[
     dict[str, tuple[str, ...]],
     dict[str, list[tuple[tuple[str, ...], float]]],
@@ -4360,15 +5057,54 @@ def _assemble_node_proto_candidates(
     inv = build_correspondence_sets(aln_map, node_ids=child_ids)
     pat_sets = inv.recurrence_patterns if inv.recurrence_patterns else inv.sets
     claim_by_reflexes: dict[tuple[str | None, ...], WorkspaceSharedClaimSpec] = {}
+    pat_id_by_reflexes: dict[tuple[str | None, ...], str] = {}
     for cset in pat_sets:
+        pat_id_by_reflexes[cset.segments] = cset.set_id
         if cset.set_id in claims_by_pattern:
             claim_by_reflexes[cset.segments] = claims_by_pattern[cset.set_id]
+
+    projected_claims_cache: dict[
+        tuple[str, ...],
+        tuple[
+            dict[tuple[str | None, ...], WorkspaceSharedClaimSpec],
+            dict[tuple[str | None, ...], WorkspaceSharedClaimSpec],
+        ],
+    ] = {}
+
+    def _get_projected_claims(
+        pres_children: tuple[str, ...],
+    ) -> tuple[
+        dict[tuple[str | None, ...], WorkspaceSharedClaimSpec],
+        dict[tuple[str | None, ...], WorkspaceSharedClaimSpec],
+    ]:
+        cached = projected_claims_cache.get(pres_children)
+        if cached is not None:
+            return cached
+        raw_proj = _project_claims_to_subset(child_ids, pres_children, claim_by_reflexes)
+        norm_proj: dict[tuple[str | None, ...], WorkspaceSharedClaimSpec] = {}
+        if not supports_stress and raw_proj:
+            grouped_norm: dict[
+                tuple[str | None, ...], list[WorkspaceSharedClaimSpec]
+            ] = defaultdict(list)
+            for pref, spec in raw_proj.items():
+                nref = tuple(
+                    None if s is None else (strip_stress_marks(s) or None)
+                    for s in pref
+                )
+                grouped_norm[nref].append(spec)
+            for nref, specs in grouped_norm.items():
+                if len({s.proto_segment for s in specs}) == 1:
+                    norm_proj[nref] = max(specs, key=lambda s: s.confidence)
+        result = (raw_proj, norm_proj)
+        projected_claims_cache[pres_children] = result
+        return result
 
     witness_idx = (
         child_ids.index(residue_witness_child_id)
         if residue_witness_child_id in child_ids
         else 0
     )
+    default_witness_ch = child_ids[witness_idx] if child_ids else ""
 
     # Lazily cached child conservatism ranking & outgoing branch-rule engine for outlier guard.
     cons_rank_by_child: dict[str, tuple[int, int, float, int]] | None = None
@@ -4531,6 +5267,13 @@ def _assemble_node_proto_candidates(
     cols_by_concept: dict[str, tuple[int, int]] = {}
     median_len_by_concept: dict[str, float] = {}
     source_cluster_by_concept: dict[str, str] = {}
+    source_kind_by_concept: dict[
+        str, Literal["aligned", "outgroup_single_child", "cross_subtree", "override"]
+    ] = {}
+    fallback_witness_by_concept: dict[str, str] = {}
+    unacc_reflexes_by_concept: dict[str, list[tuple[str | None, ...]]] = {}
+    leaked_by_concept: dict[str, tuple[int, int, int]] = {}
+    guard_advisory_by_concept: dict[str, str] = {}
     assembly_advisories: list[str] = []
 
     form_to_cg: dict[str, str] = {
@@ -4667,6 +5410,11 @@ def _assemble_node_proto_candidates(
             unaccounted_by_concept[cid] = 0
             cols_by_concept[cid] = (0, 0)
             support_by_concept[cid] = (len(present_children), 0)
+            source_kind_by_concept[cid] = "override"
+            fallback_witness_by_concept.pop(cid, None)
+            unacc_reflexes_by_concept.pop(cid, None)
+            leaked_by_concept.pop(cid, None)
+            guard_advisory_by_concept.pop(cid, None)
             ovr_phon = _phonetic_tokens(override_segs)
             if ovr_phon:
                 close_children = tuple(
@@ -4693,6 +5441,17 @@ def _assemble_node_proto_candidates(
         )
         og_forms_for_cid = _get_outgroup_forms(cid) if has_boundary_tok else ()
 
+        cons_ranks_for_row = (
+            _get_conservatism_rank()
+            if default_witness_ch not in present_children
+            else None
+        )
+        proj_raw, proj_norm = (
+            _get_projected_claims(present_children)
+            if len(present_children) < len(child_ids) and claim_by_reflexes
+            else (None, None)
+        )
+        row_diag: dict[str, Any] = {}
         top1, normalized, concept_unacc, width = _assemble_aligned_rows(
             child_ids,
             present_children,
@@ -4704,6 +5463,19 @@ def _assemble_node_proto_candidates(
             adaptive_policy=adaptive_policy,
             allow_auto_stress=supports_stress,
             outgroup_forms=og_forms_for_cid,
+            conservatism_rank=cons_ranks_for_row,
+            projected_claim_by_present_reflexes=proj_raw,
+            projected_norm_claim_by_present_reflexes=proj_norm,
+            out_diagnostics=row_diag,
+        )
+        eff_witness_used = str(row_diag.get("effective_witness_child_id", default_witness_ch))
+        row_unacc_reflexes: list[tuple[str | None, ...]] = list(
+            row_diag.get("unaccounted_reflexes", ())
+        )
+        row_leaked = (
+            int(row_diag.get("leaked_stress_count", 0)),
+            int(row_diag.get("leaked_length_count", 0)),
+            int(row_diag.get("leaked_boundary_count", 0)),
         )
 
         # Generalized multi-outlier truncation guard: if >= 3 witnesses collapse to a severe stub
@@ -4736,6 +5508,7 @@ def _assemble_node_proto_candidates(
         )
         effective_median_len = median_len
         winning_children = present_children
+        pending_guard_advisory: str | None = None
         if severely_truncated or high_unacc_outlier_chaos:
             ned_mat: dict[tuple[str, str], float] = {}
             for i, a in enumerate(present_children):
@@ -4757,6 +5530,9 @@ def _assemble_node_proto_candidates(
                 int,
                 int,
                 float,
+                str,
+                list[tuple[str | None, ...]],
+                tuple[int, int, int],
             ] | None = None
 
             for raw_sub in cand_subsets:
@@ -4828,6 +5604,7 @@ def _assemble_node_proto_candidates(
                     )
                     sub_witness_idx = sub_children.index(best_surviving_w)
 
+                sub_diag: dict[str, Any] = {}
                 sub_top1, sub_beam, sub_unacc, sub_width = _assemble_aligned_rows(
                     sub_children,
                     sub_children,
@@ -4839,6 +5616,8 @@ def _assemble_node_proto_candidates(
                     adaptive_policy=adaptive_policy,
                     allow_auto_stress=supports_stress,
                     outgroup_forms=og_forms_for_cid,
+                    conservatism_rank=cons_ranks,
+                    out_diagnostics=sub_diag,
                 )
                 sub_lengths = [len(phon_by_ch[ch]) for ch in sub_children if phon_by_ch[ch]]
                 sub_median_len = float(statistics.median(sub_lengths)) if sub_lengths else 0.0
@@ -4850,6 +5629,7 @@ def _assemble_node_proto_candidates(
                     residue_policy == "drop"
                     and sub_top1_len < 0.75 * sub_median_len
                 ):
+                    sub_diag = {}
                     sub_top1, sub_beam, sub_unacc, sub_width = _assemble_aligned_rows(
                         sub_children,
                         sub_children,
@@ -4861,6 +5641,8 @@ def _assemble_node_proto_candidates(
                         adaptive_policy=adaptive_policy,
                         allow_auto_stress=supports_stress,
                         outgroup_forms=og_forms_for_cid,
+                        conservatism_rank=cons_ranks,
+                        out_diagnostics=sub_diag,
                     )
                     sub_top1_len = len(_phonetic_tokens(sub_top1))
 
@@ -4885,6 +5667,12 @@ def _assemble_node_proto_candidates(
                     excluded,
                 )
                 if best_sub is None or cand_key < best_sub[0]:
+                    sub_unacc_full: list[tuple[str | None, ...]] = []
+                    for s_ref in sub_diag.get("unaccounted_reflexes", ()):
+                        full_row = [None] * len(child_ids)
+                        for s_ch, s_val in zip(sub_children, s_ref):
+                            full_row[child_ids.index(s_ch)] = s_val
+                        sub_unacc_full.append(tuple(full_row))
                     best_sub = (
                         cand_key,
                         excluded,
@@ -4894,37 +5682,83 @@ def _assemble_node_proto_candidates(
                         sub_unacc,
                         sub_width,
                         sub_median_len,
+                        str(sub_diag.get("effective_witness_child_id", sub_children[sub_witness_idx])),
+                        sub_unacc_full,
+                        (
+                            int(sub_diag.get("leaked_stress_count", 0)),
+                            int(sub_diag.get("leaked_length_count", 0)),
+                            int(sub_diag.get("leaked_boundary_count", 0)),
+                        ),
                     )
 
             if best_sub is not None:
-                _, excluded, drop_ned_by_ch, sub_top1, sub_beam, sub_unacc, sub_width, sub_median_len = best_sub
+                (
+                    _,
+                    excluded,
+                    drop_ned_by_ch,
+                    sub_top1,
+                    sub_beam,
+                    sub_unacc,
+                    sub_width,
+                    sub_median_len,
+                    sub_eff_witness,
+                    sub_unacc_full,
+                    sub_leaked,
+                ) = best_sub
                 winning_children = tuple(ch for ch in present_children if ch not in excluded)
                 orig_top1_txt = "".join(top1)
+                sub_top1_txt = "".join(sub_top1)
+                orig_unacc = concept_unacc
+                orig_width = width
                 top1 = sub_top1
                 normalized = sub_beam
                 concept_unacc = sub_unacc
                 width = sub_width
                 effective_median_len = sub_median_len
-                if len(excluded) == 1:
-                    drop_ch = excluded[0]
-                    assembly_advisories.append(
-                        f"outlier_truncation_guard ({cid}): excluded divergent witness {drop_ch!r} "
-                        f"('{''.join(phon_by_ch[drop_ch])}', mean_NED={drop_ned_by_ch[drop_ch]:.2f}) to prevent "
-                        f"stub truncation ({orig_top1_txt!r} -> {''.join(sub_top1)!r}); consider "
-                        f"edit_cognate_clusters(concept_id={cid!r}, action='eject_false_cognate', ...) "
-                        "if this form is permanently non-cognate."
+                eff_witness_used = sub_eff_witness
+                row_unacc_reflexes = sub_unacc_full
+                row_leaked = sub_leaked
+
+                # Stage advisory per cid (emitted ONLY for winning component); distinguish
+                # stub_truncation_guard vs outlier_chaos_guard and suppress no-op orig == sub
+                # (except under residue_policy='drop' total-column-drop fallback where orig_unacc == orig_width)!
+                empty_drop_fallback = (
+                    residue_policy == "drop" and orig_width > 0 and orig_unacc >= orig_width
+                )
+                if orig_top1_txt != sub_top1_txt or empty_drop_fallback:
+                    guard_tag = (
+                        "stub_truncation_guard"
+                        if severely_truncated
+                        else "outlier_chaos_guard"
                     )
-                else:
-                    ex_desc = ", ".join(
-                        f"{ch!r} ('{''.join(phon_by_ch[ch])}', mean_NED={drop_ned_by_ch[ch]:.2f})"
-                        for ch in excluded
+                    reason_phrase = (
+                        f"to prevent stub truncation ({orig_top1_txt!r} -> {sub_top1_txt!r})"
+                        if severely_truncated
+                        else (
+                            f"due to high unaccounted outlier divergence "
+                            f"({orig_top1_txt!r} -> {sub_top1_txt!r}, unaccounted {orig_unacc} -> {sub_unacc})"
+                        )
                     )
-                    assembly_advisories.append(
-                        f"outlier_truncation_guard ({cid}): excluded {len(excluded)} divergent witnesses "
-                        f"[{ex_desc}] to prevent stub truncation ({orig_top1_txt!r} -> {''.join(sub_top1)!r}); "
-                        f"consider edit_cognate_clusters(concept_id={cid!r}, action='eject_false_cognate', ...) "
-                        "if these forms are permanently non-cognate."
-                    )
+                    if len(excluded) == 1:
+                        drop_ch = excluded[0]
+                        pending_guard_advisory = (
+                            f"outlier_truncation_guard [{guard_tag}] ({cid}): excluded divergent witness {drop_ch!r} "
+                            f"('{''.join(phon_by_ch[drop_ch])}', mean_NED={drop_ned_by_ch[drop_ch]:.2f}) "
+                            f"{reason_phrase}; consider "
+                            f"edit_cognate_clusters(concept_id={cid!r}, action='eject_false_cognate', ...) "
+                            "if this form is permanently non-cognate."
+                        )
+                    else:
+                        ex_desc = ", ".join(
+                            f"{ch!r} ('{''.join(phon_by_ch[ch])}', mean_NED={drop_ned_by_ch[ch]:.2f})"
+                            for ch in excluded
+                        )
+                        pending_guard_advisory = (
+                            f"outlier_truncation_guard [{guard_tag}] ({cid}): excluded {len(excluded)} divergent witnesses "
+                            f"[{ex_desc}] {reason_phrase}; "
+                            f"consider edit_cognate_clusters(concept_id={cid!r}, action='eject_false_cognate', ...) "
+                            "if these forms are permanently non-cognate."
+                        )
 
         # If multiple cognate components exist for the same concept_id, prefer higher child support.
         cand_support = (len(present_children), -concept_unacc)
@@ -4936,11 +5770,25 @@ def _assemble_node_proto_candidates(
         cols_by_concept[cid] = (width, concept_unacc)
         support_by_concept[cid] = cand_support
         median_len_by_concept[cid] = effective_median_len
+        source_kind_by_concept[cid] = "aligned"
+        unacc_reflexes_by_concept[cid] = row_unacc_reflexes
+        leaked_by_concept[cid] = row_leaked
+        if eff_witness_used and eff_witness_used != default_witness_ch:
+            fallback_witness_by_concept[cid] = eff_witness_used
+        else:
+            fallback_witness_by_concept.pop(cid, None)
+        if pending_guard_advisory is not None:
+            guard_advisory_by_concept[cid] = pending_guard_advisory
+        else:
+            guard_advisory_by_concept.pop(cid, None)
         win_cg = _winning_component_cluster_id(aln, members_by_v, winning_children, cid)
         if win_cg is not None:
             source_cluster_by_concept[cid] = win_cg
         else:
             source_cluster_by_concept.pop(cid, None)
+
+    for g_cid in sorted(guard_advisory_by_concept):
+        assembly_advisories.append(guard_advisory_by_concept[g_cid])
 
     # Dollo / outgroup-corroborated single-child recovery for non-Root clades (Fix B1).
     if node_id != "Root":
@@ -4960,6 +5808,7 @@ def _assemble_node_proto_candidates(
             proto_by_concept[cid] = rec_proto
             beam_by_concept[cid] = rec_beam
             unaccounted_by_concept[cid] = 0
+            source_kind_by_concept[cid] = "outgroup_single_child"
             if rec_cg_id is not None and rec_cg_id in snap_cur.cognate_clusters:
                 source_cluster_by_concept[cid] = rec_cg_id
 
@@ -4977,6 +5826,7 @@ def _assemble_node_proto_candidates(
         proto_by_concept[cid] = rec_proto
         beam_by_concept[cid] = rec_beam
         unaccounted_by_concept[cid] = 0
+        source_kind_by_concept[cid] = "cross_subtree"
         if rec_cg_id is not None and rec_cg_id in snap_cur.cognate_clusters:
             source_cluster_by_concept[cid] = rec_cg_id
 
@@ -4988,18 +5838,49 @@ def _assemble_node_proto_candidates(
         proto_by_concept[cid] = override_segs
         beam_by_concept[cid] = [(override_segs, 1.0)]
         unaccounted_by_concept[cid] = 0
+        source_kind_by_concept[cid] = "override"
 
     total_cols = sum(w for w, _u in cols_by_concept.values())
     total_unaccounted = sum(u for _w, u in cols_by_concept.values())
     unacc_rate = round(total_unaccounted / float(max(1, total_cols)), 6)
 
-    # Emit actionable advisories for high unaccounted rate or any remaining <= 1-segment stub!
+    top_unacc_lines: list[str] = []
     if unacc_rate > HIGH_UNACCOUNTED_COLUMN_RATE_ADVISORY_THRESHOLD:
+        unacc_pat_counts: Counter[tuple[str | None, ...]] = Counter()
+        for ref_list in unacc_reflexes_by_concept.values():
+            unacc_pat_counts.update(ref_list)
+        total_leaked_stress = sum(v[0] for v in leaked_by_concept.values())
+        total_leaked_length = sum(v[1] for v in leaked_by_concept.values())
+        total_leaked_boundary = sum(v[2] for v in leaked_by_concept.values())
+        ranked_unacc = sorted(
+            unacc_pat_counts.items(),
+            key=lambda kv: (-kv[1], pat_id_by_reflexes.get(kv[0], "ZZZ"), str(kv[0])),
+        )
+        for ref_tup, cnt in ranked_unacc[:8]:
+            pid_lbl = pat_id_by_reflexes.get(ref_tup)
+            share = cnt / float(max(1, total_unaccounted))
+            prefix = f"{pid_lbl} " if pid_lbl else ""
+            top_unacc_lines.append(
+                f"{prefix}{list(ref_tup)}: {cnt} cols ({share:.1%} of unaccounted)"
+            )
+        leak_parts: list[str] = []
+        if total_leaked_stress:
+            leak_parts.append(f"stress={total_leaked_stress}")
+        if total_leaked_length:
+            leak_parts.append(f"length={total_leaked_length}")
+        if total_leaked_boundary:
+            leak_parts.append(f"boundary={total_leaked_boundary}")
+        leak_suffix = (
+            f" Witness-copied residue diacritics: {', '.join(leak_parts)}."
+            if leak_parts
+            else ""
+        )
         assembly_advisories.append(
             f"high_unaccounted_column_rate ({node_id}): unaccounted_column_rate={unacc_rate:.1%} "
             f"(> {HIGH_UNACCOUNTED_COLUMN_RATE_ADVISORY_THRESHOLD:.0%}) — check survey_node_dossier "
             "for unmodeled vowel/segment correspondences or [segment, None] deletion patterns to "
             "commit in shared_claims, or verify residue_witness_child_id / non-cognate outliers."
+            + leak_suffix
         )
     remaining_stubs = sorted(
         cid
@@ -5015,6 +5896,13 @@ def _assemble_node_proto_candidates(
             "inspect alignments via get_alignments, check residue_policy / "
             "residue_witness_child_id / [segment, None] claims, or eject non-cognate outliers."
         )
+
+    if assembly_meta is not None:
+        assembly_meta["source_kind_by_concept"] = source_kind_by_concept
+        assembly_meta["fallback_witness_concept_counts"] = dict(
+            sorted(Counter(fallback_witness_by_concept.values()).items())
+        )
+        assembly_meta["top_unaccounted_patterns"] = tuple(top_unacc_lines)
 
     return (
         proto_by_concept,
@@ -5203,8 +6091,38 @@ def workspace_test_proto_assembly(
     del call_id
     args = WorkspaceTestProtoAssemblyArgs.model_validate(raw_arguments)
     workspace = _resolve_workspace(context)
+
+    # Load and validate base_record BEFORE _build_node_units_v3_map so omitted
+    # aligner_kind / tie_break_policy inherit seamlessly from base_record!
+    base_record: dict[str, Any] | None = None
+    effective_aligner_kind: Literal["feature_msa", "syllable_tier"] = args.aligner_kind
+    effective_tie_break_policy: str = args.tie_break_policy
+    if args.base_hypothesis_id is not None:
+        base_record = workspace._node_hypotheses.get(args.base_hypothesis_id)
+        if base_record is None:
+            raise ToolInputError(
+                f"Unknown base_hypothesis_id {args.base_hypothesis_id!r}.",
+                code="hypothesis-unknown",
+                remediation="Run test_proto_assembly without base_hypothesis_id or supply a live h* handle.",
+            )
+        if base_record["node_id"] != args.node_id:
+            raise ToolInputError(
+                f"base_hypothesis_id {args.base_hypothesis_id!r} belongs to node "
+                f"{base_record['node_id']!r}, not {args.node_id!r}.",
+                code="hypothesis-stale",
+                remediation=f"Supply a hypothesis generated for {args.node_id!r}.",
+            )
+        if "aligner_kind" not in args.model_fields_set:
+            base_ak = base_record.get("aligner_kind")
+            if base_ak in ("feature_msa", "syllable_tier"):
+                effective_aligner_kind = base_ak
+        if "tie_break_policy" not in args.model_fields_set:
+            base_tbp = base_record.get("tie_break_policy")
+            if base_tbp in (FEATURE_NATURALNESS_TIE_BREAK_POLICY, "segment-lexicographic"):
+                effective_tie_break_policy = base_tbp
+
     child_ids, aln_map, resolved_by_child, _ = _build_node_units_v3_map(
-        workspace, args.node_id, aligner_kind=args.aligner_kind
+        workspace, args.node_id, aligner_kind=effective_aligner_kind
     )
     inv_cur = build_correspondence_sets(aln_map, node_ids=child_ids)
     pat_sets_cur = inv_cur.recurrence_patterns if inv_cur.recurrence_patterns else inv_cur.sets
@@ -5228,8 +6146,6 @@ def workspace_test_proto_assembly(
                 remediation="Supply only concept_ids present in WordlistInput.concept_ids.",
             )
 
-    # Load base hypothesis if patching incrementally.
-    base_record: dict[str, Any] | None = None
     claims_map: dict[str, WorkspaceSharedClaimSpec] = {}
     concept_overrides: dict[str, tuple[str, ...]] = {}
     res_policy: Literal["retain_from_witness", "drop"] = "retain_from_witness"
@@ -5238,22 +6154,10 @@ def workspace_test_proto_assembly(
         if args.base_hypothesis_id is None and args.residue_witness_child_id is None
         else child_ids[0]
     )
+    pruned_pattern_ids: list[str] = []
+    pruned_local_set_ids: list[str] = []
 
-    if args.base_hypothesis_id is not None:
-        base_record = workspace._node_hypotheses.get(args.base_hypothesis_id)
-        if base_record is None:
-            raise ToolInputError(
-                f"Unknown base_hypothesis_id {args.base_hypothesis_id!r}.",
-                code="hypothesis-unknown",
-                remediation="Run test_proto_assembly without base_hypothesis_id or supply a live h* handle.",
-            )
-        if base_record["node_id"] != args.node_id:
-            raise ToolInputError(
-                f"base_hypothesis_id {args.base_hypothesis_id!r} belongs to node "
-                f"{base_record['node_id']!r}, not {args.node_id!r}.",
-                code="hypothesis-stale",
-                remediation=f"Supply a hypothesis generated for {args.node_id!r}.",
-            )
+    if base_record is not None:
         base_reflexes = base_record.get("claim_reflexes_by_pattern", {})
         for pid, raw_sc in base_record["claims_by_pattern"].items():
             sc_obj = _coerce_claim_spec(raw_sc)
@@ -5268,8 +6172,12 @@ def workspace_test_proto_assembly(
                     claims_map[new_pid] = sc_obj.model_copy(
                         update={"pattern_id": new_pid}
                     )
+                else:
+                    pruned_pattern_ids.append(pid)
             elif pid in pat_reflexes_by_id or base_record.get("evidence_revision") == aln_map.evidence_revision:
                 claims_map[pid] = sc_obj
+            else:
+                pruned_pattern_ids.append(pid)
         concept_overrides = dict(base_record["concept_overrides"])
         res_policy = base_record["residue_policy"]
         res_witness = base_record["residue_witness_child_id"]
@@ -5283,13 +6191,19 @@ def workspace_test_proto_assembly(
     # Apply incremental patches.
     for drop_pid in args.drop_pattern_ids:
         claims_map.pop(drop_pid, None)
+        if drop_pid in pruned_pattern_ids:
+            pruned_pattern_ids = [p for p in pruned_pattern_ids if p != drop_pid]
+    for drop_cid in args.drop_concept_overrides:
+        concept_overrides.pop(drop_cid, None)
     for sc in args.shared_claims:
         claims_map[sc.pattern_id] = sc
-    pruned_pattern_ids: list[str] = []
     for pid in sorted(list(claims_map.keys())):
-        if pid not in pat_reflexes_by_id and pid not in local_set_ids_cur:
+        if pid not in pat_reflexes_by_id:
             claims_map.pop(pid, None)
-            pruned_pattern_ids.append(pid)
+            if pid in local_set_ids_cur:
+                pruned_local_set_ids.append(pid)
+            else:
+                pruned_pattern_ids.append(pid)
     for cid, segs in args.concept_overrides.items():
         concept_overrides[cid] = reattach_standalone_stress_tokens(segs)
     if args.residue_policy is not None:
@@ -5309,6 +6223,7 @@ def workspace_test_proto_assembly(
         max_candidates=12,
         reserve_simplex_stem_slot=True,
     )
+    assembly_meta: dict[str, Any] = {}
     (
         proto_by_concept,
         beam_by_concept,
@@ -5325,10 +6240,20 @@ def workspace_test_proto_assembly(
         concept_overrides=concept_overrides,
         residue_policy=res_policy,
         residue_witness_child_id=res_witness,
-        tie_break_policy=args.tie_break_policy,
+        tie_break_policy=effective_tie_break_policy,
         adaptive_policy=adaptive_policy,
         resolved_by_child=resolved_by_child,
-        aligner_kind=args.aligner_kind,
+        aligner_kind=effective_aligner_kind,
+        assembly_meta=assembly_meta,
+    )
+    source_kind_by_concept: dict[
+        str, Literal["aligned", "outgroup_single_child", "cross_subtree", "override"]
+    ] = assembly_meta.get("source_kind_by_concept", {})
+    fallback_witness_concept_counts: dict[str, int] = assembly_meta.get(
+        "fallback_witness_concept_counts", {}
+    )
+    top_unaccounted_patterns: tuple[str, ...] = assembly_meta.get(
+        "top_unaccounted_patterns", ()
     )
 
     h_id = workspace.id_allocator.next_hypothesis_id()
@@ -5351,8 +6276,8 @@ def workspace_test_proto_assembly(
         "source_cluster_by_concept": dict(source_cluster_by_concept),
         "beam_by_concept": dict(beam_by_concept),
         "unaccounted_column_rate": unacc_rate,
-        "tie_break_policy": args.tie_break_policy,
-        "aligner_kind": args.aligner_kind,
+        "tie_break_policy": effective_tie_break_policy,
+        "aligner_kind": effective_aligner_kind,
     }
     workspace._node_hypotheses[h_id] = hyp_record
 
@@ -5362,9 +6287,16 @@ def workspace_test_proto_assembly(
     )
 
     advisories: list[str] = []
+    if pruned_local_set_ids:
+        advisories.append(
+            f"Pruned local unit-set ID(s) {sorted(dict.fromkeys(pruned_local_set_ids))} from shared_claims: "
+            "test_proto_assembly shared_claims only apply to recurrence pattern IDs (P*); "
+            "supply the matching P* pattern_id from survey_node_dossier/summarize_correspondences "
+            "or use per-concept concept_overrides instead."
+        )
     if pruned_pattern_ids:
         advisories.append(
-            f"Pruned unmatched pattern_id(s) {pruned_pattern_ids} not present at "
+            f"Pruned unmatched pattern_id(s) {sorted(dict.fromkeys(pruned_pattern_ids))} not present at "
             f"current evidence_revision={aln_map.evidence_revision}."
         )
     advisories.extend(assembly_advisories)
@@ -5426,6 +6358,7 @@ def workspace_test_proto_assembly(
                     top_candidates=tuple(seg for seg, _ in cands[:4]),
                     unaccounted_columns=unacc_c,
                     changed_from_base=changed,
+                    source_kind=source_kind_by_concept.get(cid, "aligned"),
                 )
             )
     if base_record is not None:
@@ -5463,7 +6396,11 @@ def workspace_test_proto_assembly(
         changed_vs_committed_count=changed_vs_committed_count,
         legacy_rebound_baseline=legacy_rebound_baseline,
         unaccounted_column_rate=unacc_rate,
-        tie_break_policy=args.tie_break_policy,
+        tie_break_policy=effective_tie_break_policy,
+        residue_witness_child_id=res_witness,
+        residue_policy=res_policy,
+        fallback_witness_concept_counts=fallback_witness_concept_counts,
+        top_unaccounted_patterns=top_unaccounted_patterns,
         concepts=tuple(previews),
         advisories=tuple(dict.fromkeys(advisories)),
     )
@@ -5515,6 +6452,8 @@ class CommitNodeProtoLexiconResult(WorkbenchModel):
     reconstructed_concept_count: int = Field(ge=0)
     unaccounted_column_rate: float = Field(ge=0.0, le=1.0)
     parent_marked_needs_revision: NonEmptyStr | None = None
+    backfilled_node_ids: tuple[str, ...] = ()
+    backfilled_slot_counts: dict[str, int] = Field(default_factory=dict)
     rebound_changed_concept_count: int = Field(default=0, ge=0)
     rebound_changed_concepts: tuple[NonEmptyStr, ...] = ()
     summary: NonEmptyStr
@@ -5615,9 +6554,7 @@ def commit_node_proto_lexicon(
         nonlocal parent_marked
         alloc.observe("hypothesis", args.hypothesis_id)
         new_lexicons = dict(cur_snap.node_proto_lexicons)
-        new_status: Literal["draft", "verified", "needs_revision", "finalized"] = (
-            "verified" if is_revision else "draft"
-        )
+        new_status: Literal["draft", "verified", "needs_revision", "finalized"] = "draft"
         new_lexicons[args.node_id] = NodeProtoLexiconState(
             node_id=args.node_id,
             hypothesis_id=args.hypothesis_id,
@@ -5670,9 +6607,14 @@ def commit_node_proto_lexicon(
         auto_focus_node_ids=(args.node_id,),
         summary=summary,
     )
-    final_committed_count = workspace.current_snapshot.node_proto_lexicons[
-        args.node_id
-    ].reconstructed_concept_count
+    cur_lexicons = workspace.current_snapshot.node_proto_lexicons
+    final_committed_count = cur_lexicons[args.node_id].reconstructed_concept_count
+    backfilled_node_ids = tuple(backfilled_nodes_holder)
+    backfilled_slot_counts = {
+        bf_nid: len(cur_lexicons[bf_nid].backfilled_concepts)
+        for bf_nid in backfilled_node_ids
+        if bf_nid in cur_lexicons
+    }
 
     # Re-bind parent's cached units-v3 alignment map(s) & stored parent hypotheses in-place
     # (preserving surviving P*/U* IDs without swaps while leaving old parent h* stale for direct commit).
@@ -5708,6 +6650,20 @@ def commit_node_proto_lexicon(
                         workspace, bf_parent, aligner_kind=ak, use_rebind_cache=True
                     )
 
+    final_summary = (
+        f"{'Revised' if is_revision else 'Committed'} proto-lexicon for {args.node_id} "
+        f"({args.hypothesis_id}, {final_committed_count} concepts, unaccounted={unacc_rate:.1%})"
+        + (
+            f"; backfilled {backfilled_slot_counts}"
+            if backfilled_slot_counts
+            else ""
+        )
+        + (
+            f"; {len(rebound_changed)} concept(s) adjusted by post-preview rebind"
+            if rebound_changed
+            else ""
+        )
+    )
     return CommitNodeProtoLexiconResult(
         rev=commit.rev,
         node_id=args.node_id,
@@ -5717,16 +6673,11 @@ def commit_node_proto_lexicon(
         reconstructed_concept_count=final_committed_count,
         unaccounted_column_rate=unacc_rate,
         parent_marked_needs_revision=parent_marked,
+        backfilled_node_ids=backfilled_node_ids,
+        backfilled_slot_counts=backfilled_slot_counts,
         rebound_changed_concept_count=len(rebound_changed),
         rebound_changed_concepts=tuple(rebound_changed[:25]),
-        summary=(
-            summary
-            + (
-                f"; {len(rebound_changed)} concept(s) adjusted by post-preview rebind"
-                if rebound_changed
-                else ""
-            )
-        ),
+        summary=final_summary,
         board_delta=commit.board_delta,
     )
 
