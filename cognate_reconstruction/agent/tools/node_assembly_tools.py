@@ -172,6 +172,60 @@ def _phonetic_tokens(segments: Sequence[str]) -> tuple[str, ...]:
     )
 
 
+def sanitize_assembled_boundaries(segs: Sequence[str]) -> tuple[str, ...]:
+    """Strip leading/trailing morphological boundaries and collapse adjacent runs.
+
+    Within any consecutive run of tokens in ``MORPHOLOGICAL_BOUNDARY_TOKENS``
+    (``'-'`` / ``'+'``), emits a single ``'+'`` if ``'+'`` appears anywhere in
+    the run, otherwise a single ``'-'``. Leading and trailing boundary runs are
+    stripped completely.
+    """
+    out: list[str] = []
+    pending_boundary: str | None = None
+    for tok in segs:
+        if tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            if out:
+                if pending_boundary is None:
+                    pending_boundary = tok
+                elif tok == "+" and pending_boundary != "+":
+                    pending_boundary = "+"
+        else:
+            if pending_boundary is not None:
+                out.append(pending_boundary)
+                pending_boundary = None
+            out.append(tok)
+    return tuple(out)
+
+
+def _append_boundary_safe(
+    prefix: tuple[str, ...],
+    toks: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Append ``toks`` to ``prefix`` during DP without leading or adjacent boundaries.
+
+    Drops boundary tokens while ``out`` is empty and collapses consecutive
+    boundary tokens in ``MORPHOLOGICAL_BOUNDARY_TOKENS`` (preferring ``'+'``
+    over ``'-'``), while retaining a single pending trailing boundary during
+    intermediate DP steps so valid interior ``stem + '-' + suffix`` and
+    ``stem + '+' + stem`` forms assemble normally.
+    """
+    if not toks:
+        return prefix
+    out = list(prefix)
+    for tok in toks:
+        if tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            if not out:
+                continue
+            if out[-1] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                if tok == "+" and out[-1] != "+":
+                    out[-1] = "+"
+                continue
+            out.append(tok)
+        else:
+            out.append(tok)
+    return tuple(out)
+
+
 _EXCLUDED_BORROWING_STATUSES: frozenset[str] = frozenset(
     {"borrowed", "suspect", "uncertain_borrowing"}
 )
@@ -2633,10 +2687,18 @@ class WorkspaceTestProtoAssemblyArgs(WorkbenchModel):
     def _normalize_concept_overrides(
         cls, value: dict[str, tuple[str, ...]]
     ) -> dict[str, tuple[str, ...]]:
-        return {
-            cid: reattach_standalone_stress_tokens(segs)
-            for cid, segs in value.items()
-        }
+        normalized: dict[str, tuple[str, ...]] = {}
+        for cid, segs in value.items():
+            clean = sanitize_assembled_boundaries(
+                reattach_standalone_stress_tokens(segs)
+            )
+            if not clean:
+                raise ValueError(
+                    f"concept_overrides[{cid!r}] must contain at least one non-boundary "
+                    "segment after boundary sanitization."
+                )
+            normalized[cid] = clean
+        return normalized
 
 
 class AssembledConceptPreview(WorkbenchModel):
@@ -4925,7 +4987,22 @@ def _assemble_aligned_rows(
                     for k in range(col_idx + 1, width)
                 )
             )
-            if 2 * n_dash >= n_pres or (n_dash >= 2 and has_shared_suffix):
+            has_interior_dash_child = any(
+                any(
+                    by_v[ch][k] is not None
+                    and by_v[ch][k] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    for k in range(0, col_idx)
+                )
+                and any(
+                    by_v[ch][k] is not None
+                    and by_v[ch][k] not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    for k in range(col_idx + 1, width)
+                )
+                for ch in dash_children
+            )
+            if has_interior_dash_child and (
+                2 * n_dash >= n_pres or (n_dash >= 2 and has_shared_suffix)
+            ):
                 step_options.append([(("-",), 0.0)])
             else:
                 step_options.append([((), 0.0)])
@@ -4960,7 +5037,7 @@ def _assemble_aligned_rows(
         next_paths: dict[tuple[str, ...], float] = {}
         for prefix, sc in paths:
             for toks, log_m in opts:
-                nxt = (*prefix, *toks) if toks else prefix
+                nxt = _append_boundary_safe(prefix, toks) if toks else prefix
                 cand_sc = sc + log_m
                 prev_sc = next_paths.get(nxt)
                 if prev_sc is None:
@@ -4970,13 +5047,46 @@ def _assemble_aligned_rows(
                     next_paths[nxt] = hi + math.log(math.exp(prev_sc - hi) + math.exp(cand_sc - hi))
         paths = sorted(next_paths.items(), key=lambda kv: (-kv[1], kv[0]))[:32]
 
+    # Strip any pending trailing boundary tokens post-DP and merge colliding paths
+    # via exact log-sum-exp before tie-breaking and adaptive beam retention.
+    merged_paths: dict[tuple[str, ...], float] = {}
+    for segs, sc in paths:
+        clean_segs = sanitize_assembled_boundaries(segs)
+        prev_sc = merged_paths.get(clean_segs)
+        if prev_sc is None:
+            merged_paths[clean_segs] = sc
+        else:
+            hi = max(prev_sc, sc)
+            merged_paths[clean_segs] = hi + math.log(
+                math.exp(prev_sc - hi) + math.exp(sc - hi)
+            )
+    paths = sorted(merged_paths.items(), key=lambda kv: (-kv[1], kv[0]))
+
     non_empty = [(segs, sc) for segs, sc in paths if segs]
     if not non_empty:
-        fallback = tuple(t for t in by_v[ordered_children[eff_witness_idx]] if t is not None)
+        fallback = sanitize_assembled_boundaries(
+            tuple(t for t in by_v[ordered_children[eff_witness_idx]] if t is not None)
+        )
         if not fallback:
-            fallback = next((df for df in daughter_forms if df), ())
+            fallback = next(
+                (
+                    clean_df
+                    for df in daughter_forms
+                    if (clean_df := sanitize_assembled_boundaries(df))
+                ),
+                (),
+            )
+        if not fallback:
+            fallback = tuple(t for t in by_v[ordered_children[eff_witness_idx]] if t is not None)
+            if not fallback:
+                fallback = next((df for df in daughter_forms if df), ())
         if not allow_auto_stress:
             fallback = strip_stress_from_segments(fallback) or fallback
+        fallback = (
+            sanitize_assembled_boundaries(fallback)
+            or tuple(t for t in fallback if t not in MORPHOLOGICAL_BOUNDARY_TOKENS)
+            or fallback
+        )
         non_empty = [(fallback, -2.0)]
 
     if tie_break_policy == FEATURE_NATURALNESS_TIE_BREAK_POLICY:
@@ -5404,7 +5514,14 @@ def _assemble_node_proto_candidates(
             continue
 
         if cid in concept_overrides:
-            override_segs = reattach_standalone_stress_tokens(concept_overrides[cid])
+            override_segs = sanitize_assembled_boundaries(
+                reattach_standalone_stress_tokens(concept_overrides[cid])
+            )
+            if not override_segs:
+                raise ValueError(
+                    f"concept_overrides[{cid!r}] must contain at least one non-boundary "
+                    "segment after boundary sanitization."
+                )
             proto_by_concept[cid] = override_segs
             beam_by_concept[cid] = [(override_segs, 1.0)]
             unaccounted_by_concept[cid] = 0
@@ -5834,7 +5951,14 @@ def _assemble_node_proto_candidates(
     for cid, raw_override in sorted(concept_overrides.items()):
         if cid in proto_by_concept:
             continue
-        override_segs = reattach_standalone_stress_tokens(raw_override)
+        override_segs = sanitize_assembled_boundaries(
+            reattach_standalone_stress_tokens(raw_override)
+        )
+        if not override_segs:
+            raise ValueError(
+                f"concept_overrides[{cid!r}] must contain at least one non-boundary "
+                "segment after boundary sanitization."
+            )
         proto_by_concept[cid] = override_segs
         beam_by_concept[cid] = [(override_segs, 1.0)]
         unaccounted_by_concept[cid] = 0
@@ -6178,7 +6302,15 @@ def workspace_test_proto_assembly(
                 claims_map[pid] = sc_obj
             else:
                 pruned_pattern_ids.append(pid)
-        concept_overrides = dict(base_record["concept_overrides"])
+        concept_overrides = {
+            cid: clean_ovr
+            for cid, segs in base_record["concept_overrides"].items()
+            if (
+                clean_ovr := sanitize_assembled_boundaries(
+                    reattach_standalone_stress_tokens(segs)
+                )
+            )
+        }
         res_policy = base_record["residue_policy"]
         res_witness = base_record["residue_witness_child_id"]
         if res_witness not in child_ids:
@@ -6205,7 +6337,15 @@ def workspace_test_proto_assembly(
             else:
                 pruned_pattern_ids.append(pid)
     for cid, segs in args.concept_overrides.items():
-        concept_overrides[cid] = reattach_standalone_stress_tokens(segs)
+        clean_ovr = sanitize_assembled_boundaries(
+            reattach_standalone_stress_tokens(segs)
+        )
+        if not clean_ovr:
+            raise ValueError(
+                f"concept_overrides[{cid!r}] must contain at least one non-boundary "
+                "segment after boundary sanitization."
+            )
+        concept_overrides[cid] = clean_ovr
     if args.residue_policy is not None:
         res_policy = args.residue_policy
     if args.residue_witness_child_id is not None:
@@ -7126,6 +7266,7 @@ __all__ = [
     "commit_node_proto_lexicon",
     "node_assembly_tool_specs",
     "register_node_assembly_tools",
+    "sanitize_assembled_boundaries",
     "survey_node_dossier",
     "workspace_get_alignments",
     "workspace_polarize",

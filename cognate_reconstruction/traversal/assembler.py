@@ -1684,20 +1684,38 @@ def _filter_structural_boundary_entries(
     entries: Sequence[tuple[bool, Any]],
     *,
     structural_boundaries: bool,
+    boundary_tokens: Sequence[str | None] | None = None,
 ) -> list[Any]:
-    """Keep structural boundary entries ONLY between two non-empty material entries."""
+    """Keep structural boundary entries ONLY between two non-empty material entries.
+
+    When consecutive structural boundaries are adjacent, retain a single
+    boundary and prefer ``'+'`` over ``'-'`` (matching workspace assembly
+    boundary sanitization).
+    """
     if not structural_boundaries:
         return [payload for _is_boundary, payload in entries]
     filtered: list[Any] = []
     pending_boundary: Any | None = None
-    for is_boundary, payload in entries:
+    pending_token: str | None = None
+    for idx, (is_boundary, payload) in enumerate(entries):
         if is_boundary:
-            if filtered and pending_boundary is None:
-                pending_boundary = payload
+            tok = (
+                boundary_tokens[idx]
+                if boundary_tokens is not None
+                else (payload if isinstance(payload, str) else None)
+            )
+            if filtered:
+                if pending_boundary is None:
+                    pending_boundary = payload
+                    pending_token = tok
+                elif tok == "+" and pending_token == "-":
+                    pending_boundary = payload
+                    pending_token = tok
         else:
             if pending_boundary is not None:
                 filtered.append(pending_boundary)
                 pending_boundary = None
+                pending_token = None
             filtered.append(payload)
     return filtered
 
@@ -1713,17 +1731,22 @@ def _prune_dangling_structural_boundaries(
         return tuple(outcomes)
     by_column = {outcome.resolution.column_index: outcome for outcome in outcomes}
     entries: list[tuple[bool, int | None]] = []
+    tokens: list[str | None] = []
     for position in sorted(set(by_column) | set(restorations)):
         restoration = restorations.get(position)
         if restoration is not None:
             entries.append((False, None))
+            tokens.append(None)
         outcome = by_column.get(position)
         if outcome is not None and outcome.resolution.proto_segment is not None:
             entries.append((_is_structural_boundary_outcome(outcome), position))
+            tokens.append(outcome.resolution.proto_segment)
     kept_positions = {
         pos
         for pos in _filter_structural_boundary_entries(
-            entries, structural_boundaries=True
+            entries,
+            structural_boundaries=True,
+            boundary_tokens=tokens,
         )
         if pos is not None
     }
@@ -3999,10 +4022,12 @@ def _assembled_analysis(
     metadata = {piece.unit_id: piece for form in forms for piece in form.analysis.pieces}
     by_column = {o.resolution.column_index: o for o in outcomes}
     raw_entries: list[tuple[bool, tuple[str, Any, ...]]] = []
+    raw_tokens: list[str | None] = []
     for column in sorted(set(by_column) | set(restorations)):
         restoration = restorations.get(column)
         if restoration is not None:
             raw_entries.append((False, ("restoration", column, restoration)))
+            raw_tokens.append(None)
         outcome = by_column.get(column)
         if outcome is None or outcome.resolution.proto_segment is None:
             continue
@@ -4021,9 +4046,12 @@ def _assembled_analysis(
                 ),
             )
         )
+        raw_tokens.append(outcome.resolution.proto_segment)
 
     filtered_entries = _filter_structural_boundary_entries(
-        raw_entries, structural_boundaries=structural_boundaries
+        raw_entries,
+        structural_boundaries=structural_boundaries,
+        boundary_tokens=raw_tokens,
     )
     # Resolve unit_id for restorations so a restoration with unit_id=None
     # inserted strictly inside a multi-column unit merges cleanly into its

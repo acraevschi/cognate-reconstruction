@@ -20,11 +20,12 @@ import unicodedata
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from cognate_reconstruction.agent.error_codes import ToolInputError
 from cognate_reconstruction.agent.tools.node_assembly_tools import (
     rebind_affected_units_v3_maps,
+    sanitize_assembled_boundaries,
     snapshot_affected_units_v3_maps,
 )
 from cognate_reconstruction.agent.tools.registry import ToolRegistry, ToolSpec
@@ -555,6 +556,23 @@ class RevisePromotedProtoFormArgs(WorkbenchModel):
         description="Daughter or sister witness form_ids cited in support of the revision.",
     )
 
+    @field_validator("revised_segments", mode="after")
+    @classmethod
+    def _normalize_revised_segments(
+        cls, value: tuple[str, ...] | None
+    ) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if len(value) == 0:
+            raise ValueError("revised_segments must be non-empty when provided")
+        clean = sanitize_assembled_boundaries(reattach_standalone_stress_tokens(value))
+        if not clean:
+            raise ValueError(
+                "revised_segments must be non-empty after boundary sanitization "
+                "(cannot consist solely of '-' or '+')"
+            )
+        return clean
+
     @model_validator(mode="after")
     def _validate_revision_target(self) -> RevisePromotedProtoFormArgs:
         if self.selected_candidate_rank is None and self.revised_segments is None:
@@ -661,10 +679,18 @@ def revise_promoted_proto_form(
                 ),
             )
         if matched_cand is not None:
-            resolved_segments = _norm_segments(matched_cand.segments)
+            norm_cand = _norm_segments(matched_cand.segments)
+            resolved_segments = sanitize_assembled_boundaries(norm_cand) or norm_cand
 
     if args.revised_segments is not None:
-        final_segments = _norm_segments(args.revised_segments)
+        final_segments = sanitize_assembled_boundaries(
+            _norm_segments(args.revised_segments)
+        )
+        if not final_segments:
+            raise ValueError(
+                "revised_segments must be non-empty after boundary sanitization "
+                "(cannot consist solely of '-' or '+')"
+            )
     else:
         assert resolved_segments is not None
         final_segments = resolved_segments
