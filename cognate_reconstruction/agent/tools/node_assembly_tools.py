@@ -1230,12 +1230,15 @@ def _extract_boundary_fusion_summary(
         width = len(by_v[present[0]])
         for c_idx in range(width):
             col = [by_v[cid][c_idx] for cid in present]
-            if not all(tok is None or tok in MORPHOLOGICAL_BOUNDARY_TOKENS for tok in col):
+            # Restrict affix-fusion scanning strictly to '-' affix boundary columns
+            # (exclude '+' compound boundaries so compounds like 'i f a + k o k - e'
+            # are never emitted as bogus fused prefixes/suffixes).
+            if not all(tok is None or tok == "-" for tok in col):
                 continue
             seg_ch = [
                 cid
                 for cid, tok in zip(present, col)
-                if tok in MORPHOLOGICAL_BOUNDARY_TOKENS
+                if tok == "-"
             ]
             # Filter fused_ch strictly to children with non-empty phonetic tokens on BOTH
             # sides of c_idx (prevents prefixless/suffixless children from inflating fused counts).
@@ -1254,7 +1257,7 @@ def _extract_boundary_fusion_summary(
             ]
             if not seg_ch or not fused_ch:
                 continue
-            btok = next(tok for tok in col if tok in MORPHOLOGICAL_BOUNDARY_TOKENS)
+            btok = "-"
             left_seg = [
                 tuple(
                     t

@@ -1236,13 +1236,21 @@ def test_kv_cache_tool_choice_none_handshake_and_4msg_18k_reset() -> None:
     assert observed_requests[3]["tool_choice"] == "auto"
 
     # Phase A closed deferred rwb-1 with ~35-tok stub without touching Msg 0..1
+    # and attached [COMPACTION_REQUEST] onto the trailing TOOL message (zero new USER messages!)
     phase_a_msgs = observed_requests[1]["messages"]
     assert phase_a_msgs[0].role is MessageRole.SYSTEM
     assert phase_a_msgs[1].role is MessageRole.USER
+    assert sum(1 for m in phase_a_msgs if m.role is MessageRole.USER) == 1
     stub_msg = next(m for m in phase_a_msgs if m.role is MessageRole.TOOL and m.tool_call_id == "rwb-1")
-    stub_payload = json.loads(stub_msg.content or "{}")
+    stub_json_part, sep, _compact_part = (stub_msg.content or "").partition("\n\n[COMPACTION_REQUEST")
+    assert sep == "\n\n[COMPACTION_REQUEST"
+    stub_payload = json.loads(stub_json_part)
     assert stub_payload["deferred_for_compaction"] is True
-    assert len((stub_msg.content or "").encode("utf-8")) < 260
+    assert len(stub_json_part.encode("utf-8")) < 260
+    # Lossless audit log still preserves the pure unmutated deferred stub JSON
+    audit_stub = next(m for m in res.audit_messages if m.role is MessageRole.TOOL and m.tool_call_id == "rwb-1")
+    assert json.loads(audit_stub.content or "{}")["deferred_for_compaction"] is True
+    assert len((audit_stub.content or "").encode("utf-8")) < 260
 
     # Post-compaction Turn 2 saw EXACTLY 4 strictly alternating messages: SYSTEM -> USER -> ASSISTANT -> USER
     post_reset_msgs = observed_requests[4]["messages"]

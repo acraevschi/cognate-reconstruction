@@ -264,7 +264,19 @@ def _is_vowel(token: str | None) -> bool:
         return False
     if base in _VOWELS:
         return True
-    return base[0] in _VOWELS
+    if base[0] in _VOWELS:
+        return True
+    return is_vowel_segment(base)
+
+
+def _is_nasal_consonant(token: str | None) -> bool:
+    """Return True iff ``token`` is a nasal consonant (``$NASAL``), matching ``conservatism.py``."""
+    if not token or token == "#":
+        return False
+    base = strip_stress_marks(_norm_tok(token))
+    if not base or base == "#":
+        return False
+    return segment_matches_builtin_class(base, "NASAL")
 
 
 def _is_front_vowel(token: str | None) -> bool:
@@ -1275,8 +1287,10 @@ def _assess_merger_conditioning(
 ) -> tuple[float, str | None, float, bool]:
     """Test whether reflexes ``{ra, rb}`` in ``distinguishing_taxa`` are environmentally conditioned.
 
-    Uses exact 2x2 Fisher tests across all 5 phonological views and all binary
-    environment splits (``M = 9`` Bonferroni-corrected tests), requiring:
+    Uses exact 2x2 Fisher tests across phonological views (coarse flanking class,
+    front vowel adjacency, intervocalic, nasal consonant adjacency ``$NASAL``,
+    plus syllable/stress views for vowels and onset-voicing views for tones) with
+    Bonferroni correction across all binary environment splits, requiring:
     1. Minimum per-reflex support ``n1 >= 3`` and ``n2 >= 3``;
     2. Bonferroni-corrected significance ``p_bonf < 0.02``;
     3. Merged-taxa environment check: ``merged_reflex`` in ``merged_taxa`` must
@@ -1307,6 +1321,8 @@ def _assess_merger_conditioning(
         ("right_front", ("V_front",)),
         ("left_front", ("V_front",)),
         ("intervocalic", ("V_V",)),
+        ("left_nasal", ("N",)),
+        ("right_nasal", ("N",)),
     ]
     if is_vowel_pair:
         view_splits_list.extend(
@@ -1353,6 +1369,8 @@ def _assess_merger_conditioning(
         dst["right_front"]["V_front" if _is_front_vowel(rtok) else "other"] += 1
         dst["left_front"]["V_front" if _is_front_vowel(ltok) else "other"] += 1
         dst["intervocalic"]["V_V" if (_is_vowel(ltok) and _is_vowel(rtok)) else "other"] += 1
+        dst["left_nasal"]["N" if _is_nasal_consonant(ltok) else "other"] += 1
+        dst["right_nasal"]["N" if _is_nasal_consonant(rtok) else "other"] += 1
         if is_vowel_pair:
             vpos_info = w.vowel_pos.get(tid)
             if vpos_info is not None:
@@ -1528,7 +1546,7 @@ def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_Me
             merged_by_val: dict[str, set[str]] = defaultdict(set)
             distinguished_taxa: set[str] = set()
             distinguished_pairs: Counter[tuple[str, str]] = Counter()
-            for tid in common_taxa:
+            for tid in sorted(common_taxa):
                 ra = pa.reflexes[tid]
                 rb = pb.reflexes[tid]
                 if ra is None or rb is None:

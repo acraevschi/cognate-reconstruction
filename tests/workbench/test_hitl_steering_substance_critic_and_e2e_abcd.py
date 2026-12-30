@@ -2326,7 +2326,8 @@ def test_e2e_blind_synthphylo_bundle_to_synthphylo_eval_v2(tmp_path: Path) -> No
         ) -> ProviderResponse:
             for m in messages:
                 if m.role is MessageRole.TOOL and m.tool_call_id:
-                    self.results[m.tool_call_id] = json.loads(m.content)
+                    raw_tool_json = (m.content or "").partition("\n\n[COMPACTION_REQUEST")[0]
+                    self.results[m.tool_call_id] = json.loads(raw_tool_json)
             self.turn += 1
             if self.turn == 1:
                 return _mk_response(
@@ -2778,7 +2779,8 @@ def test_live_dashboard_focus_quit_ask_via_queue_and_real_finalize_prespill(
         ) -> ProviderResponse:
             for m in messages:
                 if m.role is MessageRole.TOOL and m.tool_call_id:
-                    self.results[m.tool_call_id] = json.loads(m.content)
+                    raw_tool_json = (m.content or "").partition("\n\n[COMPACTION_REQUEST")[0]
+                    self.results[m.tool_call_id] = json.loads(raw_tool_json)
             self.n += 1
             if self.n == 1:
                 # Call finalize_reconstruction BEFORE Root is committed, near 388k -> rejection spills via Cutpoint 2!

@@ -64,9 +64,13 @@ from cognate_reconstruction.agent.orchestrator import AgentOrchestrator
 from cognate_reconstruction.agent.providers.errors import (
     ProviderError,
     ProviderFailureKind,
+    ProviderFailureMetadata,
     ProviderTransientError,
 )
-from cognate_reconstruction.agent.providers.litellm_provider import LiteLLMProvider
+from cognate_reconstruction.agent.providers.litellm_provider import (
+    LiteLLMProvider,
+    ReasoningHistory,
+)
 from cognate_reconstruction.agent.schemas import (
     LLMMessage,
     LLMToolCall,
@@ -1625,3 +1629,508 @@ def test_e2_tone_loss_virtual_rules_stress_shift_matching_and_composed_chain_ble
     )
     assert eval_ch.matched_rules == ()
     assert eval_ch.coalesced_matches == ()
+
+
+# ===========================================================================
+# Post-Litmus Residual Closure Tests (P0, P2, P3)
+# ===========================================================================
+
+
+def test_p0_compaction_phase_a_preserves_reasoning_content_and_kv_prefix() -> None:
+    """P0: Phase-A compaction attaches onto trailing TOOL message, preserves reasoning_content across all turns, and handles synthetic retry USER messages & Phase-A aborts cleanly."""
+    # 1. LiteLLMProvider._messages_payload preserves reasoning_content across:
+    #    (a) trailing TOOL message carrying [COMPACTION_REQUEST],
+    #    (b) synthetic USER [COMPACTION_REQUEST] and all 3 compaction retry USER messages,
+    #    while still dropping prior reasoning_content on genuine non-compaction USER messages.
+    rh = ReasoningHistory(budget_tokens=100_000, older_head_tokens=200)
+    prov = LiteLLMProvider("openai/local-model", reasoning_history=rh)
+    prov._reasoning["call_1"] = ("Step 1 deep reasoning about labial lenition.", 25)
+    prov._reasoning["call_2"] = ("Step 2 deep reasoning about velar palatalization.", 30)
+
+    base_msgs = [
+        LLMMessage(role=MessageRole.SYSTEM, content="sys"),
+        LLMMessage(role=MessageRole.USER, content="initial wordlist"),
+        LLMMessage(
+            role=MessageRole.ASSISTANT,
+            content="",
+            tool_calls=(LLMToolCall(call_id="call_1", name="read_working_board", arguments={}),),
+        ),
+        LLMMessage(
+            role=MessageRole.TOOL,
+            content='{"ok": true, "rev": 0}',
+            tool_call_id="call_1",
+            name="read_working_board",
+        ),
+        LLMMessage(
+            role=MessageRole.ASSISTANT,
+            content="",
+            tool_calls=(LLMToolCall(call_id="call_2", name="set_board_focus", arguments={"node_ids": ["L1"]}),),
+        ),
+        LLMMessage(
+            role=MessageRole.TOOL,
+            content='{"ok": true, "rev": 1}',
+            tool_call_id="call_2",
+            name="set_board_focus",
+        ),
+    ]
+    pre_payload = prov._messages_payload(base_msgs)
+    assert pre_payload[2]["reasoning_content"] == "Step 1 deep reasoning about labial lenition."
+    assert pre_payload[4]["reasoning_content"] == "Step 2 deep reasoning about velar palatalization."
+
+    # (a) Trailing TOOL attachment keeps messages[0..len-2] 100% byte-identical and zero new USER messages
+    tool_carried_msgs = list(base_msgs[:-1]) + [
+        base_msgs[-1].model_copy(
+            update={"content": '{"ok": true, "rev": 1}\n\n[COMPACTION_REQUEST rev=1 reason=prespill]'}
+        )
+    ]
+    tool_carried_payload = prov._messages_payload(tool_carried_msgs)
+    assert tool_carried_payload[:-1] == pre_payload[:-1]
+    assert sum(1 for m in tool_carried_payload if m["role"] == "user") == 1
+    assert tool_carried_payload[2]["reasoning_content"] == pre_payload[2]["reasoning_content"]
+    assert tool_carried_payload[4]["reasoning_content"] == pre_payload[4]["reasoning_content"]
+
+    # (b) Synthetic compaction & retry USER messages ALSO preserve prior reasoning_content
+    for synthetic_user_text in (
+        "[COMPACTION_REQUEST rev=1 reason=voluntary ceiling=300000]\nEmit JSON.",
+        "Retry: do NOT emit tool calls. Return ONLY the valid JSON CompactionNotebook for rev=1.",
+        "Retry: your previous CompactionNotebook was truncated. Emit a concise valid JSON CompactionNotebook.",
+        "Retry: invalid CompactionNotebook (bad json). Return ONLY valid JSON with rev=1.",
+    ):
+        synth_msgs = list(base_msgs) + [
+            LLMMessage(role=MessageRole.USER, content=synthetic_user_text)
+        ]
+        synth_payload = prov._messages_payload(synth_msgs)
+        assert synth_payload[:-1] == pre_payload
+        assert synth_payload[2]["reasoning_content"] == pre_payload[2]["reasoning_content"]
+        assert synth_payload[4]["reasoning_content"] == pre_payload[4]["reasoning_content"]
+
+    # (c) Genuine non-compaction USER message still resets last_user and drops earlier reasoning_content
+    real_user_payload = prov._messages_payload(
+        list(base_msgs) + [LLMMessage(role=MessageRole.USER, content="Please inspect L2 next.")]
+    )
+    assert "reasoning_content" not in real_user_payload[2]
+    assert "reasoning_content" not in real_user_payload[4]
+
+    # 2. End-to-end FamilySessionOrchestrator + real LiteLLMProvider with ReasoningHistory
+    ws = _make_ws("p0_e2e_kv", ("L1", "L2"), {"C1": {"L1": ("p", "a"), "L2": ("p", "a")}})
+    captured_wire: list[dict[str, Any]] = []
+    turn_idx = 0
+
+    def _fake_completion(**kwargs: Any) -> dict[str, Any]:
+        nonlocal turn_idx
+        captured_wire.append({"messages": kwargs["messages"], "tool_choice": kwargs.get("tool_choice")})
+        msgs = kwargs["messages"]
+        if any("[COMPACTION_REQUEST" in str(m.get("content", "")) for m in msgs):
+            nb_json = json.dumps(
+                {
+                    "rev": ws.rev,
+                    "active_hypotheses_in_flight": ["Checked board focus cleanly."],
+                    "ruled_out_ideas": [],
+                    "open_concept_puzzles": [],
+                    "immediate_next_steps": ["Continue analysis."],
+                }
+            )
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": nb_json,
+                            "reasoning_content": "Brief compaction thought.",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 60,
+                    "total_tokens": 560,
+                    "completion_tokens_details": {"reasoning_tokens": 10},
+                },
+            }
+        turn_idx += 1
+        if turn_idx == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "Turn 1 reasoning: focusing L1 first.",
+                            "tool_calls": [
+                                {
+                                    "id": "t1_focus",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "set_board_focus",
+                                        "arguments": json.dumps(
+                                            {"rationale": "Focus on L1 first.", "node_ids": ["L1"]}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 200,
+                    "completion_tokens": 40,
+                    "total_tokens": 240,
+                    "completion_tokens_details": {"reasoning_tokens": 15},
+                },
+            }
+        if turn_idx == 2:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "Turn 2 reasoning: requesting voluntary compaction after phase 1.",
+                            "tool_calls": [
+                                {
+                                    "id": "t2_compact",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "compact_context",
+                                        "arguments": json.dumps(
+                                            {
+                                                "rationale": "Completed phase 1 focus.",
+                                                "phase_completed": "Phase 1 focus done",
+                                                "next_phase_focus": ["L2"],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 350,
+                    "completion_tokens": 45,
+                    "total_tokens": 395,
+                    "completion_tokens_details": {"reasoning_tokens": 18},
+                },
+            }
+        return {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": "Done after compaction."},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 180, "completion_tokens": 20, "total_tokens": 200},
+        }
+
+    live_prov = LiteLLMProvider(
+        "openai/local-model",
+        completion_fn=_fake_completion,
+        reasoning_history=ReasoningHistory(budget_tokens=100_000, older_head_tokens=200),
+    )
+    orch = FamilySessionOrchestrator(live_prov, ws)
+    res = orch.run()
+    assert res.compaction_telemetry.voluntary_compaction_count == 1
+    assert len(captured_wire) == 4  # Turn 1, Turn 2, Phase A, Post-compaction Turn 3
+
+    turn2_wire = captured_wire[1]["messages"]
+    phase_a_wire = captured_wire[2]["messages"]
+    # Prefix messages[0..len(turn2_wire)-1] are 100% BYTE-IDENTICAL across Turn 2 -> Phase A!
+    assert phase_a_wire[: len(turn2_wire)] == turn2_wire
+    # Zero new USER messages introduced for Phase A; carried on trailing TOOL message!
+    assert sum(1 for m in phase_a_wire if m["role"] == "user") == 1
+    assert phase_a_wire[-1]["role"] == "tool"
+    assert "\n\n[COMPACTION_REQUEST" in phase_a_wire[-1]["content"]
+    # Both Turn 1 and Turn 2 reasoning_content preserved verbatim in Phase A!
+    assert phase_a_wire[2]["reasoning_content"] == "Turn 1 reasoning: focusing L1 first."
+    assert (
+        phase_a_wire[4]["reasoning_content"]
+        == "Turn 2 reasoning: requesting voluntary compaction after phase 1."
+    )
+    # Audit log keeps raw TOOL output pure JSON + separate USER audit entry for [COMPACTION_REQUEST]
+    audit_t2 = next(
+        m for m in res.audit_messages if m.role is MessageRole.TOOL and m.tool_call_id == "t2_compact"
+    )
+    assert json.loads(audit_t2.content or "{}")["ok"] is True
+    assert any(
+        m.role is MessageRole.USER and "[COMPACTION_REQUEST" in (m.content or "")
+        for m in res.audit_messages
+    )
+
+    # 3. Aborted Phase A with deferred calls must NOT duplicate TOOL closures in `finally:`!
+    ws_abort = _make_ws("p0_abort", ("L1", "L2"), {"C1": {"L1": ("p", "a"), "L2": ("p", "a")}})
+
+    class _AbortOnPhaseAProvider:
+        model = "test/abort-phase-a"
+        step = 0
+
+        def complete(self, messages, tools, *, tool_choice="auto", **kwargs):
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
+                raise ProviderError(
+                    "Simulated Phase-A provider failure",
+                    metadata=ProviderFailureMetadata(
+                        kind=ProviderFailureKind.AUTH,
+                        http_status=401,
+                        retryable=False,
+                        response_state="rejected",
+                    ),
+                )
+            self.step += 1
+            return ProviderResponse(
+                message=LLMMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="",
+                    tool_calls=(
+                        LLMToolCall(
+                            call_id="def_call_1",
+                            name="read_working_board",
+                            arguments={},
+                        ),
+                    ),
+                ),
+                metadata=ProviderResponseMetadata(
+                    usage=ProviderUsage(input_tokens=392_000, output_tokens=20, total_tokens=392_020),
+                ),
+            )
+
+    orch_abort = FamilySessionOrchestrator(
+        _AbortOnPhaseAProvider(),
+        ws_abort,
+        compaction_watermark_tokens=400_000,
+    )
+    with pytest.raises(ProviderError, match="Simulated Phase-A provider failure"):
+        orch_abort.run()
+    # Exactly ONE TOOL message for def_call_1 (no duplicate batch-aborted closure from finally!)
+    def_tool_msgs = [
+        m
+        for m in orch_abort._messages.prompt
+        if m.role is MessageRole.TOOL and m.tool_call_id == "def_call_1"
+    ]
+    assert len(def_tool_msgs) == 1
+
+
+def test_p2_merger_conditioning_detects_nasal_vowel_conditioning_preserves_velar_merger() -> None:
+    """P2: _assess_merger_conditioning detects right_nasal & left_nasal vowel nasalization as conditioned splits while keeping unconditioned *ŋ > n and coda-loss Ṽ unconditioned."""
+    taxa = ("L01", "L02", "L03", "L04", "L05", "L06")
+    # 1. Right-nasal conditioning in L05 (a > ã / _ $NASAL) + true unconditioned *ŋ > n in L01..L04,L06
+    cforms_rn: dict[str, dict[str, tuple[str, ...]]] = {}
+    # 8 nasal-following contexts -> L05 has ã, others have a
+    rn_stems = [
+        ("p", "a", "m", "i"),
+        ("t", "a", "n", "u"),
+        ("k", "a", "m", "e"),
+        ("s", "a", "n", "o"),
+        ("f", "a", "m", "a"),
+        ("l", "a", "n", "i"),
+        ("r", "a", "m", "u"),
+        ("b", "a", "n", "e"),
+    ]
+    for idx, st in enumerate(rn_stems, start=1):
+        cforms_rn[f"C_RN_{idx:02d}"] = {
+            t: ((st[0], "ã", st[2], st[3]) if t == "L05" else st) for t in taxa
+        }
+    # 8 oral-following contexts -> all taxa have a
+    oral_stems = [
+        ("p", "a", "t", "i"),
+        ("t", "a", "k", "u"),
+        ("k", "a", "p", "e"),
+        ("s", "a", "l", "o"),
+        ("f", "a", "r", "i"),
+        ("l", "a", "s", "u"),
+        ("r", "a", "t", "e"),
+        ("b", "a", "k", "i"),
+    ]
+    for idx, st in enumerate(oral_stems, start=1):
+        cforms_rn[f"C_OR_{idx:02d}"] = {t: st for t in taxa}
+    # 4 *ŋ words (preserved as ŋ only in L05; merged to n in L01..L04, L06)
+    vel_stems = [
+        ("p", "i", "ŋ", "o"),
+        ("t", "u", "ŋ", "e"),
+        ("k", "o", "ŋ", "i"),
+        ("s", "e", "ŋ", "u"),
+    ]
+    for idx, st in enumerate(vel_stems, start=1):
+        cforms_rn[f"C_NG_{idx:02d}"] = {
+            t: (st if t == "L05" else (st[0], st[1], "n", st[3])) for t in taxa
+        }
+    # 4 *n words in matching V_V environments (n in all taxa)
+    cor_stems = [
+        ("p", "i", "n", "o"),
+        ("t", "u", "n", "e"),
+        ("k", "o", "n", "i"),
+        ("s", "e", "n", "u"),
+    ]
+    for idx, st in enumerate(cor_stems, start=1):
+        cforms_rn[f"C_NN_{idx:02d}"] = {t: st for t in taxa}
+
+    ws_rn = _make_ws(
+        "p2_right_nasal",
+        taxa,
+        cforms_rn,
+        newick="((L01,(L02,L03)Proto_L23)Proto_West,(L05,(L04,L06)Proto_L46)Proto_East)Root;",
+    )
+    diag_rn = diagnose_root_asymmetries(ws_rn)
+    nas_pairs = [
+        m
+        for m in diag_rn["detected_merger_pairs"]
+        if set(m["distinguished_reflexes"]) == {"ã", "a"} and m["merged_reflex"] == "a"
+    ]
+    assert nas_pairs, f"Expected {{ã, a}} pair, got {diag_rn['detected_merger_pairs']}"
+    assert all(m["is_conditioned_split"] is True for m in nas_pairs)
+    assert all(m["conditioning_view"] == "right_nasal" for m in nas_pairs)
+    assert all(m["conditioning_p_value"] < 0.02 for m in nas_pairs)
+
+    vel_pairs = [
+        m
+        for m in diag_rn["detected_merger_pairs"]
+        if set(m["distinguished_reflexes"]) == {"n", "ŋ"} and m["merged_reflex"] == "n"
+    ]
+    assert vel_pairs, f"Expected {{n, ŋ}} pair, got {diag_rn['detected_merger_pairs']}"
+    assert all(m["is_conditioned_split"] is False for m in vel_pairs)
+
+    top_cand = diag_rn["ranked_candidates"][0]
+    assert top_cand["candidate_id"] == "split_edge:Proto_East->L05"
+    assert any("ŋ" in w for w in top_cand["polarized_merger_witnesses"])
+    assert not any("ã" in w for w in top_cand["polarized_merger_witnesses"])
+
+    # 2. Left-nasal progressive nasalization (a > ã / $NASAL _) detected as left_nasal conditioned split!
+    cforms_ln: dict[str, dict[str, tuple[str, ...]]] = {}
+    ln_stems = [
+        ("m", "a", "t", "i"),
+        ("n", "a", "k", "u"),
+        ("m", "a", "p", "e"),
+        ("n", "a", "l", "o"),
+        ("m", "a", "r", "i"),
+        ("n", "a", "s", "u"),
+        ("m", "a", "k", "e"),
+        ("n", "a", "t", "o"),
+    ]
+    for idx, st in enumerate(ln_stems, start=1):
+        cforms_ln[f"C_LN_{idx:02d}"] = {
+            t: ((st[0], "ã", st[2], st[3]) if t == "L05" else st) for t in taxa
+        }
+    for idx, st in enumerate(oral_stems, start=1):
+        cforms_ln[f"C_OR_{idx:02d}"] = {t: st for t in taxa}
+    ws_ln = _make_ws("p2_left_nasal", taxa, cforms_ln, newick="((L01,L02,L03)W,(L04,L05,L06)E)Root;")
+    diag_ln = diagnose_root_asymmetries(ws_ln)
+    ln_pairs = [
+        m
+        for m in diag_ln["detected_merger_pairs"]
+        if set(m["distinguished_reflexes"]) == {"ã", "a"} and m["merged_reflex"] == "a"
+    ]
+    assert ln_pairs and all(
+        m["is_conditioned_split"] is True and m["conditioning_view"] == "left_nasal"
+        for m in ln_pairs
+    )
+
+    # 3. Unconditioned contrastive nasal vowels (e.g. post-coda-loss VN > Ṽ with no adjacent $NASAL)
+    #    MUST remain is_conditioned_split=False!
+    cforms_uncond: dict[str, dict[str, tuple[str, ...]]] = {}
+    for idx, st in enumerate(oral_stems[:4], start=1):
+        cforms_uncond[f"C_NV_{idx:02d}"] = {
+            t: ((st[0], "ã", st[2], st[3]) if t == "L05" else st) for t in taxa
+        }
+    for idx, st in enumerate(oral_stems[4:], start=1):
+        cforms_uncond[f"C_OV_{idx:02d}"] = {t: st for t in taxa}
+    ws_uncond = _make_ws(
+        "p2_uncond_nasal_vowel", taxa, cforms_uncond, newick="((L01,L02,L03)W,(L04,L05,L06)E)Root;"
+    )
+    diag_uncond = diagnose_root_asymmetries(ws_uncond)
+    unc_pairs = [
+        m
+        for m in diag_uncond["detected_merger_pairs"]
+        if set(m["distinguished_reflexes"]) == {"ã", "a"} and m["merged_reflex"] == "a"
+    ]
+    assert unc_pairs and all(m["is_conditioned_split"] is False for m in unc_pairs)
+
+    # 4. Guarded replay check on Litmus 1 pre-diagnose snapshot (rev=8) if available
+    litmus1_ckpt = _R2_BENCH_ROOT / "run1_v2_post_be841fc_paradigm_fus_6l" / "checkpoint.json"
+    if litmus1_ckpt.is_file():
+        from cognate_reconstruction.traversal.checkpoint import FamilyCheckpoint
+
+        cp = FamilyCheckpoint.model_validate_json(litmus1_ckpt.read_text(encoding="utf-8"))
+        ws_sess = cp.workspace_session
+        ws_full = FamilyWorkspace.from_checkpoint_state(
+            wordlist_input=ws_sess.wordlist_input,
+            latest_snapshot=ws_sess.latest_snapshot,
+            delta_journal=ws_sess.delta_journal,
+            id_counters=ws_sess.id_counters,
+        )
+        snap8 = ws_full.snapshots.get(8)
+        ws_rev8 = FamilyWorkspace.from_checkpoint_state(
+            wordlist_input=ws_sess.wordlist_input,
+            latest_snapshot=snap8,
+            delta_journal=tuple(d for d in ws_sess.delta_journal if d.rev <= 8),
+            id_counters=ws_sess.id_counters,
+        )
+        res8 = diagnose_root_asymmetries(ws_rev8, include_paradigms=True)
+        r8_nas = [
+            m
+            for m in res8["detected_merger_pairs"]
+            if m["distinguishing_taxa"] == ["L05"]
+            and set(m["distinguished_reflexes"]) == {"ã", "a"}
+        ]
+        r8_ng = [
+            m
+            for m in res8["detected_merger_pairs"]
+            if m["distinguishing_taxa"] == ["L05"]
+            and set(m["distinguished_reflexes"]) == {"n", "ŋ"}
+        ]
+        assert r8_nas and all(
+            m["is_conditioned_split"] is True and m["conditioning_view"] == "right_nasal"
+            for m in r8_nas
+        )
+        assert r8_ng and all(m["is_conditioned_split"] is False for m in r8_ng)
+        assert res8["ranked_candidates"][0]["candidate_id"] == "split_edge:Proto_East->L05"
+        assert res8["ranked_candidates"][0]["impossible_unconditioned_split_count"] == 0
+
+
+def test_p3_boundary_fusion_summary_excludes_compound_plus_boundaries() -> None:
+    """P3: _extract_boundary_fusion_summary ignores '+' compound boundaries while keeping '-' affix fusions."""
+    aln_map = SimpleNamespace(
+        alignments=(
+            # Compound with '+' fused in L2 + real suffix '-e' fused in L2 (Litmus 2 Proto_A pattern)
+            SimpleNamespace(
+                concept_id="CONCEPT_015",
+                members=(
+                    SimpleNamespace(
+                        variety_id="L1",
+                        form_id="F_L1_C15_01",
+                        is_anchor=False,
+                        aligned_segments=("i", "f", "a", "+", "k", "o", "k", "-", "e"),
+                    ),
+                    SimpleNamespace(
+                        variety_id="L2",
+                        form_id="F_L2_C15_01",
+                        is_anchor=False,
+                        aligned_segments=("i", "f", "a", None, "k", "o", "k", None, "e"),
+                    ),
+                ),
+            ),
+            # Real '-' prefix fusion alongside compound '+'
+            SimpleNamespace(
+                concept_id="CONCEPT_016",
+                members=(
+                    SimpleNamespace(
+                        variety_id="L1",
+                        form_id="F_L1_C16_01",
+                        is_anchor=False,
+                        aligned_segments=("u", "-", "i", "f", "a", "+", "k", "o", "k"),
+                    ),
+                    SimpleNamespace(
+                        variety_id="L2",
+                        form_id="F_L2_C16_01",
+                        is_anchor=False,
+                        aligned_segments=("u", None, "i", "f", "a", None, "k", "o", "k"),
+                    ),
+                ),
+            ),
+        )
+    )
+    summaries = _extract_boundary_fusion_summary(aln_map, ("L1", "L2"))  # type: ignore[arg-type]
+    assert not any("+" in line for line in summaries), f"Unexpected '+' compound boundary: {summaries}"
+    assert not any("ifa" in line for line in summaries), f"Unexpected 'ifa+' prefix: {summaries}"
+    assert any("suffix '-e'" in line for line in summaries), f"Expected suffix '-e' in {summaries}"
+    assert any("prefix 'u-'" in line for line in summaries), f"Expected prefix 'u-' in {summaries}"

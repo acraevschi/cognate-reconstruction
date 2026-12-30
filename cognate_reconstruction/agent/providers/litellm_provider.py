@@ -631,6 +631,22 @@ class ReasoningHistory:
                 "older_head_tokens": self.older_head_tokens}
 
 
+_SYNTHETIC_COMPACTION_USER_PREFIXES: tuple[str, ...] = (
+    "[COMPACTION_REQUEST",
+    "Retry: do NOT emit tool calls.",
+    "Retry: your previous CompactionNotebook",
+    "Retry: invalid CompactionNotebook",
+)
+
+
+def _is_synthetic_compaction_user_message(message: LLMMessage) -> bool:
+    """Return True for harness-injected synthetic compaction prompt/retry USER messages."""
+    if message.role is not MessageRole.USER or not isinstance(message.content, str):
+        return False
+    stripped = message.content.lstrip()
+    return any(stripped.startswith(prefix) for prefix in _SYNTHETIC_COMPACTION_USER_PREFIXES)
+
+
 class LiteLLMProvider:
     """Normalize LiteLLM's OpenAI-shaped native tool-calling response."""
 
@@ -819,7 +835,15 @@ class LiteLLMProvider:
         payload = [self._message_payload(message) for message in messages]
         if self.reasoning_history is None:
             return payload
-        last_user = max((i for i, m in enumerate(messages) if m.role is MessageRole.USER), default=-1)
+        last_user = max(
+            (
+                i
+                for i, m in enumerate(messages)
+                if m.role is MessageRole.USER
+                and not _is_synthetic_compaction_user_message(m)
+            ),
+            default=-1,
+        )
         remaining = self.reasoning_history.budget_tokens
         saw_newest = False
         for index in range(len(messages) - 1, last_user, -1):

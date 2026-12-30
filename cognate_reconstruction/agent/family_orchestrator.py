@@ -1642,6 +1642,29 @@ class FamilySessionOrchestrator:
             )
         return None, None
 
+    def _append_phase_a_directive(self, directive: str) -> None:
+        """Attach a Phase-A compaction directive onto a trailing TOOL message when possible.
+
+        Appending onto ``prompt[-1]`` when its role is ``TOOL`` keeps
+        ``prompt[0 .. len-2]`` 100% byte-identical and avoids introducing a new
+        ``role='user'`` boundary that would strip prior ``reasoning_content`` in
+        both ``LiteLLMProvider`` and server-side Jinja chat templates. The raw
+        tool output in ``audit`` stays unmutated, with the directive recorded as
+        a separate ``USER`` audit entry. Falls back to appending ``USER`` when
+        the prompt does not end with a ``TOOL`` message.
+        """
+        if self._messages.prompt and self._messages.prompt[-1].role is MessageRole.TOOL:
+            tail = self._messages.prompt[-1]
+            combined = f"{tail.content}\n\n{directive}" if tail.content else directive
+            self._messages.replace_prompt_content(
+                len(self._messages.prompt) - 1, combined
+            )
+            self._messages.audit.append(
+                LLMMessage(role=MessageRole.USER, content=directive)
+            )
+            return
+        self._messages.append(LLMMessage(role=MessageRole.USER, content=directive))
+
     def _run_compaction(
         self,
         *,
@@ -1650,7 +1673,7 @@ class FamilySessionOrchestrator:
         deferred_calls: Sequence[LLMToolCall] = (),
         precomputed_class_c: Mapping[str, tuple[ToolExecutionResult, str]] | None = None,
     ) -> CompactionNotebook:
-        """Execute Phase A (KV-cache-safe tool_choice='none') and Phase B (atomic 4-message reset)."""
+        """Execute Phase A (KV-cache-safe tool_choice='auto') and Phase B (atomic 4-message reset)."""
         precomputed = precomputed_class_c or {}
         tokens_before = self._latest_prompt_tokens
         self.workspace.emit_event(
@@ -1696,14 +1719,16 @@ class FamilySessionOrchestrator:
                 )
             )
 
-        # Phase A.2: Append [COMPACTION_REQUEST] USER message
+        # Phase A.2: Attach [COMPACTION_REQUEST] onto trailing TOOL message when present
+        # so zero new USER turns are introduced (preserving last_user == 1 and KV cache
+        # across both LiteLLMProvider and server-side Jinja chat templates).
         req_prompt = build_compaction_request_prompt(
             self.workspace,
             reason=reason,
             deferred_calls=deferred_calls,
             thresholds=self.thresholds,
         )
-        self._messages.append(LLMMessage(role=MessageRole.USER, content=req_prompt))
+        self._append_phase_a_directive(req_prompt)
 
         # Phase A.3: Call LLM with IDENTICAL tools=definitions and KV-cache-safe
         # tool_choice="auto" on attempt 0; escalate to tool_choice="none" on attempt 1
@@ -1749,27 +1774,17 @@ class FamilySessionOrchestrator:
                     fallback_reason = "stray_tool_call_during_compaction"
                     if attempt == 0:
                         phase_a_tool_choice = "none"
-                        self._messages.append(
-                            LLMMessage(
-                                role=MessageRole.USER,
-                                content=(
-                                    "Retry: do NOT emit tool calls. Return ONLY the valid JSON "
-                                    f"CompactionNotebook for rev={self.workspace.rev}."
-                                ),
-                            )
+                        self._append_phase_a_directive(
+                            "Retry: do NOT emit tool calls. Return ONLY the valid JSON "
+                            f"CompactionNotebook for rev={self.workspace.rev}."
                         )
                     continue
                 if comp_resp.metadata.finish_reason == "length":
                     fallback_reason = "compaction_truncated"
                     if attempt == 0:
-                        self._messages.append(
-                            LLMMessage(
-                                role=MessageRole.USER,
-                                content=(
-                                    "Retry: your previous CompactionNotebook was truncated. "
-                                    f"Emit a concise valid JSON CompactionNotebook (<={3000} tokens) for rev={self.workspace.rev}."
-                                ),
-                            )
+                        self._append_phase_a_directive(
+                            "Retry: your previous CompactionNotebook was truncated. "
+                            f"Emit a concise valid JSON CompactionNotebook (<={3000} tokens) for rev={self.workspace.rev}."
                         )
                     continue
                 notebook = parse_compaction_notebook(
@@ -1781,15 +1796,10 @@ class FamilySessionOrchestrator:
             except Exception as error:
                 fallback_reason = f"{type(error).__name__}: {error}"
                 if attempt == 0:
-                    self._messages.append(
-                        LLMMessage(
-                            role=MessageRole.USER,
-                            content=(
-                                f"Retry: invalid CompactionNotebook ({error}). "
-                                f"Return ONLY valid JSON with rev={self.workspace.rev}, "
-                                "non-empty immediate_next_steps, and no copied WorkingBoard tables."
-                            ),
-                        )
+                    self._append_phase_a_directive(
+                        f"Retry: invalid CompactionNotebook ({error}). "
+                        f"Return ONLY valid JSON with rev={self.workspace.rev}, "
+                        "non-empty immediate_next_steps, and no copied WorkingBoard tables."
                     )
 
         if notebook is None:
@@ -2388,10 +2398,18 @@ class FamilySessionOrchestrator:
                     ):
                         tail_idx -= 1
                     if tail_idx >= 0 and self._messages.prompt[tail_idx] is reply:
+                        existing_tail_ids = {
+                            m.tool_call_id
+                            for m in self._messages.prompt[tail_idx + 1 :]
+                            if m.role is MessageRole.TOOL and m.tool_call_id
+                        }
                         aborted_payload: str | None = None
                         appended_closures = 0
                         for rem_call in batch:
-                            if rem_call.call_id in answered_call_ids:
+                            if (
+                                rem_call.call_id in answered_call_ids
+                                or rem_call.call_id in existing_tail_ids
+                            ):
                                 continue
                             if aborted_payload is None:
                                 aborted_payload = _build_batch_aborted_payload(
