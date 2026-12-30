@@ -508,7 +508,7 @@ def build_compaction_request_prompt(
     deferred_calls: Sequence[LLMToolCall],
     thresholds: CompactionThresholds,
 ) -> str:
-    """Build the Phase-A [COMPACTION_REQUEST] USER prompt (called with tool_choice='none')."""
+    """Build the Phase-A [COMPACTION_REQUEST] USER prompt (attempt 0 uses KV-cache-safe tool_choice='auto')."""
     deferred_summary = (
         ", ".join(f"{c.name}({c.call_id})" for c in deferred_calls)
         if deferred_calls
@@ -517,7 +517,8 @@ def build_compaction_request_prompt(
     return (
         f"[COMPACTION_REQUEST rev={workspace.rev} reason={reason} "
         f"ceiling={thresholds.ceiling_tokens}]\n"
-        "Context compaction is running now. Do NOT call any tools. Respond with a single "
+        "CRITICAL: Context compaction is running now. DO NOT CALL ANY TOOLS on this turn — "
+        "emit plain JSON text ONLY (zero tool calls). Respond with a single "
         f"JSON object matching CompactionNotebook (<= {MAX_COMPACTION_NOTEBOOK_TOKENS} tokens) "
         "containing ONLY your ephemeral analytical state not already persisted on WorkingBoard:\n"
         "{\n"
@@ -534,7 +535,9 @@ def build_compaction_request_prompt(
         f"2. Deferred tool calls ({deferred_summary}) will be auto-delivered immediately in the "
         "next message; do NOT re-issue them.\n"
         "3. Keep internal thinking brief (<= 400 tokens) — do not re-derive forms during "
-        "compaction; emit the CompactionNotebook JSON immediately."
+        "compaction; emit the CompactionNotebook JSON immediately.\n"
+        "4. FINAL REMINDER: Do NOT invoke any tools on this compaction turn; return ONLY the "
+        "CompactionNotebook JSON object as text."
     )
 
 

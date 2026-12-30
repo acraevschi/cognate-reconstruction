@@ -1359,8 +1359,8 @@ def test_e2e_family_orchestrator_anthropic_multiturn_resume_compaction_finalize(
                 output_tokens=200,
             )
         elif step == 5:
-            # Phase A compaction request: MUST use tool_choice={"type": "none"} with all 35 tools!
-            assert body["tool_choice"] == {"type": "none"}
+            # Phase A compaction request: attempt 0 uses KV-cache-safe tool_choice={"type": "auto"} with all 35 tools!
+            assert body["tool_choice"] == {"type": "auto"}
             assert len(body["tools"]) == 35
             # Current workspace rev after propose_clade(1), commit Proto_AB(2), commit Root(3) = 3
             notebook_json = json.dumps(
@@ -1701,7 +1701,7 @@ def test_e2e_family_orchestrator_openai_multiturn_resume_compaction_finalize(
                 finish_reason="tool_calls",
             )
         elif step == 5:
-            assert body["tool_choice"] == "none"
+            assert body["tool_choice"] == "auto"
             assert len(body["tools"]) == 35
             notebook_json = json.dumps(
                 {
@@ -1802,7 +1802,14 @@ def test_e2e_family_orchestrator_openai_multiturn_resume_compaction_finalize(
     assert res2.compaction_telemetry.voluntary_compaction_count == 1
     assert res2.usage_totals.cached_input_tokens > 0
     assert res2.usage_totals.reasoning_output_tokens > 0
-    assert any(req["tool_choice"] == "none" for req in wire_log)
+    assert any(
+        req["tool_choice"] == "auto"
+        and any(
+            "[COMPACTION_REQUEST" in str(m.get("content", ""))
+            for m in req.get("messages", ())
+        )
+        for req in wire_log
+    )
 
 
 def test_zero_configuration_sha256_drift_runs_6_7_and_8(
@@ -1900,7 +1907,8 @@ def test_zero_configuration_sha256_drift_runs_6_7_and_8(
         assert cp8.workspace_session is not None
         assert cp8.workspace_session.provider_thinking_blocks == {}
         for key, val in cp8.configuration_components.items():
-            if key == "the provider and limit settings":
+            if key in ("the provider and limit settings", cli.RETRY_COMPONENT):
                 continue
             assert comps6.get(key) == val, f"Drift in {key!r} against Run 8"
             assert comps7.get(key) == val, f"Drift in {key!r} against Run 8"
+        assert comps6.get(cli.RETRY_COMPONENT) == comps7.get(cli.RETRY_COMPONENT)

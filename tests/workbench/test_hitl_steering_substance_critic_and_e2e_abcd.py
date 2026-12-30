@@ -464,7 +464,7 @@ def test_intervention_queue_pause_and_message_injection_turn_boundary(
                     ),
                     input_tokens=350_000,
                 )
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 # Phase A compaction notebook!
                 nb = CompactionNotebook(
                     rev=ws.rev,
@@ -654,7 +654,7 @@ def test_intervention_queue_pause_and_message_injection_turn_boundary(
                     ),
                     input_tokens=386_500,
                 )
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 # Human injects steering message MID-COMPACTION via InterventionQueue!
                 q_race.enqueue_text(
                     "STOP! Do not propose Proto_AC_Cancelled — check (A, B) instead.",
@@ -2794,7 +2794,7 @@ def test_live_dashboard_focus_quit_ask_via_queue_and_real_finalize_prespill(
                     ),
                     input_tokens=387_800,
                 )
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 nb = CompactionNotebook(
                     rev=ws_fin.rev,
                     active_hypotheses_in_flight=("Need to commit Root proto-lexicon",),
@@ -3041,7 +3041,7 @@ def test_hitl_ids_inbox_offset_and_event_ids_monotonic_across_resume(
                     ),
                     input_tokens=340_000,
                 )
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 with inbox_jsonl.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"action": "stop"}) + "\n")
                 nb = CompactionNotebook(

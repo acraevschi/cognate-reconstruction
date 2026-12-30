@@ -8,13 +8,14 @@ import re
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 from cognate_reconstruction.agent.provider_config import (
     HarnessProviderConfig,
     extract_harness_config,
 )
 from cognate_reconstruction.agent.providers.errors import (
-    ProviderTransientError, ProviderError, ProviderFailureMetadata, ProviderFailureKind, normalized_provider_error,
+    ProviderTransientError, ProviderError, ProviderFailureMetadata, ProviderFailureKind, _client_timeout, normalized_provider_error,
 )
 from cognate_reconstruction.agent.providers.pricing import TokenPrice, priced_cost
 from cognate_reconstruction.agent.schemas import (
@@ -1041,6 +1042,18 @@ class LiteLLMProvider:
             )
         return options
 
+    def _is_loopback_endpoint(self) -> bool:
+        """Return True iff `api_base` parses to an explicit loopback host."""
+        raw_base = self.completion_kwargs.get("api_base")
+        if not isinstance(raw_base, str) or not raw_base.strip():
+            return False
+        try:
+            parsed = urlparse(raw_base.strip())
+        except ValueError:
+            return False
+        host = (parsed.hostname or "").strip().lower()
+        return host in {"127.0.0.1", "localhost", "::1"}
+
     def complete(
         self,
         messages: Sequence[LLMMessage],
@@ -1097,6 +1110,21 @@ class LiteLLMProvider:
                 **options,
             )
         except Exception as error:
+            if (
+                not isinstance(error, ProviderError)
+                and _client_timeout(error)
+                and self._is_loopback_endpoint()
+            ):
+                raise ProviderTransientError(
+                    f"provider request failed: {ProviderFailureKind.CAPACITY.value}",
+                    metadata=ProviderFailureMetadata(
+                        kind=ProviderFailureKind.CAPACITY,
+                        retryable=True,
+                        exception_type=type(error).__name__,
+                        evidence_source="adapter",
+                        response_state="unknown",
+                    ),
+                ) from error
             raise normalized_provider_error(error) from error
         choices = _value(response, "choices")
         if not choices:

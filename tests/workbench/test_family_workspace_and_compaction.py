@@ -712,10 +712,12 @@ def test_set_board_focus_query_ledger_and_voluntary_compact_context() -> None:
 
     class _VoluntaryProvider:
         model = "scripted/voluntary"
+        normal_turns = 0
 
         def complete(self, messages, tools, *, tool_choice="auto", **kwargs):
             calls_seen.append(tool_choice)
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
+                assert tool_choice == "auto"
                 return _response(
                     content=json.dumps(
                         {
@@ -728,7 +730,8 @@ def test_set_board_focus_query_ledger_and_voluntary_compact_context() -> None:
                     ),
                     input_tokens=40_000,
                 )
-            turn = len([c for c in calls_seen if c != "none"])
+            self.normal_turns += 1
+            turn = self.normal_turns
             if turn == 1:
                 # Below min_compaction_floor (120k) and no phase_completed -> MUST reject!
                 return _response(
@@ -872,7 +875,7 @@ def test_4class_interruptibility_mixed_batch_prefix_drain_and_suffix_deferral() 
         turn = 0
 
         def complete(self, messages, tools, *, tool_choice="auto", **kwargs):
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 pre_compaction_exec_snapshot.extend(exec_log)
                 # At Phase A: prefix A2 executed (rev=1), C1+C2 shadow-measured, trailing A2 NOT YET executed!
                 assert ws.rev == 1
@@ -1024,7 +1027,7 @@ def test_shadow_measure_tool_bpt_prespill_388k_and_330k_soft_cutpoints() -> None
         step = 0
 
         def complete(self, messages, tools, *, tool_choice="auto", **kwargs):
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 return _response(
                     content=json.dumps(
                         {
@@ -1165,9 +1168,22 @@ def test_kv_cache_tool_choice_none_handshake_and_4msg_18k_reset() -> None:
                     "tool_choice": tool_choice,
                 }
             )
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 self.phase_a_attempts += 1
                 if self.phase_a_attempts == 1:
+                    # Attempt 0 uses KV-cache-safe tool_choice="auto"; emit a stray tool call
+                    # without notebook text to verify escalation to attempt 1 tool_choice="none".
+                    return _response(
+                        tool_calls=(
+                            LLMToolCall(
+                                call_id="stray-phase-a",
+                                name="read_working_board",
+                                arguments={},
+                            ),
+                        ),
+                        input_tokens=389_000,
+                    )
+                if tool_choice == "none":
                     # Simulate backend HTTP 400 rejecting tool_choice="none" -> must gracefully fall back to "auto"!
                     raise ProviderError(
                         "tool_choice='none' rejected",
@@ -1179,7 +1195,6 @@ def test_kv_cache_tool_choice_none_handshake_and_4msg_18k_reset() -> None:
                             response_state="rejected",
                         ),
                     )
-            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 return _response(
                     content=json.dumps(
                         {
@@ -1214,9 +1229,11 @@ def test_kv_cache_tool_choice_none_handshake_and_4msg_18k_reset() -> None:
     # Verify IDENTICAL tools=definitions across normal turn and Phase A (KV-cache safe!)
     expected_tools = [d.name for d in reg.definitions()]
     assert all(req["tool_names"] == expected_tools for req in observed_requests)
-    # Phase A attempted tool_choice="none" first, then fell back cleanly to "auto" on HTTP 400
-    assert observed_requests[1]["tool_choice"] == "none"
-    assert observed_requests[2]["tool_choice"] == "auto"
+    # Phase A uses KV-cache-safe tool_choice="auto" on attempt 0, escalates to "none" on stray tool call,
+    # and falls back cleanly to "auto" when the backend rejects "none" with HTTP 400.
+    assert observed_requests[1]["tool_choice"] == "auto"
+    assert observed_requests[2]["tool_choice"] == "none"
+    assert observed_requests[3]["tool_choice"] == "auto"
 
     # Phase A closed deferred rwb-1 with ~35-tok stub without touching Msg 0..1
     phase_a_msgs = observed_requests[1]["messages"]
@@ -1228,7 +1245,7 @@ def test_kv_cache_tool_choice_none_handshake_and_4msg_18k_reset() -> None:
     assert len((stub_msg.content or "").encode("utf-8")) < 260
 
     # Post-compaction Turn 2 saw EXACTLY 4 strictly alternating messages: SYSTEM -> USER -> ASSISTANT -> USER
-    post_reset_msgs = observed_requests[3]["messages"]
+    post_reset_msgs = observed_requests[4]["messages"]
     assert [m.role for m in post_reset_msgs] == [
         MessageRole.SYSTEM,
         MessageRole.USER,
@@ -1299,7 +1316,7 @@ def test_human_reply_shield_verbatim_log_and_mid_compaction_hitl_cancel() -> Non
         step = 0
 
         def complete(self, messages, tools, *, tool_choice="auto", **kwargs):
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 return _response(
                     content=json.dumps(
                         {
@@ -1394,7 +1411,7 @@ def test_human_reply_shield_verbatim_log_and_mid_compaction_hitl_cancel() -> Non
         turn = 0
 
         def complete(self, messages, tools, *, tool_choice="auto", **kwargs):
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 # Simulate human pressing Pause+Inject MID-COMPACTION while Phase A is running!
                 mid_queue.append(
                     HumanInterventionMessage(
@@ -2000,10 +2017,11 @@ def test_phase_a_stray_tool_fallback_grace_band_emergency_stop_and_bulky_finaliz
         compaction_attempts = 0
 
         def complete(self, messages, tools, *, tool_choice="auto", **kwargs):
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 self.compaction_attempts += 1
                 if self.compaction_attempts == 1:
-                    # Attempt 1 emits a stray tool call despite tool_choice="none" -> triggers retry!
+                    # Attempt 0 (tool_choice="auto") emits a stray tool call -> escalates to "none" retry!
+                    assert tool_choice == "auto"
                     return _response(
                         tool_calls=(
                             LLMToolCall(call_id="stray-1", name="read_working_board", arguments={}),
@@ -2011,7 +2029,8 @@ def test_phase_a_stray_tool_fallback_grace_band_emergency_stop_and_bulky_finaliz
                         input_tokens=389_000,
                     )
                 if self.compaction_attempts == 2:
-                    # Attempt 2 truncates -> triggers deterministic Python fallback notebook!
+                    # Attempt 1 (tool_choice="none") truncates -> triggers deterministic Python fallback notebook!
+                    assert tool_choice == "none"
                     return _response(content='{"rev": 0', finish_reason="length", input_tokens=389_500)
                 return _response(
                     content=json.dumps(

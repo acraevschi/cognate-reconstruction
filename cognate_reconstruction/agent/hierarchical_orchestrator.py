@@ -836,7 +836,7 @@ class HierarchicalFamilyOrchestrator:
         max_run_seconds: float | None = None,
         max_retries: int = 6,
         retry_backoff_seconds: float = 10.0,
-        max_retry_seconds: float = 300.0,
+        max_retry_seconds: float | None = None,
         retry_max_delay_seconds: float = 60.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -874,6 +874,20 @@ class HierarchicalFamilyOrchestrator:
             or retry_backoff_seconds < 0
         ):
             raise ValueError("retry controls must be finite and non-negative")
+        if max_retry_seconds is None:
+            raw_kwargs = getattr(provider, "completion_kwargs", None)
+            raw_timeout = raw_kwargs.get("timeout") if isinstance(raw_kwargs, Mapping) else None
+            try:
+                provider_timeout = (
+                    float(raw_timeout)
+                    if raw_timeout is not None and not isinstance(raw_timeout, bool)
+                    else 0.0
+                )
+            except (TypeError, ValueError):
+                provider_timeout = 0.0
+            if not math.isfinite(provider_timeout) or provider_timeout < 0.0:
+                provider_timeout = 0.0
+            max_retry_seconds = max(300.0, provider_timeout)
         if any(
             isinstance(v, bool) or not math.isfinite(v) or v <= 0
             for v in (max_retry_seconds, retry_max_delay_seconds)

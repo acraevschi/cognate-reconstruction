@@ -1024,7 +1024,7 @@ def test_realtime_checkpoint_flushing_on_rev_advance_and_compaction() -> None:
             *,
             tool_choice: str = "auto",
         ) -> ProviderResponse:
-            if tool_choice == "none":
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
                 nb = CompactionNotebook(
                     rev=ws.rev,
                     active_hypotheses_in_flight=("Verifying compaction checkpoint flush",),

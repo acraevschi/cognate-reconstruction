@@ -976,9 +976,11 @@ def test_backward_compatible_loading_and_zero_config_sha_drift_on_runs_6_7_8(
     _, digest7, _, comps7 = cli._provider_and_configuration(args7)
     assert digest7 == cp7.configuration_sha256
 
-    # All 11 non-provider behavioural/protocol components match Run 8 bit-for-bit too
+    # All non-provider behavioural/protocol components match Run 8 bit-for-bit too.
+    # (RETRY_COMPONENT is advisory and now auto-scales max_retry_seconds to >= --timeout 600.)
     for key, val in cp8.configuration_components.items():
-        if key == "the provider and limit settings":
+        if key in ("the provider and limit settings", cli.RETRY_COMPONENT):
             continue
         assert comps6.get(key) == val, f"Drift in {key!r} against Run 8"
         assert comps7.get(key) == val, f"Drift in {key!r} against Run 8"
+    assert comps6.get(cli.RETRY_COMPONENT) == comps7.get(cli.RETRY_COMPONENT)

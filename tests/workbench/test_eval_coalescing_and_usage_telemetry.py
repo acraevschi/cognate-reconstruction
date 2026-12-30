@@ -1357,7 +1357,7 @@ def test_family_orchestrator_counts_both_normal_and_compaction_provider_turns() 
 
     assert res.turn_count == 2
     assert len(provider.calls) == 3
-    assert provider.calls[1]["tool_choice"] == "none"
+    assert provider.calls[1]["tool_choice"] == "auto"
     assert res.compaction_telemetry.voluntary_compaction_count == 1
     assert res.total_cost_usd == pytest.approx(0.10)
     assert res.usage_totals == SessionUsageTotals(

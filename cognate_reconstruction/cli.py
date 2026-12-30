@@ -177,6 +177,8 @@ from cognate_reconstruction.workspace import FamilyWorkspace
 
 DEFAULT_LM_STUDIO_BASE = "http://localhost:1234/v1"
 DEFAULT_UNSLOTH_STUDIO_BASE = "http://127.0.0.1:8888/v1"
+DEFAULT_LOCAL_PROVIDER_TIMEOUT_SECONDS = 900.0
+LOCAL_PROVIDER_PRESETS = frozenset({"unsloth-studio", "lm-studio"})
 UNSLOTH_STUDIO_KEY_ENV_CANDIDATES = (
     "UNSLOTH_STUDIO_API_KEY",
     "UNSLOTH_STUDIO_AUTH_TOKEN",
@@ -206,6 +208,51 @@ OPENAI_MODEL_PREFIX = "openai/"
 _EXPLICIT_OPENAI_PREFIXES = (OPENAI_MODEL_PREFIX, "azure/")
 ANTHROPIC_MODEL_PREFIX = "anthropic/"
 _EXPLICIT_ANTHROPIC_PREFIXES = (ANTHROPIC_MODEL_PREFIX, "bedrock/", "vertex_ai/")
+
+
+def _resolved_preset(args: argparse.Namespace) -> str | None:
+    if bool(getattr(args, "lm_studio", False)):
+        return "lm-studio"
+    if bool(getattr(args, "unsloth_studio", False)):
+        return "unsloth-studio"
+    return getattr(args, "preset", None)
+
+
+def _resolve_timeout_and_retry_window(
+    args: argparse.Namespace,
+    *,
+    preset: str | None = None,
+) -> tuple[float, float]:
+    """Resolve effective provider timeout and per-request retry window.
+
+    Local presets (`unsloth-studio`, `lm-studio`) default to a 900s single-request
+    timeout when `--timeout` is not explicitly supplied, and a retry window of
+    `max(1800.0, 2.0 * resolved_timeout)` when `--max-retry-seconds` is omitted so
+    a single local timeout still leaves room for at least one retry attempt.
+    Cloud presets keep the 300s timeout default and scale omitted
+    `--max-retry-seconds` to `max(300.0, resolved_timeout)` so explicit longer
+    timeouts (e.g. `--timeout 600`) are never silently truncated on Attempt 1.
+    """
+    resolved_preset = preset if preset is not None else _resolved_preset(args)
+    explicit: set[str] = set(getattr(args, "_explicit_cli_flags", ()))
+    is_local = resolved_preset in LOCAL_PROVIDER_PRESETS
+
+    raw_timeout = float(args.timeout)
+    if is_local and "timeout" not in explicit and raw_timeout == 300.0:
+        resolved_timeout = DEFAULT_LOCAL_PROVIDER_TIMEOUT_SECONDS
+    else:
+        resolved_timeout = raw_timeout
+
+    raw_max_retry = float(args.max_retry_seconds)
+    if "max_retry_seconds" in explicit:
+        resolved_max_retry = raw_max_retry
+    elif is_local and raw_max_retry == 300.0:
+        resolved_max_retry = max(1800.0, 2.0 * resolved_timeout)
+    elif raw_max_retry == 300.0:
+        resolved_max_retry = max(300.0, resolved_timeout)
+    else:
+        resolved_max_retry = raw_max_retry
+    return resolved_timeout, resolved_max_retry
 
 
 def _api_base(value: str) -> str:
@@ -1659,8 +1706,11 @@ def _provider_and_configuration(
         reasoning_effort=args.reasoning_effort,
         provider_options=options,
     )
+    resolved_timeout, resolved_max_retry_seconds = _resolve_timeout_and_retry_window(
+        args, preset=preset
+    )
     options["temperature"] = temperature
-    options["timeout"] = args.timeout
+    options["timeout"] = resolved_timeout
     price_entry = None
     reasoning_history = None
     requested_history = getattr(args, "reasoning_history", None)
@@ -1701,7 +1751,7 @@ def _provider_and_configuration(
         # sent, so two runs that sent the same temperature hash the same
         # however each of them spelled it.
         "temperature": temperature,
-        "timeout": args.timeout,
+        "timeout": resolved_timeout,
         "beam_width": args.beam_width,
         "anchor_policy": args.anchor_policy,
         "anchor_match_factor": args.anchor_match_factor,
@@ -1746,7 +1796,7 @@ def _provider_and_configuration(
     retry_settings = {
         "max_retries": args.max_retries,
         "retry_backoff_seconds": args.retry_backoff_seconds,
-        "max_retry_seconds": args.max_retry_seconds,
+        "max_retry_seconds": resolved_max_retry_seconds,
         "retry_max_delay_seconds": args.retry_max_delay_seconds,
     }
     give_up_settings = _give_up_thresholds(args)
@@ -2508,6 +2558,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
     if resume_max_tool_calls is not None:
         eff_max_tool_calls = None if resume_max_tool_calls == 0 else resume_max_tool_calls
 
+    _, resolved_max_retry_seconds = _resolve_timeout_and_retry_window(args)
     if not args.resume and len(wordlist_input.taxa) > hierarchical_threshold:
         if checkpoint_store is not None and checkpoint_store.path.exists():
             raise ValueError(
@@ -2518,7 +2569,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
         op_settings = {
             "max_retries": args.max_retries,
             "retry_backoff_seconds": args.retry_backoff_seconds,
-            "max_retry_seconds": args.max_retry_seconds,
+            "max_retry_seconds": resolved_max_retry_seconds,
             "retry_max_delay_seconds": args.retry_max_delay_seconds,
             "max_run_seconds": args.max_run_seconds,
             "max_total_cost_usd": args.max_total_cost_usd,
@@ -2537,7 +2588,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_run_seconds=args.max_run_seconds,
             max_retries=args.max_retries,
             retry_backoff_seconds=args.retry_backoff_seconds,
-            max_retry_seconds=args.max_retry_seconds,
+            max_retry_seconds=resolved_max_retry_seconds,
             retry_max_delay_seconds=args.retry_max_delay_seconds,
             require_explicit_finalize=True,
             intervention_queue=intervention_queue,
@@ -2695,7 +2746,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_run_seconds=args.max_run_seconds,
             max_retries=args.max_retries,
             retry_backoff_seconds=args.retry_backoff_seconds,
-            max_retry_seconds=args.max_retry_seconds,
+            max_retry_seconds=resolved_max_retry_seconds,
             retry_max_delay_seconds=args.retry_max_delay_seconds,
             require_explicit_finalize=True,
             intervention_queue=intervention_queue,
@@ -2736,7 +2787,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_run_seconds=args.max_run_seconds,
             max_retries=args.max_retries,
             retry_backoff_seconds=args.retry_backoff_seconds,
-            max_retry_seconds=args.max_retry_seconds,
+            max_retry_seconds=resolved_max_retry_seconds,
             retry_max_delay_seconds=args.retry_max_delay_seconds,
             require_explicit_finalize=True,
             intervention_queue=intervention_queue,
@@ -2761,7 +2812,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 operational_settings={
                     "max_retries": args.max_retries,
                     "retry_backoff_seconds": args.retry_backoff_seconds,
-                    "max_retry_seconds": args.max_retry_seconds,
+                    "max_retry_seconds": resolved_max_retry_seconds,
                     "retry_max_delay_seconds": args.retry_max_delay_seconds,
                     "max_run_seconds": args.max_run_seconds,
                     "max_total_cost_usd": args.max_total_cost_usd,
@@ -3030,6 +3081,7 @@ def _command_infer(args: argparse.Namespace) -> None:
             # The journal exists before the checkpoint does, so a checkpoint
             # carrying the marker without a journal means the journal was lost.
             request_journal.record("journal_opened", resumed=False)
+            _, resolved_max_retry_seconds = _resolve_timeout_and_retry_window(args)
             checkpoint = FamilyCheckpoint(
                 run_id=run_id,
                 input_sha256=input_sha256,
@@ -3040,7 +3092,7 @@ def _command_infer(args: argparse.Namespace) -> None:
                 operational_settings={
                     "max_retries": args.max_retries,
                     "retry_backoff_seconds": args.retry_backoff_seconds,
-                    "max_retry_seconds": args.max_retry_seconds,
+                    "max_retry_seconds": resolved_max_retry_seconds,
                     "retry_max_delay_seconds": args.retry_max_delay_seconds,
                     "max_run_seconds": args.max_run_seconds,
                     "max_total_cost_usd": args.max_total_cost_usd,
@@ -3050,6 +3102,7 @@ def _command_infer(args: argparse.Namespace) -> None:
             )
             checkpoint_store.save(checkpoint)
 
+    _, resolved_max_retry_seconds = _resolve_timeout_and_retry_window(args)
     if request_journal is None and checkpoint_store is not None:
         request_journal = JsonlRequestJournal(
             request_journal_path(checkpoint_store.path), run_id=run_id,
@@ -3067,7 +3120,7 @@ def _command_infer(args: argparse.Namespace) -> None:
         max_tool_calls=effective_max_tool_calls,
         max_retries=args.max_retries,
         retry_backoff_seconds=args.retry_backoff_seconds,
-        max_retry_seconds=args.max_retry_seconds,
+        max_retry_seconds=resolved_max_retry_seconds,
         retry_max_delay_seconds=args.retry_max_delay_seconds,
         max_total_turns=args.max_total_turns,
         max_total_tool_calls=args.max_total_tool_calls,
@@ -3155,7 +3208,7 @@ def _command_infer(args: argparse.Namespace) -> None:
                 },
                 current_retry_settings={
                     "max_retries": args.max_retries, "retry_backoff_seconds": args.retry_backoff_seconds,
-                    "max_retry_seconds": args.max_retry_seconds,
+                    "max_retry_seconds": resolved_max_retry_seconds,
                     "retry_max_delay_seconds": args.retry_max_delay_seconds,
                 },
             )
@@ -4258,7 +4311,13 @@ def _parser() -> argparse.ArgumentParser:
             "<= threshold runs directly in one continuous FamilySessionOrchestrator)."
         ),
     )
-    infer.add_argument("--timeout", type=float, default=300.0)
+    infer.add_argument(
+        "--timeout",
+        action=_TrackExplicitStoreAction,
+        type=float,
+        default=300.0,
+        help="Single provider request timeout in seconds (default 300s cloud; 900s for local presets unsloth-studio/lm-studio).",
+    )
     infer.add_argument(
         "--max-turns",
         action=_TrackExplicitStoreAction,
@@ -4289,7 +4348,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     infer.add_argument("--max-retries", type=int, default=6)
     infer.add_argument("--retry-backoff-seconds", type=float, default=10.0)
-    infer.add_argument("--max-retry-seconds", type=float, default=300.0, help="Elapsed cap per rejected request, including attempts/backoff.")
+    infer.add_argument(
+        "--max-retry-seconds",
+        action=_TrackExplicitStoreAction,
+        type=float,
+        default=300.0,
+        help="Elapsed cap per rejected request, including attempts/backoff (auto-scales to >= timeout on cloud and >= max(1800, 2*timeout) on local presets when omitted).",
+    )
     infer.add_argument("--retry-max-delay-seconds", type=float, default=60.0, help="Exponential backoff ceiling; a longer Retry-After is honored only within remaining caps.")
     infer.add_argument("--max-total-turns", type=int)
     infer.add_argument("--max-total-tool-calls", type=int)

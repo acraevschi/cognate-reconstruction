@@ -144,6 +144,22 @@ def parse_optional_session_limit(
     return None if parsed == 0 else parsed
 
 
+def _default_max_retry_seconds_for_provider(provider: Any) -> float:
+    raw_kwargs = getattr(provider, "completion_kwargs", None)
+    raw_timeout = raw_kwargs.get("timeout") if isinstance(raw_kwargs, Mapping) else None
+    try:
+        provider_timeout = (
+            float(raw_timeout)
+            if raw_timeout is not None and not isinstance(raw_timeout, bool)
+            else 0.0
+        )
+    except (TypeError, ValueError):
+        provider_timeout = 0.0
+    if not math.isfinite(provider_timeout) or provider_timeout < 0.0:
+        provider_timeout = 0.0
+    return max(300.0, provider_timeout)
+
+
 def resolve_family_session_budgets(
     *,
     max_turns: int | str | None = None,
@@ -942,7 +958,7 @@ class FamilySessionOrchestrator:
         max_run_seconds: float | None = None,
         max_retries: int = 6,
         retry_backoff_seconds: float = 10.0,
-        max_retry_seconds: float = 300.0,
+        max_retry_seconds: float | None = None,
         retry_max_delay_seconds: float = 60.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -996,6 +1012,8 @@ class FamilySessionOrchestrator:
             or retry_backoff_seconds < 0
         ):
             raise ValueError("retry controls must be finite and non-negative")
+        if max_retry_seconds is None:
+            max_retry_seconds = _default_max_retry_seconds_for_provider(provider)
         if any(
             isinstance(v, bool) or not math.isfinite(v) or v <= 0
             for v in (max_retry_seconds, retry_max_delay_seconds)
@@ -1687,18 +1705,20 @@ class FamilySessionOrchestrator:
         )
         self._messages.append(LLMMessage(role=MessageRole.USER, content=req_prompt))
 
-        # Phase A.3: Call LLM with IDENTICAL tools=definitions and tool_choice="none" (+1 retry + fallback)
+        # Phase A.3: Call LLM with IDENTICAL tools=definitions and KV-cache-safe
+        # tool_choice="auto" on attempt 0; escalate to tool_choice="none" on attempt 1
+        # only if attempt 0 emitted stray tool calls without a parseable notebook.
         notebook: CompactionNotebook | None = None
         fallback_reason = "compaction_parse_failure"
+        phase_a_tool_choice = "auto"
         for attempt in range(2):
             try:
                 comp_resp = self._complete_provider_turn(
-                    definitions, tool_choice="none"
+                    definitions, tool_choice=phase_a_tool_choice
                 )
                 self._messages.append(comp_resp.message)
                 if comp_resp.message.tool_calls:
-                    fallback_reason = "stray_tool_call_during_compaction"
-                    # Close stray tool calls cleanly in audit before retry
+                    # Close stray tool calls cleanly in audit/message log (schema-clean audit trail)
                     for stray in comp_resp.message.tool_calls:
                         self._messages.append(
                             LLMMessage(
@@ -1713,7 +1733,22 @@ class FamilySessionOrchestrator:
                                 name=stray.name,
                             )
                         )
+                    if (
+                        attempt == 0
+                        and comp_resp.metadata.finish_reason != "length"
+                        and (comp_resp.message.content or "").strip()
+                    ):
+                        try:
+                            notebook = parse_compaction_notebook(
+                                comp_resp.message.content,
+                                expected_rev=self.workspace.rev,
+                            )
+                            break
+                        except Exception:
+                            pass
+                    fallback_reason = "stray_tool_call_during_compaction"
                     if attempt == 0:
+                        phase_a_tool_choice = "none"
                         self._messages.append(
                             LLMMessage(
                                 role=MessageRole.USER,
@@ -2571,7 +2606,7 @@ class FamilySessionOrchestrator:
         max_run_seconds: float | None = None,
         max_retries: int = 6,
         retry_backoff_seconds: float = 10.0,
-        max_retry_seconds: float = 300.0,
+        max_retry_seconds: float | None = None,
         retry_max_delay_seconds: float = 60.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,

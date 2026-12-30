@@ -624,13 +624,27 @@ def test_tool_choice_none_transient_429_retries_none_without_refusal_flag(
 
     class _TransientPhaseAProvider:
         model = "gemini/gemini-2.5-flash"
-        phase_a_calls = 0
+        phase_a_none_calls = 0
+        phase_a_auto_calls = 0
 
         def complete(self, messages, tools, *, tool_choice="auto", **kwargs):
             seen_choices.append(tool_choice)
-            if tool_choice == "none":
-                self.phase_a_calls += 1
-                if self.phase_a_calls == 1:
+            if any("[COMPACTION_REQUEST" in (m.content or "") for m in messages):
+                if tool_choice == "auto":
+                    self.phase_a_auto_calls += 1
+                    # Stray tool call on attempt 0 escalates attempt 1 to tool_choice="none".
+                    return _ok_response(
+                        tool_calls=(
+                            LLMToolCall(
+                                call_id="stray-escalate",
+                                name="read_working_board",
+                                arguments={},
+                            ),
+                        ),
+                        input_tokens=5000,
+                    )
+                self.phase_a_none_calls += 1
+                if self.phase_a_none_calls == 1:
                     raise normalized_provider_error(_litellm_gemini_429(retry_delay="2s"))
                 return _ok_response(
                     content=json.dumps(
@@ -657,7 +671,7 @@ def test_tool_choice_none_transient_429_retries_none_without_refusal_flag(
     )
     orch._run_compaction(reason="voluntary", definitions=reg.definitions())
 
-    assert seen_choices == ["none", "none"]
+    assert seen_choices == ["auto", "none", "none"]
     assert orch._tool_choice_none_refused is False
     assert sum(clock.sleeps) == pytest.approx(2.0)
 
@@ -709,7 +723,7 @@ def test_tool_choice_none_400_refusal_falls_back_to_auto_with_fresh_attempt(
         request_journal=journal,
         run_id="run-refusal",
     )
-    orch._run_compaction(reason="voluntary", definitions=reg.definitions())
+    orch._complete_provider_turn(reg.definitions(), tool_choice="none")
 
     assert seen_choices == ["none", "auto"]
     assert orch._tool_choice_none_refused is True
