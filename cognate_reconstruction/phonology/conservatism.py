@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import math
 import statistics
+import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -27,6 +28,7 @@ from cognate_reconstruction.phonology.features import (
     sequence_feature_ned,
     strip_stress_marks,
 )
+from cognate_reconstruction.phonology.tonal import is_chao_tone_token, parse_chao_tone
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     NonEmptyStr,
@@ -101,10 +103,161 @@ def _fisher_exact_2x2(a: int, b: int, c: int, d: int) -> float:
     return min(1.0, p_total)
 
 
+_FRONT_ROUNDED_HARMONY_BASES: Mapping[str, tuple[str, ...]] = {
+    "y": ("u", "i"),
+    "ø": ("o", "e"),
+    "œ": ("ɔ", "ɛ", "o", "e"),
+    "ʏ": ("ʊ", "ɪ", "u", "i"),
+    "ɶ": ("ɑ", "a", "ɔ", "ɛ"),
+}
+_UNITARY_PALATAL_STOP_BASES: Mapping[str, str] = {
+    "c": "k",
+    "ɟ": "g",
+}
+_PALATAL_ADJ_CONSONANTS: frozenset[str] = frozenset(
+    {"j", "ɲ", "ʎ", "c", "ɟ", "ç", "ʝ", "ʃ", "ʒ", "tʃ", "dʒ", "ɕ", "ʑ", "tɕ", "dʑ"}
+)
+
+
 def _is_front_vowel_seg(tok: str) -> bool:
     return bool(tok) and tok != "#" and is_vowel_segment(tok) and segment_matches_builtin_class(
         tok, "FRONT_VOWEL"
     )
+
+
+def _is_round_vowel_seg(tok: str) -> bool:
+    return bool(tok) and tok != "#" and is_vowel_segment(tok) and segment_matches_builtin_class(
+        tok, "ROUND_VOWEL"
+    )
+
+
+def _is_nasal_seg(tok: str) -> bool:
+    return bool(tok) and tok != "#" and segment_matches_builtin_class(tok, "NASAL")
+
+
+def _is_palatal_adj_consonant(tok: str) -> bool:
+    return bool(tok) and tok != "#" and (tok in {"j", "ɲ", "ʎ", "ɥ"} or "ʲ" in tok)
+
+
+def _is_labial_glide_adj(tok: str) -> bool:
+    return bool(tok) and tok != "#" and (tok in {"w", "ɥ"} or "ʷ" in tok)
+
+
+def _strip_combining_nasal_tilde(seg: str) -> str | None:
+    """If ``seg`` carries Unicode combining tilde (U+0303) in NFD, return NFC oral base."""
+    nfd = unicodedata.normalize("NFD", seg)
+    if "\u0303" not in nfd:
+        return None
+    stripped = unicodedata.normalize("NFC", nfd.replace("\u0303", ""))
+    return stripped if (stripped and stripped != seg) else None
+
+
+def _is_contour_tone(tok: str) -> bool:
+    """Return True iff ``tok`` is a contour tone (distinct pitch targets, e.g. ²¹, ³⁵, ¹³)."""
+    if is_chao_tone_token(tok):
+        return len(set(parse_chao_tone(tok))) >= 2
+    return tok in {"HL", "LH", "HLH", "LHL"}
+
+
+def _tone_register_bucket(tok: str) -> str | None:
+    """Map tone token to coarse upper ('H') vs lower ('L') register for onset-tone correlation."""
+    if is_chao_tone_token(tok):
+        lvls = parse_chao_tone(tok)
+        return "H" if max(lvls) >= 4 else "L"
+    if tok in {"H", "H1", "H2", "HL", "A", "B", "D1"}:
+        return "H"
+    if tok in {"L", "L1", "L2", "LH", "C", "D2"}:
+        return "L"
+    return None
+
+
+def _compute_taxon_tonal_stats(
+    raw_forms: Sequence[Sequence[str]],
+) -> dict[str, Any]:
+    """Compute per-taxon tonal inventory, contour rate, onset-tone correlation, and voiced-stop rate."""
+    tone_counts: Counter[str] = Counter()
+    tonal_forms = 0
+    total_forms = 0
+    contour_tokens = 0
+    total_tone_tokens = 0
+    voiced_stops = 0
+    total_consonants = 0
+    # Onset voicing vs tone register 2x2 counts: [voiced_H, voiced_L, voiceless_H, voiceless_L]
+    onset_tone_counts: Counter[tuple[str, str]] = Counter()
+    onset_by_tone: dict[str, Counter[str]] = defaultdict(Counter)
+
+    for raw_form in raw_forms:
+        if not raw_form:
+            continue
+        total_forms += 1
+        form_tones: list[str] = []
+        # Walk form tracking most recent onset obstruent before each vowel/tone
+        cur_onset_voice: str | None = None
+        seen_vowel_since_onset = False
+        for raw_tok in reattach_standalone_stress_tokens(raw_form):
+            if raw_tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                cur_onset_voice = None
+                seen_vowel_since_onset = False
+                continue
+            if is_tone_token(raw_tok):
+                form_tones.append(raw_tok)
+                tone_counts[raw_tok] += 1
+                total_tone_tokens += 1
+                if _is_contour_tone(raw_tok):
+                    contour_tokens += 1
+                if cur_onset_voice is not None:
+                    reg = _tone_register_bucket(raw_tok)
+                    if reg is not None:
+                        onset_tone_counts[(cur_onset_voice, reg)] += 1
+                    onset_by_tone[raw_tok][cur_onset_voice] += 1
+                continue
+            cleaned = _normalize_segment_token(raw_tok)
+            if cleaned is None:
+                continue
+            if is_vowel_segment(cleaned):
+                seen_vowel_since_onset = True
+            elif is_consonant_segment(cleaned):
+                total_consonants += 1
+                if segment_matches_builtin_class(cleaned, "VOICED_STOP"):
+                    voiced_stops += 1
+                if seen_vowel_since_onset:
+                    # Starting a new syllable onset
+                    cur_onset_voice = None
+                    seen_vowel_since_onset = False
+                if segment_matches_builtin_class(cleaned, "VOICED_OBSTRUENT"):
+                    cur_onset_voice = "V"
+                elif segment_matches_builtin_class(cleaned, "VOICELESS_OBSTRUENT"):
+                    cur_onset_voice = "U"
+        if form_tones:
+            tonal_forms += 1
+
+    # Fisher test for onset-tone correlation (registrogenesis signature)
+    min_onset_tone_p = 1.0
+    v_h = onset_tone_counts[("V", "H")]
+    v_l = onset_tone_counts[("V", "L")]
+    u_h = onset_tone_counts[("U", "H")]
+    u_l = onset_tone_counts[("U", "L")]
+    if (v_h + v_l) >= 4 and (u_h + u_l) >= 4:
+        min_onset_tone_p = min(min_onset_tone_p, _fisher_exact_2x2(v_h, v_l, u_h, u_l))
+    total_v = sum(c["V"] for c in onset_by_tone.values())
+    total_u = sum(c["U"] for c in onset_by_tone.values())
+    if total_v >= 4 and total_u >= 4 and len(onset_by_tone) >= 2:
+        for t_tok, vc in onset_by_tone.items():
+            tv = vc["V"]
+            tu = vc["U"]
+            if (tv + tu) >= 4:
+                p_t = _fisher_exact_2x2(tv, total_v - tv, tu, total_u - tu)
+                if p_t < min_onset_tone_p:
+                    min_onset_tone_p = p_t
+
+    return {
+        "tonal_form_rate": (tonal_forms / float(total_forms)) if total_forms > 0 else 0.0,
+        "n_tones": len(tone_counts),
+        "tone_ent": _shannon_entropy(tone_counts),
+        "contour_rate": (contour_tokens / float(total_tone_tokens)) if total_tone_tokens > 0 else 0.0,
+        "voiced_stop_rate": (voiced_stops / float(total_consonants)) if total_consonants > 0 else 0.0,
+        "onset_tone_corr_p": min_onset_tone_p,
+    }
 
 
 def _extract_stress_annotated_segments(raw_form: Sequence[str]) -> list[tuple[str, bool]]:
@@ -160,11 +313,34 @@ def _build_taxon_segment_env_profiles(
             ] += 1
             p["left_front"]["V_front" if _is_front_vowel_seg(ltok) else "other"] += 1
             p["right_front"]["V_front" if _is_front_vowel_seg(rtok) else "other"] += 1
+            p["left_nasal"]["N" if _is_nasal_seg(ltok) else "other"] += 1
+            p["right_nasal"]["N" if _is_nasal_seg(rtok) else "other"] += 1
             p["intervocalic"][
                 "V_V" if (is_vowel_segment(ltok) and is_vowel_segment(rtok)) else "other"
             ] += 1
             if idx in v_pos_map:
                 vp = v_pos_map[idx]
+                def _is_unrounded_front_trigger(v: str) -> bool:
+                    base_v = (_strip_combining_nasal_tilde(v) or v).replace("ː", "")
+                    return _is_front_vowel_seg(base_v) and base_v not in _FRONT_ROUNDED_HARMONY_BASES
+
+                def _is_back_round_trigger(v: str) -> bool:
+                    base_v = (_strip_combining_nasal_tilde(v) or v).replace("ː", "")
+                    return _is_round_vowel_seg(base_v) and base_v not in _FRONT_ROUNDED_HARMONY_BASES
+
+                other_vowels = [seq[v_indices[k]][0] for k in range(n_v) if k != vp]
+                has_adj_front = (
+                    any(_is_unrounded_front_trigger(ov) for ov in other_vowels)
+                    or _is_palatal_adj_consonant(ltok)
+                    or _is_palatal_adj_consonant(rtok)
+                )
+                has_adj_round = (
+                    any(_is_back_round_trigger(ov) for ov in other_vowels)
+                    or _is_labial_glide_adj(ltok)
+                    or _is_labial_glide_adj(rtok)
+                )
+                p["adj_vowel_front"]["adj_front" if has_adj_front else "other"] += 1
+                p["adj_vowel_round"]["adj_round" if has_adj_round else "other"] += 1
                 p["stressed"]["stressed" if is_str else "unstressed"] += 1
                 p["initial_syllable"]["init" if vp == 0 else "other"] += 1
                 p["final_syllable"]["final" if vp == n_v - 1 else "other"] += 1
@@ -393,6 +569,15 @@ def _are_comparable_length(a: Sequence[str], b: Sequence[str]) -> bool:
     return len(b) < (2 * len(a) + 2) and len(a) < (2 * len(b) + 2)
 
 
+def _is_cv_suffix_pair(self_w: Sequence[str], peer_w: Sequence[str]) -> bool:
+    """True iff ``peer_w`` carries a ``>= 2``-segment trailing suffix (e.g. ``-ku``, ``-ka``) on an intact ``self_w``."""
+    return (
+        len(self_w) >= 2
+        and len(peer_w) >= len(self_w) + 2
+        and sequence_feature_ned(self_w, peer_w[: len(self_w)]) <= 0.15
+    )
+
+
 def _is_apocope_exposed_pair(self_w: Sequence[str], peer_w: Sequence[str]) -> bool:
     """True iff ``self_w`` ends in ``...C#`` exposed by losing a trailing vowel present in ``peer_w`` ``...C' V#``."""
     if len(self_w) < 2 or len(peer_w) < 2 or not _are_comparable_length(self_w, peer_w):
@@ -403,6 +588,10 @@ def _is_apocope_exposed_pair(self_w: Sequence[str], peer_w: Sequence[str]) -> bo
         and is_consonant_segment(peer_w[-2])
     ):
         return False
+    # Reject -CV suffixes on peer (e.g. baxʷejad vs baxʷejadku, jet vs jetku) where
+    # peer has >= 2 extra trailing segments after an intact copy of self_w.
+    if _is_cv_suffix_pair(self_w, peer_w):
+        return False
     d_edge = feature_distance(self_w[-1], peer_w[-2])
     if d_edge > 0.30:
         return False
@@ -412,12 +601,23 @@ def _is_apocope_exposed_pair(self_w: Sequence[str], peer_w: Sequence[str]) -> bo
     ned_coda_drop = sequence_feature_ned(self_w[:-1], peer_w)
     if not (ned_trim < ned_full and ned_trim < ned_coda_drop and ned_trim <= 0.25):
         return False
-    # Require plausible pre-edge stem overlap so unrelated lexical replacements don't false-match.
+    # Require pre-edge consonant-skeleton agreement so unrelated lexical replacements
+    # (e.g. ʔuːkub/bawelu, konet/liceʃi, lutes/sojuka) never false-match via vowel similarity,
+    # while genuine cognates with regular consonant shifts (e.g. mauːn/fauna, tʃunun/tʃornuna) pass.
     if len(peer_w) >= 3:
-        return any(
-            feature_distance(s1, s2) <= 0.16
-            for s1 in self_w[:-1]
-            for s2 in peer_w[:-2]
+        c_self = tuple(s for s in self_w[:-1] if is_consonant_segment(s))
+        c_peer = tuple(s for s in peer_w[:-2] if is_consonant_segment(s))
+        if c_self and c_peer:
+            c_ned = sequence_feature_ned(c_self, c_peer)
+            if c_ned > 0.35:
+                return False
+            min_cd = min(feature_distance(s1, s2) for s1 in c_self for s2 in c_peer)
+            if ned_trim <= 0.18:
+                return min_cd <= 0.25 or d_edge <= 0.12
+            return min_cd <= 0.05 or d_edge <= 0.12
+        return (
+            sequence_feature_ned(self_w[:-1], peer_w[:-2]) <= 0.35
+            or (d_edge <= 0.12 and ned_trim <= 0.18)
         )
     return d_edge <= 0.15
 
@@ -667,8 +867,21 @@ def compute_child_conservatism_reports(
                     if is_cog:
                         n_cog += 1
                         cog_slots_by_taxon[tid].add(slot_key)
-                        if not peer_is_paragogic and is_vowel_segment(wb[-1]):
-                            n_pvf_cog += 1
+                        if (
+                            not peer_is_paragogic
+                            and is_vowel_segment(wb[-1])
+                            and not _is_cv_suffix_pair(wa, wb)
+                        ):
+                            c_wa = tuple(s for s in wa if is_consonant_segment(s))
+                            c_wb = tuple(s for s in wb if is_consonant_segment(s))
+                            if (
+                                is_apoc
+                                or is_closs
+                                or len(c_wa) < 2
+                                or len(c_wb) < 2
+                                or sequence_feature_ned(c_wa, c_wb) <= 0.35
+                            ):
+                                n_pvf_cog += 1
                         if not is_apoc and is_consonant_segment(wa[-1]):
                             non_apoc_codas[wa[-1]] += 1
                     if is_apoc:
@@ -718,10 +931,13 @@ def compute_child_conservatism_reports(
     # entropy folding.
     env_profiles_by_taxon: dict[str, dict[str, dict[str, Counter[str]]]] = {}
     taxon_has_stress_map: dict[str, bool] = {}
+    tonal_stats_by_taxon: dict[str, dict[str, Any]] = {}
     for tid in ordered_taxa:
-        prof, has_str = _build_taxon_segment_env_profiles(forms_by_taxon.get(tid, ()))
+        raw_t_forms = forms_by_taxon.get(tid, ())
+        prof, has_str = _build_taxon_segment_env_profiles(raw_t_forms)
         env_profiles_by_taxon[tid] = prof
         taxon_has_stress_map[tid] = has_str
+        tonal_stats_by_taxon[tid] = _compute_taxon_tonal_stats(raw_t_forms)
 
     # Compute scale-invariant pairwise recurrent collapse ratio with Opus lone-preserver
     # asymmetry guard:
@@ -836,35 +1052,175 @@ def compute_child_conservatism_reports(
         for seg in seg_counts_by_taxon[tid]:
             seg_taxa_presence[seg].add(tid)
 
+    def _is_view_enriched(
+        e1: Mapping[str, Counter[str]] | None,
+        e2: Mapping[str, Counter[str]] | None,
+        views: Sequence[tuple[str, str]],
+        *,
+        is_singleton: bool,
+        allow_complete_small_n2: bool = False,
+    ) -> bool:
+        if not e1 or not e2:
+            return False
+        for vn, cat in views:
+            c1 = e1.get(vn)
+            c2 = e2.get(vn)
+            if not c1 or not c2:
+                continue
+            t1 = sum(c1.values())
+            t2 = sum(c2.values())
+            a_in = c1.get(cat, 0)
+            b_in = c2.get(cat, 0)
+            if t1 < 2 or t2 < 1:
+                continue
+            enrichment = (b_in / float(t2)) - (a_in / float(t1))
+            if enrichment <= 0.0:
+                continue
+            if allow_complete_small_n2 and t1 >= 3 and t2 >= 2 and b_in == t2:
+                if _fisher_exact_2x2(a_in, t1 - a_in, b_in, t2 - b_in) < 0.02:
+                    return True
+            if is_singleton:
+                if t2 >= 2 and enrichment >= 0.90:
+                    return True
+                if t2 >= 2 and enrichment >= 0.50:
+                    if _fisher_exact_2x2(a_in, t1 - a_in, b_in, t2 - b_in) < 0.02:
+                        return True
+            else:
+                if t1 >= 3 and t2 >= 3 and enrichment >= 0.65:
+                    if _fisher_exact_2x2(a_in, t1 - a_in, b_in, t2 - b_in) < 0.005:
+                        return True
+        return False
+
+    def _merge_env_profiles(
+        dst_prof: dict[str, Counter[str]], src_prof: Mapping[str, Counter[str]]
+    ) -> None:
+        for vn, cnt in src_prof.items():
+            dst_prof[vn].update(cnt)
+
     for tid in ordered_taxa:
         raw_counts = seg_counts_by_taxon[tid]
         eff_counts: Counter[str] = Counter(raw_counts)
         if len(ordered_taxa) >= 2 and raw_counts:
-            t_prof = env_profiles_by_taxon[tid]
+            # Copy per-taxon profile map locally so chained folds (e.g. ỹ -> y -> u,
+            # ø̃ -> ø -> o) accumulate merged environment counts cleanly.
+            t_prof: dict[str, dict[str, Counter[str]]] = {
+                s: {vn: Counter(cnt) for vn, cnt in vmap.items()}
+                for s, vmap in env_profiles_by_taxon[tid].items()
+            }
             t_has_stress = taxon_has_stress_map[tid]
-            # Fold conditioned secondary length/palatalization splits (e.g. initial/penultimate/
-            # stressed V > Vː, push-chain a > æː, velar palatalization k > kʲ) into their primary
-            # base segment for internal conservatism scoring while preserving raw phoneme_entropy_bits.
-            for seg in sorted(raw_counts, key=lambda s: (raw_counts[s], s)):
+
+            # Pass 1: NFD combining-tilde vowel nasalization adjacent to $NASAL
+            # (runs BEFORE front-rounded harmony so ỹ -> y -> u and ø̃ -> ø -> o chain cleanly).
+            # Unconditioned VN > Ṽ coda-loss nasal vowels have ~0 adjacent-nasal enrichment and won't fold.
+            for seg in sorted(list(eff_counts), key=lambda s: (eff_counts[s], s)):
                 if seg not in eff_counts or eff_counts[seg] <= 0:
                     continue
-                if "ː" not in seg and "ʲ" not in seg:
+                if not is_vowel_segment(seg):
+                    continue
+                oral_base = _strip_combining_nasal_tilde(seg)
+                if oral_base is None or oral_base not in eff_counts:
                     continue
                 is_singleton = len(seg_taxa_presence[seg]) == 1
-                stripped_sec = seg.replace("ː", "").replace("ʲ", "")
+                e_base = t_prof.get(oral_base)
+                e_seg = t_prof.get(seg)
+                nasal_views = (("left_nasal", "N"), ("right_nasal", "N"))
+                is_cond = _is_view_enriched(
+                    e_base,
+                    e_seg,
+                    nasal_views,
+                    is_singleton=is_singleton,
+                    allow_complete_small_n2=True,
+                )
+                # Also fold singleton 1-token nasalized vowel (e.g. ũ=1 in L05) strictly when
+                # 100% adjacent to $NASAL and the oral base occurs outside nasal context.
+                if not is_cond and is_singleton and e_base and e_seg:
+                    for vn, cat in nasal_views:
+                        c1 = e_base.get(vn)
+                        c2 = e_seg.get(vn)
+                        if c1 and c2:
+                            t1 = sum(c1.values())
+                            t2 = sum(c2.values())
+                            if t2 == 1 and c2.get(cat, 0) == 1 and t1 >= 4 and (c1.get(cat, 0) / float(t1)) <= 0.35:
+                                is_cond = True
+                                break
+                if is_cond:
+                    eff_counts[oral_base] += eff_counts.pop(seg)
+                    if oral_base in t_prof and seg in t_prof:
+                        _merge_env_profiles(t_prof[oral_base], t_prof[seg])
+                    folded_splits_by_taxon[tid] += 1
+
+            # Pass 2: Front-rounded vowel harmony (y, ø, œ, ʏ, ɶ -> back-rounded or front-unrounded base)
+            # triggered by adjacent front vowel/palatal OR adjacent round vowel/labial glide.
+            for seg in sorted(list(eff_counts), key=lambda s: (eff_counts[s], s)):
+                if seg not in eff_counts or eff_counts[seg] <= 0:
+                    continue
+                plain_v = seg.replace("ː", "")
+                if plain_v not in _FRONT_ROUNDED_HARMONY_BASES:
+                    continue
+                is_singleton = len(seg_taxa_presence[seg]) == 1
+                cand_bases: list[str] = []
+                # Prefer stripping ː first if the short front-rounded vowel exists
+                if "ː" in seg and plain_v in eff_counts:
+                    cand_bases.append(plain_v)
+                for b in _FRONT_ROUNDED_HARMONY_BASES[plain_v]:
+                    b_cand = f"{b}ː" if ("ː" in seg and f"{b}ː" in eff_counts) else b
+                    if b_cand in eff_counts and b_cand != seg and b_cand not in cand_bases:
+                        cand_bases.append(b_cand)
+                harmony_views = (
+                    ("adj_vowel_front", "adj_front"),
+                    ("adj_vowel_round", "adj_round"),
+                )
+                for base in cand_bases:
+                    is_cond = _is_view_enriched(
+                        t_prof.get(base),
+                        t_prof.get(seg),
+                        harmony_views,
+                        is_singleton=is_singleton,
+                        allow_complete_small_n2=True,
+                    )
+                    if is_cond:
+                        eff_counts[base] += eff_counts.pop(seg)
+                        if base in t_prof and seg in t_prof:
+                            _merge_env_profiles(t_prof[base], t_prof[seg])
+                        folded_splits_by_taxon[tid] += 1
+                        break
+
+            # Pass 3: Secondary length (ː), palatalization (ʲ), and unitary palatal stops (c->k, ɟ->g).
+            for seg in sorted(list(eff_counts), key=lambda s: (eff_counts[s], s)):
+                if seg not in eff_counts or eff_counts[seg] <= 0:
+                    continue
+                is_length = "ː" in seg
+                is_pal_diac = "ʲ" in seg
+                unitary_base = _UNITARY_PALATAL_STOP_BASES.get(seg)
+                if not (is_length or is_pal_diac or unitary_base is not None):
+                    continue
+                is_singleton = len(seg_taxa_presence[seg]) == 1
                 candidate_bases: list[str] = []
-                if stripped_sec != seg and stripped_sec in eff_counts:
-                    candidate_bases.append(stripped_sec)
-                if is_singleton:
-                    for partner in sorted(
-                        split_candidates_by_taxon[tid].get(seg, ()),
-                        key=lambda p: (-raw_counts.get(p, 0), p),
-                    ):
-                        if partner in eff_counts and partner != seg and partner not in candidate_bases:
-                            candidate_bases.append(partner)
+                if is_length or is_pal_diac:
+                    stripped_sec = seg.replace("ː", "").replace("ʲ", "")
+                    if stripped_sec != seg and stripped_sec in eff_counts:
+                        candidate_bases.append(stripped_sec)
+                    if is_singleton:
+                        for partner in sorted(
+                            split_candidates_by_taxon[tid].get(seg, ()),
+                            key=lambda p: (-raw_counts.get(p, 0), p),
+                        ):
+                            if partner in eff_counts and partner != seg and partner not in candidate_bases:
+                                candidate_bases.append(partner)
+                elif unitary_base is not None and unitary_base in eff_counts:
+                    candidate_bases.append(unitary_base)
 
                 for base in candidate_bases:
-                    if is_singleton:
+                    if unitary_base is not None and not is_length and not is_pal_diac:
+                        # Unitary palatal stops c->k, ɟ->g fold ONLY on front-vowel enrichment.
+                        is_cond = _is_view_enriched(
+                            t_prof.get(base),
+                            t_prof.get(seg),
+                            (("right_front", "V_front"), ("left_front", "V_front")),
+                            is_singleton=is_singleton,
+                            allow_complete_small_n2=True,
+                        )
+                    elif is_singleton:
                         is_cond = _is_conditioned_split_in_taxon(
                             t_prof,
                             t_has_stress,
@@ -876,56 +1232,35 @@ def compute_child_conservatism_reports(
                             allow_complete_comp=True,
                         )
                     else:
-                        # For non-singleton secondary ː/ʲ (e.g. L02 initial-stressed V > Vː
-                        # when another sister has word-final CL -Vː), fold only on strict
-                        # stress / initial / penultimate / front-palatalization conditioning.
-                        is_cond = False
-                        e1 = t_prof.get(base)
-                        e2 = t_prof.get(seg)
-                        if e1 and e2:
-                            n1 = sum(e1["right_coarse"].values())
-                            n2 = sum(e2["right_coarse"].values())
-                            if n1 >= 3 and n2 >= 3:
-                                check_views = [
-                                    ("right_front", "V_front"),
-                                    ("left_front", "V_front"),
+                        # Non-singleton ː/ʲ: check front-vowel conditioning (allowing t2 >= 2
+                        # when 100% conditioned for ʲ) plus stress/initial/penultimate/final/#
+                        # conditioning for vocalic length ː.
+                        check_views: list[tuple[str, str]] = [
+                            ("right_front", "V_front"),
+                            ("left_front", "V_front"),
+                        ]
+                        if is_vowel_segment(base) and is_vowel_segment(seg):
+                            check_views.extend(
+                                [
+                                    ("initial_syllable", "init"),
+                                    ("penultimate_syllable", "penult"),
+                                    ("final_syllable", "final"),
+                                    ("right_coarse", "#"),
                                 ]
-                                if is_vowel_segment(base) and is_vowel_segment(seg):
-                                    check_views.extend(
-                                        [
-                                            ("initial_syllable", "init"),
-                                            ("penultimate_syllable", "penult"),
-                                        ]
-                                    )
-                                    if t_has_stress:
-                                        check_views.append(("stressed", "stressed"))
-                                for vn, cat in check_views:
-                                    c1 = e1.get(vn)
-                                    c2 = e2.get(vn)
-                                    if not c1 or not c2:
-                                        continue
-                                    t1 = sum(c1.values())
-                                    t2 = sum(c2.values())
-                                    if t1 < 3 or t2 < 3:
-                                        continue
-                                    a_in = c1.get(cat, 0)
-                                    b_in = c2.get(cat, 0)
-                                    # Require the derived secondary segment `seg` to be ENRICHED
-                                    # inside the conditioning environment (not depleted, which on
-                                    # disyllables would falsely match word-final lengthening as
-                                    # depleted in initial_syllable!).
-                                    enrichment = (b_in / float(t2)) - (a_in / float(t1))
-                                    if (
-                                        enrichment >= 0.65
-                                        and _fisher_exact_2x2(
-                                            a_in, t1 - a_in, b_in, t2 - b_in
-                                        )
-                                        < 0.005
-                                    ):
-                                        is_cond = True
-                                        break
+                            )
+                            if t_has_stress:
+                                check_views.append(("stressed", "stressed"))
+                        is_cond = _is_view_enriched(
+                            t_prof.get(base),
+                            t_prof.get(seg),
+                            check_views,
+                            is_singleton=False,
+                            allow_complete_small_n2=is_pal_diac,
+                        )
                     if is_cond:
                         eff_counts[base] += eff_counts.pop(seg)
+                        if base in t_prof and seg in t_prof:
+                            _merge_env_profiles(t_prof[base], t_prof[seg])
                         folded_splits_by_taxon[tid] += 1
                         break
         eff_phoneme_ent_by_taxon[tid] = _shannon_entropy(eff_counts)
@@ -1141,6 +1476,62 @@ def compute_child_conservatism_reports(
         if collapse >= 0.35:
             flags.append("contrast_collapse")
 
+        # Tone-aware conservatism flags & capped tonal-contrast bonus:
+        # 1. `tone_loss`: atonal sister (< 10% tonal forms) when strictly > 50% (and >= 2)
+        #    of sisters are genuinely tonal (>= 50% tonal forms, >= 2 tones, tone_ent >= 0.50),
+        #    GUARDED against flagging a conservative atonal sister that retains voiced stops
+        #    devoiced by tonogenesis in the tonal sisters.
+        # 2. `tone_split_explosion`: >= 2 tonal peers share a compact inventory (median <= 3),
+        #    taxon has >= 2 * median_peer_tones (and >= 4 tones), AND either a contour jump
+        #    (>= 0.25 vs peer median <= 0.05) OR onset-tone correlation (Fisher p < 0.01).
+        t_stat = tonal_stats_by_taxon[tid]
+        peer_t_stats = [tonal_stats_by_taxon[p] for p in ordered_taxa if p != tid]
+        tonal_peers = [
+            ps
+            for ps in peer_t_stats
+            if ps["tonal_form_rate"] >= 0.50 and ps["n_tones"] >= 2 and ps["tone_ent"] >= 0.50
+        ]
+        is_tone_loss = False
+        if (
+            len(peer_t_stats) >= 2
+            and t_stat["tonal_form_rate"] < 0.10
+            and len(tonal_peers) >= 2
+            and (len(tonal_peers) / float(len(peer_t_stats))) > 0.50
+        ):
+            med_peer_vstop = statistics.median(ps["voiced_stop_rate"] for ps in tonal_peers)
+            is_voiced_stop_conservator = (
+                t_stat["voiced_stop_rate"] >= 0.08 and med_peer_vstop < 0.03
+            )
+            if not is_voiced_stop_conservator:
+                is_tone_loss = True
+                flags.append("tone_loss")
+
+        is_tone_split_explosion = False
+        if t_stat["tonal_form_rate"] >= 0.50 and len(tonal_peers) >= 2:
+            med_peer_tones = statistics.median(ps["n_tones"] for ps in tonal_peers)
+            med_peer_contour = statistics.median(ps["contour_rate"] for ps in tonal_peers)
+            if (
+                med_peer_tones <= 3.0
+                and t_stat["n_tones"] >= max(4, int(math.ceil(2.0 * med_peer_tones)))
+                and (
+                    (t_stat["contour_rate"] >= 0.25 and med_peer_contour <= 0.05)
+                    or t_stat["onset_tone_corr_p"] < 0.01
+                )
+            ):
+                is_tone_split_explosion = True
+                flags.append("tone_split_explosion")
+
+        tonal_contrast_bonus = (
+            0.35 * min(1.5, t_stat["tone_ent"])
+            if (
+                t_stat["tonal_form_rate"] >= 0.50
+                and t_stat["n_tones"] >= 2
+                and not is_tone_split_explosion
+            )
+            else 0.0
+        )
+        tone_split_penalty = 0.45 if is_tone_split_explosion else 0.0
+
         # Product coda scale: jointly penalize apocope-exposed codas AND sparse secondary codas
         # (so open-syllable families and heavily apocopated sisters get ~0 bonus while true CVC gets 1.0).
         coda_apocope_scale = (
@@ -1175,9 +1566,11 @@ def compute_child_conservatism_reports(
             eff_p_ent
             + 0.85 * coda_apocope_scale * eff_c_ent
             + 0.45 * (m_c_eff + m_v_eff)
+            + tonal_contrast_bonus
             - 2.2 * collapse
             - 0.35 * len(flags)
             - anaptyxis_penalty
+            - tone_split_penalty
         )
         raw_scores[tid] = score
         drafts.append(

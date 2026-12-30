@@ -385,12 +385,13 @@ def test_live_run8_rev10_root_conservatism_demotes_l04_and_substance_critic_pass
     rep_by_id = {r.taxon_id: r for r in dossier.conservatism_reports}
 
     # L04's phoneme entropy drops from inflated 4.3859 -> 3.8157 and loses recommended_witness!
+    # With secondary-split folding (allophonic V > Ṽ / _ $NASAL on L08 and V > Vː / _ # on
+    # Proto_LongVowel), clean L05 takes recommended_witness while L04 stays demoted.
     assert rep_by_id["L04"].phoneme_entropy_bits == pytest.approx(3.8157, abs=1e-4)
     assert rep_by_id["L04"].unique_segment_count == 27
     assert rep_by_id["L04"].recommended_witness is False
-    assert rep_by_id["L08"].recommended_witness is True
-    assert rep_by_id["L08"].conservatism_score > rep_by_id["L04"].conservatism_score
-    assert rep_by_id["Proto_LongVowel"].conservatism_score > rep_by_id["L04"].conservatism_score
+    assert rep_by_id["L05"].recommended_witness is True
+    assert rep_by_id["L05"].conservatism_score > rep_by_id["L04"].conservatism_score
     # Non-L04 children are no longer penalized by L04's stress-split correspondence patterns
     assert rep_by_id["L08"].correspondence_collapse_ratio < 0.8578
     assert rep_by_id["Proto_LongVowel"].correspondence_collapse_ratio < 0.8810
@@ -403,21 +404,21 @@ def test_live_run8_rev10_root_conservatism_demotes_l04_and_substance_critic_pass
         for m in dossier.marginal_segment_profiles
     )
 
-    # substance_critic: selecting recommended_witness ('L08') passes with 0 eroding_residue_witness;
+    # substance_critic: selecting recommended_witness ('L05') passes with 0 eroding_residue_witness;
     # non-eroding 'L04' is demoted without bogus contrast_collapse, while apocopated 'L09'
-    # properly flags eroding_residue_witness recommending 'L08'.
-    asm_l08 = workspace_test_proto_assembly(
-        WorkspaceTestProtoAssemblyArgs(node_id="Root", residue_witness_child_id="L08"),
+    # properly flags eroding_residue_witness recommending 'L05'.
+    asm_l05 = workspace_test_proto_assembly(
+        WorkspaceTestProtoAssemblyArgs(node_id="Root", residue_witness_child_id="L05"),
         ws10,
-        "call_asm_l08",
+        "call_asm_l05",
     )
-    adv_l08 = evaluate_node_substance_v2_advisories(
+    adv_l05 = evaluate_node_substance_v2_advisories(
         ws10,
         "Root",
-        hyp_record=ws10._node_hypotheses[asm_l08.hypothesis_id],
-        unaccounted_column_rate=asm_l08.unaccounted_column_rate,
+        hyp_record=ws10._node_hypotheses[asm_l05.hypothesis_id],
+        unaccounted_column_rate=asm_l05.unaccounted_column_rate,
     )
-    assert not any("eroding_residue_witness" in a for a in adv_l08)
+    assert not any("eroding_residue_witness" in a for a in adv_l05)
 
     asm_l09 = workspace_test_proto_assembly(
         WorkspaceTestProtoAssemblyArgs(node_id="Root", residue_witness_child_id="L09"),
@@ -430,7 +431,7 @@ def test_live_run8_rev10_root_conservatism_demotes_l04_and_substance_critic_pass
         hyp_record=ws10._node_hypotheses[asm_l09.hypothesis_id],
         unaccounted_column_rate=asm_l09.unaccounted_column_rate,
     )
-    assert any("eroding_residue_witness" in a and "'L08'" in a for a in adv_l09)
+    assert any("eroding_residue_witness" in a and "'L05'" in a for a in adv_l09)
 
 
 # =============================================================================

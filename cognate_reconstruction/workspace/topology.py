@@ -4760,27 +4760,51 @@ def _detect_lost_trigger_witnesses(
        specifically clustered after stem consonants where peers end in ``C#``) rather than
        diverse unpredictable lexical final vowels.
     """
+    from cognate_reconstruction.phonology.conservatism import (
+        _clean_non_tone,
+        _is_predictable_paragoge_peer,
+    )
     from cognate_reconstruction.phonology.features import segment_matches_builtin_class
 
     obstruent_coda_rate_by_taxon: dict[str, float] = {}
+    predictable_paragoge_by_taxon: dict[str, bool] = {}
+    active_taxon_ids: set[str] = set()
     if active_forms:
         by_tid_segs: dict[str, list[tuple[str, ...]]] = defaultdict(list)
+        by_tid_clean: dict[str, list[tuple[str, ...]]] = defaultdict(list)
         for af in active_forms:
             if af.segments:
+                active_taxon_ids.add(af.taxon_id)
                 by_tid_segs[af.taxon_id].append(af.segments)
+                cleaned = _clean_non_tone(af.segments)
+                if cleaned:
+                    by_tid_clean[af.taxon_id].append(cleaned)
         for tid, seg_list in by_tid_segs.items():
             obs_codas = sum(
                 1 for segs in seg_list if segment_matches_builtin_class(segs[-1], "OBSTRUENT")
             )
             obstruent_coda_rate_by_taxon[tid] = obs_codas / float(len(seg_list))
+            predictable_paragoge_by_taxon[tid] = _is_predictable_paragoge_peer(
+                by_tid_clean.get(tid, ())
+            )
+
+    pattern_taxa: set[str] = set()
+    for pat in patterns:
+        pattern_taxa.update(pat.reflexes.keys())
+    total_active_taxa = max(len(active_taxon_ids), len(pattern_taxa), 1)
+    max_paragoge_group_size = max(1, total_active_taxa // 2)
 
     lost_triggers: list[dict[str, Any]] = []
-    # Populate across ALL single-survivor word-edge [V, None, ...] patterns (including 2-taxon
-    # len(null_taxa) == 1) so 2-taxon diverse lexical vowel retention is NEVER blindly flagged!
-    solo_edge_vowel_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    solo_echo_hits: Counter[str] = Counter()
-    solo_echo_total: Counter[str] = Counter()
-    raw_entries: list[tuple[dict[str, Any], bool, str | None, str | None, int, int]] = []
+    # Track per-taxon word-edge vowel distributions across single-taxon and minority
+    # multi-taxon [V, None, ...] patterns (1 <= len(non_null_taxa) <= max(1, total // 2))
+    # so uniform/echo paragogic clades are discounted while diverse-vowel retention is preserved.
+    edge_vowel_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    edge_echo_hits: Counter[str] = Counter()
+    edge_echo_total: Counter[str] = Counter()
+    # raw_entries holds (entry, is_edge_candidate, per_taxon_vowel, per_taxon_echo)
+    raw_entries: list[
+        tuple[dict[str, Any], bool, dict[str, str], dict[str, tuple[int, int]]]
+    ] = []
 
     for pat in patterns:
         if pat.support < 2:
@@ -4803,54 +4827,72 @@ def _detect_lost_trigger_witnesses(
             if (del_final_hits / float(len(pat.witnesses))) < 0.70:
                 continue
 
-        is_solo_edge_candidate = False
-        solo_taxon: str | None = None
-        solo_vowel: str | None = None
-        pat_echo_hits = 0
-        pat_echo_total = 0
-        if len(non_null_taxa) == 1 and len(non_null_vals) == 1 and pat.witnesses:
-            solo_taxon = next(iter(non_null_taxa))
-            solo_vowel = next(iter(non_null_vals))
+        preserved_vowel_by_taxon = {
+            t: str(pat.reflexes[t]) for t in non_null_taxa if pat.reflexes[t] is not None
+        }
+        is_edge_candidate = False
+        per_taxon_echo: dict[str, tuple[int, int]] = {}
+        if (
+            1 <= len(non_null_taxa) <= max_paragoge_group_size
+            and len(null_taxa) >= len(non_null_taxa)
+            and len(non_null_vals) <= 2
+            and pat.witnesses
+        ):
             n_w = float(len(pat.witnesses))
-            after_c_final = 0
-            before_c_init = 0
-            peer_c_final_hits = 0
-            for w in pat.witnesses:
-                ltok = w.left_context.get(solo_taxon, "#")
-                rtok = w.right_context.get(solo_taxon, "#")
-                if rtok == "#" and ltok != "#" and not _is_vowel(ltok):
-                    after_c_final += 1
-                    pv = w.prev_vowel.get(solo_taxon)
-                    if pv is not None:
-                        pat_echo_total += 1
-                        if _norm_tok(pv) == _norm_tok(solo_vowel):
-                            pat_echo_hits += 1
-                    if any(
-                        w.right_context.get(dt, "#") == "#"
-                        and w.left_context.get(dt, "#") != "#"
-                        and not _is_vowel(w.left_context.get(dt, "#"))
-                        for dt in null_taxa
-                    ):
-                        peer_c_final_hits += 1
-                elif ltok == "#" and rtok != "#" and not _is_vowel(rtok):
-                    before_c_init += 1
+            all_taxa_edge_shaped = True
+            taxon_after_c_flag: dict[str, bool] = {}
+            for pres_t in sorted(non_null_taxa):
+                t_val = preserved_vowel_by_taxon[pres_t]
+                after_c_final = 0
+                before_c_init = 0
+                peer_c_final_hits = 0
+                t_eh = 0
+                t_et = 0
+                for w in pat.witnesses:
+                    ltok = w.left_context.get(pres_t, "#")
+                    rtok = w.right_context.get(pres_t, "#")
+                    if rtok == "#" and ltok != "#" and not _is_vowel(ltok):
+                        after_c_final += 1
+                        pv = w.prev_vowel.get(pres_t)
+                        if pv is not None:
+                            t_et += 1
+                            if _norm_tok(pv) == _norm_tok(t_val):
+                                t_eh += 1
+                        if any(
+                            w.right_context.get(dt, "#") == "#"
+                            and w.left_context.get(dt, "#") != "#"
+                            and not _is_vowel(w.left_context.get(dt, "#"))
+                            for dt in null_taxa
+                        ):
+                            peer_c_final_hits += 1
+                    elif ltok == "#" and rtok != "#" and not _is_vowel(rtok):
+                        before_c_init += 1
 
-            is_after_c_paragoge_shape = (
-                (after_c_final / n_w) >= 0.70 and (peer_c_final_hits / n_w) >= 0.65
-            )
-            is_before_c_prothesis_shape = (before_c_init / n_w) >= 0.70
-            if is_after_c_paragoge_shape or is_before_c_prothesis_shape:
-                is_solo_edge_candidate = True
-                solo_edge_vowel_counts[solo_taxon][solo_vowel] += pat.support
-                if is_after_c_paragoge_shape:
-                    solo_echo_hits[solo_taxon] += pat_echo_hits
-                    solo_echo_total[solo_taxon] += pat_echo_total
+                is_after_c = (
+                    (after_c_final / n_w) >= 0.70 and (peer_c_final_hits / n_w) >= 0.65
+                )
+                is_before_c = (before_c_init / n_w) >= 0.70
+                if not (is_after_c or is_before_c):
+                    all_taxa_edge_shaped = False
+                    break
+                taxon_after_c_flag[pres_t] = is_after_c
+                per_taxon_echo[pres_t] = (t_eh, t_et)
+
+            if all_taxa_edge_shaped:
+                is_edge_candidate = True
+                for pres_t, t_val in preserved_vowel_by_taxon.items():
+                    edge_vowel_counts[pres_t][t_val] += pat.support
+                    if taxon_after_c_flag.get(pres_t, False):
+                        t_eh, t_et = per_taxon_echo[pres_t]
+                        edge_echo_hits[pres_t] += t_eh
+                        edge_echo_total[pres_t] += t_et
 
         entry = {
             "pattern_id": pat.pattern_id,
             "support": pat.support,
             "deleted_taxa": null_taxa,
             "preserved_taxa": non_null_taxa,
+            "preserved_vowel_by_taxon": preserved_vowel_by_taxon,
             "deleted_segments": sorted(non_null_vals),
             "paragoge_apocope_symmetric": False,
             "description": (
@@ -4860,32 +4902,66 @@ def _detect_lost_trigger_witnesses(
             ),
         }
         raw_entries.append(
-            (entry, is_solo_edge_candidate, solo_taxon, solo_vowel, pat_echo_hits, pat_echo_total)
+            (entry, is_edge_candidate, preserved_vowel_by_taxon, per_taxon_echo)
         )
 
-    for entry, is_solo_edge, solo_taxon, solo_vowel, pat_eh, pat_et in raw_entries:
-        if is_solo_edge and solo_taxon is not None and solo_vowel is not None:
-            v_counts = solo_edge_vowel_counts.get(solo_taxon)
-            total_solo = sum(v_counts.values()) if v_counts else 0
-            obs_coda_rate = obstruent_coda_rate_by_taxon.get(solo_taxon, 0.0)
-            if total_solo >= 3 and obs_coda_rate <= 0.25 and v_counts:
-                top_share = v_counts[solo_vowel] / float(total_solo)
-                is_uniform_paragoge = top_share >= 0.75
-                taxon_et = solo_echo_total.get(solo_taxon, 0)
+    for entry, is_edge_cand, pres_v_map, per_t_echo in raw_entries:
+        if is_edge_cand and pres_v_map:
+            n_distinct_vals = len(set(pres_v_map.values()))
+            all_confirmed = True
+            any_echo = False
+            any_uniform = False
+            for pres_t, t_val in pres_v_map.items():
+                obs_coda_rate = obstruent_coda_rate_by_taxon.get(pres_t, 0.0)
+                if obs_coda_rate > 0.25:
+                    all_confirmed = False
+                    break
+                v_counts = edge_vowel_counts.get(pres_t)
+                total_edge = sum(v_counts.values()) if v_counts else 0
+                top_share = (
+                    (v_counts[t_val] / float(total_edge))
+                    if (v_counts and total_edge > 0)
+                    else 0.0
+                )
+                is_uniform = total_edge >= 3 and top_share >= 0.75
+                taxon_et = edge_echo_total.get(pres_t, 0)
                 taxon_echo_share = (
-                    (solo_echo_hits.get(solo_taxon, 0) / float(taxon_et)) if taxon_et > 0 else 0.0
+                    (edge_echo_hits.get(pres_t, 0) / float(taxon_et))
+                    if taxon_et > 0
+                    else 0.0
                 )
+                pat_eh, pat_et = per_t_echo.get(pres_t, (0, 0))
                 pat_echo_share = (pat_eh / float(pat_et)) if pat_et > 0 else 0.0
-                is_echo_paragoge = (
-                    taxon_et >= 3 and taxon_echo_share >= 0.75 and pat_et >= 1 and pat_echo_share >= 0.75
+                is_echo = (
+                    taxon_et >= 3
+                    and taxon_echo_share >= 0.75
+                    and pat_et >= 1
+                    and pat_echo_share >= 0.75
                 )
-                if is_uniform_paragoge or is_echo_paragoge:
-                    entry["paragoge_apocope_symmetric"] = True
-                    kind = "echo-vowel" if (is_echo_paragoge and not is_uniform_paragoge) else "uniform"
-                    entry["description"] += (
-                        f" [discounted: single-taxon {kind} word-edge vowel is "
-                        "paragoge/apocope-symmetric]"
-                    )
+                is_paragoge_peer = predictable_paragoge_by_taxon.get(pres_t, False)
+                if n_distinct_vals >= 2:
+                    # Two distinct vowels across the clade require each taxon to be
+                    # individually confirmed uniform-paragogic (never mixed lexical vowels).
+                    if not (is_uniform or is_paragoge_peer):
+                        all_confirmed = False
+                        break
+                    any_uniform = True
+                else:
+                    if not (is_uniform or is_echo or is_paragoge_peer):
+                        all_confirmed = False
+                        break
+                    if is_echo and not is_uniform:
+                        any_echo = True
+                    else:
+                        any_uniform = True
+            if all_confirmed:
+                entry["paragoge_apocope_symmetric"] = True
+                scope = "single-taxon" if len(pres_v_map) == 1 else "multi-taxon"
+                kind = "echo-vowel" if (any_echo and not any_uniform) else "uniform"
+                entry["description"] += (
+                    f" [discounted: {scope} {kind} word-edge vowel is "
+                    "paragoge/apocope-symmetric]"
+                )
         lost_triggers.append(entry)
     return lost_triggers
 
@@ -5053,17 +5129,52 @@ def diagnose_root_asymmetries(
         _collect_leaves(c_root)
         return c_children, c_root, leaves_under
 
+    # Identify confirmed paragogic taxa (uniform/echo paragoge with low obstruent codas
+    # or confirmed in paragoge_apocope_symmetric patterns) so mixed patterns (e.g. paragogic
+    # passengers riding alongside a single non-paragogic taxon) strip those passengers cleanly.
+    from cognate_reconstruction.phonology.conservatism import (
+        _clean_non_tone,
+        _is_predictable_paragoge_peer,
+    )
+    from cognate_reconstruction.phonology.features import segment_matches_builtin_class
+
+    confirmed_paragogic_set: set[str] = set()
+    for lt in lost_triggers:
+        if lt.get("paragoge_apocope_symmetric", False):
+            confirmed_paragogic_set.update(lt["preserved_taxa"])
+    if active_forms:
+        _by_tid_raw: dict[str, list[tuple[str, ...]]] = defaultdict(list)
+        _by_tid_clean: dict[str, list[tuple[str, ...]]] = defaultdict(list)
+        for af in active_forms:
+            if af.segments:
+                _by_tid_raw[af.taxon_id].append(af.segments)
+                cleaned = _clean_non_tone(af.segments)
+                if cleaned:
+                    _by_tid_clean[af.taxon_id].append(cleaned)
+        for tid, seg_list in _by_tid_raw.items():
+            obs_rate = sum(
+                1 for segs in seg_list if segment_matches_builtin_class(segs[-1], "OBSTRUENT")
+            ) / float(len(seg_list))
+            if obs_rate <= 0.25 and _is_predictable_paragoge_peer(_by_tid_clean.get(tid, ())):
+                confirmed_paragogic_set.add(tid)
+    confirmed_paragogic_taxa = frozenset(confirmed_paragogic_set)
+
     # Precompute distinct non-symmetric final-vowel types preserved per lone-survivor taxon
-    # so single-vowel partial-coverage lone survivors cannot fire an unconditioned epenthesis veto,
-    # while diverse-vowel lone survivors (e.g. -a/-i/-u) retain full apocope polarity.
+    # (after stripping confirmed_paragogic_taxa passengers) so single-vowel partial-coverage
+    # lone survivors cannot fire an unconditioned epenthesis veto, while diverse-vowel lone
+    # survivors (e.g. -a/-i/-u) retain full apocope polarity.
     lone_survivor_vowel_types: dict[str, set[str]] = defaultdict(set)
     for lt in lost_triggers:
         if lt.get("paragoge_apocope_symmetric", False):
             continue
-        lt_pres = lt["preserved_taxa"]
-        if len(lt_pres) == 1:
-            solo_t = next(iter(lt_pres))
-            lone_survivor_vowel_types[solo_t].update(lt["deleted_segments"])
+        lt_pres_non_para = lt["preserved_taxa"] - confirmed_paragogic_taxa
+        if len(lt_pres_non_para) == 1:
+            solo_t = next(iter(lt_pres_non_para))
+            pres_v_map = lt.get("preserved_vowel_by_taxon")
+            if isinstance(pres_v_map, Mapping) and solo_t in pres_v_map:
+                lone_survivor_vowel_types[solo_t].add(str(pres_v_map[solo_t]))
+            else:
+                lone_survivor_vowel_types[solo_t].update(lt["deleted_segments"])
 
     scored_candidates: list[dict[str, Any]] = []
     for cand in candidates:
@@ -5176,9 +5287,12 @@ def diagnose_root_asymmetries(
                 idx for idx, st in enumerate(lt_parts) if st & lt_pres
             ]
             lt_w = math.log2(1.0 + lt["support"])
+            remaining_non_para_pres = lt_pres - confirmed_paragogic_taxa
             if len(del_subtrees) >= 2 and len(pres_subtrees) == 1:
-                if len(lt_pres) == 1:
-                    solo_t = next(iter(lt_pres))
+                if not remaining_non_para_pres:
+                    continue
+                if len(remaining_non_para_pres) == 1:
+                    solo_t = next(iter(remaining_non_para_pres))
                     if len(lone_survivor_vowel_types.get(solo_t, ())) < 2:
                         continue
                 lost_trigger_score -= 8.0 * lt_w
@@ -5192,6 +5306,8 @@ def diagnose_root_asymmetries(
                 and len(del_subtrees) == 1
                 and (set(pres_subtrees) - set(del_subtrees))
             ):
+                if not remaining_non_para_pres:
+                    continue
                 lca_del = _find_lca(lt_del)
                 if leaves_under.get(lca_del, frozenset()) & lt_pres:
                     continue
