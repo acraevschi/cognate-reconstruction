@@ -335,6 +335,7 @@ class TestCladeConsistencyResult(WorkbenchModel):
     conflicting_witness_total: int = Field(default=0, ge=0)
     conflicting_weighted_score: float = 0.0
     net_weighted_score: float = 0.0
+    symplesiomorphy_retention_warning: str | None = None
     chronology_prefix_violations: tuple[dict[str, Any], ...] = ()
     alternative_clade_suggestions: tuple[dict[str, Any], ...] = ()
 
@@ -483,6 +484,9 @@ def test_clade_consistency_tool(
         conflicting_witness_total=payload["conflicting_witness_total"],
         conflicting_weighted_score=payload["conflicting_weighted_score"],
         net_weighted_score=payload.get("net_weighted_score", 0.0),
+        symplesiomorphy_retention_warning=payload.get(
+            "symplesiomorphy_retention_warning"
+        ),
         chronology_prefix_violations=tuple(payload["chronology_prefix_violations"]),
         alternative_clade_suggestions=tuple(payload["alternative_clade_suggestions"]),
     )

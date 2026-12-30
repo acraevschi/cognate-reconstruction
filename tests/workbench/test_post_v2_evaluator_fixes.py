@@ -1900,12 +1900,29 @@ def test_live_replay_runs_1_to_5_invariants_and_deltas() -> None:
 
         if label == "Run1":
             # Atonal run with zero false-clade duplicates: 100% bit-for-bit JSON identical
-            # except for the 8 spurious cross-stress-policy restamping pairs eliminated by
-            # tightening `_is_prosody_or_tone_coupled` (`environment_prosodic_anchor != "any"`).
+            # except for:
+            # - the 8 spurious cross-stress-policy restamping pairs eliminated by
+            #   tightening `_is_prosody_or_tone_coupled` (`environment_prosodic_anchor != "any"`),
+            # - the 7 live `source_core_concept_id` + `concept_id` semantic_shift events
+            #   previously missed by the old key-name bug (FN 87 -> 94), plus the additive
+            #   `strict_cross_concept_shift` and `neutral_t0_identical_pair_count` fields.
             assert nr.interacting_pair_count == 159
             new_json = json.loads(new_report.model_dump_json())
             expected_old = json.loads(json.dumps(old_report))
             expected_old["rules_chronology"]["interacting_pair_count"] = 159
+            run1_shift_prf = {
+                "precision": 1.0,
+                "recall": 3 / 97,
+                "f1": (2 * 1.0 * (3 / 97)) / (1.0 + (3 / 97)),
+                "true_positives": 3,
+                "false_positives": 0,
+                "false_negatives": 94,
+            }
+            expected_old["cognacy_morphology_orthography"]["cross_concept_shift"] = run1_shift_prf
+            expected_old["cognacy_morphology_orthography"]["strict_cross_concept_shift"] = dict(
+                run1_shift_prf
+            )
+            expected_old["cognacy_morphology_orthography"]["neutral_t0_identical_pair_count"] = 0
             assert new_json == expected_old
         elif label == "Run3":
             # Tonal run lifts CoalF1 and CRS cleanly above pre-Fix-5 baseline (0.31614) while keeping interacting pairs clean (47 after eliminating 1 spurious sandhi-config restamping pair)
