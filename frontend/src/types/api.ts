@@ -529,6 +529,9 @@ export interface DatasetInspectRequest {
 export interface DatasetVarietyStatDTO {
   taxon_id: string;
   name: string | null;
+  glottocode?: string | null;
+  is_historical?: boolean;
+  looks_like_proto?: boolean;
   form_count: number;
   concept_count: number;
 }
@@ -567,6 +570,7 @@ export interface DatasetInspectResponse {
   info_message?: string | null;
   total_available_taxa: number;
   total_available_concepts: number;
+  auto_excluded_proto_taxa?: string[];
   varieties: DatasetVarietyStatDTO[];
   top_shared_concepts: DatasetConceptStatDTO[];
   preview_taxa: string[];

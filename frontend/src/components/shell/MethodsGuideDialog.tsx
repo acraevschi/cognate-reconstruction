@@ -32,6 +32,23 @@ export function MethodsGuideDialog({ open, onClose }: MethodsGuideDialogProps) {
     }
   }, [open]);
 
+  // Ensure Escape ALWAYS closes the dialog cleanly (capture-phase keydown complements
+  // native `<dialog onCancel>` so search-input focus/value never swallows Escape).
+  useEffect(() => {
+    if (!open) return;
+    const handleEscapeKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleEscapeKey, true);
+    return () => {
+      window.removeEventListener("keydown", handleEscapeKey, true);
+    };
+  }, [open, onClose]);
+
   const handleDialogClick = (e: MouseEvent<HTMLDialogElement>) => {
     const dialog = dialogRef.current;
     if (!dialog || "closedBy" in HTMLDialogElement.prototype) return;
@@ -115,13 +132,24 @@ export function MethodsGuideDialog({ open, onClose }: MethodsGuideDialogProps) {
           <div className="flex items-center gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1.5 focus-within:border-[var(--accent-focus)]">
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--fg-subtle)]" aria-hidden="true" />
             <input
-              type="search"
+              type="text"
+              role="searchbox"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search methods by name, topic, or metric (e.g. polarize, borrowings, root)…"
               aria-label="Search methods guide"
               className="w-full bg-transparent text-[12.5px] text-[var(--fg)] placeholder:text-[var(--fg-subtle)] focus:outline-none"
             />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                aria-label="Clear search"
+                className="rounded p-0.5 text-[var(--fg-subtle)] hover:text-[var(--fg)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Method categories">

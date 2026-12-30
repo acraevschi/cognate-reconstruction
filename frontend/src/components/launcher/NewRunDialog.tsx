@@ -36,6 +36,10 @@ import type {
   ProviderStatusItem,
 } from "@/types/api";
 import { CustomFormatConverterDrawer } from "./CustomFormatConverterDrawer";
+import {
+  computeInitialSelectedTaxa,
+  DatasetLanguageSelector,
+} from "./DatasetLanguageSelector";
 import { DatasetPreviewPanel } from "./DatasetPreviewPanel";
 import { LocalDatasetPicker, type LocalDatasetSelection } from "./LocalDatasetPicker";
 import { UploadDropzone } from "./UploadDropzone";
@@ -193,9 +197,13 @@ export function NewRunDialog({
   onRunCreated,
 }: NewRunDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const scrollBodyRef = useRef<HTMLDivElement>(null);
   const modelPickerRef = useRef<HTMLDivElement>(null);
+  const modelInputWrapRef = useRef<HTMLDivElement>(null);
   const modelsAbortRef = useRef<AbortController | null>(null);
   const statusAbortRef = useRef<AbortController | null>(null);
+  const directInspectAbortRef = useRef<AbortController | null>(null);
+  const directInspectSeqRef = useRef(0);
   const titleId = useId();
   const statusId = useId();
 
@@ -226,6 +234,7 @@ export function NewRunDialog({
   const [providerId, setProviderId] = useState<ProviderChoiceId>("anthropic");
   const [modelInput, setModelInput] = useState<string>("claude-sonnet-4-5");
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
+  const [modelDropdownPlacement, setModelDropdownPlacement] = useState<"down" | "up">("down");
   const [apiBase, setApiBase] = useState("");
   const [sessionApiKey, setSessionApiKey] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
@@ -294,9 +303,26 @@ export function NewRunDialog({
     };
   }, []);
 
-  // Close model dropdown on outside click
+  // Close model dropdown on outside click & compute smart placement (flip up near modal footer)
   useEffect(() => {
     if (!modelDropdownOpen) return;
+    const updatePlacement = () => {
+      const inputEl = modelInputWrapRef.current;
+      if (!inputEl) return;
+      const inputRect = inputEl.getBoundingClientRect();
+      const scrollRect = scrollBodyRef.current?.getBoundingClientRect();
+      const bottomBound = scrollRect?.bottom ?? window.innerHeight;
+      const topBound = scrollRect?.top ?? 0;
+      const spaceBelow = bottomBound - inputRect.bottom;
+      const spaceAbove = inputRect.top - topBound;
+      if (spaceBelow < 248 && spaceAbove > spaceBelow) {
+        setModelDropdownPlacement("up");
+      } else {
+        setModelDropdownPlacement("down");
+      }
+    };
+    updatePlacement();
+
     const onDocClick = (e: globalThis.MouseEvent) => {
       if (
         modelPickerRef.current &&
@@ -305,9 +331,26 @@ export function NewRunDialog({
         setModelDropdownOpen(false);
       }
     };
+    const scrollEl = scrollBodyRef.current;
     document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
-  }, [modelDropdownOpen]);
+    scrollEl?.addEventListener("scroll", updatePlacement, { passive: true });
+    window.addEventListener("resize", updatePlacement, { passive: true });
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      scrollEl?.removeEventListener("scroll", updatePlacement);
+      window.removeEventListener("resize", updatePlacement);
+    };
+  }, [modelDropdownOpen, liveModels.length]);
+
+  // Abort any in-flight direct upload/converted inspect on unmount or dialog close
+  useEffect(() => {
+    if (!open) {
+      directInspectAbortRef.current?.abort();
+    }
+    return () => {
+      directInspectAbortRef.current?.abort();
+    };
+  }, [open]);
 
   // Fetch provider status (`GET /api/providers/status`)
   const loadProviderStatus = useCallback(async (refresh = false) => {
@@ -686,16 +729,20 @@ export function NewRunDialog({
   };
 
   const handleDatasetUploaded = (res: DatasetUploadResponse | null) => {
+    directInspectAbortRef.current?.abort();
     setDatasetUpload(res);
     setInspectLoading(false);
     if (!res) {
       setDatasetPath(null);
       setInspect(null);
+      setSelectedTaxa(null);
+      setSelectedConcepts(null);
+      setTopKConcepts(null);
       return;
     }
-    setDatasetPath(res.staged_path);
+    setDatasetPath(res.inspect?.dataset_path || res.staged_path);
     setInspect(res.inspect);
-    setSelectedTaxa(null);
+    setSelectedTaxa(computeInitialSelectedTaxa(res.inspect));
     setSelectedConcepts(null);
     setTopKConcepts(null);
     setInspectError(res.errors.length > 0 ? res.errors.join(" ") : null);
@@ -720,9 +767,10 @@ export function NewRunDialog({
     datasetPath: string;
     inspect: DatasetInspectResponse | null;
   }) => {
+    directInspectAbortRef.current?.abort();
     setDatasetPath(payload.datasetPath);
     setInspect(payload.inspect);
-    setSelectedTaxa(null);
+    setSelectedTaxa(computeInitialSelectedTaxa(payload.inspect));
     setSelectedConcepts(null);
     setTopKConcepts(null);
     setInspectError(null);
@@ -739,6 +787,65 @@ export function NewRunDialog({
         : "Using converted dataset.",
     );
   };
+
+  // AbortController-protected inspect handler for uploaded / converted datasets
+  const handleDirectSubsetterApply = useCallback(
+    async (opts: {
+      taxa: string[] | null;
+      concepts: string[] | null;
+      topK: number | null;
+    }) => {
+      if (!datasetPath) return;
+      directInspectAbortRef.current?.abort();
+      const controller = new AbortController();
+      directInspectAbortRef.current = controller;
+      const seq = ++directInspectSeqRef.current;
+
+      setInspectLoading(true);
+      setInspectError(null);
+      try {
+        const res = await apiClient.inspectDataset(
+          {
+            dataset_path: datasetPath,
+            include_paradigms: includeParadigms,
+            paradigms_path: effectiveParadigmsPath,
+            selected_taxa: opts.taxa && opts.taxa.length > 0 ? opts.taxa : null,
+            selected_concepts:
+              opts.concepts && opts.concepts.length > 0 ? opts.concepts : null,
+            top_k_concepts: opts.topK,
+            hierarchical_threshold: hierarchicalThreshold,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || seq !== directInspectSeqRef.current) return;
+        const resolvedTaxa =
+          opts.taxa !== null ? opts.taxa : computeInitialSelectedTaxa(res);
+        setInspect(res);
+        setSelectedTaxa(resolvedTaxa);
+        setSelectedConcepts(opts.concepts);
+        setTopKConcepts(opts.topK);
+        setLiveAnnouncement(
+          res.valid
+            ? `Validated ${res.dataset_id}: ${res.taxon_count} taxa, ${res.concept_count} concepts.`
+            : `Validation issues detected for ${res.dataset_id}.`,
+        );
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          seq !== directInspectSeqRef.current ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setInspectError(err instanceof ApiError ? err.detail : String(err));
+      } finally {
+        if (!controller.signal.aborted && seq === directInspectSeqRef.current) {
+          setInspectLoading(false);
+        }
+      }
+    },
+    [datasetPath, effectiveParadigmsPath, hierarchicalThreshold, includeParadigms],
+  );
 
   const validateAndBuildPriors = (): {
     priors: Record<string, unknown> | null;
@@ -840,6 +947,11 @@ export function NewRunDialog({
             ? "none"
             : reasoningEffort;
 
+      const effectiveLaunchTaxa =
+        selectedTaxa && selectedTaxa.length > 0
+          ? selectedTaxa
+          : computeInitialSelectedTaxa(inspect);
+
       const res = await apiClient.createRun({
         dataset_path: datasetPath!,
         run_name: runName.trim() || null,
@@ -855,7 +967,10 @@ export function NewRunDialog({
         hierarchical_threshold: hierarchicalThreshold,
         max_turns: parsedMaxTurns,
         max_cost_usd: parsedMaxCost,
-        selected_taxa: selectedTaxa && selectedTaxa.length > 0 ? selectedTaxa : null,
+        selected_taxa:
+          effectiveLaunchTaxa && effectiveLaunchTaxa.length > 0
+            ? effectiveLaunchTaxa
+            : null,
         selected_concepts:
           selectedConcepts && selectedConcepts.length > 0 ? selectedConcepts : null,
         partial_priors: priors,
@@ -943,7 +1058,10 @@ export function NewRunDialog({
           </div>
 
           {/* Scrollable content */}
-          <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          <div
+            ref={scrollBodyRef}
+            className="flex-1 space-y-4 overflow-y-auto px-5 pt-4 pb-8"
+          >
             {/* Screen-reader polite live region */}
             <div id={statusId} role="status" aria-live="polite" className="visually-hidden">
               {liveAnnouncement}
@@ -1044,6 +1162,26 @@ export function NewRunDialog({
                   onUseConvertedDataset={handleUseConverted}
                 />
               )}
+
+              {/* Always-available Language Selector for Uploaded / Converted datasets (> 2 taxa) */}
+              {sourceTab !== "local" &&
+                inspect &&
+                datasetPath &&
+                inspect.dataset_path === datasetPath &&
+                (inspect.varieties.length > 2 ||
+                  Boolean(inspect.needs_taxon_selection) ||
+                  inspect.total_available_taxa > 15 ||
+                  inspect.total_available_concepts > 300) && (
+                  <DatasetLanguageSelector
+                    inspect={inspect}
+                    selectedTaxa={selectedTaxa}
+                    selectedConcepts={selectedConcepts}
+                    topKConcepts={topKConcepts}
+                    onApplySelection={(opts) => {
+                      void handleDirectSubsetterApply(opts);
+                    }}
+                  />
+                )}
 
               {fieldErrors.dataset && (
                 <p className="text-[11.5px] text-[var(--error)]" role="alert">
@@ -1213,7 +1351,7 @@ export function NewRunDialog({
                     </div>
                   </div>
 
-                  <div className="relative flex items-center">
+                  <div className="relative flex items-center" ref={modelInputWrapRef}>
                     <input
                       id="new-run-model"
                       type="text"
@@ -1226,7 +1364,11 @@ export function NewRunDialog({
                         if (liveModels.length > 0) setModelDropdownOpen(true);
                       }}
                       onKeyDown={(e) => {
-                        if (e.key === "Escape") setModelDropdownOpen(false);
+                        if (e.key === "Escape" && modelDropdownOpen) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setModelDropdownOpen(false);
+                        }
                         if (e.key === "ArrowDown" && liveModels.length > 0) {
                           setModelDropdownOpen(true);
                         }
@@ -1265,72 +1407,77 @@ export function NewRunDialog({
                         />
                       </button>
                     )}
-                  </div>
 
-                  {/* Live Searchable Model Dropdown Menu */}
-                  {modelDropdownOpen && liveModels.length > 0 && (
-                    <div
-                      role="listbox"
-                      aria-label={`Live models for ${activeProvider.label}`}
-                      className="absolute z-40 mt-1 max-h-56 w-full overflow-y-auto rounded-md border border-[var(--border-strong)] bg-[var(--surface)] py-1 shadow-xl"
-                    >
-                      {filteredModels.length === 0 ? (
-                        <div className="px-2.5 py-2 text-[11px] text-[var(--fg-muted)]">
-                          No listed models match &ldquo;{modelInput}&rdquo; — press Launch to use this exact model ID with {activeProvider.label}.
-                        </div>
-                      ) : (
-                        filteredModels.map((opt) => {
-                          const selected = modelInput.trim() === opt.id;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              role="option"
-                              aria-selected={selected}
-                              onClick={() => {
-                                setModelInput(opt.id);
-                                setModelDropdownOpen(false);
-                                setFieldErrors((prev) => {
-                                  const next = { ...prev };
-                                  delete next.model;
-                                  return next;
-                                });
-                              }}
-                              className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
-                                selected
-                                  ? "bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
-                                  : "text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
-                              }`}
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate font-mono text-[11.5px] font-medium">
-                                  {opt.id}
-                                </div>
-                                {opt.label && opt.label !== opt.id && (
-                                  <div className="truncate text-[10.5px] text-[var(--fg-subtle)]">
-                                    {opt.label}
+                    {/* Live Searchable Model Dropdown Menu (auto-flips upward near modal footer) */}
+                    {modelDropdownOpen && liveModels.length > 0 && (
+                      <div
+                        role="listbox"
+                        data-placement={modelDropdownPlacement}
+                        aria-label={`Live models for ${activeProvider.label}`}
+                        className={`absolute left-0 right-0 z-50 max-h-60 w-full overflow-y-auto rounded-md border border-[var(--border-strong)] bg-[var(--surface)] pt-1 pb-2 shadow-xl ${
+                          modelDropdownPlacement === "up"
+                            ? "bottom-full mb-1"
+                            : "top-full mt-1"
+                        }`}
+                      >
+                        {filteredModels.length === 0 ? (
+                          <div className="px-2.5 py-2 text-[11px] text-[var(--fg-muted)]">
+                            No listed models match &ldquo;{modelInput}&rdquo; — press Launch to use this exact model ID with {activeProvider.label}.
+                          </div>
+                        ) : (
+                          filteredModels.map((opt) => {
+                            const selected = modelInput.trim() === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                role="option"
+                                aria-selected={selected}
+                                onClick={() => {
+                                  setModelInput(opt.id);
+                                  setModelDropdownOpen(false);
+                                  setFieldErrors((prev) => {
+                                    const next = { ...prev };
+                                    delete next.model;
+                                    return next;
+                                  });
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                  selected
+                                    ? "bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
+                                    : "text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+                                }`}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-mono text-[11.5px] font-medium">
+                                    {opt.id}
                                   </div>
-                                )}
-                              </div>
-                              <div className="flex shrink-0 items-center gap-1">
-                                {opt.loaded && (
-                                  <span className="rounded-full bg-[var(--accent-focus-soft)] px-1.5 py-px text-[9.5px] font-semibold text-[var(--accent-focus)]">
-                                    Loaded
-                                  </span>
-                                )}
-                                {opt.recommended && !opt.loaded && (
-                                  <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-px text-[9.5px] font-medium text-[var(--fg-muted)]">
-                                    Recommended
-                                  </span>
-                                )}
-                                {selected && <Check className="h-3.5 w-3.5" />}
-                              </div>
-                            </button>
-                          );
-                        })
-                      )}
-                    </div>
-                  )}
+                                  {opt.label && opt.label !== opt.id && (
+                                    <div className="truncate text-[10.5px] text-[var(--fg-subtle)]">
+                                      {opt.label}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  {opt.loaded && (
+                                    <span className="rounded-full bg-[var(--accent-focus-soft)] px-1.5 py-px text-[9.5px] font-semibold text-[var(--accent-focus)]">
+                                      Loaded
+                                    </span>
+                                  )}
+                                  {opt.recommended && !opt.loaded && (
+                                    <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-px text-[9.5px] font-medium text-[var(--fg-muted)]">
+                                      Recommended
+                                    </span>
+                                  )}
+                                  {selected && <Check className="h-3.5 w-3.5" />}
+                                </div>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   {fetchModelsError && (
                     <p className="mt-1 text-[11px] text-[var(--accent-attention)]" role="status">

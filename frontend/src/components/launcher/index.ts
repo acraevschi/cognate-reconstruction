@@ -8,6 +8,12 @@ export {
   type LocalDatasetPickerProps,
   type LocalDatasetSelection,
 } from "./LocalDatasetPicker";
+export {
+  DatasetLanguageSelector,
+  computeInitialSelectedTaxa,
+  getAutoExcludedProtoTaxa,
+  type DatasetLanguageSelectorProps,
+} from "./DatasetLanguageSelector";
 export { UploadDropzone, type UploadDropzoneProps } from "./UploadDropzone";
 export {
   DatasetPreviewPanel,

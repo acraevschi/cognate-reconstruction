@@ -1298,3 +1298,540 @@ describe("Batch 2 Linguist-First UX (WorkingBoardBar, Compaction, Tool Formatter
     expect(screen.getByText("Determine Original vs. Innovated Sound")).toBeInTheDocument();
   });
 });
+
+describe("Always-Available Language Selector, Proto Auto-Exclusion, Preview Matrix & Modal Polish", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const makeAztecanInspect = (selectedTaxa?: string[] | null): DatasetInspectResponse => {
+    const allVarieties = [
+      { taxon_id: "ClassicalNahuatl", name: "Classical Nahuatl", glottocode: "clas1250", is_historical: false, looks_like_proto: false, form_count: 100, concept_count: 100 },
+      { taxon_id: "Pipil", name: "Pipil", glottocode: "pipi1250", is_historical: false, looks_like_proto: false, form_count: 98, concept_count: 98 },
+      { taxon_id: "TetelcingoNahuatl", name: "Tetelcingo Nahuatl", glottocode: "tete1251", is_historical: false, looks_like_proto: false, form_count: 99, concept_count: 99 },
+      { taxon_id: "ZacapoaxtlaNahuatl", name: "Zacapoaxtla Nahuatl", glottocode: "high1278", is_historical: false, looks_like_proto: false, form_count: 96, concept_count: 96 },
+      { taxon_id: "HuastecaNahuatl", name: "Huasteca Nahuatl", glottocode: "east2538", is_historical: false, looks_like_proto: false, form_count: 97, concept_count: 97 },
+      { taxon_id: "MecayapanNahuatl", name: "Mecayapan Nahuatl", glottocode: "isth1242", is_historical: false, looks_like_proto: false, form_count: 95, concept_count: 95 },
+      { taxon_id: "PajapanNahuatl", name: "Pajapan Nahuatl", glottocode: "isth1244", is_historical: false, looks_like_proto: false, form_count: 94, concept_count: 94 },
+      { taxon_id: "Pochutec", name: "Pochutec", glottocode: "poch1241", is_historical: false, looks_like_proto: false, form_count: 90, concept_count: 90 },
+      { taxon_id: "ProtoAztecan", name: "Proto-Aztecan", glottocode: null, is_historical: true, looks_like_proto: true, form_count: 100, concept_count: 100 },
+    ];
+    const includesProto = Boolean(selectedTaxa && selectedTaxa.includes("ProtoAztecan"));
+    const activeCount = selectedTaxa ? selectedTaxa.length : 8;
+    const previewTaxa = includesProto
+      ? ["ClassicalNahuatl", "Pipil", "Pochutec", "ProtoAztecan"]
+      : ["ClassicalNahuatl", "Pipil", "Pochutec", "TetelcingoNahuatl"];
+
+    return {
+      valid: true,
+      dataset_id: "davletshinaztecan",
+      dataset_path: "/data/lexibank/davletshinaztecan/cldf",
+      kind: "cldf",
+      taxon_count: activeCount,
+      concept_count: 100,
+      form_count: activeCount * 95,
+      paradigm_count: 0,
+      has_paradigms_available: false,
+      include_paradigms: false,
+      is_synthphylo_blind_bundle: false,
+      zero_leakage_verified: false,
+      hierarchical_recommended: false,
+      large_taxa_warning: false,
+      needs_concept_subsetting: false,
+      needs_taxon_selection: false,
+      total_available_taxa: 9,
+      total_available_concepts: 100,
+      auto_excluded_proto_taxa: includesProto ? [] : ["ProtoAztecan"],
+      varieties: allVarieties,
+      top_shared_concepts: [
+        { concept_id: "GOOD", gloss: "good", taxon_coverage: activeCount, form_count: activeCount },
+        { concept_id: "ALL", gloss: "all", taxon_coverage: activeCount, form_count: activeCount },
+        { concept_id: "ASH", gloss: "ash", taxon_coverage: activeCount, form_count: activeCount },
+      ],
+      preview_taxa: previewTaxa,
+      preview_rows: [
+        {
+          concept_id: "GOOD",
+          forms_by_taxon: { ClassicalNahuatl: ["kwalli"], Pipil: ["yek"], Pochutec: ["kwali"], TetelcingoNahuatl: ["kwali"] },
+          segments_by_taxon: {
+            ClassicalNahuatl: [["kʷ", "a", "l", "l", "i"]],
+            Pipil: [["j", "e", "k"]],
+            Pochutec: [["kʷ", "a", "l", "i"]],
+            TetelcingoNahuatl: [["kʷ", "a", "l", "i"]],
+          },
+        },
+        {
+          concept_id: "ALL",
+          forms_by_taxon: { ClassicalNahuatl: ["moʧi"], Pipil: ["muʧi"], Pochutec: ["muʧi"], TetelcingoNahuatl: ["noʧi"] },
+          segments_by_taxon: {
+            ClassicalNahuatl: [["m", "o", "t͡ʃ", "i"]],
+            Pipil: [["m", "u", "t͡ʃ", "i"]],
+            Pochutec: [["m", "u", "t͡ʃ", "i"]],
+            TetelcingoNahuatl: [["n", "o", "t͡ʃ", "i"]],
+          },
+        },
+        {
+          concept_id: "ASH",
+          forms_by_taxon: { ClassicalNahuatl: ["neʃtli"], Pipil: ["neʃti"], Pochutec: ["neʃt"], TetelcingoNahuatl: ["neʃtli"] },
+          segments_by_taxon: {
+            ClassicalNahuatl: [["n", "e", "ʃ", "t͡ɬ", "i"]],
+            Pipil: [["n", "e", "ʃ", "t", "i"]],
+            Pochutec: [["n", "e", "ʃ", "t"]],
+            TetelcingoNahuatl: [["n", "e", "ʃ", "t͡ɬ", "i"]],
+          },
+        },
+      ],
+      warnings: [],
+      errors: [],
+    };
+  };
+
+  it("shows collapsible Select Languages on 9-taxon dataset with ProtoAztecan auto-expanded, auto-unchecked, amber Proto badge & callout, and re-checking includes it in selected_taxa", async () => {
+    vi.spyOn(apiClient, "listLocalDatasets").mockResolvedValue({
+      datasets: [
+        {
+          id: "davletshinaztecan",
+          name: "davletshinaztecan",
+          path: "/data/lexibank/davletshinaztecan/cldf",
+          kind: "cldf",
+          source_root: "datasets_dir",
+          has_paradigms: false,
+          taxon_count_hint: 9,
+          concept_count_hint: 100,
+        },
+      ],
+      roots: ["/data"],
+    });
+
+    const inspectSpy = vi
+      .spyOn(apiClient, "inspectDataset")
+      .mockImplementation(async (payload) => makeAztecanInspect(payload.selected_taxa));
+
+    const onSelectionChange = vi.fn();
+
+    render(
+      <LocalDatasetPicker
+        selectedPath="/data/lexibank/davletshinaztecan/cldf"
+        includeParadigms={false}
+        paradigmsPath={null}
+        hierarchicalThreshold={15}
+        inspect={makeAztecanInspect(null)}
+        selectedTaxa={null}
+        selectedConcepts={null}
+        topKConcepts={null}
+        onInspectStart={() => {}}
+        onSelectionChange={onSelectionChange}
+        onInspectError={() => {}}
+      />,
+    );
+
+    // Collapsible Select Languages header is visible & auto-expanded because ProtoAztecan looks_like_proto=true
+    const toggleBtn = screen.getByTestId("language-selector-toggle");
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
+    expect(toggleBtn).toHaveTextContent("Select Languages (8/9)");
+
+    // Amber callout banner shown with exact wording
+    const callout = screen.getByTestId("excluded-proto-callout");
+    expect(callout).toHaveTextContent(
+      "Excluded ProtoAztecan (looks like a proto-language — re-check to include)",
+    );
+
+    // Crisp amber Proto pill badge next to ProtoAztecan
+    expect(screen.getByTestId("proto-badge-ProtoAztecan")).toHaveTextContent("Proto");
+
+    // ProtoAztecan checkbox starts unchecked, ClassicalNahuatl starts checked
+    const protoCheckbox = screen.getByLabelText(/ProtoAztecan/i) as HTMLInputElement;
+    const nahuatlCheckbox = screen.getByLabelText(/ClassicalNahuatl/i) as HTMLInputElement;
+    expect(protoCheckbox.checked).toBe(false);
+    expect(nahuatlCheckbox.checked).toBe(true);
+
+    // Re-checking ProtoAztecan immediately checks it, hides the amber callout, and passes explicit selected_taxa including ProtoAztecan
+    fireEvent.click(protoCheckbox);
+
+    expect(protoCheckbox.checked).toBe(true);
+    expect(toggleBtn).toHaveTextContent("Select Languages (9/9)");
+    expect(screen.queryByTestId("excluded-proto-callout")).toBeNull();
+
+    await waitFor(() => {
+      expect(inspectSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dataset_path: "/data/lexibank/davletshinaztecan/cldf",
+          selected_taxa: expect.arrayContaining(["ClassicalNahuatl", "ProtoAztecan"]),
+        }),
+        expect.any(Object),
+      );
+    });
+    const lastPayload = inspectSpy.mock.calls[inspectSpy.mock.calls.length - 1][0];
+    expect(lastPayload.selected_taxa).toHaveLength(9);
+    expect(onSelectionChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selectedTaxa: expect.arrayContaining(["ProtoAztecan"]),
+      }),
+    );
+  });
+
+  it("starts Select Languages collapsed on small datasets without proto-languages, expands on click, and enforces minimum 2 languages", async () => {
+    vi.spyOn(apiClient, "listLocalDatasets").mockResolvedValue({ datasets: [], roots: [] });
+    const smallInspect: DatasetInspectResponse = {
+      valid: true,
+      dataset_id: "small_modern_3l",
+      dataset_path: "/data/small_modern_3l",
+      kind: "wordlist_json",
+      taxon_count: 3,
+      concept_count: 60,
+      form_count: 180,
+      paradigm_count: 0,
+      has_paradigms_available: false,
+      include_paradigms: false,
+      is_synthphylo_blind_bundle: false,
+      zero_leakage_verified: false,
+      hierarchical_recommended: false,
+      large_taxa_warning: false,
+      needs_concept_subsetting: false,
+      needs_taxon_selection: false,
+      total_available_taxa: 3,
+      total_available_concepts: 60,
+      auto_excluded_proto_taxa: [],
+      varieties: [
+        { taxon_id: "LangA", name: "Language A", is_historical: false, looks_like_proto: false, form_count: 60, concept_count: 60 },
+        { taxon_id: "LangB", name: "Language B", is_historical: false, looks_like_proto: false, form_count: 60, concept_count: 60 },
+        { taxon_id: "LangC", name: "Language C", is_historical: false, looks_like_proto: false, form_count: 60, concept_count: 60 },
+      ],
+      top_shared_concepts: [],
+      preview_taxa: ["LangA", "LangB", "LangC"],
+      preview_rows: [],
+      warnings: [],
+      errors: [],
+    };
+
+    const inspectSpy = vi
+      .spyOn(apiClient, "inspectDataset")
+      .mockResolvedValue({ ...smallInspect, taxon_count: 2 });
+
+    render(
+      <LocalDatasetPicker
+        selectedPath="/data/small_modern_3l"
+        includeParadigms={false}
+        paradigmsPath={null}
+        hierarchicalThreshold={15}
+        inspect={smallInspect}
+        selectedTaxa={null}
+        selectedConcepts={null}
+        topKConcepts={null}
+        onInspectStart={() => {}}
+        onSelectionChange={() => {}}
+        onInspectError={() => {}}
+      />,
+    );
+
+    // Starts collapsed with clean 1-line header
+    const toggleBtn = screen.getByTestId("language-selector-toggle");
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
+    expect(toggleBtn).toHaveTextContent("Select Languages (3/3)");
+    expect(screen.queryByLabelText(/LangA/i)).toBeNull();
+    expect(screen.queryByTestId("excluded-proto-callout")).toBeNull();
+
+    // Expands on click
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
+    const cbA = screen.getByLabelText(/LangA/i) as HTMLInputElement;
+    const cbB = screen.getByLabelText(/LangB/i) as HTMLInputElement;
+    const cbC = screen.getByLabelText(/LangC/i) as HTMLInputElement;
+    expect(cbA.checked).toBe(true);
+    expect(cbB.checked).toBe(true);
+    expect(cbC.checked).toBe(true);
+
+    // Uncheck LangC -> triggers inspect with ["LangA", "LangB"] and locks remaining 2 with clear hint
+    fireEvent.click(cbC);
+    expect(cbC.checked).toBe(false);
+    expect(toggleBtn).toHaveTextContent("Select Languages (2/3)");
+    expect(screen.getByTestId("min-languages-hint")).toHaveTextContent(
+      /At least 2 languages must remain selected/i,
+    );
+    expect(cbA).toBeDisabled();
+    expect(cbB).toBeDisabled();
+    expect(cbC).not.toBeDisabled();
+
+    await waitFor(() => {
+      expect(inspectSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dataset_path: "/data/small_modern_3l",
+          selected_taxa: ["LangA", "LangB"],
+        }),
+        expect.any(Object),
+      );
+    });
+  });
+
+  it("wires proto auto-exclusion and explicit selected_taxa through NewRunDialog launch (including re-checking ProtoAztecan and uploaded CLDF)", async () => {
+    vi.spyOn(apiClient, "listLocalDatasets").mockResolvedValue({
+      datasets: [
+        {
+          id: "davletshinaztecan",
+          name: "davletshinaztecan",
+          path: "/data/lexibank/davletshinaztecan/cldf",
+          kind: "cldf",
+          source_root: "datasets_dir",
+          has_paradigms: false,
+          taxon_count_hint: 9,
+          concept_count_hint: 100,
+        },
+      ],
+      roots: ["/data"],
+    });
+    vi.spyOn(apiClient, "getProvidersStatus").mockResolvedValue({
+      internet_available: true,
+      checked_utc: "2026-12-30T19:00:00Z",
+      providers: [
+        {
+          id: "anthropic",
+          label: "Anthropic",
+          is_local: false,
+          default_api_base: "",
+          key_configured: true,
+          key_env_hint: "ANTHROPIC_API_KEY",
+          reachable: true,
+        },
+      ],
+    });
+    vi.spyOn(apiClient, "getProviderModels").mockResolvedValue({
+      ok: true,
+      provider: "anthropic",
+      api_base: "",
+      models: [
+        { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", loaded: null, recommended: true },
+      ],
+      error: null,
+    });
+    vi.spyOn(apiClient, "inspectDataset").mockImplementation(async (payload) =>
+      makeAztecanInspect(payload.selected_taxa),
+    );
+    const createSpy = vi.spyOn(apiClient, "createRun").mockResolvedValue({
+      run_id: "run-aztecan-1",
+      run_dir: "/tmp/run-aztecan-1",
+      pid: 9999,
+      command_preview: [],
+      status: "live",
+    });
+
+    HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    });
+    HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+      this.removeAttribute("open");
+    });
+
+    render(<NewRunDialog open={true} onClose={() => {}} onRunCreated={() => {}} />);
+
+    // Click davletshinaztecan in Local Datasets
+    const entryBtn = await screen.findByText("davletshinaztecan");
+    fireEvent.click(entryBtn);
+
+    // Wait for auto-expanded selector and IPA Preview Matrix with readable glosses & stripped taxon headers
+    const callout = await screen.findByTestId("excluded-proto-callout");
+    expect(callout).toHaveTextContent(
+      "Excluded ProtoAztecan (looks like a proto-language — re-check to include)",
+    );
+    expect(screen.getByText("GOOD")).toBeInTheDocument();
+    expect(screen.getByText("ALL")).toBeInTheDocument();
+    expect(screen.getByText("ASH")).toBeInTheDocument();
+    expect(screen.getAllByText("ClassicalNahuatl").length).toBeGreaterThan(0);
+
+    // Re-check ProtoAztecan and launch -> POST /api/runs receives explicit 9-taxon selected_taxa!
+    const protoCb = screen.getByLabelText(/ProtoAztecan/i) as HTMLInputElement;
+    fireEvent.click(protoCb);
+    await waitFor(() => {
+      expect(screen.getByTestId("language-selector-toggle")).toHaveTextContent(
+        "Select Languages (9/9)",
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Launch Reconstruction/i }));
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dataset_path: "/data/lexibank/davletshinaztecan/cldf",
+          selected_taxa: expect.arrayContaining(["ClassicalNahuatl", "ProtoAztecan"]),
+        }),
+      );
+    });
+    expect(createSpy.mock.calls[0][0].selected_taxa).toHaveLength(9);
+  });
+
+  it("renders readable concept glosses and Gentium Plus IPA forms in DatasetPreviewPanel and closes MethodsGuideDialog cleanly on Escape", () => {
+    const aztecanInspect = makeAztecanInspect(null);
+    const { container } = render(<DatasetPreviewPanel inspect={aztecanInspect} />);
+
+    expect(screen.getByText("GOOD")).toBeInTheDocument();
+    expect(screen.getByText("ALL")).toBeInTheDocument();
+    expect(screen.getByText("ASH")).toBeInTheDocument();
+    expect(screen.getByText("ClassicalNahuatl")).toBeInTheDocument();
+    expect(container.querySelectorAll(".ipa-form").length).toBeGreaterThan(0);
+
+    // MethodsGuideDialog closes cleanly on Escape even while search input has text
+    HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    });
+    HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+      this.removeAttribute("open");
+    });
+
+    const onClose = vi.fn();
+    render(<MethodsGuideDialog open={true} onClose={onClose} />);
+    const searchInput = screen.getByLabelText("Search methods guide");
+    fireEvent.change(searchInput, { target: { value: "polarize" } });
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders auto-expanded language selector for uploaded CLDF datasets and flips model dropdown upward near modal footer", async () => {
+    const uploadedInspect = {
+      ...makeAztecanInspect(null),
+      dataset_path: "/tmp/staged/upload_1/cldf",
+    };
+
+    vi.spyOn(apiClient, "listLocalDatasets").mockResolvedValue({ datasets: [], roots: [] });
+    vi.spyOn(apiClient, "getProvidersStatus").mockResolvedValue({
+      internet_available: true,
+      checked_utc: "2026-12-30T19:00:00Z",
+      providers: [
+        {
+          id: "gemini",
+          label: "Gemini",
+          is_local: false,
+          default_api_base: "",
+          key_configured: true,
+          key_env_hint: "GEMINI_API_KEY",
+          reachable: true,
+        },
+      ],
+    });
+    vi.spyOn(apiClient, "getProviderModels").mockResolvedValue({
+      ok: true,
+      provider: "gemini",
+      api_base: "",
+      models: [
+        { id: "gemini-4-helium", label: "Gemini 4 Helium", loaded: null, recommended: true },
+        { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", loaded: null, recommended: true },
+      ],
+      error: null,
+    });
+    vi.spyOn(apiClient, "uploadDatasetFiles").mockResolvedValue({
+      upload_id: "upload_1",
+      staged_path: "/tmp/staged/upload_1/cldf",
+      kind: "cldf",
+      files: ["cldf-metadata.json", "languages.csv", "parameters.csv", "forms.csv"],
+      paradigms_path: null,
+      inspect: uploadedInspect,
+      warnings: [],
+      errors: [],
+    });
+    const inspectSpy = vi
+      .spyOn(apiClient, "inspectDataset")
+      .mockImplementation(async (payload) => ({
+        ...makeAztecanInspect(payload.selected_taxa),
+        dataset_path: "/tmp/staged/upload_1/cldf",
+      }));
+    const createSpy = vi.spyOn(apiClient, "createRun").mockResolvedValue({
+      run_id: "run-uploaded-1",
+      run_dir: "/tmp/run-uploaded-1",
+      pid: 4242,
+      command_preview: [],
+      status: "live",
+    });
+
+    HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    });
+    HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+      this.removeAttribute("open");
+    });
+
+    render(<NewRunDialog open={true} onClose={() => {}} onRunCreated={() => {}} />);
+
+    // Switch to Upload Files tab and upload a CLDF zip
+    fireEvent.click(screen.getByRole("tab", { name: /Upload Files/i }));
+    const fileInput = screen.getByLabelText("Upload dataset files");
+    const mockZip = new File(["PK"], "aztecan.zip", { type: "application/zip" });
+    fireEvent.change(fileInput, { target: { files: [mockZip] } });
+
+    // Auto-expanded language selector appears for uploaded CLDF with ProtoAztecan excluded
+    const callout = await screen.findByTestId("excluded-proto-callout");
+    expect(callout).toHaveTextContent(
+      "Excluded ProtoAztecan (looks like a proto-language — re-check to include)",
+    );
+    expect(screen.getByTestId("language-selector-toggle")).toHaveTextContent(
+      "Select Languages (8/9)",
+    );
+
+    // Unchecking one more variety re-triggers inspectDataset on uploaded dataset
+    fireEvent.click(screen.getByLabelText(/Pipil/i));
+    await waitFor(() => {
+      expect(inspectSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dataset_path: "/tmp/staged/upload_1/cldf",
+          selected_taxa: expect.not.arrayContaining(["ProtoAztecan", "Pipil"]),
+        }),
+        expect.any(Object),
+      );
+    });
+
+    // Switch to Gemini and open live model dropdown when input is near modal footer -> flips upward
+    fireEvent.click(screen.getByRole("button", { name: /^Gemini/i }));
+    const modelInput = await screen.findByRole("combobox", { name: /Model \(Gemini\)/i });
+    await waitFor(() => {
+      expect(screen.getByText(/2 live models discovered/i)).toBeInTheDocument();
+    });
+
+    // Simulate tight space below input (near modal footer) and ample space above
+    const inputWrap = modelInput.parentElement as HTMLElement;
+    vi.spyOn(inputWrap, "getBoundingClientRect").mockReturnValue({
+      top: 620,
+      bottom: 652,
+      left: 20,
+      right: 420,
+      width: 400,
+      height: 32,
+      x: 20,
+      y: 620,
+      toJSON: () => ({}),
+    });
+    const scrollContainer = inputWrap.closest(".overflow-y-auto") as HTMLElement;
+    vi.spyOn(scrollContainer, "getBoundingClientRect").mockReturnValue({
+      top: 80,
+      bottom: 720,
+      left: 0,
+      right: 680,
+      width: 680,
+      height: 640,
+      x: 0,
+      y: 80,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.focus(modelInput);
+    const listbox = await screen.findByRole("listbox", { name: /Live models for Gemini/i });
+    expect(listbox).toHaveAttribute("data-placement", "up");
+    expect(listbox).toHaveTextContent("gemini-4-helium");
+
+    // Pick gemini-4-helium and launch -> passes explicit 7-taxon selected_taxa
+    fireEvent.click(screen.getByRole("option", { name: /gemini-4-helium/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Launch Reconstruction/i }));
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dataset_path: "/tmp/staged/upload_1/cldf",
+          model: "gemini-4-helium",
+          selected_taxa: expect.arrayContaining(["ClassicalNahuatl"]),
+        }),
+      );
+    });
+    const launchedTaxa = createSpy.mock.calls[0][0].selected_taxa;
+    expect(launchedTaxa).toHaveLength(7);
+    expect(launchedTaxa).not.toContain("ProtoAztecan");
+    expect(launchedTaxa).not.toContain("Pipil");
+  });
+});

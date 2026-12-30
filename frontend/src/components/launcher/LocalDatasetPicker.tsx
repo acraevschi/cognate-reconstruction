@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
   Database,
   RefreshCw,
   Search,
-  SlidersHorizontal,
 } from "lucide-react";
 import { apiClient, ApiError } from "@/lib/apiClient";
 import type {
   DatasetInspectResponse,
   LocalDatasetEntryDTO,
 } from "@/types/api";
+import {
+  computeInitialSelectedTaxa,
+  DatasetLanguageSelector,
+} from "./DatasetLanguageSelector";
 
 export interface LocalDatasetSelection {
   datasetPath: string;
@@ -81,9 +83,6 @@ export function LocalDatasetPicker({
   const [listError, setListError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
-  const [varietyFilter, setVarietyFilter] = useState("");
-  const [localTopK, setLocalTopK] = useState<number>(topKConcepts ?? 150);
-  const [draftTaxa, setDraftTaxa] = useState<string[]>([]);
 
   const hasLoadedRef = useRef(false);
   const inspectSeqRef = useRef(0);
@@ -118,21 +117,6 @@ export function LocalDatasetPicker({
     }
   }, [loadList]);
 
-  useEffect(() => {
-    if (topKConcepts !== null) {
-      setLocalTopK(topKConcepts);
-    }
-  }, [topKConcepts]);
-
-  // Sync local draft taxa when switching dataset or receiving validated selection
-  useEffect(() => {
-    if (selectedTaxa !== null) {
-      setDraftTaxa(selectedTaxa);
-    } else if (inspect?.needs_taxon_selection) {
-      setDraftTaxa([]);
-    }
-  }, [selectedPath, selectedTaxa, inspect?.needs_taxon_selection]);
-
   const runInspect = useCallback(
     async (
       entry: LocalDatasetEntryDTO | null,
@@ -164,11 +148,13 @@ export function LocalDatasetPicker({
           { signal: controller.signal },
         );
         if (controller.signal.aborted || reqId !== inspectSeqRef.current) return;
+        const resolvedTaxa =
+          opts.taxa !== null ? opts.taxa : computeInitialSelectedTaxa(res);
         onSelectionChange({
           datasetPath: path,
           entry,
           inspect: res,
-          selectedTaxa: opts.taxa,
+          selectedTaxa: resolvedTaxa,
           selectedConcepts: opts.concepts,
           topKConcepts: opts.topK,
         });
@@ -211,105 +197,14 @@ export function LocalDatasetPicker({
     [datasets, selectedPath],
   );
 
-  const needsTaxonSelection = Boolean(inspect?.needs_taxon_selection);
-
-  const showSubsetter =
+  const showLanguageSelector =
     Boolean(inspect) &&
+    Boolean(selectedPath) &&
     inspect!.dataset_path === selectedPath &&
-    (needsTaxonSelection ||
+    (inspect!.varieties.length > 2 ||
+      Boolean(inspect!.needs_taxon_selection) ||
       inspect!.total_available_taxa > 15 ||
       inspect!.total_available_concepts > 300);
-
-  const activeTaxaSet = useMemo(() => {
-    if (!inspect) return new Set<string>();
-    if (needsTaxonSelection) return new Set(draftTaxa);
-    if (selectedTaxa !== null) return new Set(selectedTaxa);
-    return new Set(inspect.varieties.map((v) => v.taxon_id));
-  }, [inspect, needsTaxonSelection, draftTaxa, selectedTaxa]);
-
-  const filteredVarieties = useMemo(() => {
-    if (!inspect) return [];
-    const q = varietyFilter.trim().toLowerCase();
-    if (!q) return inspect.varieties;
-    return inspect.varieties.filter(
-      (v) =>
-        v.taxon_id.toLowerCase().includes(q) ||
-        (v.name && v.name.toLowerCase().includes(q)),
-    );
-  }, [inspect, varietyFilter]);
-
-  const MAX_RENDERED_VARIETIES = 200;
-  const visibleVarieties = useMemo(
-    () => filteredVarieties.slice(0, MAX_RENDERED_VARIETIES),
-    [filteredVarieties],
-  );
-
-  const maxTopK = inspect
-    ? Math.max(10, Math.min(300, inspect.total_available_concepts || 300))
-    : 300;
-  const clampedTopK = Math.max(10, Math.min(maxTopK, localTopK));
-
-  const selectedTaxaCount = activeTaxaSet.size;
-  const topConceptPreview = inspect?.top_shared_concepts.slice(0, Math.min(clampedTopK, 8)) ?? [];
-
-  const handleToggleTaxon = (taxonId: string) => {
-    if (!inspect || !selectedPath) return;
-    const next = new Set(activeTaxaSet);
-    if (next.has(taxonId)) {
-      if (!needsTaxonSelection && next.size <= 2) return; // WordlistInput requires >= 2 taxa
-      next.delete(taxonId);
-    } else {
-      next.add(taxonId);
-    }
-    const nextList = Array.from(next);
-
-    if (needsTaxonSelection) {
-      setDraftTaxa(nextList);
-      if (nextList.length >= 2) {
-        void runInspect(activeEntry, selectedPath, {
-          taxa: nextList,
-          concepts: selectedConcepts,
-          topK: inspect.total_available_concepts > 300 ? clampedTopK : topKConcepts,
-        });
-      }
-      return;
-    }
-
-    const isAll = nextList.length === inspect.varieties.length;
-    void runInspect(activeEntry, selectedPath, {
-      taxa: isAll ? null : nextList,
-      concepts: selectedConcepts,
-      topK: inspect.total_available_concepts > 300 ? clampedTopK : topKConcepts,
-    });
-  };
-
-  const handlePresetTaxa = (mode: "all" | "first8" | "first15") => {
-    if (!inspect || !selectedPath) return;
-    const taxa =
-      mode === "all"
-        ? null
-        : inspect.varieties
-            .slice(0, mode === "first8" ? 8 : 15)
-            .map((v) => v.taxon_id);
-    if (taxa) setDraftTaxa(taxa);
-    void runInspect(activeEntry, selectedPath, {
-      taxa,
-      concepts: selectedConcepts,
-      topK: inspect.total_available_concepts > 300 ? clampedTopK : topKConcepts,
-    });
-  };
-
-  const handleApplyTopK = (k: number) => {
-    if (!inspect || !selectedPath) return;
-    const bounded = Math.max(10, Math.min(maxTopK, k));
-    setLocalTopK(bounded);
-    const topIds = inspect.top_shared_concepts.slice(0, bounded).map((c) => c.concept_id);
-    void runInspect(activeEntry, selectedPath, {
-      taxa: selectedTaxa,
-      concepts: topIds.length >= bounded && bounded >= 10 ? topIds : null,
-      topK: bounded,
-    });
-  };
 
   const sourceChips: { id: SourceFilter; label: string }[] = [
     { id: "all", label: "All" },
@@ -461,222 +356,17 @@ export function LocalDatasetPicker({
         </ul>
       )}
 
-      {/* Large-dataset subsetting controls (varieties + Top-K shared concepts) */}
-      {showSubsetter && inspect && (
-        <div
-          className="space-y-3 rounded-md border border-[var(--border-strong)] bg-[var(--surface-subtle)]/45 p-3"
-          data-testid="large-dataset-subsetter"
-        >
-          <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--fg)]">
-            <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--fg-muted)]" strokeWidth={1.6} />
-            Large Dataset Subsetting
-          </div>
-
-          {/* Guidance strip */}
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--fg-muted)]">
-            <span>
-              <strong className="text-[var(--fg)]">≤15</strong> single session
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              <strong className="text-[var(--fg)]">16–40</strong> hierarchical recommended
-            </span>
-            <span aria-hidden="true">·</span>
-            <span
-              className={
-                selectedTaxaCount > 60 ? "font-medium text-[var(--accent-attention)]" : ""
-              }
-            >
-              <strong>&gt;60</strong> high cost/runtime warning
-            </span>
-          </div>
-
-          {selectedTaxaCount > 60 && (
-            <div className="flex items-start gap-1.5 rounded border border-[var(--accent-attention)]/50 bg-[var(--accent-attention-soft)] px-2 py-1.5 text-[11.5px] text-[var(--accent-attention)]">
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.7} />
-              <span>
-                {selectedTaxaCount} varieties selected. Consider narrowing to 15–40 varieties for faster hierarchical reconstruction.
-              </span>
-            </div>
-          )}
-
-          {/* Fast Stage-A Large Family Taxon Selection Banner (e.g., ABVD 1,400+ taxa) */}
-          {needsTaxonSelection && (
-            <div
-              data-testid="needs-taxon-selection-banner"
-              className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--accent-focus)]/40 bg-[var(--accent-focus-soft)] px-2.5 py-2 text-[11.5px] text-[var(--fg)]"
-            >
-              <span>
-                {inspect.info_message ||
-                  `Large family (${inspect.total_available_taxa.toLocaleString()} taxa) — select 2–40 varieties to preview & validate forms.`}
-              </span>
-              <button
-                type="button"
-                onClick={() => handlePresetTaxa("first8")}
-                className="shrink-0 rounded border border-[var(--accent-focus)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-focus)] hover:bg-[var(--accent-focus)] hover:text-white transition-colors"
-              >
-                Pick first 8
-              </button>
-            </div>
-          )}
-
-          {/* Variety checklist */}
-          {(needsTaxonSelection || inspect.total_available_taxa > 15) && inspect.varieties.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11.5px] font-medium text-[var(--fg)]">
-                  Varieties ({selectedTaxaCount} of {inspect.varieties.length.toLocaleString()} selected)
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => handlePresetTaxa("first8")}
-                    className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--fg-muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
-                  >
-                    Pick first 8
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handlePresetTaxa("first15")}
-                    className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--fg-muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
-                  >
-                    First 15
-                  </button>
-                  {!needsTaxonSelection && inspect.varieties.length <= 80 && (
-                    <button
-                      type="button"
-                      onClick={() => handlePresetTaxa("all")}
-                      className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--fg-muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
-                    >
-                      Select All
-                    </button>
-                  )}
-                </div>
-              </div>
-              <input
-                type="search"
-                value={varietyFilter}
-                onChange={(e) => setVarietyFilter(e.target.value)}
-                placeholder="Filter varieties by ID or name…"
-                aria-label="Filter varieties"
-                className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[12px] text-[var(--fg)] placeholder:text-[var(--fg-subtle)]"
-              />
-              {needsTaxonSelection && selectedTaxaCount === 1 && (
-                <div className="text-[11px] text-[var(--fg-muted)]">
-                  Select at least 1 more variety (minimum 2) to load and validate forms.
-                </div>
-              )}
-              <div className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto rounded border border-[var(--border)] bg-[var(--bg)] p-2 sm:grid-cols-2">
-                {visibleVarieties.map((v) => {
-                  const checked = activeTaxaSet.has(v.taxon_id);
-                  return (
-                    <label
-                      key={v.taxon_id}
-                      className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-[11.5px] hover:bg-[var(--surface-subtle)]"
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => handleToggleTaxon(v.taxon_id)}
-                          className="h-3.5 w-3.5 shrink-0"
-                        />
-                        <span className="truncate font-mono text-[11px] text-[var(--fg)]">
-                          {v.taxon_id}
-                        </span>
-                        {v.name && v.name !== v.taxon_id && (
-                          <span className="truncate text-[var(--fg-muted)]">{v.name}</span>
-                        )}
-                      </span>
-                      {v.concept_count > 0 && (
-                        <span className="shrink-0 tabular-nums text-[10.5px] text-[var(--fg-subtle)]">
-                          {v.concept_count}c
-                        </span>
-                      )}
-                    </label>
-                  );
-                })}
-              </div>
-              {filteredVarieties.length > MAX_RENDERED_VARIETIES && (
-                <div className="text-[10.5px] text-[var(--fg-subtle)]">
-                  Showing first {MAX_RENDERED_VARIETIES} of{" "}
-                  {filteredVarieties.length.toLocaleString()} matching varieties — type above to narrow.
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Top-K Shared-Concept Selector (10..300) */}
-          {(inspect.total_available_concepts > 300 || inspect.top_shared_concepts.length > 0) && (
-            <div className="space-y-1.5 border-t border-[var(--border)] pt-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label
-                  htmlFor="topk-concepts-number"
-                  className="text-[11.5px] font-medium text-[var(--fg)]"
-                >
-                  Top-K Shared Concepts (ranked by taxon coverage)
-                </label>
-                <span className="tabular-nums text-[11px] text-[var(--fg-muted)]">
-                  Ceiling: 300 · Available: {inspect.total_available_concepts}
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2.5">
-                <input
-                  type="range"
-                  min={10}
-                  max={maxTopK}
-                  step={1}
-                  value={clampedTopK}
-                  onChange={(e) => setLocalTopK(Number(e.target.value))}
-                  aria-label="Top-K shared concepts slider"
-                  className="flex-1"
-                />
-                <input
-                  id="topk-concepts-number"
-                  type="number"
-                  min={10}
-                  max={maxTopK}
-                  value={clampedTopK}
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    if (!Number.isNaN(n)) setLocalTopK(n);
-                  }}
-                  className="w-20 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 tabular-nums text-[12px] text-[var(--fg)]"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleApplyTopK(clampedTopK)}
-                  className="rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
-                >
-                  Apply
-                </button>
-              </div>
-
-              {topConceptPreview.length > 0 && (
-                <div className="flex flex-wrap gap-1 pt-0.5">
-                  {topConceptPreview.map((c) => (
-                    <span
-                      key={c.concept_id}
-                      className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--fg-muted)]"
-                      title={c.gloss ?? c.concept_id}
-                    >
-                      <span className="font-mono text-[var(--fg)]">{c.concept_id}</span>{" "}
-                      <span className="tabular-nums text-[var(--fg-subtle)]">
-                        {c.taxon_coverage}/{inspect.total_available_taxa || inspect.taxon_count}
-                      </span>
-                    </span>
-                  ))}
-                  {inspect.top_shared_concepts.length > topConceptPreview.length && (
-                    <span className="px-1 py-0.5 text-[10.5px] text-[var(--fg-subtle)]">
-                      +{Math.min(clampedTopK, inspect.top_shared_concepts.length) - topConceptPreview.length} more
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+      {/* Always-available collapsible Language Selector (> 2 taxa) + Large-Dataset Subsetter */}
+      {showLanguageSelector && inspect && selectedPath && (
+        <DatasetLanguageSelector
+          inspect={inspect}
+          selectedTaxa={selectedTaxa}
+          selectedConcepts={selectedConcepts}
+          topKConcepts={topKConcepts}
+          onApplySelection={(opts) => {
+            void runInspect(activeEntry, selectedPath, opts);
+          }}
+        />
       )}
     </div>
   );

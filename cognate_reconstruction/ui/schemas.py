@@ -614,8 +614,11 @@ class DatasetInspectRequest(UIModel):
 class DatasetVarietyStatDTO(UIModel):
     taxon_id: str
     name: str | None = None
+    glottocode: str | None = None
     form_count: int = 0
     concept_count: int = 0
+    is_historical: bool = False
+    looks_like_proto: bool = False
 
 
 class DatasetConceptStatDTO(UIModel):
@@ -653,6 +656,7 @@ class DatasetInspectResponse(UIModel):
     total_available_taxa: int = 0
     total_available_concepts: int = 0
     varieties: list[DatasetVarietyStatDTO] = Field(default_factory=list)
+    auto_excluded_proto_taxa: list[str] = Field(default_factory=list)
     top_shared_concepts: list[DatasetConceptStatDTO] = Field(default_factory=list)
     preview_taxa: list[str] = Field(default_factory=list)
     preview_rows: list[DatasetPreviewRowDTO] = Field(default_factory=list)

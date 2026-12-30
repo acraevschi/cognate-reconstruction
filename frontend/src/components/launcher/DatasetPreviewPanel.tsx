@@ -98,6 +98,38 @@ export function DatasetPreviewPanel({
   const previewTaxa = inspect.preview_taxa.slice(0, 4);
   const previewRows = inspect.preview_rows.slice(0, 5);
 
+  const varietyNameById = new Map<string, string>();
+  for (const v of inspect.varieties) {
+    if (v.name) varietyNameById.set(v.taxon_id, v.name);
+  }
+
+  const conceptGlossById = new Map<string, string>();
+  for (const c of inspect.top_shared_concepts) {
+    if (c.gloss) conceptGlossById.set(c.concept_id, c.gloss);
+  }
+
+  const formatPreviewTaxonHeader = (taxonId: string): string => {
+    if (inspect.is_synthphylo_blind_bundle) return taxonId;
+    const prefix = `${inspect.dataset_id}:`;
+    if (taxonId.startsWith(prefix) && taxonId.length > prefix.length) {
+      return taxonId.slice(prefix.length);
+    }
+    return taxonId;
+  };
+
+  const formatPreviewConceptLabel = (conceptId: string): string => {
+    if (inspect.is_synthphylo_blind_bundle) return conceptId;
+    const gloss = conceptGlossById.get(conceptId);
+    if (/^\d+$/.test(conceptId) && gloss) {
+      return gloss
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "") || conceptId;
+    }
+    return conceptId;
+  };
+
   return (
     <div
       className={`space-y-2.5 rounded-md border border-[var(--border)] bg-[var(--surface)] p-3 ${className}`}
@@ -271,24 +303,35 @@ export function DatasetPreviewPanel({
               <thead>
                 <tr className="border-b border-[var(--border)] bg-[var(--surface-subtle)]/70">
                   <th className="px-2 py-1.5 font-medium text-[var(--fg-muted)]">Concept</th>
-                  {previewTaxa.map((taxon) => (
-                    <th
-                      key={taxon}
-                      className="taxon-label whitespace-nowrap px-2 py-1.5 font-medium text-[var(--fg)]"
-                    >
-                      {taxon}
-                    </th>
-                  ))}
+                  {previewTaxa.map((taxon) => {
+                    const headerLabel = formatPreviewTaxonHeader(taxon);
+                    const fullName = varietyNameById.get(taxon) ?? varietyNameById.get(headerLabel);
+                    return (
+                      <th
+                        key={taxon}
+                        title={fullName && fullName !== headerLabel ? `${headerLabel} (${fullName})` : headerLabel}
+                        className="taxon-label whitespace-nowrap px-2 py-1.5 font-medium text-[var(--fg)]"
+                      >
+                        {headerLabel}
+                      </th>
+                    );
+                  })}
                 </tr>
               </thead>
               <tbody>
-                {previewRows.map((row) => (
+                {previewRows.map((row) => {
+                  const conceptLabel = formatPreviewConceptLabel(row.concept_id);
+                  const conceptGloss = conceptGlossById.get(row.concept_id);
+                  return (
                   <tr
                     key={row.concept_id}
                     className="border-b border-[var(--border)]/60 last:border-b-0"
                   >
-                    <td className="whitespace-nowrap px-2 py-1.5 font-mono text-[11px] text-[var(--fg-muted)]">
-                      {row.concept_id}
+                    <td
+                      title={conceptGloss && conceptGloss !== conceptLabel ? conceptGloss : conceptLabel}
+                      className="whitespace-nowrap px-2 py-1.5 font-mono text-[11px] font-medium text-[var(--fg-muted)]"
+                    >
+                      {conceptLabel}
                     </td>
                     {previewTaxa.map((taxon) => {
                       const segLists = row.segments_by_taxon[taxon];
@@ -319,7 +362,8 @@ export function DatasetPreviewPanel({
                       );
                     })}
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
