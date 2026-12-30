@@ -2,9 +2,11 @@ import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FixturesGalleryRoute } from "@/app/FixturesGalleryRoute";
+import { MainWorkbenchRoute } from "@/app/MainWorkbenchRoute";
 import { DatasetPreviewPanel } from "@/components/launcher/DatasetPreviewPanel";
 import { LocalDatasetPicker } from "@/components/launcher/LocalDatasetPicker";
 import { NewRunDialog } from "@/components/launcher/NewRunDialog";
+import { AppHeader } from "@/components/shell/AppHeader";
 import { MethodsGuideDialog } from "@/components/shell/MethodsGuideDialog";
 import { formatRunTimestamp, RunSidebar } from "@/components/shell/RunSidebar";
 import { AgentStreamPane } from "@/components/stream/AgentStreamPane";
@@ -14,6 +16,7 @@ import {
   FinalizeAuditCard,
   RevertWorkspaceCard,
   RunErrorCard,
+  RunStoppedCard,
 } from "@/components/stream/cards/LifecycleCards";
 import { ProseBlock } from "@/components/stream/ProseBlock";
 import { ThinkingAccordion } from "@/components/stream/cards/ThinkingAccordion";
@@ -25,6 +28,7 @@ import { TreeWorkbench } from "@/components/tree/TreeWorkbench";
 import { WorkingBoardBar } from "@/components/workbench/WorkingBoardBar";
 import { WorkingBoardDrawer } from "@/components/workbench/WorkingBoardDrawer";
 import { apiClient } from "@/lib/apiClient";
+import * as sseClient from "@/lib/sseClient";
 import {
   FIXTURE_FORMS,
   FIXTURE_HIERARCHICAL,
@@ -34,8 +38,12 @@ import {
   FIXTURE_STREAM_GALLERY_ITEMS,
   FIXTURE_TAXA,
 } from "@/lib/fixtures";
+import { useWorkbenchStore } from "@/store/workbenchStore";
 import type {
   DatasetInspectResponse,
+  RunDetailResponse,
+  RunLivenessInfo,
+  RunStatus,
   RunSummaryDTO,
   UIStreamItem,
 } from "@/types/api";
@@ -1833,5 +1841,638 @@ describe("Always-Available Language Selector, Proto Auto-Exclusion, Preview Matr
     expect(launchedTaxa).toHaveLength(7);
     expect(launchedTaxa).not.toContain("ProtoAztecan");
     expect(launchedTaxa).not.toContain("Pipil");
+  });
+});
+
+describe("Resume from Checkpoint UI (crashed & stopped runs)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    useWorkbenchStore.getState().selectRun(null);
+  });
+
+  function makeRunDetailFixture(opts: {
+    runId?: string;
+    status: RunStatus;
+    latestRev?: number;
+    canResumeCheckpoint?: boolean;
+    lastError?: string | null;
+    stderrTail?: string | null;
+    exitCode?: number | null;
+    isExternal?: boolean;
+    readOnly?: boolean;
+    activeTurnStartedUtc?: string | null;
+  }): RunDetailResponse {
+    const runId = opts.runId ?? "run_aztecan_01";
+    const latestRev = opts.latestRev ?? 14;
+    const isTerminal =
+      opts.status === "crashed" ||
+      opts.status === "stopped" ||
+      opts.status === "finalized";
+    const run: RunSummaryDTO = {
+      run_id: runId,
+      display_name: "aztecan_cldf",
+      run_dir: `/tmp/runs/${runId}`,
+      dataset_id: "davletshinaztecan",
+      model_id: "gemini/gemini-2.5-pro",
+      kind: opts.isExternal ? "external" : isTerminal ? "historical" : "ui_launched",
+      is_external: Boolean(opts.isExternal),
+      read_only: opts.readOnly ?? isTerminal,
+      steering_unlocked: false,
+      status: opts.status,
+      latest_rev: latestRev,
+      hydrated_snapshot_rev: latestRev,
+      live_board_rev: latestRev,
+      turn_count: 12,
+      tool_call_count: 34,
+      taxon_count: 8,
+      concept_count: 100,
+      include_paradigms: false,
+      is_hierarchical: false,
+      has_pending_ask_linguist: false,
+      created_utc: "2026-12-30T18:00:00Z",
+      last_activity_utc: "2026-12-30T19:00:00Z",
+      can_resume_checkpoint: opts.canResumeCheckpoint ?? false,
+      usage: {
+        provider_turn_count: 12,
+        input_tokens: 42000,
+        cached_input_tokens: 10000,
+        output_tokens: 4200,
+        reasoning_output_tokens: 1200,
+        total_tokens: 46200,
+        cost_usd: 0.18,
+        elapsed_seconds: 125,
+        context_tokens_used: 38000,
+        context_ceiling_tokens: 300000,
+        soft_compaction_watermark_tokens: 210000,
+        hard_reserve_watermark_tokens: 270000,
+        compaction_count: 0,
+      },
+    };
+    const liveness: RunLivenessInfo = {
+      status: opts.status,
+      pid: opts.status === "live" ? 43210 : null,
+      pid_alive: opts.status === "live",
+      last_activity_utc: "2026-12-30T19:00:00Z",
+      seconds_since_activity: 4,
+      has_ui_trace: true,
+      has_checkpoint: true,
+      has_workspace_events: true,
+      has_request_journal: true,
+      is_legacy_fixed_tree: false,
+      inbox_path: null,
+      inbox_size_bytes: 0,
+      checkpoint_inbox_offset: 0,
+      inbox_unacknowledged: false,
+      active_turn_started_utc: opts.activeTurnStartedUtc ?? null,
+      active_model_id: "gemini/gemini-2.5-pro",
+      last_error: opts.lastError ?? null,
+      stderr_tail: opts.stderrTail ?? null,
+      exit_code: opts.exitCode ?? null,
+      can_resume_checkpoint: opts.canResumeCheckpoint ?? false,
+    };
+    return {
+      run,
+      liveness,
+      hierarchical: {
+        is_hierarchical: false,
+        hierarchical_threshold: 15,
+        triage_partition: null,
+        manifest: null,
+        views: [],
+        subsessions: [],
+      },
+      pending_ask_linguist: null,
+      pending_ask_linguist_queue: [],
+      queued_interventions: [],
+      delivered_interventions: [],
+      available_artifacts: [],
+      available_revs: [0, latestRev],
+      rev_metadata: [],
+      substance_v2_audit: null,
+      latest_board: null,
+    };
+  }
+
+  it("renders prominent Resume from Checkpoint (rev N) next to Clone & Fix Config on resumable crashed RunErrorCard with spinner and inline error", () => {
+    const onResume = vi.fn();
+    const onClone = vi.fn();
+    const { rerender } = render(
+      <RunErrorCard
+        status="crashed"
+        lastError="KeyError: 'adj_vowel_front'"
+        exitCode={1}
+        modelId="gemini/gemini-2.5-pro"
+        canResumeCheckpoint={true}
+        latestRev={14}
+        onResumeFromCheckpoint={onResume}
+        onCloneAndFixConfig={onClone}
+      />,
+    );
+
+    const resumeBtn = screen.getByRole("button", {
+      name: /Resume from Checkpoint \(rev 14\)/i,
+    });
+    expect(resumeBtn).toBeInTheDocument();
+    expect(resumeBtn).not.toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: /Clone & Fix Config/i }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(resumeBtn);
+    expect(onResume).toHaveBeenCalledTimes(1);
+
+    // Loading state shows Resuming… and disables button
+    rerender(
+      <RunErrorCard
+        status="crashed"
+        lastError="KeyError: 'adj_vowel_front'"
+        exitCode={1}
+        canResumeCheckpoint={true}
+        latestRev={14}
+        resumingCheckpoint={true}
+        onResumeFromCheckpoint={onResume}
+        onCloneAndFixConfig={onClone}
+      />,
+    );
+    const loadingBtn = screen.getByRole("button", { name: /Resuming…/i });
+    expect(loadingBtn).toBeDisabled();
+
+    // Error state shows inline error clearly
+    rerender(
+      <RunErrorCard
+        status="crashed"
+        lastError="KeyError: 'adj_vowel_front'"
+        exitCode={1}
+        canResumeCheckpoint={true}
+        latestRev={14}
+        resumeError="checkpoint.json not found"
+        onResumeFromCheckpoint={onResume}
+        onCloneAndFixConfig={onClone}
+      />,
+    );
+    expect(screen.getByTestId("resume-checkpoint-error")).toHaveTextContent(
+      "checkpoint.json not found",
+    );
+
+    // Non-resumable crashed run hides Resume from Checkpoint while keeping Clone & Fix Config
+    rerender(
+      <RunErrorCard
+        status="crashed"
+        lastError="KeyError: 'adj_vowel_front'"
+        exitCode={1}
+        canResumeCheckpoint={false}
+        latestRev={14}
+        onResumeFromCheckpoint={onResume}
+        onCloneAndFixConfig={onClone}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Resume from Checkpoint/i })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Clone & Fix Config/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("renders Run Stopped card with Resume from Checkpoint on stopped resumable runs and hides on non-resumable & finalized runs in AgentStreamPane", () => {
+    const onResumeCheckpoint = vi.fn();
+    const onClone = vi.fn();
+    const basePaneProps = {
+      items: [] as UIStreamItem[],
+      filter: "clean" as const,
+      subsessionFilter: null,
+      hierarchical: null,
+      pendingAskLinguist: null,
+      queuedInterventions: [],
+      availableArtifacts: [],
+      substanceAudit: null,
+      activeTurnStartedUtc: null,
+      activeModelId: "gemini/gemini-2.5-pro",
+      providerRetryBanner: null,
+      connectionState: "connected" as const,
+      composerDraft: "",
+      canControlAgent: false,
+      highlightedEventId: null,
+      onFilterChange: () => {},
+      onSubsessionFilterChange: () => {},
+      onComposerDraftChange: () => {},
+      onSubmitSteering: async () => {},
+      onEditQueued: async () => {},
+      onCancelQueued: async () => {},
+      onSubmitAskLinguist: async () => {},
+      onResume: async () => {},
+      onRequestUnlockExternal: () => {},
+      onViewOnTree: () => {},
+      onClickProseEntity: () => {},
+      onOpenDiff: () => {},
+      onResumeFromCheckpoint: onResumeCheckpoint,
+      onCloneAndFixConfig: onClone,
+    };
+
+    // 1. Stopped + resumable -> shows calm Run Stopped notice card with Resume from Checkpoint (rev 9) + Clone & Fix Config
+    const { rerender } = render(
+      <AgentStreamPane
+        {...basePaneProps}
+        runDetail={makeRunDetailFixture({
+          status: "stopped",
+          latestRev: 9,
+          canResumeCheckpoint: true,
+        })}
+        latestRev={9}
+      />,
+    );
+    expect(screen.getByText("Run Stopped")).toBeInTheDocument();
+    const stoppedResumeBtn = screen.getByRole("button", {
+      name: /Resume from Checkpoint \(rev 9\)/i,
+    });
+    expect(stoppedResumeBtn).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Clone & Fix Config/i }),
+    ).toBeInTheDocument();
+    fireEvent.click(stoppedResumeBtn);
+    expect(onResumeCheckpoint).toHaveBeenCalledTimes(1);
+
+    // 2. Stopped + non-resumable -> hides Run Stopped card & Resume button
+    rerender(
+      <AgentStreamPane
+        {...basePaneProps}
+        runDetail={makeRunDetailFixture({
+          status: "stopped",
+          latestRev: 9,
+          canResumeCheckpoint: false,
+        })}
+        latestRev={9}
+      />,
+    );
+    expect(screen.queryByText("Run Stopped")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Resume from Checkpoint/i })).toBeNull();
+
+    // 3. Finalized -> hides Resume from Checkpoint completely
+    rerender(
+      <AgentStreamPane
+        {...basePaneProps}
+        runDetail={makeRunDetailFixture({
+          status: "finalized",
+          latestRev: 20,
+          canResumeCheckpoint: false,
+        })}
+        latestRev={20}
+      />,
+    );
+    expect(screen.queryByText("Run Stopped")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Resume from Checkpoint/i })).toBeNull();
+
+    // 4. Crashed + resumable -> shows RunErrorCard with Resume from Checkpoint (rev 14)
+    rerender(
+      <AgentStreamPane
+        {...basePaneProps}
+        runDetail={makeRunDetailFixture({
+          status: "crashed",
+          latestRev: 14,
+          canResumeCheckpoint: true,
+          lastError: "Subprocess exited with code 1",
+          exitCode: 1,
+        })}
+        latestRev={14}
+      />,
+    );
+    expect(screen.getByText("Subprocess Crashed")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Resume from Checkpoint \(rev 14\)/i }),
+    ).toBeInTheDocument();
+
+    // 5. RunStoppedCard standalone error & spinner states
+    render(
+      <RunStoppedCard
+        latestRev={7}
+        canResumeCheckpoint={true}
+        resumingCheckpoint={false}
+        resumeError="Run is already live"
+        onResumeFromCheckpoint={onResumeCheckpoint}
+        onCloneAndFixConfig={onClone}
+      />,
+    );
+    expect(screen.getByTestId("resume-checkpoint-error")).toHaveTextContent(
+      "Run is already live",
+    );
+  });
+
+  it("renders compact Resume button in AppHeader strictly for resumable crashed/stopped runs and hides on finalized/non-resumable", () => {
+    const onResumeCheckpoint = vi.fn();
+    const baseHeaderProps = {
+      usage: null,
+      latestRev: 14,
+      theme: "light" as const,
+      isPoppedOut: false,
+      canControlAgent: false,
+      onToggleSidebar: () => {},
+      onOpenNewRun: () => {},
+      onOpenCommandJump: () => {},
+      onOpenMethodsGuide: () => {},
+      onChangeTheme: () => {},
+      onPause: () => {},
+      onResume: () => {},
+      onResumeFromCheckpoint: onResumeCheckpoint,
+      onStop: () => {},
+      onPopout: () => {},
+    };
+
+    // Crashed + resumable -> shows compact Resume button
+    const { rerender } = render(
+      <AppHeader
+        {...baseHeaderProps}
+        runDetail={makeRunDetailFixture({
+          status: "crashed",
+          latestRev: 14,
+          canResumeCheckpoint: true,
+        })}
+      />,
+    );
+    const headerBtn = screen.getByRole("button", { name: /^Resume$/i });
+    expect(headerBtn).toHaveAttribute("title", "Resume from Checkpoint (rev 14)");
+    fireEvent.click(headerBtn);
+    expect(onResumeCheckpoint).toHaveBeenCalledTimes(1);
+
+    // Stopped + resumable + in-flight -> shows Resuming… disabled
+    rerender(
+      <AppHeader
+        {...baseHeaderProps}
+        resumingCheckpoint={true}
+        runDetail={makeRunDetailFixture({
+          status: "stopped",
+          latestRev: 14,
+          canResumeCheckpoint: true,
+        })}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /Resuming…/i })).toBeDisabled();
+
+    // Non-resumable crashed -> hidden
+    rerender(
+      <AppHeader
+        {...baseHeaderProps}
+        runDetail={makeRunDetailFixture({
+          status: "crashed",
+          latestRev: 14,
+          canResumeCheckpoint: false,
+        })}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /^Resume$/i })).toBeNull();
+
+    // Finalized -> hidden
+    rerender(
+      <AppHeader
+        {...baseHeaderProps}
+        runDetail={makeRunDetailFixture({
+          status: "finalized",
+          latestRev: 14,
+          canResumeCheckpoint: false,
+        })}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /^Resume$/i })).toBeNull();
+  });
+
+  it("calls POST /api/runs/{id}/resume-checkpoint via apiClient and transitions MainWorkbenchRoute cleanly back to LIVE", async () => {
+    // 1. Verify exact HTTP method, URL, and JSON payload of apiClient.resumeFromCheckpoint
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          run_id: "run_crash_42",
+          run_dir: "/tmp/runs/run_crash_42",
+          pid: 55123,
+          resumed_from_rev: 14,
+          command_preview: ["python", "-m", "cognate_reconstruction", "--resume"],
+          status: "live",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const apiResp = await apiClient.resumeFromCheckpoint("run_crash_42", {
+      resume_max_turns: 40,
+    });
+    expect(apiResp.pid).toBe(55123);
+    expect(apiResp.resumed_from_rev).toBe(14);
+    expect(apiResp.status).toBe("live");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/runs/run_crash_42/resume-checkpoint",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ resume_max_turns: 40 }),
+      }),
+    );
+    fetchMock.mockRestore();
+
+    // 2. End-to-end MainWorkbenchRoute wiring: crashed -> click Resume from Checkpoint -> LIVE with ElapsedTimerRow & SSE reconnect
+    const crashedDetail = makeRunDetailFixture({
+      runId: "run_crash_42",
+      status: "crashed",
+      latestRev: 14,
+      canResumeCheckpoint: true,
+      lastError: "KeyError: 'adj_vowel_front'",
+      stderrTail: "Traceback line 1098",
+      exitCode: 1,
+    });
+    const liveDetail = makeRunDetailFixture({
+      runId: "run_crash_42",
+      status: "live",
+      latestRev: 14,
+      canResumeCheckpoint: false,
+      lastError: null,
+      stderrTail: null,
+      exitCode: null,
+      readOnly: false,
+    });
+
+    let detailPhase: "crashed" | "live" = "crashed";
+    vi.spyOn(apiClient, "sessionInfo").mockResolvedValue({
+      authenticated: true,
+      runs_dir: "/tmp/runs",
+      datasets_dir: null,
+      default_run_id: "run_crash_42",
+      explicit_run_ids: [],
+    });
+    const listRunsSpy = vi.spyOn(apiClient, "listRuns").mockImplementation(async () => ({
+      runs: [detailPhase === "crashed" ? crashedDetail.run : liveDetail.run],
+      runs_dir: "/tmp/runs",
+      explicit_runs: [],
+    }));
+    const detailSpy = vi.spyOn(apiClient, "getRunDetail").mockImplementation(async () =>
+      detailPhase === "crashed" ? crashedDetail : liveDetail,
+    );
+    vi.spyOn(apiClient, "getRunWordlist").mockResolvedValue({
+      dataset_id: "davletshinaztecan",
+      taxa: [],
+      concept_ids: [],
+      forms: [],
+      include_paradigms: false,
+      paradigms: [],
+    });
+    vi.spyOn(apiClient, "getRunHistory").mockResolvedValue({
+      run_id: "run_crash_42",
+      stage: "single",
+      subsession_id: null,
+      items: [],
+      cursor: "we:100|ut:50|rq:10|ck:1",
+      hydrated_from_fallback: false,
+    });
+    vi.spyOn(apiClient, "getSnapshot").mockResolvedValue({
+      snapshot: FIXTURE_SNAPSHOT_REV14,
+      watermark: {
+        rev: 14,
+        stage: "single",
+        subsession_id: null,
+        hydrated_up_to_offset: "we:100|ut:50|rq:10|ck:1",
+        synthesized_rev0: false,
+        latest_available_rev: 14,
+        live_board_rev: 14,
+      },
+      rev_meta: null,
+      available_revs: [0, 14],
+    });
+    vi.spyOn(apiClient, "getRunBoard").mockResolvedValue({
+      run_id: "run_crash_42",
+      stage: "single",
+      subsession_id: null,
+      rev: 14,
+      source: "none",
+      board: null,
+    });
+
+    const sseCloseSpy = vi.fn();
+    const sseConnectSpy = vi
+      .spyOn(sseClient, "connectRunStream")
+      .mockImplementation((opts) => {
+        opts.callbacks.onConnectionChange?.("connected", 0);
+        return {
+          close: sseCloseSpy,
+          getCursor: () => opts.initialCursor ?? "",
+        };
+      });
+
+    const resumeSpy = vi
+      .spyOn(apiClient, "resumeFromCheckpoint")
+      .mockImplementation(async (runId) => {
+        detailPhase = "live";
+        return {
+          run_id: runId,
+          run_dir: `/tmp/runs/${runId}`,
+          pid: 61234,
+          resumed_from_rev: 14,
+          command_preview: ["python", "-m", "cognate_reconstruction", "--resume"],
+          status: "live",
+        };
+      });
+
+    render(<MainWorkbenchRoute />);
+
+    // Crashed state renders RunErrorCard + Resume from Checkpoint (rev 14) + AppHeader Resume
+    const resumeCardBtn = await screen.findByRole("button", {
+      name: /Resume from Checkpoint \(rev 14\)/i,
+    });
+    expect(screen.getByText("Subprocess Crashed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Resume$/i })).toBeInTheDocument();
+
+    const listCallsBefore = listRunsSpy.mock.calls.length;
+    const detailCallsBefore = detailSpy.mock.calls.length;
+    const sseCallsBefore = sseConnectSpy.mock.calls.length;
+
+    fireEvent.click(resumeCardBtn);
+
+    await waitFor(() => {
+      expect(resumeSpy).toHaveBeenCalledWith("run_crash_42");
+    });
+
+    // Transitions cleanly back to LIVE: crash card gone, LIVE status pill + scrubber visible, ElapsedTimerRow active, detail + runs + SSE refreshed
+    await waitFor(() => {
+      expect(screen.queryByText("Subprocess Crashed")).toBeNull();
+      expect(screen.getAllByText("LIVE").length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText(/Thinking · awaiting/i)).toBeInTheDocument();
+    });
+    expect(detailSpy.mock.calls.length).toBeGreaterThan(detailCallsBefore);
+    expect(listRunsSpy.mock.calls.length).toBeGreaterThan(listCallsBefore);
+    expect(sseConnectSpy.mock.calls.length).toBeGreaterThan(sseCallsBefore);
+    expect(sseCloseSpy).toHaveBeenCalled();
+  });
+
+  it("displays a clear inline error on RunErrorCard if POST /api/runs/{id}/resume-checkpoint fails", async () => {
+    const crashedDetail = makeRunDetailFixture({
+      runId: "run_crash_err",
+      status: "crashed",
+      latestRev: 6,
+      canResumeCheckpoint: true,
+      lastError: "Provider timeout",
+      exitCode: 1,
+    });
+
+    vi.spyOn(apiClient, "sessionInfo").mockResolvedValue({
+      authenticated: true,
+      runs_dir: "/tmp/runs",
+      datasets_dir: null,
+      default_run_id: "run_crash_err",
+      explicit_run_ids: [],
+    });
+    vi.spyOn(apiClient, "listRuns").mockResolvedValue({
+      runs: [crashedDetail.run],
+      runs_dir: "/tmp/runs",
+      explicit_runs: [],
+    });
+    vi.spyOn(apiClient, "getRunDetail").mockResolvedValue(crashedDetail);
+    vi.spyOn(apiClient, "getRunWordlist").mockResolvedValue({
+      dataset_id: "davletshinaztecan",
+      taxa: [],
+      concept_ids: [],
+      forms: [],
+      include_paradigms: false,
+      paradigms: [],
+    });
+    vi.spyOn(apiClient, "getRunHistory").mockResolvedValue({
+      run_id: "run_crash_err",
+      stage: "single",
+      subsession_id: null,
+      items: [],
+      cursor: "we:0|ut:0|rq:0|ck:0",
+      hydrated_from_fallback: false,
+    });
+    vi.spyOn(apiClient, "getSnapshot").mockResolvedValue({
+      snapshot: FIXTURE_SNAPSHOT_REV14,
+      watermark: {
+        rev: 6,
+        stage: "single",
+        subsession_id: null,
+        hydrated_up_to_offset: "we:0|ut:0|rq:0|ck:0",
+        synthesized_rev0: false,
+        latest_available_rev: 6,
+        live_board_rev: 6,
+      },
+      rev_meta: null,
+      available_revs: [0, 6],
+    });
+    vi.spyOn(apiClient, "getRunBoard").mockResolvedValue({
+      run_id: "run_crash_err",
+      stage: "single",
+      subsession_id: null,
+      rev: 6,
+      source: "none",
+      board: null,
+    });
+    vi.spyOn(sseClient, "connectRunStream").mockReturnValue({
+      close: vi.fn(),
+      getCursor: () => "we:0|ut:0|rq:0|ck:0",
+    });
+    vi.spyOn(apiClient, "resumeFromCheckpoint").mockRejectedValue(
+      new Error("Missing launch metadata (.ui_launched.json)"),
+    );
+
+    render(<MainWorkbenchRoute />);
+
+    const resumeBtn = await screen.findByRole("button", {
+      name: /Resume from Checkpoint \(rev 6\)/i,
+    });
+    fireEvent.click(resumeBtn);
+
+    const inlineErr = await screen.findByTestId("resume-checkpoint-error");
+    expect(inlineErr).toHaveTextContent("Missing launch metadata (.ui_launched.json)");
+    expect(screen.getByText("Subprocess Crashed")).toBeInTheDocument();
   });
 });

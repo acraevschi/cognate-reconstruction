@@ -4,6 +4,7 @@ import * as Popover from "@radix-ui/react-popover";
 import {
   CircleHelp,
   ExternalLink,
+  Loader2,
   Menu,
   Monitor,
   Moon,
@@ -25,6 +26,7 @@ export interface AppHeaderProps {
   theme: ThemePreference;
   isPoppedOut: boolean;
   canControlAgent: boolean;
+  resumingCheckpoint?: boolean;
   onToggleSidebar: () => void;
   onOpenNewRun: () => void;
   onOpenCommandJump: () => void;
@@ -32,6 +34,7 @@ export interface AppHeaderProps {
   onChangeTheme: (pref: ThemePreference) => void;
   onPause: () => void;
   onResume: () => void;
+  onResumeFromCheckpoint?: () => void;
   onStop: (force?: boolean) => void;
   onPopout: () => void;
 }
@@ -103,6 +106,7 @@ export function AppHeader({
   theme,
   isPoppedOut,
   canControlAgent,
+  resumingCheckpoint = false,
   onToggleSidebar,
   onOpenNewRun,
   onOpenCommandJump,
@@ -110,6 +114,7 @@ export function AppHeader({
   onChangeTheme,
   onPause,
   onResume,
+  onResumeFromCheckpoint,
   onStop,
   onPopout,
 }: AppHeaderProps) {
@@ -117,6 +122,14 @@ export function AppHeader({
   const status = runDetail?.liveness.status ?? run?.status ?? "unknown";
   const pill = statusPillStyle(status);
   const canForceStop = Boolean(run && !run.is_external);
+  const canResumeCheckpoint = Boolean(
+    runDetail?.liveness.can_resume_checkpoint ?? run?.can_resume_checkpoint,
+  );
+  const showCheckpointResume = Boolean(
+    onResumeFromCheckpoint &&
+      canResumeCheckpoint &&
+      (status === "crashed" || status === "stopped"),
+  );
 
   return (
     <header className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs">
@@ -195,6 +208,31 @@ export function AppHeader({
               <Search className="h-3 w-3" />
               <kbd className="font-mono text-[10px]">⌘K</kbd>
             </button>
+
+            {/* Compact 1-click Resume button for resumable crashed/stopped runs */}
+            {showCheckpointResume && (
+              <div className="flex items-center gap-1 border-l border-[var(--border)] pl-1.5">
+                <button
+                  type="button"
+                  disabled={resumingCheckpoint}
+                  onClick={onResumeFromCheckpoint}
+                  title={`Resume from Checkpoint (rev ${latestRev})`}
+                  className="inline-flex items-center gap-1 rounded bg-[var(--accent-focus)] px-2.5 py-1 text-[11px] font-medium text-white shadow-xs transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {resumingCheckpoint ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      <span>Resuming…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3 w-3" aria-hidden="true" />
+                      <span>Resume</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
 
             {/* Pause / Resume & Stop (Graceful + Force Stop for UI-launched runs) */}
             {canControlAgent && (status === "live" || status === "paused" || status === "waiting") && (

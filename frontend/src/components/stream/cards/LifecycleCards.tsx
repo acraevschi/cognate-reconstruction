@@ -18,9 +18,11 @@ import {
   FileCheck2,
   GitCompare,
   Image as ImageIcon,
+  Loader2,
   PauseCircle,
   Play,
   RotateCcw,
+  Square,
   UserCheck,
   Wrench,
 } from "lucide-react";
@@ -780,6 +782,11 @@ export interface RunErrorCardProps {
   stderrTail?: string | null;
   exitCode?: number | null;
   modelId?: string | null;
+  canResumeCheckpoint?: boolean;
+  latestRev?: number | null;
+  resumingCheckpoint?: boolean;
+  resumeError?: string | null;
+  onResumeFromCheckpoint?: () => void;
   onCloneAndFixConfig?: () => void;
 }
 
@@ -789,6 +796,11 @@ export function RunErrorCard({
   stderrTail,
   exitCode,
   modelId,
+  canResumeCheckpoint = false,
+  latestRev = null,
+  resumingCheckpoint = false,
+  resumeError = null,
+  onResumeFromCheckpoint,
   onCloneAndFixConfig,
 }: RunErrorCardProps) {
   const isCrashed = status === "crashed";
@@ -798,6 +810,13 @@ export function RunErrorCard({
     (isCrashed
       ? "The reconstruction subprocess exited unexpectedly before completing."
       : "An error occurred while running the model.");
+  const showResumeButton = Boolean(
+    isCrashed && canResumeCheckpoint && onResumeFromCheckpoint,
+  );
+  const resumeLabel =
+    typeof latestRev === "number"
+      ? `Resume from Checkpoint (rev ${latestRev})`
+      : "Resume from Checkpoint";
 
   return (
     <div
@@ -816,17 +835,52 @@ export function RunErrorCard({
           )}
         </div>
 
-        {onCloneAndFixConfig && (
-          <button
-            type="button"
-            onClick={onCloneAndFixConfig}
-            className="inline-flex items-center gap-1.5 rounded border border-[var(--error)]/50 bg-[var(--surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
-          >
-            <Wrench className="h-3.5 w-3.5 text-[var(--error)]" aria-hidden="true" />
-            <span>Clone &amp; Fix Config</span>
-          </button>
+        {(showResumeButton || onCloneAndFixConfig) && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {showResumeButton && (
+              <button
+                type="button"
+                disabled={resumingCheckpoint}
+                onClick={onResumeFromCheckpoint}
+                className="inline-flex items-center gap-1.5 rounded bg-[var(--accent-focus)] px-2.5 py-1 text-[11.5px] font-medium text-white shadow-xs transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {resumingCheckpoint ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    <span>Resuming…</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{resumeLabel}</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {onCloneAndFixConfig && (
+              <button
+                type="button"
+                onClick={onCloneAndFixConfig}
+                className="inline-flex items-center gap-1.5 rounded border border-[var(--error)]/50 bg-[var(--surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+              >
+                <Wrench className="h-3.5 w-3.5 text-[var(--error)]" aria-hidden="true" />
+                <span>Clone &amp; Fix Config</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
+
+      {resumeError && (
+        <div
+          role="alert"
+          data-testid="resume-checkpoint-error"
+          className="rounded border border-[var(--error)]/50 bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--error)]"
+        >
+          {resumeError}
+        </div>
+      )}
 
       <p className="select-text break-words font-mono text-[12px] leading-relaxed text-[var(--fg)]">
         {message}
@@ -847,6 +901,114 @@ export function RunErrorCard({
             {stderrTail.trim()}
           </pre>
         </details>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 6. Run Stopped Notice Card (Resumable Checkpoint)                          */
+/* -------------------------------------------------------------------------- */
+
+export interface RunStoppedCardProps {
+  latestRev?: number | null;
+  modelId?: string | null;
+  canResumeCheckpoint?: boolean;
+  resumingCheckpoint?: boolean;
+  resumeError?: string | null;
+  onResumeFromCheckpoint?: () => void;
+  onCloneAndFixConfig?: () => void;
+}
+
+export function RunStoppedCard({
+  latestRev = null,
+  modelId,
+  canResumeCheckpoint = false,
+  resumingCheckpoint = false,
+  resumeError = null,
+  onResumeFromCheckpoint,
+  onCloneAndFixConfig,
+}: RunStoppedCardProps) {
+  const showResumeButton = Boolean(canResumeCheckpoint && onResumeFromCheckpoint);
+  const resumeLabel =
+    typeof latestRev === "number"
+      ? `Resume from Checkpoint (rev ${latestRev})`
+      : "Resume from Checkpoint";
+
+  return (
+    <div
+      role="status"
+      data-lifecycle="run_stopped"
+      className="my-2 space-y-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-3.5 text-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 font-semibold text-[var(--fg)]">
+          <Square className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" aria-hidden="true" />
+          <span>Run Stopped</span>
+          {typeof latestRev === "number" && (
+            <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--fg-muted)]">
+              rev {latestRev}
+            </span>
+          )}
+        </div>
+
+        {(showResumeButton || onCloneAndFixConfig) && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {showResumeButton && (
+              <button
+                type="button"
+                disabled={resumingCheckpoint}
+                onClick={onResumeFromCheckpoint}
+                className="inline-flex items-center gap-1.5 rounded bg-[var(--accent-focus)] px-2.5 py-1 text-[11.5px] font-medium text-white shadow-xs transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {resumingCheckpoint ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    <span>Resuming…</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{resumeLabel}</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {onCloneAndFixConfig && (
+              <button
+                type="button"
+                onClick={onCloneAndFixConfig}
+                className="inline-flex items-center gap-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+              >
+                <Wrench className="h-3.5 w-3.5 text-[var(--fg-muted)]" aria-hidden="true" />
+                <span>Clone &amp; Fix Config</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {resumeError && (
+        <div
+          role="alert"
+          data-testid="resume-checkpoint-error"
+          className="rounded border border-[var(--error)]/45 bg-[var(--error-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--error)]"
+        >
+          {resumeError}
+        </div>
+      )}
+
+      <p className="text-[12px] leading-relaxed text-[var(--fg-muted)]">
+        This reconstruction run was stopped
+        {typeof latestRev === "number" ? ` at rev ${latestRev}` : ""}. Resume from the saved
+        checkpoint to continue in-place without losing progress.
+      </p>
+
+      {modelId && (
+        <div className="text-[11px] text-[var(--fg-muted)]">
+          Model: <code className="ipa-dsl text-[var(--fg)]">{modelId}</code>
+        </div>
       )}
     </div>
   );

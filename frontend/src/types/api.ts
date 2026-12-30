@@ -96,6 +96,7 @@ export interface RunLivenessInfo {
   last_error?: string | null;
   stderr_tail?: string | null;
   exit_code?: number | null;
+  can_resume_checkpoint?: boolean;
 }
 
 export interface PendingAskLinguistDTO {
@@ -179,6 +180,7 @@ export interface RunSummaryDTO {
   has_pending_ask_linguist: boolean;
   created_utc: string | null;
   last_activity_utc: string | null;
+  can_resume_checkpoint?: boolean;
   usage: RunUsageSummary;
 }
 
@@ -437,6 +439,21 @@ export interface CreateRunResponse {
   run_id: string;
   run_dir: string;
   pid: number;
+  command_preview: string[];
+  status: RunStatus;
+}
+
+export interface ResumeCheckpointRequest {
+  api_key?: string | null;
+  resume_max_turns?: number | null;
+  resume_max_tool_calls?: number | null;
+}
+
+export interface ResumeCheckpointResponse {
+  run_id: string;
+  run_dir: string;
+  pid: number;
+  resumed_from_rev: number;
   command_preview: string[];
   status: RunStatus;
 }

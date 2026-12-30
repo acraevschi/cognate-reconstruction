@@ -23,6 +23,7 @@ import {
   HumanSteeringBubble,
   RevertWorkspaceCard,
   RunErrorCard,
+  RunStoppedCard,
   ThinkingAccordion,
   ToolCallCard,
 } from "./cards";
@@ -54,6 +55,9 @@ export interface AgentStreamPaneProps {
   workingBoard?: WorkingBoard | null;
   workingBoardOpen?: boolean;
   workingBoardLoading?: boolean;
+  latestRev?: number;
+  resumingCheckpoint?: boolean;
+  resumeCheckpointError?: string | null;
   onToggleWorkingBoard?: () => void;
   onRefreshWorkingBoard?: () => void;
   onFilterChange: (filter: StreamFilterMode) => void;
@@ -73,6 +77,7 @@ export interface AgentStreamPaneProps {
   onClickProseEntity: (entity: EntityLinkMatch) => void;
   onOpenDiff: (fromRev: number, toRev: number) => void;
   onExportArtifact?: (name: string) => void;
+  onResumeFromCheckpoint?: () => void;
   onCloneAndFixConfig?: () => void;
 }
 
@@ -108,6 +113,9 @@ export function AgentStreamPane({
   workingBoard = null,
   workingBoardOpen = false,
   workingBoardLoading = false,
+  latestRev,
+  resumingCheckpoint = false,
+  resumeCheckpointError = null,
   onToggleWorkingBoard,
   onRefreshWorkingBoard,
   onFilterChange,
@@ -123,6 +131,7 @@ export function AgentStreamPane({
   onClickProseEntity,
   onOpenDiff,
   onExportArtifact,
+  onResumeFromCheckpoint,
   onCloneAndFixConfig,
 }: AgentStreamPaneProps) {
   const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom();
@@ -169,7 +178,13 @@ export function AgentStreamPane({
   const status = liveness?.status ?? run?.status ?? "unknown";
   const isLive = status === "live";
   const isPaused = status === "paused";
+  const canResumeCheckpoint = Boolean(
+    liveness?.can_resume_checkpoint ?? run?.can_resume_checkpoint,
+  );
+  const effectiveLatestRev = latestRev ?? run?.latest_rev ?? null;
   const isCrashedOrErrored = status === "crashed" || Boolean(liveness?.last_error);
+  const isStoppedResumable =
+    status === "stopped" && canResumeCheckpoint && !isCrashedOrErrored;
   const isHistorical =
     run?.kind === "historical" ||
     status === "finalized" ||
@@ -339,7 +354,8 @@ export function AgentStreamPane({
             {timeline.length === 0 &&
             !pendingAskLinguist &&
             !(isLive && activeTurnStartedUtc) &&
-            !isCrashedOrErrored ? (
+            !isCrashedOrErrored &&
+            !isStoppedResumable ? (
               <div className="py-10 text-center text-xs text-[var(--fg-muted)]">
                 {items.length === 0
                   ? isLive
@@ -599,6 +615,24 @@ export function AgentStreamPane({
                 stderrTail={liveness?.stderr_tail}
                 exitCode={liveness?.exit_code}
                 modelId={activeModelId ?? run?.model_id}
+                canResumeCheckpoint={canResumeCheckpoint}
+                latestRev={effectiveLatestRev}
+                resumingCheckpoint={resumingCheckpoint}
+                resumeError={resumeCheckpointError}
+                onResumeFromCheckpoint={onResumeFromCheckpoint}
+                onCloneAndFixConfig={onCloneAndFixConfig}
+              />
+            )}
+
+            {/* Calm Run Stopped Notice Card (when resumable from checkpoint) */}
+            {isStoppedResumable && (
+              <RunStoppedCard
+                latestRev={effectiveLatestRev}
+                modelId={activeModelId ?? run?.model_id}
+                canResumeCheckpoint={canResumeCheckpoint}
+                resumingCheckpoint={resumingCheckpoint}
+                resumeError={resumeCheckpointError}
+                onResumeFromCheckpoint={onResumeFromCheckpoint}
                 onCloneAndFixConfig={onCloneAndFixConfig}
               />
             )}
@@ -650,12 +684,18 @@ export function AgentStreamPane({
         disabled={!canControlAgent || isHistorical}
         disabledReason={
           status === "crashed"
-            ? "Run crashed — click 'Clone & Fix Config' above to adjust settings and relaunch"
-            : isHistorical
-              ? "Run finished — clone config or start a new run to continue"
-              : isExternal && !steeringUnlocked
-                ? "External CLI run is Read-Only — click 'Unlock steering' above to steer"
-                : "Steering unavailable"
+            ? canResumeCheckpoint
+              ? "Run crashed — click 'Resume from Checkpoint' above to continue or 'Clone & Fix Config' to adjust settings"
+              : "Run crashed — click 'Clone & Fix Config' above to adjust settings and relaunch"
+            : status === "stopped"
+              ? canResumeCheckpoint
+                ? "Run stopped — click 'Resume from Checkpoint' above to continue in-place"
+                : "Run stopped — clone config or start a new run to continue"
+              : isHistorical
+                ? "Run finished — clone config or start a new run to continue"
+                : isExternal && !steeringUnlocked
+                  ? "External CLI run is Read-Only — click 'Unlock steering' above to steer"
+                  : "Steering unavailable"
         }
         isPaused={isPaused}
         pausedRev={run?.latest_rev}

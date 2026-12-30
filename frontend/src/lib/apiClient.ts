@@ -25,6 +25,8 @@ import type {
   ProviderModelsResponse,
   ProviderPreset,
   ProvidersStatusResponse,
+  ResumeCheckpointRequest,
+  ResumeCheckpointResponse,
   RevisionDiffResponse,
   RunDetailResponse,
   RunHistoryResponse,
@@ -299,6 +301,19 @@ export const apiClient = {
       {
         method: "POST",
         body: JSON.stringify({ subsession_id: subsessionId ?? null }),
+      },
+    );
+  },
+
+  resumeFromCheckpoint(
+    runId: string,
+    body?: ResumeCheckpointRequest,
+  ): Promise<ResumeCheckpointResponse> {
+    return requestJson<ResumeCheckpointResponse>(
+      `/api/runs/${encodeURIComponent(runId)}/resume-checkpoint`,
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
       },
     );
   },

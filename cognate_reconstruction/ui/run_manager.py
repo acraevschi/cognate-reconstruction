@@ -76,6 +76,8 @@ from cognate_reconstruction.ui.schemas import (
     PendingAskLinguistDTO,
     ProviderPreset,
     QueuedInterventionDTO,
+    ResumeCheckpointRequest,
+    ResumeCheckpointResponse,
     RevisionMetaDTO,
     RunDetailResponse,
     RunKind,
@@ -254,6 +256,7 @@ def _extract_last_error(
     exit_code: int | None,
     *,
     forced_stop: bool = False,
+    resumed_after_utc: str | None = None,
 ) -> str | None:
     """Extract a crisp 1-line error summary from stderr tail, request journal, or exit code."""
     if stderr_tail:
@@ -262,10 +265,21 @@ def _extract_last_error(
             if _STDERR_ERROR_LINE_RE.search(ln):
                 return ln[:300]
 
-    # Inspect the latest request_end event (only treat as active error if no later response succeeded)
+    # Inspect the latest request_end event (only treat as active error if no later
+    # response succeeded and no newer resume/journal_opened superseded it).
+    resumed_after_epoch = _iso_to_timestamp(resumed_after_utc)
     last_req_end: Mapping[str, Any] | None = None
     for rec in reversed(rq_rows):
-        if rec.get("event") == "request_end":
+        ev = rec.get("event")
+        if ev == "journal_opened":
+            break
+        if ev == "request_end":
+            if resumed_after_epoch is not None:
+                rec_ts = _iso_to_timestamp(
+                    str(rec.get("recorded_at")) if rec.get("recorded_at") else None
+                )
+                if rec_ts is not None and rec_ts < resumed_after_epoch:
+                    break
             last_req_end = rec
             break
     if last_req_end is not None and last_req_end.get("outcome") == "error":
@@ -404,6 +418,140 @@ def _append_jsonl_atomic(path: Path, record: Mapping[str, Any]) -> int:
         handle.flush()
         os.fsync(handle.fileno())
         return handle.tell()
+
+
+def _sanitize_unread_inbox_tail(inbox_path: Path, inbox_offset: int) -> bool:
+    """Drop stale unread ``stop`` / ``pause`` records after ``inbox_offset`` atomically.
+
+    Bytes ``0..inbox_offset`` are preserved 100% verbatim so ``InterventionQueue``'s
+    restored ``initial_inbox_offset`` remains exact, while unread human text steering
+    messages (JSON or plain-text file drops) after ``inbox_offset`` are retained.
+    """
+    if not inbox_path.is_file():
+        return False
+    safe_offset = max(0, int(inbox_offset))
+    try:
+        raw_bytes = inbox_path.read_bytes()
+    except OSError:
+        return False
+    if len(raw_bytes) <= safe_offset:
+        return False
+
+    prefix = raw_bytes[:safe_offset]
+    tail = raw_bytes[safe_offset:]
+    kept_chunks: list[bytes] = []
+    changed = False
+
+    for raw_line in tail.splitlines(keepends=True):
+        is_complete = raw_line.endswith(b"\n")
+        stripped = raw_line.strip()
+        if not stripped:
+            if is_complete:
+                kept_chunks.append(raw_line)
+            else:
+                changed = True
+            continue
+        decoded = stripped.decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(decoded)
+        except json.JSONDecodeError:
+            if is_complete:
+                # Preserve plain-text human steering drops verbatim.
+                kept_chunks.append(raw_line)
+            else:
+                # Drop unterminated torn trailing fragment safely.
+                changed = True
+            continue
+        if isinstance(parsed, dict) and parsed.get("action") in ("stop", "pause"):
+            changed = True
+            continue
+        if is_complete:
+            kept_chunks.append(raw_line)
+        else:
+            kept_chunks.append(raw_line + b"\n")
+            changed = True
+
+    if not changed:
+        return False
+
+    new_bytes = prefix + b"".join(kept_chunks)
+    tmp_path = inbox_path.with_name(f".interventions_inbox.{uuid.uuid4().hex}.tmp")
+    with tmp_path.open("wb") as handle:
+        handle.write(new_bytes)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, inbox_path)
+    return True
+
+
+def _rotate_subprocess_logs(run_dir: Path) -> None:
+    """Rotate non-empty ``subprocess.{stderr,stdout}.log`` before resuming a run."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    for stream_name in ("stderr", "stdout"):
+        log_path = run_dir / f"subprocess.{stream_name}.log"
+        if not log_path.is_file():
+            continue
+        try:
+            if log_path.stat().st_size <= 0:
+                continue
+            rotated = run_dir / f"subprocess.{stream_name}.prev_{stamp}.log"
+            if rotated.exists():
+                rotated = (
+                    run_dir
+                    / f"subprocess.{stream_name}.prev_{stamp}_{uuid.uuid4().hex[:6]}.log"
+                )
+            os.replace(log_path, rotated)
+        except OSError:
+            continue
+
+
+def _build_resume_command(
+    base_cmd: Sequence[str],
+    *,
+    resume_max_turns: int | None = None,
+    resume_max_tool_calls: int | None = None,
+    ephemeral_key_env_var: str | None = None,
+    effective_preset: ProviderPreset | None = None,
+) -> list[str]:
+    """Derive a clean ``--resume`` CLI command from a saved ``command_preview``."""
+    cmd = list(base_cmd)
+    if len(cmd) < 2 or not all(isinstance(arg, str) and bool(arg) for arg in cmd):
+        raise ValueError("Saved command_preview is invalid and cannot be resumed.")
+    cmd[0] = sys.executable
+
+    # Strip any older --resume-max-* flags (both two-token and --flag=val forms).
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(cmd):
+        token = cmd[idx]
+        if token.startswith("--resume-max-"):
+            if "=" in token:
+                idx += 1
+            else:
+                idx += 2
+            continue
+        cleaned.append(token)
+        idx += 1
+    cmd = cleaned
+
+    if "--resume" not in cmd:
+        cmd.append("--resume")
+    if "--ui-trace" not in cmd:
+        cmd.append("--ui-trace")
+
+    if (
+        ephemeral_key_env_var is not None
+        and effective_preset not in ("gemini", "openai", "anthropic", "unsloth-studio")
+        and "--api-key-env" not in cmd
+        and not any(tok.startswith("--api-key-env=") for tok in cmd)
+    ):
+        cmd.extend(["--api-key-env", ephemeral_key_env_var])
+
+    if resume_max_turns is not None:
+        cmd.extend(["--resume-max-turns", str(resume_max_turns)])
+    if resume_max_tool_calls is not None:
+        cmd.extend(["--resume-max-tool-calls", str(resume_max_tool_calls)])
+    return cmd
 
 
 class RunManager:
@@ -626,6 +774,12 @@ class RunManager:
             )
 
         # Supplement live metrics from checkpoint.requests.jsonl
+        ui_meta = _read_json_if_exists(run_dir / ".ui_launched.json")
+        resumed_after_epoch = _iso_to_timestamp(
+            str(ui_meta.get("resumed_utc"))
+            if (ui_meta and ui_meta.get("resumed_utc"))
+            else None
+        )
         rq_path = run_dir / "checkpoint.requests.jsonl"
         rq_dicts: list[dict[str, Any]] = []
         if rq_path.is_file():
@@ -637,7 +791,9 @@ class RunManager:
             for rec in rq_dicts:
                 ev_name = str(rec.get("event") or "")
                 last_req_event = ev_name or last_req_event
-                if ev_name == "request_start":
+                if ev_name == "journal_opened":
+                    open_req_ts = None
+                elif ev_name == "request_start":
                     open_req_ts = str(rec.get("recorded_at") or _utc_now_iso())
                 elif ev_name == "request_end":
                     open_req_ts = None
@@ -660,6 +816,10 @@ class RunManager:
                             req_cost += float(rec["cost_usd"])
                         if isinstance(rec.get("duration_seconds"), (int, float)):
                             req_elapsed += float(rec["duration_seconds"])
+            if open_req_ts is not None and resumed_after_epoch is not None:
+                open_ts_epoch = _iso_to_timestamp(open_req_ts)
+                if open_ts_epoch is not None and open_ts_epoch < resumed_after_epoch:
+                    open_req_ts = None
             active_turn_started_utc = open_req_ts
             if req_turns > usage.provider_turn_count:
                 usage.provider_turn_count = req_turns
@@ -674,7 +834,6 @@ class RunManager:
                 usage.elapsed_seconds = max(usage.elapsed_seconds, req_elapsed)
 
         # Infer model_id from .ui_launched.json or ui_trace.jsonl
-        ui_meta = _read_json_if_exists(run_dir / ".ui_launched.json")
         if ui_meta and isinstance(ui_meta.get("model"), str):
             active_model_id = ui_meta["model"]
         else:
@@ -716,6 +875,7 @@ class RunManager:
         we_rows, _ = read_complete_jsonl_lines(we_path, 0)
 
         last_lifecycle: str | None = None
+        last_lifecycle_ts: str | None = None
         finalized_in_events = False
         live_rev = 0
         latest_board: dict[str, Any] | None = None
@@ -746,6 +906,7 @@ class RunManager:
                 ts_val = raw.get("timestamp_utc")
                 if isinstance(ts_val, str):
                     last_turn_ts_str = ts_val
+                    last_lifecycle_ts = ts_val
             elif kind == "tool_called":
                 tool_call_count += 1
                 if raw.get("tool_name") == "ask_linguist":
@@ -778,15 +939,23 @@ class RunManager:
                     max_calls=max_ask_calls,
                 )
                 last_lifecycle = "waiting"
+                if isinstance(raw.get("timestamp_utc"), str):
+                    last_lifecycle_ts = str(raw["timestamp_utc"])
             elif kind in ("session_paused", "compaction_prespill_paused"):
                 last_lifecycle = "paused"
+                if isinstance(raw.get("timestamp_utc"), str):
+                    last_lifecycle_ts = str(raw["timestamp_utc"])
             elif kind == "session_resumed":
                 last_lifecycle = "live"
+                if isinstance(raw.get("timestamp_utc"), str):
+                    last_lifecycle_ts = str(raw["timestamp_utc"])
             elif kind == "session_finalized":
                 pending_asks.pop((stage, sub_id), None)
                 if stage in ("single", "stitched"):
                     finalized_in_events = True
                     last_lifecycle = "finalized"
+                    if isinstance(raw.get("timestamp_utc"), str):
+                        last_lifecycle_ts = str(raw["timestamp_utc"])
             elif kind == "human_intervention_injected" and isinstance(excerpt, Mapping):
                 iid = str(excerpt.get("intervention_id") or "")
                 if iid:
@@ -891,6 +1060,17 @@ class RunManager:
                 last_turn_epoch = dt.timestamp()
             except ValueError:
                 last_turn_epoch = None
+
+        # Ignore stale pre-resume "paused" lifecycle events after a fresh checkpoint resume.
+        resumed_epoch = _iso_to_timestamp(
+            str(ui_meta.get("resumed_utc"))
+            if (ui_meta and ui_meta.get("resumed_utc"))
+            else None
+        )
+        if resumed_epoch is not None and last_lifecycle == "paused":
+            lc_epoch = _iso_to_timestamp(last_lifecycle_ts)
+            if lc_epoch is None or lc_epoch < resumed_epoch:
+                last_lifecycle = "live"
 
         return (
             last_lifecycle,
@@ -1180,11 +1360,17 @@ class RunManager:
                 forced_stop = bool(exit_status.get("forced_stop", False))
 
         stderr_tail = _read_stderr_tail(run_dir)
+        resumed_after_utc = (
+            str(ui_meta.get("resumed_utc"))
+            if (ui_meta and ui_meta.get("resumed_utc"))
+            else None
+        )
         last_error = _extract_last_error(
             stderr_tail,
             rq_dicts,
             exit_code,
             forced_stop=forced_stop,
+            resumed_after_utc=resumed_after_utc,
         )
 
         last_mtime = _latest_activity_mtime(run_dir)
@@ -1312,6 +1498,15 @@ class RunManager:
             or (run_dir / "stage3").is_dir()
         )
 
+        can_resume_checkpoint = bool(
+            has_cp
+            and status in ("crashed", "stopped")
+            and ui_meta is not None
+            and isinstance(ui_meta.get("command_preview"), list)
+            and len(ui_meta["command_preview"]) >= 2
+            and all(isinstance(arg, str) and bool(arg) for arg in ui_meta["command_preview"])
+        )
+
         summary_dto = RunSummaryDTO(
             run_id=run_id,
             display_name=run_dir.name,
@@ -1339,6 +1534,7 @@ class RunManager:
                 else None
             ),
             last_activity_utc=_mtime_to_iso(last_mtime),
+            can_resume_checkpoint=can_resume_checkpoint,
             usage=usage,
         )
 
@@ -1362,6 +1558,7 @@ class RunManager:
             last_error=last_error,
             stderr_tail=stderr_tail,
             exit_code=exit_code,
+            can_resume_checkpoint=can_resume_checkpoint,
         )
 
         if not include_detail_extras:
@@ -1570,8 +1767,86 @@ class RunManager:
         return run_dir, summary, liveness
 
     # ------------------------------------------------------------------
-    # Detached Subprocess Launch (§1.2, §7.1)
+    # Detached Subprocess Launch & Checkpoint Resume (§1.2, §7.1)
     # ------------------------------------------------------------------
+
+    def _resolve_ephemeral_api_key_env(
+        self,
+        *,
+        raw_api_key: str | None,
+        preset: ProviderPreset | None,
+        model: str,
+    ) -> tuple[str | None, str | None]:
+        """Resolve ``(api_key, env_var_name)`` strictly for child ``env`` (never persisted)."""
+        cleaned_api_key = (
+            raw_api_key.strip()
+            if isinstance(raw_api_key, str) and raw_api_key.strip()
+            else None
+        )
+        # If no ephemeral api_key was provided and the env var is not already set in
+        # os.environ, also check runs_dir.parent/.env so launches/resumes match /api/providers/status.
+        if (
+            cleaned_api_key is None
+            and preset is not None
+            and preset in PROVIDER_SPECS
+            and (self.runs_dir.parent / ".env").is_file()
+        ):
+            candidates = PROVIDER_SPECS[preset].key_env_candidates
+            if not any((os.environ.get(name) or "").strip() for name in candidates):
+                dotenv_key = resolve_provider_api_key(
+                    preset, runs_dir=self.runs_dir
+                )
+                if dotenv_key:
+                    cleaned_api_key = dotenv_key
+
+        env_var_name: str | None = (
+            provider_key_env_name(preset, model)
+            if cleaned_api_key is not None
+            else None
+        )
+        return cleaned_api_key, env_var_name
+
+    def _track_and_reap_process(
+        self,
+        proc: Any,
+        pid: int,
+        run_dir: Path,
+    ) -> None:
+        """Track a launched/resumed child process and attach a zombie-free daemon reaper."""
+        with self._lock:
+            self._active_procs[pid] = proc
+            self._reaped_exit_codes.pop(pid, None)
+
+        if callable(getattr(proc, "wait", None)):
+            def _reap_child(p: Any, child_pid: int, rdir: Path) -> None:
+                try:
+                    rc = int(p.wait())
+                except Exception:
+                    return
+                with self._lock:
+                    self._active_procs.pop(child_pid, None)
+                    self._reaped_exit_codes[child_pid] = rc
+                # Never clobber .exit_status.json if a newer resumed PID now owns rdir.
+                current_pid = _read_pid_from_run_dir(rdir)
+                if current_pid is not None and current_pid != child_pid:
+                    return
+                # Preserve forced_stop=True if Force Stop already wrote .exit_status.json.
+                existing = _read_json_if_exists(rdir / ".exit_status.json")
+                was_forced = bool(
+                    existing
+                    and existing.get("forced_stop")
+                    and existing.get("pid") in (None, child_pid)
+                )
+                self._write_exit_status(
+                    rdir, pid=child_pid, exit_code=rc, forced_stop=was_forced
+                )
+
+            threading.Thread(
+                target=_reap_child,
+                args=(proc, pid, run_dir),
+                name=f"reap-run-{pid}",
+                daemon=True,
+            ).start()
 
     def launch_run(self, req: CreateRunRequest) -> CreateRunResponse:
         allowed_ds = self.allowed_dataset_roots()
@@ -1674,31 +1949,10 @@ class RunManager:
         elif provider_cfg_path is not None and not req.provider_options and effective_api_base is None:
             effective_provider_cfg = provider_cfg_path
 
-        cleaned_api_key = (
-            req.api_key.strip()
-            if isinstance(req.api_key, str) and req.api_key.strip()
-            else None
-        )
-        # If no ephemeral api_key was provided and the env var is not already set in
-        # os.environ, also check runs_dir.parent/.env so launches match /api/providers/status.
-        if (
-            cleaned_api_key is None
-            and effective_preset is not None
-            and effective_preset in PROVIDER_SPECS
-            and (self.runs_dir.parent / ".env").is_file()
-        ):
-            candidates = PROVIDER_SPECS[effective_preset].key_env_candidates
-            if not any((os.environ.get(name) or "").strip() for name in candidates):
-                dotenv_key = resolve_provider_api_key(
-                    effective_preset, runs_dir=self.runs_dir
-                )
-                if dotenv_key:
-                    cleaned_api_key = dotenv_key
-
-        ephemeral_key_env_var: str | None = (
-            provider_key_env_name(effective_preset, effective_model)
-            if cleaned_api_key is not None
-            else None
+        cleaned_api_key, ephemeral_key_env_var = self._resolve_ephemeral_api_key_env(
+            raw_api_key=req.api_key,
+            preset=effective_preset,
+            model=effective_model,
         )
 
         cmd: list[str] = [
@@ -1780,34 +2034,7 @@ class RunManager:
 
         pid = int(proc.pid)
         (run_dir / "run.pid").write_text(f"{pid}\n", encoding="utf-8")
-        with self._lock:
-            self._active_procs[pid] = proc
-            self._reaped_exit_codes.pop(pid, None)
-
-        # Spawn a lightweight daemon reaper thread so exited children NEVER turn
-        # into POSIX zombies (Z <defunct>) and .exit_status.json lands immediately!
-        if callable(getattr(proc, "wait", None)):
-            def _reap_child(p: Any, child_pid: int, rdir: Path) -> None:
-                try:
-                    rc = int(p.wait())
-                except Exception:
-                    return
-                with self._lock:
-                    self._active_procs.pop(child_pid, None)
-                    self._reaped_exit_codes[child_pid] = rc
-                # Preserve forced_stop=True if Force Stop already wrote .exit_status.json
-                existing = _read_json_if_exists(rdir / ".exit_status.json")
-                was_forced = bool(existing and existing.get("forced_stop"))
-                self._write_exit_status(
-                    rdir, pid=child_pid, exit_code=rc, forced_stop=was_forced
-                )
-
-            threading.Thread(
-                target=_reap_child,
-                args=(proc, pid, run_dir),
-                name=f"reap-run-{pid}",
-                daemon=True,
-            ).start()
+        self._track_and_reap_process(proc, pid, run_dir)
 
         # Ephemeral api_key is strictly excluded from .ui_launched.json, logs, and preview.
         launch_meta = {
@@ -1841,6 +2068,170 @@ class RunManager:
             command_preview=cmd,
             status="live",
         )
+
+    def resume_from_checkpoint(
+        self,
+        run_id: str,
+        req: ResumeCheckpointRequest | None = None,
+    ) -> ResumeCheckpointResponse:
+        """Resume a crashed or stopped UI-launched run in-place from its ``checkpoint.json``."""
+        effective_req = req or ResumeCheckpointRequest()
+        with self._lock:
+            run_dir = self.resolve_run_dir(run_id)
+            summary, liveness, _ = self._inspect_run_state(run_id, run_dir)
+
+            if (
+                summary.status in ("live", "waiting", "paused", "finalized")
+                or liveness.pid_alive
+            ):
+                raise InterventionConflictError(
+                    f"Run {run_id!r} cannot be resumed from checkpoint while status is {summary.status!r}."
+                )
+
+            cp_path = run_dir / "checkpoint.json"
+            if not cp_path.is_file():
+                raise FileNotFoundError(
+                    f"Checkpoint not found for run {run_id!r}; cannot resume from checkpoint."
+                )
+
+            ui_meta = _read_json_if_exists(run_dir / ".ui_launched.json")
+            raw_cmd = ui_meta.get("command_preview") if ui_meta is not None else None
+            if (
+                ui_meta is None
+                or not isinstance(raw_cmd, list)
+                or len(raw_cmd) < 2
+                or not all(isinstance(arg, str) and bool(arg) for arg in raw_cmd)
+            ):
+                raise ValueError(
+                    f"Run {run_id!r} cannot be resumed in-place: only UI-launched runs with "
+                    "saved launch metadata (.ui_launched.json with a valid command_preview) "
+                    "can be resumed from checkpoint."
+                )
+
+            cached = self.replay_cache.get_or_load(cp_path)
+            cp_session = (
+                cached.checkpoint.workspace_session
+                if (cached is not None and cached.checkpoint.workspace_session is not None)
+                else None
+            )
+            if cp_session is None:
+                cp_obj, _ = load_checkpoint_atomic(cp_path)
+                cp_session = (
+                    cp_obj.workspace_session
+                    if (cp_obj is not None and cp_obj.workspace_session is not None)
+                    else None
+                )
+            if cp_session is None:
+                raise ValueError(
+                    f"Checkpoint for run {run_id!r} does not contain a resumable blind-workspace session."
+                )
+            if cp_session.finalized:
+                raise InterventionConflictError(
+                    f"Run {run_id!r} is already finalized in checkpoint.json and cannot be resumed."
+                )
+
+            resumed_from_rev = int(cp_session.latest_snapshot.rev)
+            inbox_offset = max(0, int(getattr(cp_session, "inbox_offset", 0) or 0))
+
+            # 1. Sanitize unread inbox tail safely (bytes 0..inbox_offset stay 100% untouched).
+            _sanitize_unread_inbox_tail(
+                run_dir / "interventions_inbox.jsonl", inbox_offset
+            )
+
+            # 2. Rotate old non-empty subprocess logs & unlink stale .exit_status.json.
+            _rotate_subprocess_logs(run_dir)
+            exit_status_path = run_dir / ".exit_status.json"
+            if exit_status_path.is_file():
+                try:
+                    exit_status_path.unlink()
+                except OSError:
+                    pass
+
+            # 3. Resolve preset/model & ephemeral api_key strictly for child env (never written to disk).
+            raw_preset = ui_meta.get("preset")
+            effective_preset: ProviderPreset | None = (
+                raw_preset
+                if isinstance(raw_preset, str) and raw_preset in PROVIDER_SPECS
+                else None
+            )
+            raw_model = ui_meta.get("model")
+            effective_model = raw_model.strip() if isinstance(raw_model, str) else ""
+            if not effective_model:
+                for i, tok in enumerate(raw_cmd):
+                    if tok == "--model" and i + 1 < len(raw_cmd):
+                        effective_model = raw_cmd[i + 1].strip()
+                        break
+                    if tok.startswith("--model="):
+                        effective_model = tok.split("=", 1)[1].strip()
+                        break
+
+            cleaned_api_key, ephemeral_key_env_var = self._resolve_ephemeral_api_key_env(
+                raw_api_key=effective_req.api_key,
+                preset=effective_preset,
+                model=effective_model,
+            )
+
+            # 4. Build resume command from saved command_preview.
+            cmd = _build_resume_command(
+                raw_cmd,
+                resume_max_turns=effective_req.resume_max_turns,
+                resume_max_tool_calls=effective_req.resume_max_tool_calls,
+                ephemeral_key_env_var=ephemeral_key_env_var,
+                effective_preset=effective_preset,
+            )
+
+            # 5. Spawn detached subprocess with fresh log handles.
+            stdout_log = (run_dir / "subprocess.stdout.log").open("wb")
+            stderr_log = (run_dir / "subprocess.stderr.log").open("wb")
+            popen_kwargs: dict[str, Any] = {
+                "stdout": stdout_log,
+                "stderr": stderr_log,
+                "start_new_session": True,
+                "close_fds": True,
+            }
+            if cleaned_api_key is not None and ephemeral_key_env_var is not None:
+                sub_env = dict(os.environ)
+                sub_env[ephemeral_key_env_var] = cleaned_api_key
+                popen_kwargs["env"] = sub_env
+            try:
+                proc = self._popen_factory(cmd, **popen_kwargs)
+            finally:
+                stdout_log.close()
+                stderr_log.close()
+
+            pid = int(proc.pid)
+            (run_dir / "run.pid").write_text(f"{pid}\n", encoding="utf-8")
+            self._track_and_reap_process(proc, pid, run_dir)
+
+            # 6. Atomically update .ui_launched.json (strictly excluding api_key).
+            prev_count = ui_meta.get("resume_count")
+            resume_count = (
+                int(prev_count)
+                if isinstance(prev_count, int)
+                and not isinstance(prev_count, bool)
+                and prev_count >= 0
+                else 0
+            ) + 1
+            updated_meta = dict(ui_meta)
+            updated_meta.pop("api_key", None)
+            updated_meta["pid"] = pid
+            updated_meta["resumed_utc"] = _utc_now_iso()
+            updated_meta["resume_count"] = resume_count
+            updated_meta["command_preview"] = cmd
+            tmp_meta = run_dir / f".ui_launched.{uuid.uuid4().hex}.tmp"
+            tmp_meta.write_text(
+                json.dumps(updated_meta, indent=2) + "\n", encoding="utf-8"
+            )
+            os.replace(tmp_meta, run_dir / ".ui_launched.json")
+
+            return ResumeCheckpointResponse(
+                run_id=run_id,
+                run_dir=str(run_dir),
+                pid=pid,
+                resumed_from_rev=resumed_from_rev,
+                command_preview=cmd,
+                status="live",
+            )
 
     # ------------------------------------------------------------------
     # Mid-Run Steering, Queue Edit/Cancel, Focus & Lifecycle Controls

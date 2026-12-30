@@ -473,6 +473,44 @@ describe("Idempotent Store Reducer, SSE framing & BroadcastChannel Echo Immunity
       board: { ...sampleBoard },
     });
     expect(notifications).toBe(prevNotif + 1);
+
+    // can_resume_checkpoint change is detected by isLivenessEffectivelyEqual
+    const crashedWithResume: RunLivenessInfo = {
+      ...baseLiveness,
+      status: "crashed",
+      last_error: "KeyError",
+      stderr_tail: "Traceback...",
+      exit_code: 1,
+      can_resume_checkpoint: true,
+    };
+    expect(
+      isLivenessEffectivelyEqual(
+        { ...crashedWithResume, can_resume_checkpoint: false },
+        crashedWithResume,
+      ),
+    ).toBe(false);
+    useWorkbenchStore.getState().applyLivenessUpdate(crashedWithResume);
+    expect(useWorkbenchStore.getState().liveness?.can_resume_checkpoint).toBe(true);
+
+    // markCheckpointResumed clears stale crash state & transitions cleanly back to live
+    useWorkbenchStore.getState().markCheckpointResumed({
+      run_id: "test-run",
+      run_dir: "/tmp/test-run",
+      pid: 7777,
+      resumed_from_rev: 5,
+      command_preview: ["python", "-m", "cognate_reconstruction", "--resume"],
+      status: "live",
+    });
+    const resumedState = useWorkbenchStore.getState();
+    expect(resumedState.liveness?.status).toBe("live");
+    expect(resumedState.liveness?.pid).toBe(7777);
+    expect(resumedState.liveness?.pid_alive).toBe(true);
+    expect(resumedState.liveness?.can_resume_checkpoint).toBe(false);
+    expect(resumedState.liveness?.last_error).toBeNull();
+    expect(resumedState.liveness?.stderr_tail).toBeNull();
+    expect(resumedState.liveness?.exit_code).toBeNull();
+    expect(resumedState.activeTurnStartedUtc).not.toBeNull();
+    expect(resumedState.latestRev).toBe(5);
     unsub();
   });
 });

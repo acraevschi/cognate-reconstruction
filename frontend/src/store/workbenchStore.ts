@@ -15,10 +15,12 @@ import type {
   HierarchicalSummaryDTO,
   PendingAskLinguistDTO,
   QueuedInterventionDTO,
+  ResumeCheckpointResponse,
   RevisionDiffResponse,
   RevisionMetaDTO,
   RunDetailResponse,
   RunLivenessInfo,
+  RunStatus,
   RunSummaryDTO,
   RunUsageSummary,
   SnapshotResponse,
@@ -72,7 +74,8 @@ export function isLivenessEffectivelyEqual(
     a.active_model_id === b.active_model_id &&
     (a.last_error ?? null) === (b.last_error ?? null) &&
     (a.stderr_tail ?? null) === (b.stderr_tail ?? null) &&
-    (a.exit_code ?? null) === (b.exit_code ?? null)
+    (a.exit_code ?? null) === (b.exit_code ?? null) &&
+    Boolean(a.can_resume_checkpoint) === Boolean(b.can_resume_checkpoint)
   );
 }
 
@@ -232,6 +235,7 @@ export interface WorkbenchState {
   applyCheckpointHydrated: (evt: CheckpointHydratedEventDTO, cursor?: string) => void;
   applyUsageUpdate: (evt: UsageUpdateEventDTO) => void;
   applyLivenessUpdate: (liveness: RunLivenessInfo) => void;
+  markCheckpointResumed: (resp: ResumeCheckpointResponse) => void;
   setConnectionState: (state: SseConnectionState) => void;
   setActiveStage: (stage: HierarchicalStage, subsessionId?: string | null) => void;
   setViewRev: (rev: number | "live") => void;
@@ -673,6 +677,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         latestBoard: nextBoard,
         nodeRollups: nextRollups,
         liveness: livenessChanged ? evt.liveness : state.liveness,
+        runDetail:
+          livenessChanged && state.runDetail
+            ? {
+                ...state.runDetail,
+                liveness: evt.liveness,
+                run: {
+                  ...state.runDetail.run,
+                  status: evt.liveness.status,
+                  can_resume_checkpoint:
+                    evt.liveness.can_resume_checkpoint ??
+                    state.runDetail.run.can_resume_checkpoint,
+                },
+              }
+            : state.runDetail,
         activeTurnStartedUtc:
           evt.liveness.status === "live"
             ? evt.liveness.active_turn_started_utc ?? state.activeTurnStartedUtc
@@ -723,9 +741,69 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               run: {
                 ...state.runDetail.run,
                 status: liveness.status,
+                can_resume_checkpoint:
+                  liveness.can_resume_checkpoint ??
+                  state.runDetail.run.can_resume_checkpoint,
               },
             }
           : null,
+      };
+    }),
+
+  markCheckpointResumed: (resp) =>
+    set((state) => {
+      const nextStatus: RunStatus = resp.status ?? "live";
+      const resumedStartedAt = new Date().toISOString();
+      const baseLiveness = state.liveness ?? state.runDetail?.liveness ?? null;
+      const nextLiveness: RunLivenessInfo | null = baseLiveness
+        ? {
+            ...baseLiveness,
+            status: nextStatus,
+            pid: resp.pid,
+            pid_alive: true,
+            can_resume_checkpoint: false,
+            last_error: null,
+            stderr_tail: null,
+            exit_code: null,
+            active_turn_started_utc:
+              baseLiveness.active_turn_started_utc ?? resumedStartedAt,
+          }
+        : null;
+      const nextRunDetail: RunDetailResponse | null = state.runDetail
+        ? {
+            ...state.runDetail,
+            liveness: nextLiveness ?? state.runDetail.liveness,
+            run: {
+              ...state.runDetail.run,
+              status: nextStatus,
+              can_resume_checkpoint: false,
+              read_only: state.runDetail.run.is_external
+                ? !state.runDetail.run.steering_unlocked
+                : false,
+              latest_rev: Math.max(
+                state.runDetail.run.latest_rev,
+                resp.resumed_from_rev,
+              ),
+            },
+          }
+        : null;
+      return {
+        liveness: nextLiveness,
+        runDetail: nextRunDetail,
+        activeTurnStartedUtc: nextStatus === "live" ? resumedStartedAt : null,
+        providerRetryBanner: null,
+        errorBanner: null,
+        latestRev: Math.max(state.latestRev, resp.resumed_from_rev),
+        runs: state.runs.map((r) =>
+          r.run_id === resp.run_id
+            ? {
+                ...r,
+                status: nextStatus,
+                can_resume_checkpoint: false,
+                read_only: r.is_external ? !r.steering_unlocked : false,
+              }
+            : r,
+        ),
       };
     }),
 

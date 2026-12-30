@@ -119,6 +119,7 @@ class RunLivenessInfo(UIModel):
     last_error: str | None = None
     stderr_tail: str | None = None
     exit_code: int | None = None
+    can_resume_checkpoint: bool = False
 
 
 class PendingAskLinguistDTO(UIModel):
@@ -202,6 +203,7 @@ class RunSummaryDTO(UIModel):
     has_pending_ask_linguist: bool = False
     created_utc: str | None = None
     last_activity_utc: str | None = None
+    can_resume_checkpoint: bool = False
     usage: RunUsageSummary = Field(default_factory=RunUsageSummary)
 
 
@@ -520,6 +522,21 @@ class CreateRunResponse(UIModel):
     status: RunStatus = "live"
 
 
+class ResumeCheckpointRequest(UIModel):
+    api_key: str | None = Field(default=None, repr=False)
+    resume_max_turns: int | None = Field(default=None, ge=1)
+    resume_max_tool_calls: int | None = Field(default=None, ge=1)
+
+
+class ResumeCheckpointResponse(UIModel):
+    run_id: str
+    run_dir: str
+    pid: int
+    resumed_from_rev: int
+    command_preview: list[str] = Field(default_factory=list)
+    status: RunStatus = "live"
+
+
 class UnlockSteeringRequest(UIModel):
     acknowledged_blind_warning: bool = True
 
@@ -764,6 +781,8 @@ __all__ = [
     "ProviderStatusItem",
     "ProvidersStatusResponse",
     "QueuedInterventionDTO",
+    "ResumeCheckpointRequest",
+    "ResumeCheckpointResponse",
     "RevisionDiffResponse",
     "RevisionMetaDTO",
     "RunDetailResponse",

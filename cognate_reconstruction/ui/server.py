@@ -95,6 +95,8 @@ from cognate_reconstruction.ui.schemas import (
     ProviderModelsResponse,
     ProviderPreset,
     ProvidersStatusResponse,
+    ResumeCheckpointRequest,
+    ResumeCheckpointResponse,
     RevisionDiffResponse,
     RunDetailResponse,
     RunHistoryResponse,
@@ -963,6 +965,23 @@ def create_app(
                 run_id,
                 "resume",
                 subsession_id=(req.subsession_id if req else None),
+            )
+        except Exception as exc:
+            _raise_http(exc)
+            raise AssertionError("unreachable")
+
+    @app.post(
+        "/api/runs/{run_id}/resume-checkpoint",
+        response_model=ResumeCheckpointResponse,
+    )
+    def api_resume_checkpoint(
+        run_id: str,
+        req: ResumeCheckpointRequest | None = None,
+    ) -> ResumeCheckpointResponse:
+        try:
+            return manager.resume_from_checkpoint(
+                run_id,
+                req or ResumeCheckpointRequest(),
             )
         except Exception as exc:
             _raise_http(exc)

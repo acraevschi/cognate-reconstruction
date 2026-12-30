@@ -60,11 +60,14 @@ export function MainWorkbenchRoute() {
   const [jumpOpen, setJumpOpen] = useState(false);
   const [methodsGuideOpen, setMethodsGuideOpen] = useState(false);
   const [loadingRuns, setLoadingRuns] = useState(false);
+  const [resumingCheckpoint, setResumingCheckpoint] = useState(false);
+  const [resumeCheckpointError, setResumeCheckpointError] = useState<string | null>(null);
 
   const ownerTabIdRef = useRef<string>(getOrCreateOwnerTabId());
   const popoutRef = useRef<Window | null>(null);
   const bridgeRef = useRef<PopoutSyncBridge | null>(null);
   const lastPopoutHeartbeatRef = useRef<number>(0);
+  const sseRef = useRef<ReturnType<typeof connectRunStream> | null>(null);
 
   // Sync theme with cross-tab storage events
   useEffect(() => {
@@ -136,13 +139,68 @@ export function MainWorkbenchRoute() {
     [],
   );
 
+  // Reset per-run checkpoint resume UI state on run switch
+  useEffect(() => {
+    setResumingCheckpoint(false);
+    setResumeCheckpointError(null);
+  }, [store.activeRunId]);
+
+  // Attach (or reconnect) composite-cursor SSE stream for the active run
+  const attachSseStream = useCallback(
+    (
+      runId: string,
+      stage: HierarchicalStage,
+      subsessionId: string | null,
+      initialCursor: string,
+    ) => {
+      sseRef.current?.close();
+      sseRef.current = connectRunStream({
+        runId,
+        stage,
+        subsessionId,
+        initialCursor,
+        callbacks: {
+          onConnectionChange: (conn) =>
+            useWorkbenchStore.getState().setConnectionState(conn),
+          onWorkspaceEvent: (item, cursor) => {
+            useWorkbenchStore.getState().applyStreamItem(item, cursor);
+          },
+          onUiTrace: (item, cursor) => {
+            useWorkbenchStore.getState().applyStreamItem(item, cursor);
+          },
+          onCheckpointHydrated: (evt, cursor) => {
+            const st = useWorkbenchStore.getState();
+            st.applyCheckpointHydrated(evt, cursor);
+            if (st.isLiveLocked) {
+              void fetchSnapshot(runId, {
+                rev: evt.latest_rev,
+                stage: st.activeStage,
+                subsessionId: st.activeSubsessionId,
+                setAsView: true,
+              });
+            }
+          },
+          onUsageUpdate: (evt) => {
+            useWorkbenchStore.getState().applyUsageUpdate(evt);
+          },
+          onLiveness: (live) => {
+            useWorkbenchStore.getState().applyLivenessUpdate(live);
+          },
+          onBoardUpdate: (boardResp) => {
+            useWorkbenchStore.getState().applyBoardResponse(boardResp);
+          },
+        },
+      });
+    },
+    [fetchSnapshot],
+  );
+
   // Hydrate active run detail, wordlist, history, initial snapshot, and connect SSE
   useEffect(() => {
     const runId = store.activeRunId;
     if (!runId) return;
 
     let cancelled = false;
-    let sse: ReturnType<typeof connectRunStream> | null = null;
 
     const bootstrap = async () => {
       useWorkbenchStore.getState().setLoadingRun(true);
@@ -174,43 +232,7 @@ export function MainWorkbenchRoute() {
         if (cancelled) return;
 
         // Open composite-cursor SSE stream (§7.2)
-        sse = connectRunStream({
-          runId,
-          stage: resolvedStage,
-          subsessionId: resolvedSub,
-          initialCursor: history.cursor,
-          callbacks: {
-            onConnectionChange: (conn) =>
-              useWorkbenchStore.getState().setConnectionState(conn),
-            onWorkspaceEvent: (item, cursor) => {
-              useWorkbenchStore.getState().applyStreamItem(item, cursor);
-            },
-            onUiTrace: (item, cursor) => {
-              useWorkbenchStore.getState().applyStreamItem(item, cursor);
-            },
-            onCheckpointHydrated: (evt, cursor) => {
-              const st = useWorkbenchStore.getState();
-              st.applyCheckpointHydrated(evt, cursor);
-              if (st.isLiveLocked) {
-                void fetchSnapshot(runId, {
-                  rev: evt.latest_rev,
-                  stage: st.activeStage,
-                  subsessionId: st.activeSubsessionId,
-                  setAsView: true,
-                });
-              }
-            },
-            onUsageUpdate: (evt) => {
-              useWorkbenchStore.getState().applyUsageUpdate(evt);
-            },
-            onLiveness: (live) => {
-              useWorkbenchStore.getState().applyLivenessUpdate(live);
-            },
-            onBoardUpdate: (boardResp) => {
-              useWorkbenchStore.getState().applyBoardResponse(boardResp);
-            },
-          },
-        });
+        attachSseStream(runId, resolvedStage, resolvedSub, history.cursor);
       } catch (err) {
         if (!cancelled) {
           useWorkbenchStore
@@ -224,10 +246,17 @@ export function MainWorkbenchRoute() {
     void bootstrap();
     return () => {
       cancelled = true;
-      sse?.close();
+      sseRef.current?.close();
+      sseRef.current = null;
     };
     // Re-bootstrap when activeRunId, activeStage, or activeSubsessionId changes
-  }, [store.activeRunId, store.activeStage, store.activeSubsessionId, fetchSnapshot]);
+  }, [
+    store.activeRunId,
+    store.activeStage,
+    store.activeSubsessionId,
+    fetchSnapshot,
+    attachSseStream,
+  ]);
 
   // Hardened BroadcastChannel sync & Main-Tab Reload Handshake (§3.2)
   useEffect(() => {
@@ -660,6 +689,45 @@ export function MainWorkbenchRoute() {
     setNewRunOpen(true);
   }, []);
 
+  const handleResumeFromCheckpoint = useCallback(async () => {
+    const runId = useWorkbenchStore.getState().activeRunId;
+    if (!runId || resumingCheckpoint) return;
+    setResumingCheckpoint(true);
+    setResumeCheckpointError(null);
+    try {
+      const resp = await apiClient.resumeFromCheckpoint(runId);
+      const st = useWorkbenchStore.getState();
+      if (st.activeRunId !== runId) {
+        void refreshRuns();
+        return;
+      }
+
+      // Immediately clear stale crash state & transition UI cleanly back to LIVE
+      st.markCheckpointResumed(resp);
+
+      // Immediately reload authoritative run detail + refresh run sidebar list
+      const [detail] = await Promise.all([
+        apiClient.getRunDetail(runId).catch(() => null),
+        refreshRuns(),
+      ]);
+      if (useWorkbenchStore.getState().activeRunId !== runId) return;
+      if (detail) {
+        useWorkbenchStore.getState().hydrateRunDetail(detail);
+      }
+
+      // Reconnect SSE from current composite cursor so live updates flow immediately
+      const cur = useWorkbenchStore.getState();
+      const cursor = sseRef.current?.getCursor() || cur.streamCursor;
+      attachSseStream(runId, cur.activeStage, cur.activeSubsessionId, cursor);
+    } catch (err) {
+      setResumeCheckpointError(
+        err instanceof Error ? err.message : "Failed to resume from checkpoint",
+      );
+    } finally {
+      setResumingCheckpoint(false);
+    }
+  }, [resumingCheckpoint, refreshRuns, attachSseStream]);
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
       <AppHeader
@@ -669,6 +737,7 @@ export function MainWorkbenchRoute() {
         theme={theme}
         isPoppedOut={store.isPoppedOut}
         canControlAgent={canControlAgent}
+        resumingCheckpoint={resumingCheckpoint}
         onToggleSidebar={() => store.setSidebarOpen(!store.sidebarOpen)}
         onOpenNewRun={() => {
           setCloneConfig(null);
@@ -691,6 +760,7 @@ export function MainWorkbenchRoute() {
               .then(() => refreshRunControls(store.activeRunId!));
           }
         }}
+        onResumeFromCheckpoint={() => void handleResumeFromCheckpoint()}
         onStop={(force = false) => {
           if (store.activeRunId) {
             void apiClient
@@ -834,6 +904,9 @@ export function MainWorkbenchRoute() {
               workingBoard={store.latestBoard}
               workingBoardOpen={store.boardDrawerOpen}
               workingBoardLoading={boardLoading}
+              latestRev={store.latestRev}
+              resumingCheckpoint={resumingCheckpoint}
+              resumeCheckpointError={resumeCheckpointError}
               onToggleWorkingBoard={store.toggleBoardDrawer}
               onRefreshWorkingBoard={() => {
                 if (store.activeRunId) {
@@ -866,6 +939,7 @@ export function MainWorkbenchRoute() {
                   window.open(apiClient.artifactUrl(store.activeRunId, name), "_blank");
                 }
               }}
+              onResumeFromCheckpoint={() => void handleResumeFromCheckpoint()}
               onCloneAndFixConfig={handleCloneAndFixConfig}
             />
           ) : (
@@ -893,6 +967,9 @@ export function MainWorkbenchRoute() {
                   workingBoard={store.latestBoard}
                   workingBoardOpen={store.boardDrawerOpen}
                   workingBoardLoading={boardLoading}
+                  latestRev={store.latestRev}
+                  resumingCheckpoint={resumingCheckpoint}
+                  resumeCheckpointError={resumeCheckpointError}
                   onToggleWorkingBoard={store.toggleBoardDrawer}
                   onRefreshWorkingBoard={() => {
                     if (store.activeRunId) {
@@ -925,6 +1002,7 @@ export function MainWorkbenchRoute() {
                       window.open(apiClient.artifactUrl(store.activeRunId, name), "_blank");
                     }
                   }}
+                  onResumeFromCheckpoint={() => void handleResumeFromCheckpoint()}
                   onCloneAndFixConfig={handleCloneAndFixConfig}
                 />
               </Panel>
