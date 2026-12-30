@@ -5213,14 +5213,35 @@ def diagnose_root_asymmetries(
         naturalness_score = -directional_cost_total
 
         # 4. Optional Paradigm IR adjustment (when include_paradigms=True)
+        # Group neutralizations by (position, neutralized_segment, proposed_underlying_segment).
+        # A single-taxon neutralization (len(sig_taxa) == 1) always falls inside 1 primary
+        # subtree on every candidate rooting (vacuous constant offset), so require
+        # len(sig_taxa) >= 2 and monophyly strictly below the candidate root.
         paradigm_score = 0.0
-        if paradigm_signals:
-            innovative_taxa = {s["variety_id"] for s in paradigm_signals}
-            inno_subtrees = [
-                idx for idx, st in enumerate(cand.primary_subtrees) if st & innovative_taxa
-            ]
-            if len(inno_subtrees) == 1 and len(cand.primary_subtrees) >= 2:
-                paradigm_score += 1.5 * len(paradigm_signals)
+        if paradigm_signals and len(cand.primary_subtrees) >= 2:
+            grouped_ir: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+            for sig in paradigm_signals:
+                vid = str(sig.get("variety_id") or "")
+                pos = str(sig.get("position") or "stem_final")
+                neut = str(sig.get("neutralized_segment") or "")
+                und = str(sig.get("proposed_underlying_segment") or "")
+                if vid and neut and und:
+                    grouped_ir[(pos, neut, und)].add(vid)
+            all_cand_leaves = frozenset().union(*cand.primary_subtrees)
+            for _ir_key, sig_taxa in grouped_ir.items():
+                if len(sig_taxa) < 2:
+                    continue
+                inno_subtrees = [
+                    idx for idx, st in enumerate(cand.primary_subtrees) if st & sig_taxa
+                ]
+                if len(inno_subtrees) == 1:
+                    lca_inno = _find_lca(sig_taxa)
+                    other_taxa = all_cand_leaves - sig_taxa
+                    if (
+                        lca_inno != cand.root_key
+                        and not (leaves_under.get(lca_inno, frozenset()) & other_taxa)
+                    ):
+                        paradigm_score += 1.5 * len(sig_taxa)
 
         total_score = round(merger_score + lost_trigger_score + naturalness_score + paradigm_score, 4)
 

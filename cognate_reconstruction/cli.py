@@ -2362,17 +2362,34 @@ def _resolve_resume_loop_limit(
     return None if resume_override == 0 else resume_override
 
 
-def _load_wordlist_input_for_cli(input_path: Path) -> tuple[WordlistInput, str]:
+def _load_wordlist_input_for_cli(
+    input_path: Path,
+    *,
+    include_paradigms: bool | None = None,
+) -> tuple[WordlistInput, str]:
     if input_path.is_dir():
-        if (input_path / "solver_input" / "blind_manifest.json").exists():
-            wl = load_synthphylo_solver_input(input_path)
+        manifest_path = input_path / "solver_input" / "blind_manifest.json"
+        if manifest_path.exists():
+            if include_paradigms is None:
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                resolved_include = bool(manifest_data.get("include_paradigms", False))
+            else:
+                resolved_include = bool(include_paradigms)
+            wl = load_synthphylo_solver_input(
+                input_path, include_paradigms=resolved_include
+            )
             return wl, wl.model_dump_json(indent=2)
-        wl = load_cldf_wordlist_input(input_path)
+        resolved_include = False if include_paradigms is None else bool(include_paradigms)
+        wl = load_cldf_wordlist_input(input_path, include_paradigms=resolved_include)
         return wl, wl.model_dump_json(indent=2)
     raw_text = input_path.read_text(encoding="utf-8")
     try:
-        return WordlistInput.model_validate_json(raw_text), raw_text
+        wl = WordlistInput.model_validate_json(raw_text)
     except Exception:
+        if include_paradigms is True:
+            raise ValueError(
+                "--include-paradigms cannot be enabled for legacy WorkbenchPayload JSON inputs lacking paradigms"
+            )
         payload = WorkbenchPayload.model_validate_json(raw_text)
         dataset = ingest_payload(payload)
         dataset_id = (
@@ -2381,6 +2398,14 @@ def _load_wordlist_input_for_cli(input_path: Path) -> tuple[WordlistInput, str]:
         )
         wl = lexicons_to_wordlist_input(dataset_id, dataset.lexicons)
         return wl, raw_text
+    if include_paradigms is False and (wl.include_paradigms or wl.paradigms):
+        wl = wl.model_copy(update={"include_paradigms": False, "paradigms": ()})
+        return wl, wl.model_dump_json(indent=2)
+    if include_paradigms is True and (not wl.include_paradigms or not wl.paradigms):
+        raise ValueError(
+            "--include-paradigms was requested, but the input WordlistInput JSON has no paradigms"
+        )
+    return wl, raw_text
 
 
 def _resolve_initial_prompt_priors(
@@ -2446,7 +2471,10 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
     if (resume_max_turns is not None or resume_max_tool_calls is not None) and not args.resume:
         raise ValueError("--resume-max-turns and --resume-max-tool-calls require --resume")
 
-    wordlist_input, input_text = _load_wordlist_input_for_cli(Path(args.input).expanduser())
+    wordlist_input, input_text = _load_wordlist_input_for_cli(
+        Path(args.input).expanduser(),
+        include_paradigms=getattr(args, "include_paradigms", None),
+    )
     prompt_priors = _resolve_initial_prompt_priors(args)
     if prompt_priors is not None:
         wordlist_input = wordlist_input.model_copy(update={"prompt_priors": prompt_priors})
@@ -4248,6 +4276,16 @@ def _parser() -> argparse.ArgumentParser:
             "Execution mode: 'fixed-tree' (default for legacy per-node TreeTraverser "
             "replay) or 'blind-workspace' (unified continuous FamilyWorkspace session "
             "with Two-Tier WorkingBoard and pre-spill structured compaction)."
+        ),
+    )
+    infer.add_argument(
+        "--include-paradigms",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Include inflectional paradigms for internal reconstruction in blind-workspace "
+            "mode. When omitted (default), SynthPhylo bundles auto-honor blind_manifest.json "
+            "include_paradigms and plain CLDF/JSON inputs keep their default."
         ),
     )
     infer.add_argument(
