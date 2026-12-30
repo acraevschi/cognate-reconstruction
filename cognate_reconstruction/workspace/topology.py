@@ -4786,6 +4786,8 @@ def _detect_lost_trigger_witnesses(
 
     obstruent_coda_rate_by_taxon: dict[str, float] = {}
     predictable_paragoge_by_taxon: dict[str, bool] = {}
+    confirmed_paragogic_vowels_by_taxon: dict[str, set[str]] = defaultdict(set)
+    confirmed_echo_paragogic_taxa: set[str] = set()
     active_taxon_ids: set[str] = set()
     if active_forms:
         by_tid_segs: dict[str, list[tuple[str, ...]]] = defaultdict(list)
@@ -4801,10 +4803,26 @@ def _detect_lost_trigger_witnesses(
             obs_codas = sum(
                 1 for segs in seg_list if segment_matches_builtin_class(segs[-1], "OBSTRUENT")
             )
-            obstruent_coda_rate_by_taxon[tid] = obs_codas / float(len(seg_list))
-            predictable_paragoge_by_taxon[tid] = _is_predictable_paragoge_peer(
-                by_tid_clean.get(tid, ())
-            )
+            obs_rate = obs_codas / float(len(seg_list))
+            obstruent_coda_rate_by_taxon[tid] = obs_rate
+            cleaned_list = by_tid_clean.get(tid, ())
+            is_para = _is_predictable_paragoge_peer(cleaned_list)
+            predictable_paragoge_by_taxon[tid] = is_para
+            if is_para and obs_rate <= 0.25:
+                vf_counts = Counter(
+                    w[-1] for w in cleaned_list if w and is_vowel_segment(w[-1])
+                )
+                n_vf = sum(vf_counts.values())
+                if n_vf >= 4:
+                    top_v, top_cnt = vf_counts.most_common(1)[0]
+                    if (top_cnt / float(n_vf)) >= 0.80:
+                        confirmed_paragogic_vowels_by_taxon[tid].add(
+                            strip_stress_marks(_norm_tok(top_v))
+                        )
+                    else:
+                        confirmed_echo_paragogic_taxa.add(tid)
+                else:
+                    confirmed_echo_paragogic_taxa.add(tid)
 
     pattern_taxa: set[str] = set()
     for pat in patterns:
@@ -4929,6 +4947,7 @@ def _detect_lost_trigger_witnesses(
             all_confirmed = True
             any_echo = False
             any_uniform = False
+            taxon_is_echo: dict[str, bool] = {}
             for pres_t, t_val in pres_v_map.items():
                 obs_coda_rate = obstruent_coda_rate_by_taxon.get(pres_t, 0.0)
                 if obs_coda_rate > 0.25:
@@ -4956,11 +4975,18 @@ def _detect_lost_trigger_witnesses(
                     and pat_et >= 1
                     and pat_echo_share >= 0.75
                 )
+                taxon_is_echo[pres_t] = is_echo
                 is_paragoge_peer = predictable_paragoge_by_taxon.get(pres_t, False)
                 if n_distinct_vals >= 2:
-                    # Two distinct vowels across the clade require each taxon to be
-                    # individually confirmed uniform-paragogic (never mixed lexical vowels).
-                    if not (is_uniform or is_paragoge_peer):
+                    # Two distinct vowels in a mixed [V, None] pattern require each taxon to be
+                    # individually confirmed as a predictable-paragoge peer when active forms are
+                    # available (preventing a genuine vowel-retaining clade like -o in {L03, L15}
+                    # from being misclassified as paragogic alongside a -i paragogic clade).
+                    if active_forms:
+                        if not is_paragoge_peer:
+                            all_confirmed = False
+                            break
+                    elif not is_uniform:
                         all_confirmed = False
                         break
                     any_uniform = True
@@ -4974,6 +5000,12 @@ def _detect_lost_trigger_witnesses(
                         any_uniform = True
             if all_confirmed:
                 entry["paragoge_apocope_symmetric"] = True
+                for pres_t, t_val in pres_v_map.items():
+                    confirmed_paragogic_vowels_by_taxon[pres_t].add(
+                        strip_stress_marks(_norm_tok(t_val))
+                    )
+                    if taxon_is_echo.get(pres_t, False):
+                        confirmed_echo_paragogic_taxa.add(pres_t)
                 scope = "single-taxon" if len(pres_v_map) == 1 else "multi-taxon"
                 kind = "echo-vowel" if (any_echo and not any_uniform) else "uniform"
                 entry["description"] += (
@@ -4981,6 +5013,51 @@ def _detect_lost_trigger_witnesses(
                     "paragoge/apocope-symmetric]"
                 )
         lost_triggers.append(entry)
+
+    # Strip confirmed paragogic passenger taxa from mixed word-final [V, None, ...]
+    # patterns so downstream rooting evaluates lost-trigger credit/penalties purely
+    # on genuine vowel-retaining non-paragogic taxa (and marks any all-passenger
+    # residual pattern paragoge_apocope_symmetric=True).
+    for entry in lost_triggers:
+        if entry["paragoge_apocope_symmetric"]:
+            continue
+        pres_v_map_e: dict[str, str] = entry["preserved_vowel_by_taxon"]
+        if not pres_v_map_e:
+            continue
+        paragogic_passengers = frozenset(
+            t
+            for t, v in pres_v_map_e.items()
+            if obstruent_coda_rate_by_taxon.get(t, 0.0) <= 0.25
+            and (
+                t in confirmed_echo_paragogic_taxa
+                or strip_stress_marks(_norm_tok(v))
+                in confirmed_paragogic_vowels_by_taxon.get(t, ())
+            )
+        )
+        if not paragogic_passengers:
+            continue
+        non_null_non_paragogic = entry["preserved_taxa"] - paragogic_passengers
+        if not non_null_non_paragogic:
+            entry["paragoge_apocope_symmetric"] = True
+            scope = "single-taxon" if len(pres_v_map_e) == 1 else "multi-taxon"
+            entry["description"] += (
+                f" [discounted: {scope} confirmed paragogic word-edge vowel is "
+                "paragoge/apocope-symmetric]"
+            )
+        else:
+            new_pres_v_map = {
+                t: v for t, v in pres_v_map_e.items() if t in non_null_non_paragogic
+            }
+            new_del_segs = sorted(set(new_pres_v_map.values()))
+            entry["preserved_taxa"] = non_null_non_paragogic
+            entry["preserved_vowel_by_taxon"] = new_pres_v_map
+            entry["deleted_segments"] = new_del_segs
+            entry["description"] = (
+                f"{entry['pattern_id']} (support={entry['support']}): final vowel(s) "
+                f"{new_del_segs} absent in {sorted(entry['deleted_taxa'])} "
+                f"and present in {sorted(non_null_non_paragogic)} "
+                f"[stripped confirmed paragogic passengers {sorted(paragogic_passengers)}]."
+            )
     return lost_triggers
 
 

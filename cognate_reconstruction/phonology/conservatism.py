@@ -1341,6 +1341,12 @@ def compute_child_conservatism_reports(
             non_apoc_coda_ent_by_taxon[tid] = None
 
     min_anap_corrob_peers = max(2, (len(ordered_taxa) - 1) // 3)
+    min_peer_collapse = (
+        min(collapse_ratio_by_taxon.values())
+        if len(ordered_taxa) >= 2
+        else 0.0
+    )
+    collapse_flag_threshold = max(0.35, min_peer_collapse + 0.06)
     raw_scores: dict[str, float] = {}
     drafts: list[dict[str, object]] = []
     for tid in ordered_taxa:
@@ -1473,7 +1479,7 @@ def compute_child_conservatism_reports(
         )
         if is_vowel_apocope:
             flags.append("vowel_apocope")
-        if collapse >= 0.35:
+        if collapse + 1e-9 >= collapse_flag_threshold:
             flags.append("contrast_collapse")
 
         # Tone-aware conservatism flags & capped tonal-contrast bonus:

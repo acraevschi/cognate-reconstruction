@@ -2134,3 +2134,400 @@ def test_p3_boundary_fusion_summary_excludes_compound_plus_boundaries() -> None:
     assert not any("ifa" in line for line in summaries), f"Unexpected 'ifa+' prefix: {summaries}"
     assert any("suffix '-e'" in line for line in summaries), f"Expected suffix '-e' in {summaries}"
     assert any("prefix 'u-'" in line for line in summaries), f"Expected prefix 'u-' in {summaries}"
+
+
+# ===========================================================================
+# Post-Litmus Minor Diagnostic Polish (Items 1-3)
+# ===========================================================================
+
+
+def test_minor_polish_1_internal_reconstruction_tail_signal_filter() -> None:
+    """Polish 1: analyze_family_paradigms filters weak tail noise (p > 0.10 and LBF < 3.0) while keeping genuine signals."""
+    paradigms: list[LexemeParadigm] = []
+
+    # 1. Strong signal (p <= 0.10 & LBF >= 3.0): stem-final t ~ d (n_alt=5, n_non=5)
+    for idx, pre in enumerate([("r", "a"), ("b", "a"), ("l", "i"), ("m", "o"), ("k", "u")], start=1):
+        cid = f"C_TD_ALT_{idx}"
+        paradigms.append(
+            LexemeParadigm(
+                variety_id="L1",
+                concept_id=cid,
+                citation_form_id=f"F_L1_{cid}",
+                cells=(
+                    ParadigmCellForm(cell_form_id=f"{cid}_nom", cell_id="NOM", is_citation=True, segments=pre + ("t",)),
+                    ParadigmCellForm(cell_form_id=f"{cid}_gen", cell_id="GEN", is_citation=False, segments=pre + ("d", "a")),
+                ),
+            )
+        )
+    for idx, pre in enumerate([("k", "a"), ("p", "a"), ("s", "i"), ("n", "o"), ("f", "u")], start=1):
+        cid = f"C_TD_NON_{idx}"
+        paradigms.append(
+            LexemeParadigm(
+                variety_id="L1",
+                concept_id=cid,
+                citation_form_id=f"F_L1_{cid}",
+                cells=(
+                    ParadigmCellForm(cell_form_id=f"{cid}_nom", cell_id="NOM", is_citation=True, segments=pre + ("t",)),
+                    ParadigmCellForm(cell_form_id=f"{cid}_gen", cell_id="GEN", is_citation=False, segments=pre + ("t", "a")),
+                ),
+            )
+        )
+
+    # 2. Small-fixture genuine signal (p = 0.1818 > 0.10, but LBF = 4.0863 >= 3.0): dʒ ~ ɟ (n_alt=3, n_non=3)
+    for idx, pre in enumerate([("p", "a"), ("t", "o"), ("m", "u")], start=1):
+        cid = f"C_DJ_ALT_{idx}"
+        paradigms.append(
+            LexemeParadigm(
+                variety_id="L1",
+                concept_id=cid,
+                citation_form_id=f"F_L1_{cid}",
+                cells=(
+                    ParadigmCellForm(cell_form_id=f"{cid}_nom", cell_id="NOM", is_citation=True, segments=pre + ("dʒ",)),
+                    ParadigmCellForm(cell_form_id=f"{cid}_gen", cell_id="GEN", is_citation=False, segments=pre + ("ɟ", "a")),
+                ),
+            )
+        )
+    for idx, pre in enumerate([("k", "a"), ("s", "e"), ("n", "i")], start=1):
+        cid = f"C_DJ_NON_{idx}"
+        paradigms.append(
+            LexemeParadigm(
+                variety_id="L1",
+                concept_id=cid,
+                citation_form_id=f"F_L1_{cid}",
+                cells=(
+                    ParadigmCellForm(cell_form_id=f"{cid}_nom", cell_id="NOM", is_citation=True, segments=pre + ("dʒ",)),
+                    ParadigmCellForm(cell_form_id=f"{cid}_gen", cell_id="GEN", is_citation=False, segments=pre + ("dʒ", "a")),
+                ),
+            )
+        )
+
+    # 3. Weak tail noise (p = 0.4667 > 0.10 AND LBF < 3.0): u ~ a (n_alt=2, n_non=6)
+    for idx, pre in enumerate([("p", "o", "l"), ("t", "e", "m")], start=1):
+        cid = f"C_UA_ALT_{idx}"
+        paradigms.append(
+            LexemeParadigm(
+                variety_id="L1",
+                concept_id=cid,
+                citation_form_id=f"F_L1_{cid}",
+                cells=(
+                    ParadigmCellForm(cell_form_id=f"{cid}_nom", cell_id="NOM", is_citation=True, segments=pre + ("u",)),
+                    ParadigmCellForm(cell_form_id=f"{cid}_gen", cell_id="GEN", is_citation=False, segments=pre + ("a", "a")),
+                ),
+            )
+        )
+    for idx, pre in enumerate([("k", "a", "n"), ("s", "i", "r"), ("m", "e", "l"), ("n", "o", "p"), ("l", "a", "k"), ("r", "i", "t")], start=1):
+        cid = f"C_UA_NON_{idx}"
+        paradigms.append(
+            LexemeParadigm(
+                variety_id="L1",
+                concept_id=cid,
+                citation_form_id=f"F_L1_{cid}",
+                cells=(
+                    ParadigmCellForm(cell_form_id=f"{cid}_nom", cell_id="NOM", is_citation=True, segments=pre + ("u",)),
+                    ParadigmCellForm(cell_form_id=f"{cid}_gen", cell_id="GEN", is_citation=False, segments=pre + ("u", "a")),
+                ),
+            )
+        )
+
+    rep = analyze_family_paradigms(paradigms)
+    pairs = {(s.neutralized_segment, s.proposed_underlying_segment) for s in rep.signals}
+    assert ("t", "d") in pairs
+    assert ("dʒ", "ɟ") in pairs
+    assert ("u", "a") not in pairs
+    assert all(s.fisher_p_value <= 0.10 or s.log_bayes_factor >= 3.0 for s in rep.signals)
+
+    # Guarded replay check on SYNTH_R2_1_PARADIGM_FUS_6L if present on disk
+    r2_1_dir = _R2_BENCH_ROOT / "SYNTH_R2_1_PARADIGM_FUS_6L" / "solver_input"
+    if r2_1_dir.is_dir():
+        from cognate_reconstruction.ingestion.synthphylo import load_synthphylo_solver_input
+
+        wl1 = load_synthphylo_solver_input(r2_1_dir, include_paradigms=True)
+        rep1 = analyze_family_paradigms(wl1.paradigms)
+        assert len(rep1.signals) == 11
+        assert all(s.fisher_p_value <= 0.10 or s.log_bayes_factor >= 3.0 for s in rep1.signals)
+        top_keys = [
+            (s.variety_id, s.neutralized_segment, s.proposed_underlying_segment)
+            for s in rep1.signals[:3]
+        ]
+        assert ("L03", "m", "n") in top_keys
+        assert ("L02", "o", "a") in top_keys
+        all_keys = {
+            (s.variety_id, s.neutralized_segment, s.proposed_underlying_segment)
+            for s in rep1.signals
+        }
+        assert ("L06", "u", "a") not in all_keys
+        assert ("L06", "u", "i") not in all_keys
+        assert ("L04", "d", "f") not in all_keys
+
+
+def test_minor_polish_2_conservatism_peer_relative_contrast_collapse() -> None:
+    """Polish 2: contrast_collapse requires >= max(0.35, min_peer_collapse + 0.06) across evaluated taxa."""
+    # Construct 3 taxa with rich equal-length forms and correspondence tuples where:
+    # Case A: All 3 taxa have uniformly high collapse in [0.40, 0.45] (within < 0.06 of min) -> 0 flagged!
+    base_forms = [
+        ("p", "a", "t", "i"),
+        ("k", "e", "m", "u"),
+        ("s", "o", "n", "a"),
+        ("l", "u", "r", "e"),
+    ]
+    # Four symmetric 2x2x2 parity blocks (16 tuples, collapsed=8 for every ordered pair)
+    # plus 4 1-to-1 tuples -> exact correspondence_collapse_ratio = 8/20 = 0.4000 for T1, T2, T3!
+    parity_blocks: list[tuple[str, str, str]] = []
+    for a, b in (("p", "t"), ("k", "s"), ("f", "v"), ("x", "h")):
+        parity_blocks.extend([(a, a, a), (a, b, b), (b, a, b), (b, b, a)])
+    uniform_tuples = parity_blocks + [
+        ("b", "b", "b"),
+        ("d", "d", "d"),
+        ("g", "g", "g"),
+        ("z", "z", "z"),
+    ]
+    reps_unif = {
+        r.taxon_id: r
+        for r in compute_child_conservatism_reports(
+            {"T1": base_forms, "T2": base_forms, "T3": base_forms},
+            correspondence_tuples=uniform_tuples,
+            taxon_order=("T1", "T2", "T3"),
+        )
+    }
+    assert all(r.correspondence_collapse_ratio == pytest.approx(0.40, abs=1e-4) for r in reps_unif.values())
+    assert all("contrast_collapse" not in r.erosion_flags for r in reps_unif.values())
+
+    # Case B: T3 additionally merges (b, d, g, z) -> r while T1, T2 keep them distinct:
+    # T1, T2 stay at 8/20 = 0.4000 (unflagged), while T3 jumps to 11/20 = 0.5500 >= 0.46 -> FLAGGED!
+    skewed_tuples = parity_blocks + [
+        ("b", "b", "r"),
+        ("d", "d", "r"),
+        ("g", "g", "r"),
+        ("z", "z", "r"),
+    ]
+    reps_skew = {
+        r.taxon_id: r
+        for r in compute_child_conservatism_reports(
+            {"T1": base_forms, "T2": base_forms, "T3": base_forms},
+            correspondence_tuples=skewed_tuples,
+            taxon_order=("T1", "T2", "T3"),
+        )
+    }
+    min_c = min(r.correspondence_collapse_ratio for r in reps_skew.values())
+    assert reps_skew["T1"].correspondence_collapse_ratio == pytest.approx(0.40, abs=1e-4)
+    assert reps_skew["T2"].correspondence_collapse_ratio == pytest.approx(0.40, abs=1e-4)
+    assert reps_skew["T3"].correspondence_collapse_ratio == pytest.approx(0.55, abs=1e-4)
+    assert reps_skew["T3"].correspondence_collapse_ratio >= min_c + 0.06
+    assert "contrast_collapse" not in reps_skew["T1"].erosion_flags
+    assert "contrast_collapse" not in reps_skew["T2"].erosion_flags
+    assert "contrast_collapse" in reps_skew["T3"].erosion_flags
+
+    # Case C: Clean peer (collapse=0.0) vs genuinely collapsing peer (>= 0.35) still triggers cleanly!
+    clean_vs_coll = [
+        ("p", "p"), ("b", "p"),
+        ("t", "t"), ("d", "t"),
+        ("k", "k"), ("g", "k"),
+        ("m", "m"), ("n", "n"),
+    ]
+    reps_bin = {
+        r.taxon_id: r
+        for r in compute_child_conservatism_reports(
+            {"CLEAN": base_forms, "MERGED": base_forms},
+            correspondence_tuples=clean_vs_coll,
+            taxon_order=("CLEAN", "MERGED"),
+        )
+    }
+    assert reps_bin["CLEAN"].correspondence_collapse_ratio == 0.0
+    assert reps_bin["MERGED"].correspondence_collapse_ratio >= 0.35
+    assert "contrast_collapse" not in reps_bin["CLEAN"].erosion_flags
+    assert "contrast_collapse" in reps_bin["MERGED"].erosion_flags
+
+    # Guarded replay check on SYNTH_R2_1_PARADIGM_FUS_6L if present on disk
+    r2_1_dir = _R2_BENCH_ROOT / "SYNTH_R2_1_PARADIGM_FUS_6L" / "solver_input"
+    if r2_1_dir.is_dir():
+        from cognate_reconstruction.ingestion.synthphylo import load_synthphylo_solver_input
+
+        wl1 = load_synthphylo_solver_input(r2_1_dir, include_paradigms=True)
+        ws1 = FamilyWorkspace(wl1)
+        doss1 = survey_node_dossier(SurveyNodeDossierArgs(node_id="Root"), ws1, "polish2_r2_1")
+        by_id = {r.taxon_id: r for r in doss1.conservatism_reports}
+        assert "contrast_collapse" not in by_id["L05"].erosion_flags
+        assert by_id["L05"].recommended_witness is True
+        assert "contrast_collapse" in by_id["L06"].erosion_flags
+
+
+def test_minor_polish_3_mixed_pattern_paragogic_passenger_stripping() -> None:
+    """Polish 3: _detect_lost_trigger_witnesses strips confirmed paragogic passengers from mixed patterns."""
+    from cognate_reconstruction.workspace.topology import _CorrespondencePattern
+
+    # 10 taxa:
+    # - P1, P2, P3: uniform -i paragoge clade (0 codas)
+    # - R1, R2: genuine vowel-retaining clade (-o on mixed stems, plus diverse -a/-e/-u/-i)
+    # - C1..C5: consonant-final / apocopating taxa
+    para_taxa = ("P1", "P2", "P3")
+    ret_taxa = ("R1", "R2")
+    coda_taxa = ("C1", "C2", "C3", "C4", "C5")
+    all_taxa = para_taxa + ret_taxa + coda_taxa
+
+    # 6 pure C-final stems (P1..P3 add paragogic -i; R1..R2 & C1..C5 end in C)
+    pure_stems = [
+        ("p", "a", "t"),
+        ("k", "o", "m"),
+        ("s", "u", "n"),
+        ("m", "e", "l"),
+        ("t", "a", "k"),
+        ("n", "i", "p"),
+    ]
+    # 3 mixed stems: P1..P3 add paragogic -i, R1..R2 retain genuine final -o, C1..C5 end in C
+    mixed_o_stems = [
+        ("l", "a", "r"),
+        ("r", "e", "m"),
+        ("w", "o", "n"),
+    ]
+    # 4 diverse vowel-final stems retained across R1, R2 (and C1..C5, P1..P3 have -i on pure stems)
+    # so R1, R2 have diverse final vowels (-o, -a, -u, -e) and are NOT uniform-paragogic!
+    diverse_r_stems = [
+        (("p", "i", "k"), "a"),
+        (("t", "u", "s"), "e"),
+        (("k", "a", "l"), "u"),
+        (("m", "o", "p"), "a"),
+    ]
+
+    cforms: dict[str, dict[str, tuple[str, ...]]] = {}
+    for i, st in enumerate(pure_stems, start=1):
+        cforms[f"C_PURE_{i:02d}"] = {
+            **{t: st + ("i",) for t in para_taxa},
+            **{t: st for t in ret_taxa + coda_taxa},
+        }
+    for i, st in enumerate(mixed_o_stems, start=1):
+        cforms[f"C_MIX_O_{i:02d}"] = {
+            **{t: st + ("i",) for t in para_taxa},
+            **{t: st + ("o",) for t in ret_taxa},
+            **{t: st for t in coda_taxa},
+        }
+    for i, (st, v) in enumerate(diverse_r_stems, start=1):
+        cforms[f"C_DIV_{i:02d}"] = {
+            **{t: st + ("i",) for t in para_taxa},
+            **{t: st + (v,) for t in ret_taxa},
+            **{t: st + (v,) for t in coda_taxa},
+        }
+
+    ws = _make_ws(
+        "polish3_mixed_paragoge",
+        all_taxa,
+        cforms,
+        newick="((P1,P2,P3,C1,(R1,R2)Clade_R)Clade_A,(C2,C3,C4,C5)Clade_B)Root;",
+    )
+    af = _resolve_active_forms(ws)
+    pats, _ = _extract_correspondence_patterns(ws)
+    lts = _detect_lost_trigger_witnesses(pats, active_forms=af)
+
+    # Pure paragoge patterns remain symmetric on {P1, P2, P3}
+    pure_lts = [w for w in lts if w["paragoge_apocope_symmetric"] is True]
+    assert pure_lts and any(set(w["preserved_taxa"]) == set(para_taxa) for w in pure_lts)
+
+    # Mixed pattern strips {P1, P2, P3} -> preserved_taxa strictly {R1, R2}, deleted_segments == ["o"]
+    stripped_o = [
+        w
+        for w in lts
+        if not w["paragoge_apocope_symmetric"]
+        and set(w["preserved_taxa"]) == set(ret_taxa)
+        and w["deleted_segments"] == ["o"]
+    ]
+    assert len(stripped_o) == 1, f"Expected stripped mixed -o pattern, got {lts}"
+    assert stripped_o[0]["preserved_vowel_by_taxon"] == {"R1": "o", "R2": "o"}
+    assert "stripped confirmed paragogic passengers" in stripped_o[0]["description"]
+
+    # diagnose_root_asymmetries evaluates lost-trigger credit/penalties purely on {R1, R2}
+    diag = diagnose_root_asymmetries(ws)
+    by_id = {c["candidate_id"]: c for c in diag["ranked_candidates"]}
+    # Splitting inside the paragogic clade (Clade_A->P1) MUST NOT dodge the -o pattern via passenger P1!
+    p1_split = by_id["split_edge:Clade_A->P1"]
+    assert all("P1" not in v and "'i'" not in v for v in p1_split["lost_trigger_violations"])
+    assert any("['R1', 'R2']" in v and "['o']" in v for v in p1_split["lost_trigger_violations"])
+    # Rooting on the genuine vowel-retaining clade (Clade_A->Clade_R) gets clean positive credit
+    # without paragogic passengers {P1, P2, P3} breaking monophyly inside Clade_A!
+    r_split = by_id["split_edge:Clade_A->Clade_R"]
+    assert r_split["lost_trigger_violations"] == []
+    assert r_split["lost_trigger_score"] > 0.0
+
+    # Edge case B: all-passenger pattern that missed Pass 2 (witnesses=()) -> marked paragoge_apocope_symmetric=True
+    all_para_pat = _CorrespondencePattern(
+        pattern_id="P_ALL_PARA",
+        reflexes={
+            **{t: "i" for t in para_taxa},
+            **{t: None for t in ret_taxa + coda_taxa},
+        },
+        support=3,
+        example_concepts=("C1", "C2", "C3"),
+        witnesses=(),
+        right_front_ratio=0.0,
+        word_final_ratio=1.0,
+        intervocalic_ratio=0.0,
+        dominant_context="_#",
+        is_conditioned_homoplasy_prone=False,
+        homoplasy_reason=None,
+        specificity_bits=1.0,
+    )
+    # Edge case C: uniform -i paragogic taxon P1 genuinely retaining inherited -a alongside R1, R2 is NOT stripped
+    genuine_a_pat = _CorrespondencePattern(
+        pattern_id="P_GENUINE_A",
+        reflexes={
+            "P1": "a",
+            "R1": "a",
+            "R2": "a",
+            **{t: None for t in coda_taxa},
+        },
+        support=3,
+        example_concepts=("C4", "C5", "C6"),
+        witnesses=(),
+        right_front_ratio=0.0,
+        word_final_ratio=1.0,
+        intervocalic_ratio=0.0,
+        dominant_context="_#",
+        is_conditioned_homoplasy_prone=False,
+        homoplasy_reason=None,
+        specificity_bits=1.0,
+    )
+    lt_edge = {
+        w["pattern_id"]: w
+        for w in _detect_lost_trigger_witnesses([all_para_pat, genuine_a_pat], active_forms=af)
+    }
+    assert lt_edge["P_ALL_PARA"]["paragoge_apocope_symmetric"] is True
+    assert set(lt_edge["P_ALL_PARA"]["preserved_taxa"]) == set(para_taxa)
+    assert lt_edge["P_GENUINE_A"]["paragoge_apocope_symmetric"] is False
+    assert set(lt_edge["P_GENUINE_A"]["preserved_taxa"]) == {"P1", "R1", "R2"}
+
+    # Guarded replay check on run5_v2_post_be841fc_deep_isolate_agglut_15l (rev=14) if present
+    run5_ckpt = _R2_BENCH_ROOT / "run5_v2_post_be841fc_deep_isolate_agglut_15l" / "checkpoint.json"
+    if run5_ckpt.is_file():
+        from cognate_reconstruction.traversal.checkpoint import FamilyCheckpoint
+
+        cp5 = FamilyCheckpoint.model_validate_json(run5_ckpt.read_text(encoding="utf-8"))
+        ws5_sess = cp5.workspace_session
+        ws5_full = FamilyWorkspace.from_checkpoint_state(
+            wordlist_input=ws5_sess.wordlist_input,
+            latest_snapshot=ws5_sess.latest_snapshot,
+            delta_journal=ws5_sess.delta_journal,
+            id_counters=ws5_sess.id_counters,
+        )
+        snap14 = ws5_full.get_snapshot(14)
+        ws5_14 = FamilyWorkspace.from_checkpoint_state(
+            wordlist_input=ws5_sess.wordlist_input,
+            latest_snapshot=snap14,
+            delta_journal=tuple(d for d in ws5_sess.delta_journal if d.rev <= 14),
+            id_counters=ws5_sess.id_counters,
+        )
+        af14 = _resolve_active_forms(ws5_14)
+        pats14, _ = _extract_correspondence_patterns(ws5_14)
+        lts14 = {
+            w["pattern_id"]: w for w in _detect_lost_trigger_witnesses(pats14, active_forms=af14)
+        }
+        assert lts14["P91"]["paragoge_apocope_symmetric"] is False
+        assert set(lts14["P91"]["preserved_taxa"]) == {"L03", "L15"}
+        assert lts14["P91"]["preserved_vowel_by_taxon"] == {"L03": "o", "L15": "o"}
+        assert lts14["P91"]["deleted_segments"] == ["o"]
+        assert lts14["P90"]["paragoge_apocope_symmetric"] is False
+        assert set(lts14["P90"]["preserved_taxa"]) == {"L04"}
+        assert lts14["P90"]["deleted_segments"] == ["o"]
+        diag14 = diagnose_root_asymmetries(ws5_14)
+        assert diag14["ranked_candidates"][0]["candidate_id"] == "split_edge:Proto_A<->Proto_B"
+        r14_by_id = {c["candidate_id"]: c for c in diag14["ranked_candidates"]}
+        assert r14_by_id["split_edge:Proto_A->L01"]["lost_trigger_score"] == pytest.approx(
+            -10.302, abs=1e-2
+        )

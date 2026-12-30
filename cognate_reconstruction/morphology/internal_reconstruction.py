@@ -732,6 +732,8 @@ def analyze_family_paradigms(
             lbf = _binomial_log_bayes_factor(n_alt, n_non) + round((nat_fwd - nat_rev), 4)
             if feature_distance(ob_seg, cit_seg) > 0.55 and p_val > 0.05:
                 continue
+            if round(p_val, 8) > 0.10 and round(lbf, 4) < 3.0:
+                continue
 
             env_desc = (
                 "stem-final / word-final neutralization in citation form vs oblique preservation"
