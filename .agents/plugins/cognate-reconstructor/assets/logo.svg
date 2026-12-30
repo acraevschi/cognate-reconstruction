@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Cognate Reconstructor">
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="#1F5F5B" />
+  <g stroke="#FAF8F3" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M30 64 H52" />
+    <path d="M52 40 V88" />
+    <path d="M52 40 H94" />
+    <path d="M52 88 H74" />
+    <path d="M74 72 V102" />
+    <path d="M74 72 H94" />
+    <path d="M74 102 H94" />
+  </g>
+  <path d="M72 40 C82 50, 82 62, 86 72" stroke="#D8B4FE" stroke-width="3.5" stroke-dasharray="4 4" fill="none" stroke-linecap="round" />
+  <circle cx="30" cy="64" r="6.5" fill="#F59E0B" stroke="#FAF8F3" stroke-width="2.5" />
+  <circle cx="52" cy="64" r="4.5" fill="#FAF8F3" />
+  <circle cx="74" cy="88" r="4.5" fill="#FAF8F3" />
+  <circle cx="94" cy="40" r="4.5" fill="#FAF8F3" />
+  <circle cx="94" cy="72" r="4.5" fill="#FAF8F3" />
+  <circle cx="94" cy="102" r="4.5" fill="#FAF8F3" />
+</svg>

@@ -19,6 +19,12 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "pytest-cov"]
 agent = ["litellm>=1.63,<1.82"]
+ui = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.32,<1",
+    "python-multipart>=0.0.18",
+]
+mcp = ["mcp>=2.0,<3"]
 
 [project.scripts]
 cognate-reconstruct = "cognate_reconstruction.cli:main"
@@ -28,4 +34,9 @@ where = ["."]
 include = ["cognate_reconstruction*"]
 
 [tool.setuptools.package-data]
-cognate_reconstruction = ["py.typed", "**/prompts/*.md"]
+cognate_reconstruction = [
+    "py.typed",
+    "**/prompts/*.md",
+    "ui/static/**/*",
+    "mcp_app_static/**/*",
+]

@@ -1,0 +1,12 @@
+{
+  "workspace-finalization-guard": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/opt/anaconda3/envs/llm_reconstruction/bin/python ./scripts/stop_hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

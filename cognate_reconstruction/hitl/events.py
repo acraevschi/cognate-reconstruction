@@ -16,6 +16,7 @@ WORKSPACE_EVENT_KINDS: tuple[str, ...] = (
     "tool_called",
     "workspace_mutated",
     "board_snapshot",
+    "provider_retry",
     "compaction_triggered",
     "compaction_prespill_paused",
     "compaction_completed",
@@ -204,6 +205,55 @@ class WorkspaceEventBus:
                 pass
 
         return event
+
+    def publish_scoped(
+        self,
+        event: WorkspaceEvent,
+        *,
+        stage: str,
+        subsession_id: str | None = None,
+    ) -> WorkspaceEvent:
+        """Stamp ``stage``/``subsession_id`` into ``payload_excerpt`` and publish with a unique ``event_id``.
+
+        Preserves ``WorkspaceEvent(extra="forbid")`` compatibility by never adding
+        top-level schema fields. Thread-safe for parallel Stage-2 sub-sessions.
+        """
+        with self._lock:
+            next_id = self._max_event_id + 1
+            excerpt = dict(event.payload_excerpt)
+            excerpt["stage"] = stage
+            excerpt["subsession_id"] = subsession_id
+            stamped = event.model_copy(
+                update={
+                    "event_id": next_id,
+                    "payload_excerpt": excerpt,
+                }
+            )
+            return self.publish(stamped)
+
+    def scoped_listener(
+        self,
+        *,
+        stage: str,
+        subsession_id: str | None = None,
+        extra_listener: EventSubscriber | None = None,
+    ) -> EventSubscriber:
+        """Return a thread-safe listener that stamps ``stage``/``subsession_id`` into ``payload_excerpt``."""
+
+        def _listener(event: WorkspaceEvent) -> None:
+            stamped = self.publish_scoped(
+                event,
+                stage=stage,
+                subsession_id=subsession_id,
+            )
+            if extra_listener is not None:
+                try:
+                    extra_listener(stamped)
+                except Exception as error:
+                    if self._on_subscriber_error is not None:
+                        self._on_subscriber_error(error, stamped)
+
+        return _listener
 
     def __call__(self, event: WorkspaceEvent) -> None:
         """``EventListener`` protocol adapter delegating directly to :meth:`publish`."""

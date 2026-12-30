@@ -1,0 +1,100 @@
+/* Scholarly Design Tokens: Warm Archival Paper (Default Light) vs. Warm Neutral Carbon (Dark)
+ * Strict 4-Role Non-Overlapping Epistemic Signal Palette (§2.2)
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* Surfaces & Ink */
+  --bg: light-dark(#F6F4EF, #141412);
+  --surface: light-dark(#FCFBF8, #1B1A18);
+  --surface-subtle: light-dark(#EFECE5, #23221F);
+  --tree-canvas-bg: light-dark(#FAF8F3, #171614);
+  --border: light-dark(#DDD7CA, #302E2A);
+  --border-strong: light-dark(#C5BEB0, #46433D);
+  --fg: light-dark(#1C1B18, #E7E4DC);
+  --fg-muted: light-dark(#5C584F, #9A958B);
+  --fg-subtle: light-dark(#7A756A, #736F66);
+
+  /* Strict 4-Role Non-Overlapping Epistemic Signal Palette */
+  --accent-contact: light-dark(#7C3AED, #C4B5FD);       /* Borrowings / contact ONLY */
+  --accent-contact-soft: light-dark(rgba(124, 58, 237, 0.14), rgba(196, 181, 253, 0.16));
+  --accent-attention: light-dark(#B45309, #FBBF24);     /* NR, suspect, needs_revision, stale bounds, anomalies */
+  --accent-attention-soft: light-dark(rgba(180, 83, 9, 0.12), rgba(251, 191, 36, 0.14));
+  --accent-focus: light-dark(#0F766E, #2DD4BF);         /* Active focus lens & verified fit */
+  --accent-focus-soft: light-dark(rgba(15, 118, 110, 0.11), rgba(45, 212, 191, 0.13));
+  --accent-human: light-dark(#4338CA, #818CF8);         /* human_steered provenance & ask_linguist */
+  --accent-human-soft: light-dark(rgba(67, 56, 202, 0.11), rgba(129, 140, 248, 0.14));
+  --error: light-dark(#B91C1C, #F87171);                /* Hard tool errors, contradictions (after >= before) */
+  --error-soft: light-dark(rgba(185, 28, 28, 0.11), rgba(248, 113, 113, 0.14));
+
+  /* SVG halo thickness (thinner in dark mode to prevent diacritic halation) */
+  --svg-halo-width: 3px;
+  --svg-label-weight: 500;
+
+  /* Scholarly OpenType GPOS IPA Typography (§2.3) */
+  --font-ipa-prose: "Gentium Plus", "Charis SIL", "Noto Serif", "Doulos SIL", Georgia, serif;
+  --font-ipa-mono: "Noto Sans Mono", "DejaVu Sans Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+
+  accent-color: var(--accent-focus);
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* Reflect explicit <meta name="color-scheme"> or data-theme overrides */
+:root:has(> head > meta[name="color-scheme"][content="light"]),
+:root[data-theme="light"],
+[data-theme="light"] {
+  color-scheme: light;
+  --svg-halo-width: 3px;
+  --svg-label-weight: 500;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]),
+:root[data-theme="dark"],
+[data-theme="dark"] {
+  color-scheme: dark;
+  --svg-halo-width: 2.5px;
+  --svg-label-weight: 450;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --svg-halo-width: 2.5px;
+    --svg-label-weight: 450;
+  }
+}
+
+/* Publication Light export & preview override */
+.publication-light {
+  color-scheme: light;
+  --bg: #F6F4EF;
+  --surface: #FCFBF8;
+  --surface-subtle: #EFECE5;
+  --tree-canvas-bg: #FAF8F3;
+  --border: #DDD7CA;
+  --border-strong: #C5BEB0;
+  --fg: #1C1B18;
+  --fg-muted: #5C584F;
+  --fg-subtle: #7A756A;
+  --accent-contact: #7C3AED;
+  --accent-contact-soft: rgba(124, 58, 237, 0.14);
+  --accent-attention: #B45309;
+  --accent-attention-soft: rgba(180, 83, 9, 0.12);
+  --accent-focus: #0F766E;
+  --accent-focus-soft: rgba(15, 118, 110, 0.11);
+  --accent-human: #4338CA;
+  --accent-human-soft: rgba(67, 56, 202, 0.11);
+  --error: #B91C1C;
+  --error-soft: rgba(185, 28, 28, 0.11);
+  --svg-halo-width: 3px;
+  --svg-label-weight: 500;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --border: light-dark(#8A8478, #6C675E);
+    --border-strong: light-dark(#4B4740, #9D988E);
+    --fg-muted: light-dark(#3D3A34, #C8C4BA);
+  }
+}

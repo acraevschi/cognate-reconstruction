@@ -1,0 +1,1673 @@
+"""Stateless run discovery, detached subprocess execution, PID liveness, and inbox IPC.
+
+Implements §1.2, §7.1, and §7.4 of ``ui_specification.md``:
+- Single Subprocess Execution Model: UI-launched runs spawn
+  ``cognate-reconstruct infer --mode blind-workspace --ui-trace ...`` with
+  ``start_new_session=True`` and write ``run.pid``; FastAPI holds zero orchestrator
+  state and server restarts never kill active reconstructions.
+- Strict symlink-resolved path allow-listing across ``--runs-dir`` and explicit ``--run``.
+- Server-side Read-Only default on external CLI runs (``403 Forbidden``) with
+  session-only in-memory unlock and ``inbox_offset`` acknowledgement detection.
+- File-backed ``edit_pending`` / ``cancel_pending`` with ``409 Conflict`` if already drained.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from cognate_reconstruction.schemas.workspace import TreeNodeState, WorkspaceSnapshot
+from cognate_reconstruction.ui.dataset_api import (
+    PathNotAllowedError,
+    materialize_run_input_wordlist,
+    resolve_allowed_path,
+)
+from cognate_reconstruction.ui.replay import (
+    RunReplayCache,
+    _enrich_rev_metadata_with_events,
+    _extract_event_scope,
+    get_live_board_rev,
+    load_checkpoint_atomic,
+    read_complete_jsonl_lines,
+    resolve_stage_checkpoint_path,
+    stat_checkpoint_file,
+)
+from cognate_reconstruction.ui.schemas import (
+    AskLinguistAnswerRequest,
+    CreateRunRequest,
+    CreateRunResponse,
+    EditInterventionRequest,
+    EnqueueInterventionRequest,
+    FocusShiftRequest,
+    HierarchicalStage,
+    HierarchicalSummaryDTO,
+    HierarchicalViewItem,
+    InterventionActionResponse,
+    LifecycleControlResponse,
+    PendingAskLinguistDTO,
+    QueuedInterventionDTO,
+    RevisionMetaDTO,
+    RunDetailResponse,
+    RunKind,
+    RunListResponse,
+    RunLivenessInfo,
+    RunStatus,
+    RunSummaryDTO,
+    RunUsageSummary,
+    UnlockSteeringResponse,
+    UsageUpdateEventDTO,
+    WordlistResponse,
+)
+
+ALLOWLISTED_ARTIFACT_FILES: frozenset[str] = frozenset(
+    {
+        "synthphylo_submission.json",
+        "substance_v2_audit.json",
+        "hierarchical_manifest.json",
+        "triage_manifest.json",
+        "run_summary.json",
+        "reconstruction_result.json",
+        "eval_report.json",
+        "tree.nwk",
+    }
+)
+
+_RUN_MARKER_FILES: tuple[str, ...] = (
+    "workspace_events.jsonl",
+    "checkpoint.json",
+    "ui_trace.jsonl",
+    ".ui_launched.json",
+    "run.pid",
+    "run_summary.json",
+    "hierarchical_manifest.json",
+    "events.jsonl",
+    "trajectories.jsonl",
+)
+
+_SLUG_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class ExternalRunReadOnlyError(PermissionError):
+    """Raised when a mutating steering/control action targets a locked external/historical run."""
+
+
+class InterventionConflictError(RuntimeError):
+    """Raised (HTTP 409) when editing or cancelling an intervention that was already drained."""
+
+
+class RunNotFoundError(FileNotFoundError):
+    """Raised (HTTP 404) when a requested run_id does not exist."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _mtime_to_iso(mtime: float | None) -> str | None:
+    if mtime is None:
+        return None
+    return datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Process exists, owned by another user.
+        return True
+    except OSError:
+        return False
+
+
+def _sanitize_run_slug(name: str) -> str:
+    cleaned = _SLUG_UNSAFE_RE.sub("_", name.strip()).strip("._-")
+    return cleaned or f"run_{uuid.uuid4().hex[:8]}"
+
+
+def snapshot_to_newick(snapshot: WorkspaceSnapshot) -> str:
+    """Serialize a ``WorkspaceSnapshot`` tree topology into a clean Newick string."""
+    nodes: Mapping[str, TreeNodeState] = snapshot.nodes
+
+    def _fmt(node_id: str) -> str:
+        node = nodes.get(node_id)
+        if node is None or node.is_leaf or not node.children:
+            return node_id
+        inner = ",".join(_fmt(child_id) for child_id in node.children)
+        return f"({inner}){node_id}"
+
+    return _fmt("Root") + ";"
+
+
+def _looks_like_run_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    return any((path / marker).is_file() for marker in _RUN_MARKER_FILES)
+
+
+def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _read_pid_from_run_dir(run_dir: Path) -> int | None:
+    pid_file = run_dir / "run.pid"
+    if pid_file.is_file():
+        try:
+            text = pid_file.read_text(encoding="utf-8").strip()
+            pid = int(text)
+            if pid > 0:
+                return pid
+        except (OSError, ValueError):
+            pass
+    # Fallback for external CLI runs: extract latest pid from checkpoint.requests.jsonl
+    rq_path = run_dir / "checkpoint.requests.jsonl"
+    if rq_path.is_file():
+        rows, _ = read_complete_jsonl_lines(rq_path, 0)
+        for _, rec in reversed(rows):
+            raw_pid = rec.get("pid")
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+                return raw_pid
+    return None
+
+
+def _latest_activity_mtime(run_dir: Path) -> float | None:
+    mtimes: list[float] = []
+    for name in (
+        "workspace_events.jsonl",
+        "ui_trace.jsonl",
+        "checkpoint.requests.jsonl",
+        "checkpoint.json",
+        "run.pid",
+        "run_summary.json",
+    ):
+        fp = run_dir / name
+        if fp.is_file():
+            try:
+                mtimes.append(fp.stat().st_mtime)
+            except OSError:
+                continue
+    return max(mtimes) if mtimes else None
+
+
+def _append_jsonl_atomic(path: Path, record: Mapping[str, Any]) -> int:
+    """Append one compact JSONL line with flush + fsync and return resulting file size."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    with path.open("ab") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+        return handle.tell()
+
+
+class RunManager:
+    """Stateless file-backed manager for run discovery, liveness, launching, and steering IPC."""
+
+    def __init__(
+        self,
+        *,
+        runs_dir: str | Path,
+        explicit_runs: Sequence[str | Path] = (),
+        datasets_dir: str | Path | None = None,
+        examples_dir: str | Path | None = None,
+        synthphylo_roots: Sequence[str | Path] = (),
+        upload_staging_dir: str | Path | None = None,
+        replay_cache: RunReplayCache | None = None,
+        popen_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.runs_dir = Path(runs_dir).expanduser().resolve()
+        self.explicit_runs: tuple[Path, ...] = tuple(
+            Path(p).expanduser().resolve() for p in explicit_runs
+        )
+        self.datasets_dir: Path | None = (
+            Path(datasets_dir).expanduser().resolve()
+            if datasets_dir is not None
+            else None
+        )
+        self.examples_dir: Path | None = (
+            Path(examples_dir).expanduser().resolve()
+            if examples_dir is not None
+            else None
+        )
+        self.synthphylo_roots: tuple[Path, ...] = tuple(
+            Path(p).expanduser().resolve() for p in synthphylo_roots
+        )
+        self.upload_staging_dir: Path = (
+            Path(upload_staging_dir).expanduser().resolve()
+            if upload_staging_dir is not None
+            else (self.runs_dir / ".ui_uploads").resolve()
+        )
+        self.replay_cache = replay_cache or RunReplayCache()
+        self._popen_factory = popen_factory or subprocess.Popen
+        self._lock = threading.RLock()
+        # Session-only in-memory set of external run_ids unlocked for file-drop steering.
+        self._unlocked_external_runs: set[str] = set()
+        self._default_run_id: str | None = None
+        if self.explicit_runs:
+            mapping = self._discover_run_map()
+            first_explicit = self.explicit_runs[0]
+            for rid, rpath in mapping.items():
+                if rpath == first_explicit:
+                    self._default_run_id = rid
+                    break
+
+    @property
+    def default_run_id(self) -> str | None:
+        return self._default_run_id
+
+    def allowed_dataset_roots(self) -> tuple[Path, ...]:
+        roots: list[Path] = [self.upload_staging_dir]
+        if self.datasets_dir is not None:
+            roots.append(self.datasets_dir)
+        if self.examples_dir is not None:
+            roots.append(self.examples_dir)
+        roots.extend(self.synthphylo_roots)
+        return tuple(roots)
+
+    def allowed_run_roots(self) -> tuple[Path, ...]:
+        return (self.runs_dir, *self.explicit_runs)
+
+    # ------------------------------------------------------------------
+    # Discovery & Path Allow-Listing
+    # ------------------------------------------------------------------
+
+    def _discover_run_map(self) -> dict[str, Path]:
+        discovered: dict[str, Path] = {}
+        seen_resolved: set[Path] = set()
+
+        def _register(run_dir: Path, preferred_id: str) -> None:
+            resolved = run_dir.resolve()
+            if resolved in seen_resolved:
+                return
+            seen_resolved.add(resolved)
+            rid = _sanitize_run_slug(preferred_id)
+            if rid in discovered:
+                idx = 2
+                while f"{rid}_{idx}" in discovered:
+                    idx += 1
+                rid = f"{rid}_{idx}"
+            discovered[rid] = resolved
+
+        # 1. Explicit --run targets first
+        for exp in self.explicit_runs:
+            if exp.is_dir():
+                _register(exp, exp.name)
+
+        # 2. Scan runs_dir (1-2 levels deep; skip hidden/staging/hierarchical subdirs)
+        if self.runs_dir.is_dir():
+            try:
+                children = sorted(self.runs_dir.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                children = []
+            for child in children:
+                if child.name.startswith(".") or not child.is_dir():
+                    continue
+                if _looks_like_run_dir(child):
+                    _register(child, child.name)
+                else:
+                    # Scan one level deeper for grouped benchmark dirs (e.g. runs/bench_.../run1_...)
+                    try:
+                        grand = sorted(child.iterdir(), key=lambda p: p.name.lower())
+                    except OSError:
+                        continue
+                    for gc in grand:
+                        if gc.name.startswith(".") or not gc.is_dir():
+                            continue
+                        if gc.name in ("subsessions", "stage3"):
+                            continue
+                        if _looks_like_run_dir(gc):
+                            _register(gc, f"{child.name}__{gc.name}")
+
+        return discovered
+
+    def resolve_run_dir(self, run_id: str) -> Path:
+        """Resolve ``run_id`` strictly within allow-listed run directories."""
+        if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+            raise PathNotAllowedError(f"Invalid or disallowed run_id: {run_id!r}")
+        run_map = self._discover_run_map()
+        target = run_map.get(run_id)
+        if target is None:
+            # Also reject any symlink/direct path attempt outside allowed roots cleanly.
+            candidate = self.runs_dir / run_id
+            if candidate.exists() or candidate.is_symlink():
+                # Raises PathNotAllowedError (403) if symlink escapes runs_dir!
+                resolved = resolve_allowed_path(candidate, self.allowed_run_roots())
+                if resolved.is_dir():
+                    return resolved
+            raise RunNotFoundError(f"Run {run_id!r} not found.")
+        return resolve_allowed_path(target, self.allowed_run_roots())
+
+    def resolve_artifact_path(self, run_id: str, artifact_name: str) -> tuple[Path, Path]:
+        """Resolve an allow-listed artifact inside ``run_id``; returns ``(run_dir, artifact_path)``."""
+        run_dir = self.resolve_run_dir(run_id)
+        if (
+            not artifact_name
+            or "/" in artifact_name
+            or "\\" in artifact_name
+            or ".." in artifact_name
+            or artifact_name not in ALLOWLISTED_ARTIFACT_FILES
+        ):
+            raise PathNotAllowedError(
+                f"Artifact {artifact_name!r} is not in the allow-listed exports."
+            )
+        target = run_dir / artifact_name
+        if target.exists() or target.is_symlink():
+            target = resolve_allowed_path(target, (run_dir,))
+        return run_dir, target
+
+    # ------------------------------------------------------------------
+    # Liveness, Usage, Interventions & Ask-Linguist State Reconstruction
+    # ------------------------------------------------------------------
+
+    def _compute_usage_and_active_turn(
+        self,
+        run_dir: Path,
+        cp_session: Any | None,
+        run_summary: Mapping[str, Any] | None,
+        latest_board: Mapping[str, Any] | None,
+    ) -> tuple[RunUsageSummary, int, int, str | None, str | None, str | None]:
+        usage = RunUsageSummary()
+        turn_count = 0
+        tool_call_count = 0
+        active_turn_started_utc: str | None = None
+        active_model_id: str | None = None
+        last_req_event: str | None = None
+
+        if cp_session is not None:
+            ut = cp_session.usage_totals
+            usage.provider_turn_count = int(ut.provider_turn_count)
+            usage.input_tokens = int(ut.input_tokens or 0)
+            usage.cached_input_tokens = int(ut.cached_input_tokens or 0)
+            usage.output_tokens = int(ut.output_tokens or 0)
+            usage.reasoning_output_tokens = int(ut.reasoning_output_tokens or 0)
+            usage.total_tokens = int(ut.total_tokens or 0)
+            usage.cost_usd = float(cp_session.cumulative_cost_usd or 0.0)
+            usage.elapsed_seconds = float(cp_session.cumulative_elapsed_seconds or 0.0)
+            usage.compaction_count = int(cp_session.compaction_telemetry.total_compactions)
+            turn_count = int(cp_session.turn_count)
+            tool_call_count = int(cp_session.tool_call_count)
+        elif run_summary is not None:
+            ut = run_summary.get("usage_totals") or {}
+            if isinstance(ut, Mapping):
+                usage.provider_turn_count = int(ut.get("provider_turn_count") or 0)
+                usage.input_tokens = int(ut.get("input_tokens") or 0)
+                usage.cached_input_tokens = int(ut.get("cached_input_tokens") or 0)
+                usage.output_tokens = int(ut.get("output_tokens") or 0)
+                usage.reasoning_output_tokens = int(ut.get("reasoning_output_tokens") or 0)
+                usage.total_tokens = int(ut.get("total_tokens") or 0)
+            usage.cost_usd = float(run_summary.get("total_cost_usd") or 0.0)
+            usage.elapsed_seconds = float(run_summary.get("elapsed_seconds") or 0.0)
+            turn_count = int(run_summary.get("turn_count") or 0)
+            tool_call_count = int(run_summary.get("tool_call_count") or 0)
+
+        if latest_board is not None:
+            usage.context_tokens_used = int(latest_board.get("context_tokens_used") or 0)
+            usage.context_ceiling_tokens = int(
+                latest_board.get("context_ceiling_tokens") or 400_000
+            )
+            usage.soft_compaction_watermark_tokens = int(
+                latest_board.get("soft_compaction_watermark_tokens") or 330_000
+            )
+            usage.hard_reserve_watermark_tokens = int(
+                latest_board.get("hard_reserve_watermark_tokens") or 388_000
+            )
+            usage.compaction_count = max(
+                usage.compaction_count,
+                int(latest_board.get("compaction_count") or 0),
+            )
+
+        # Supplement live metrics from checkpoint.requests.jsonl
+        rq_path = run_dir / "checkpoint.requests.jsonl"
+        if rq_path.is_file():
+            rq_rows, _ = read_complete_jsonl_lines(rq_path, 0)
+            open_req_ts: str | None = None
+            req_in = req_cached = req_out = req_reas = req_tot = req_turns = 0
+            req_cost = req_elapsed = 0.0
+            for _, rec in rq_rows:
+                ev_name = str(rec.get("event") or "")
+                last_req_event = ev_name or last_req_event
+                if ev_name == "request_start":
+                    open_req_ts = str(rec.get("recorded_at") or _utc_now_iso())
+                elif ev_name == "request_end":
+                    open_req_ts = None
+                    if rec.get("outcome") == "response":
+                        req_turns += 1
+                        if isinstance(rec.get("input_tokens"), int):
+                            req_in += rec["input_tokens"]
+                            usage.context_tokens_used = max(
+                                usage.context_tokens_used, rec["input_tokens"]
+                            )
+                        if isinstance(rec.get("cached_input_tokens"), int):
+                            req_cached += rec["cached_input_tokens"]
+                        if isinstance(rec.get("output_tokens"), int):
+                            req_out += rec["output_tokens"]
+                        if isinstance(rec.get("reasoning_output_tokens"), int):
+                            req_reas += rec["reasoning_output_tokens"]
+                        if isinstance(rec.get("total_tokens"), int):
+                            req_tot += rec["total_tokens"]
+                        if isinstance(rec.get("cost_usd"), (int, float)):
+                            req_cost += float(rec["cost_usd"])
+                        if isinstance(rec.get("duration_seconds"), (int, float)):
+                            req_elapsed += float(rec["duration_seconds"])
+            active_turn_started_utc = open_req_ts
+            if req_turns > usage.provider_turn_count:
+                usage.provider_turn_count = req_turns
+                usage.input_tokens = max(usage.input_tokens, req_in)
+                usage.cached_input_tokens = max(usage.cached_input_tokens, req_cached)
+                usage.output_tokens = max(usage.output_tokens, req_out)
+                usage.reasoning_output_tokens = max(
+                    usage.reasoning_output_tokens, req_reas
+                )
+                usage.total_tokens = max(usage.total_tokens, req_tot)
+                usage.cost_usd = max(usage.cost_usd, req_cost)
+                usage.elapsed_seconds = max(usage.elapsed_seconds, req_elapsed)
+
+        # Infer model_id from .ui_launched.json or ui_trace.jsonl
+        ui_meta = _read_json_if_exists(run_dir / ".ui_launched.json")
+        if ui_meta and isinstance(ui_meta.get("model"), str):
+            active_model_id = ui_meta["model"]
+        else:
+            ut_path = run_dir / "ui_trace.jsonl"
+            if ut_path.is_file():
+                ut_rows, _ = read_complete_jsonl_lines(ut_path, 0)
+                for _, rec in reversed(ut_rows):
+                    if isinstance(rec.get("model_id"), str) and rec["model_id"]:
+                        active_model_id = rec["model_id"]
+                        break
+
+        return (
+            usage,
+            turn_count,
+            tool_call_count,
+            active_turn_started_utc,
+            active_model_id,
+            last_req_event,
+        )
+
+    def _inspect_events_and_interventions(
+        self,
+        run_dir: Path,
+        cp_session: Any | None,
+    ) -> tuple[
+        str | None,  # last_lifecycle_kind
+        bool,  # finalized_in_events
+        int,  # live_board_rev
+        dict[str, Any] | None,  # latest_board
+        int,  # turn_count_from_events
+        int,  # tool_calls_from_events
+        list[PendingAskLinguistDTO],
+        list[QueuedInterventionDTO],
+        list[QueuedInterventionDTO],
+        float | None,  # last_turn_event_ts_epoch
+    ]:
+        we_path = run_dir / "workspace_events.jsonl"
+        we_rows, _ = read_complete_jsonl_lines(we_path, 0)
+
+        last_lifecycle: str | None = None
+        finalized_in_events = False
+        live_rev = 0
+        latest_board: dict[str, Any] | None = None
+        turn_count = 0
+        tool_call_count = 0
+        pending_asks: dict[tuple[str, str | None], PendingAskLinguistDTO] = {}
+        delivered_by_id: dict[str, QueuedInterventionDTO] = {}
+        last_turn_ts_str: str | None = None
+
+        ui_meta = _read_json_if_exists(run_dir / ".ui_launched.json")
+        max_ask_calls = int((ui_meta or {}).get("max_ask_linguist_calls") or 3)
+        asks_used = int(getattr(cp_session, "ask_linguist_calls_used", 0) if cp_session else 0)
+
+        for _, raw in we_rows:
+            kind = str(raw.get("kind") or "")
+            rev = raw.get("rev")
+            if isinstance(rev, int) and not isinstance(rev, bool) and rev > live_rev:
+                live_rev = rev
+            raw_board = raw.get("board")
+            if isinstance(raw_board, Mapping):
+                latest_board = dict(raw_board)
+            excerpt = raw.get("payload_excerpt")
+            stage, sub_id = _extract_event_scope(excerpt)
+
+            if kind == "turn_started":
+                turn_count += 1
+                last_lifecycle = "live"
+                ts_val = raw.get("timestamp_utc")
+                if isinstance(ts_val, str):
+                    last_turn_ts_str = ts_val
+            elif kind == "tool_called":
+                tool_call_count += 1
+                if raw.get("tool_name") == "ask_linguist":
+                    pending_asks.pop((stage, sub_id), None)
+            elif kind == "ask_linguist_waiting" and isinstance(excerpt, Mapping):
+                cat = str(excerpt.get("question_category") or "root_polarization_tie")
+                if cat not in (
+                    "root_polarization_tie",
+                    "crossing_dialect_continuum",
+                    "ambiguous_orthography",
+                    "semantic_shift_direction",
+                    "contact_history",
+                ):
+                    cat = "root_polarization_tie"
+                pending_asks[(stage, sub_id)] = PendingAskLinguistDTO(
+                    event_id=int(raw.get("event_id") or 0) or None,
+                    timestamp_utc=str(raw.get("timestamp_utc") or _utc_now_iso()),
+                    stage=stage,
+                    subsession_id=sub_id,
+                    question_category=cat,  # type: ignore[arg-type]
+                    rationale=str(excerpt.get("rationale") or ""),
+                    what_was_checked_already=str(
+                        excerpt.get("what_was_checked_already") or ""
+                    ),
+                    candidate_options=[
+                        str(opt) for opt in (excerpt.get("candidate_options") or ())
+                    ],
+                    question=str(excerpt.get("question") or raw.get("summary") or ""),
+                    calls_used=asks_used,
+                    max_calls=max_ask_calls,
+                )
+                last_lifecycle = "waiting"
+            elif kind in ("session_paused", "compaction_prespill_paused"):
+                last_lifecycle = "paused"
+            elif kind == "session_resumed":
+                last_lifecycle = "live"
+            elif kind == "session_finalized":
+                pending_asks.pop((stage, sub_id), None)
+                if stage in ("single", "stitched"):
+                    finalized_in_events = True
+                    last_lifecycle = "finalized"
+            elif kind == "human_intervention_injected" and isinstance(excerpt, Mapping):
+                iid = str(excerpt.get("intervention_id") or "")
+                if iid:
+                    src = str(excerpt.get("source") or "web_ui")
+                    if src not in ("cli_live", "web_ui", "file_drop", "ask_linguist"):
+                        src = "web_ui"
+                    raw_turn = excerpt.get("turn_count")
+                    delivered_by_id[iid] = QueuedInterventionDTO(
+                        intervention_id=iid,
+                        timestamp_utc=str(raw.get("timestamp_utc") or _utc_now_iso()),
+                        source=src,  # type: ignore[arg-type]
+                        text=str(
+                            excerpt.get("text")
+                            or excerpt.get("text_preview")
+                            or raw.get("summary")
+                            or ""
+                        ),
+                        subsession_id=sub_id,
+                        status="delivered",
+                        delivered_at_rev=(int(rev) if isinstance(rev, int) else None),
+                        delivered_at_turn=(
+                            int(raw_turn) if isinstance(raw_turn, int) else None
+                        ),
+                    )
+
+        # Merge delivered interventions persisted in checkpoint.json
+        if cp_session is not None:
+            for msg in cp_session.human_interventions_log:
+                existing = delivered_by_id.get(msg.intervention_id)
+                delivered_by_id[msg.intervention_id] = QueuedInterventionDTO(
+                    intervention_id=msg.intervention_id,
+                    timestamp_utc=msg.timestamp_utc,
+                    source=msg.source,
+                    text=msg.text,
+                    pause_after_delivery=msg.pause_after_delivery,
+                    subsession_id=existing.subsession_id if existing else None,
+                    status="delivered",
+                    delivered_at_rev=msg.delivered_at_rev,
+                    delivered_at_turn=(existing.delivered_at_turn if existing else None),
+                )
+
+        # Reconstruct pending vs cancelled messages from interventions_inbox.jsonl
+        inbox_path = run_dir / "interventions_inbox.jsonl"
+        queued_map: dict[str, QueuedInterventionDTO] = {}
+        queued_order: list[str] = []
+        if inbox_path.is_file():
+            inbox_rows, _ = read_complete_jsonl_lines(inbox_path, 0)
+            for idx, (_, rec) in enumerate(inbox_rows, start=1):
+                action = rec.get("action")
+                if action == "edit_pending":
+                    tid = str(rec.get("intervention_id") or "").strip()
+                    new_text = str(rec.get("text") or "").strip()
+                    if tid in queued_map and new_text:
+                        upd: dict[str, Any] = {"text": new_text}
+                        if isinstance(rec.get("pause_after_delivery"), bool):
+                            upd["pause_after_delivery"] = rec["pause_after_delivery"]
+                        queued_map[tid] = queued_map[tid].model_copy(update=upd)
+                elif action == "cancel_pending":
+                    tid = str(rec.get("intervention_id") or "").strip()
+                    queued_map.pop(tid, None)
+                elif action in ("pause", "resume", "stop", "focus_shift", "ask_linguist_answer"):
+                    continue
+                else:
+                    text = str(rec.get("text") or rec.get("message") or "").strip()
+                    if not text:
+                        continue
+                    iid = str(rec.get("intervention_id") or f"inbox_{idx}").strip()
+                    if iid in delivered_by_id:
+                        continue
+                    src = str(rec.get("source") or "web_ui")
+                    if src not in ("cli_live", "web_ui", "file_drop", "ask_linguist"):
+                        src = "web_ui"
+                    raw_sub = rec.get("subsession_id")
+                    sub_str = str(raw_sub).strip() if isinstance(raw_sub, str) and raw_sub.strip() else None
+                    queued_map[iid] = QueuedInterventionDTO(
+                        intervention_id=iid,
+                        timestamp_utc=str(rec.get("timestamp_utc") or _utc_now_iso()),
+                        source=src,  # type: ignore[arg-type]
+                        text=text,
+                        pause_after_delivery=bool(rec.get("pause_after_delivery", False)),
+                        subsession_id=sub_str,
+                        status="queued",
+                    )
+                    if iid not in queued_order:
+                        queued_order.append(iid)
+
+        queued_list = [
+            queued_map[iid]
+            for iid in queued_order
+            if iid in queued_map and iid not in delivered_by_id
+        ]
+        delivered_list = list(delivered_by_id.values())
+
+        last_turn_epoch: float | None = None
+        if last_turn_ts_str:
+            try:
+                dt = datetime.fromisoformat(last_turn_ts_str.replace("Z", "+00:00"))
+                last_turn_epoch = dt.timestamp()
+            except ValueError:
+                last_turn_epoch = None
+
+        return (
+            last_lifecycle,
+            finalized_in_events,
+            live_rev,
+            latest_board,
+            turn_count,
+            tool_call_count,
+            list(pending_asks.values()),
+            queued_list,
+            delivered_list,
+            last_turn_epoch,
+        )
+
+    def _build_hierarchical_summary(self, run_dir: Path) -> HierarchicalSummaryDTO:
+        triage_data = _read_json_if_exists(run_dir / "triage_manifest.json")
+        manifest_data = _read_json_if_exists(run_dir / "hierarchical_manifest.json")
+        subs_dir = run_dir / "subsessions"
+        stage3_dir = run_dir / "stage3"
+
+        is_hier = bool(
+            triage_data is not None
+            or manifest_data is not None
+            or (subs_dir.is_dir() and any(subs_dir.iterdir()))
+            or stage3_dir.is_dir()
+        )
+        if not is_hier:
+            return HierarchicalSummaryDTO(is_hierarchical=False)
+
+        threshold = int(
+            (manifest_data or {}).get("hierarchical_threshold")
+            or (triage_data or {}).get("hierarchical_threshold")
+            or 15
+        )
+        subsessions: list[HierarchicalViewItem] = []
+        seen_sub_ids: set[str] = set()
+
+        # Populate Stage-2 subsessions from manifest, triage partition, or subsessions/ dir
+        if manifest_data and isinstance(manifest_data.get("subsessions"), list):
+            for rec in manifest_data["subsessions"]:
+                sid = str(rec.get("subsession_id") or "")
+                if not sid:
+                    continue
+                seen_sub_ids.add(sid)
+                subsessions.append(
+                    HierarchicalViewItem(
+                        stage="stage2",
+                        subsession_id=sid,
+                        clade_id=str(rec.get("clade_id") or sid),
+                        label=f"{rec.get('clade_id') or sid} ({sid})",
+                        member_leaf_ids=[
+                            str(m) for m in (rec.get("member_leaf_ids") or ())
+                        ],
+                        latest_rev=int(rec.get("final_rev") or 0),
+                        finalized=bool(rec.get("finalized", False)),
+                        available=(subs_dir / sid / "checkpoint.json").is_file(),
+                    )
+                )
+        elif triage_data and isinstance(triage_data.get("fat_clades"), list):
+            for clade in triage_data["fat_clades"]:
+                sid = str(clade.get("subsession_id") or "")
+                if not sid:
+                    continue
+                seen_sub_ids.add(sid)
+                sub_cp = subs_dir / sid / "checkpoint.json"
+                sub_rev = 0
+                sub_fin = False
+                if sub_cp.is_file():
+                    cp_obj, _ = load_checkpoint_atomic(sub_cp)
+                    if cp_obj and cp_obj.workspace_session:
+                        sub_rev = cp_obj.workspace_session.latest_snapshot.rev
+                        sub_fin = cp_obj.workspace_session.finalized
+                subsessions.append(
+                    HierarchicalViewItem(
+                        stage="stage2",
+                        subsession_id=sid,
+                        clade_id=str(clade.get("clade_id") or sid),
+                        label=f"{clade.get('clade_id') or sid} ({sid})",
+                        member_leaf_ids=[
+                            str(m) for m in (clade.get("member_taxon_ids") or ())
+                        ],
+                        latest_rev=sub_rev,
+                        finalized=sub_fin,
+                        available=sub_cp.is_file(),
+                    )
+                )
+
+        if subs_dir.is_dir():
+            for child in sorted(subs_dir.iterdir(), key=lambda p: p.name):
+                if child.is_dir() and child.name not in seen_sub_ids:
+                    sub_cp = child / "checkpoint.json"
+                    sub_rev = 0
+                    sub_fin = False
+                    if sub_cp.is_file():
+                        cp_obj, _ = load_checkpoint_atomic(sub_cp)
+                        if cp_obj and cp_obj.workspace_session:
+                            sub_rev = cp_obj.workspace_session.latest_snapshot.rev
+                            sub_fin = cp_obj.workspace_session.finalized
+                    subsessions.append(
+                        HierarchicalViewItem(
+                            stage="stage2",
+                            subsession_id=child.name,
+                            clade_id=child.name,
+                            label=child.name,
+                            latest_rev=sub_rev,
+                            finalized=sub_fin,
+                            available=sub_cp.is_file(),
+                        )
+                    )
+
+        stage3_cp = stage3_dir / "checkpoint.json"
+        stage3_rev = 0
+        stage3_fin = False
+        if stage3_cp.is_file():
+            s3_obj, _ = load_checkpoint_atomic(stage3_cp)
+            if s3_obj and s3_obj.workspace_session:
+                stage3_rev = s3_obj.workspace_session.latest_snapshot.rev
+                stage3_fin = s3_obj.workspace_session.finalized
+
+        root_cp = run_dir / "checkpoint.json"
+        stitched_rev = 0
+        stitched_fin = False
+        if root_cp.is_file():
+            r_obj, _ = load_checkpoint_atomic(root_cp)
+            if r_obj and r_obj.workspace_session:
+                stitched_rev = r_obj.workspace_session.latest_snapshot.rev
+                stitched_fin = r_obj.workspace_session.finalized
+
+        views: list[HierarchicalViewItem] = [
+            HierarchicalViewItem(
+                stage="stage1",
+                subsession_id="stage1",
+                label="1. Macro-Triage",
+                available=(triage_data is not None),
+                finalized=(triage_data is not None),
+            ),
+            HierarchicalViewItem(
+                stage="stage2",
+                subsession_id=(subsessions[0].subsession_id if subsessions else None),
+                label=f"2. Clades ({len(subsessions)})",
+                available=bool(subsessions),
+                finalized=bool(subsessions) and all(s.finalized for s in subsessions),
+            ),
+            HierarchicalViewItem(
+                stage="stage3",
+                subsession_id="stage3",
+                label="3. Root Session",
+                latest_rev=stage3_rev,
+                finalized=stage3_fin,
+                available=stage3_cp.is_file(),
+            ),
+            HierarchicalViewItem(
+                stage="stitched",
+                subsession_id=None,
+                label="4. Stitched Full Tree",
+                latest_rev=stitched_rev,
+                finalized=stitched_fin,
+                available=root_cp.is_file(),
+            ),
+        ]
+        return HierarchicalSummaryDTO(
+            is_hierarchical=True,
+            hierarchical_threshold=threshold,
+            triage_partition=triage_data,
+            manifest=manifest_data,
+            views=views,
+            subsessions=subsessions,
+        )
+
+    def _inspect_run_state(
+        self,
+        run_id: str,
+        run_dir: Path,
+        *,
+        include_detail_extras: bool = False,
+    ) -> tuple[RunSummaryDTO, RunLivenessInfo, RunDetailResponse | None]:
+        has_we = (run_dir / "workspace_events.jsonl").is_file()
+        has_ut = (run_dir / "ui_trace.jsonl").is_file()
+        has_rq = (run_dir / "checkpoint.requests.jsonl").is_file()
+        cp_path = run_dir / "checkpoint.json"
+        has_cp = cp_path.is_file()
+        ui_meta = _read_json_if_exists(run_dir / ".ui_launched.json")
+        run_summary = _read_json_if_exists(run_dir / "run_summary.json")
+
+        cached = self.replay_cache.get_or_load(cp_path) if has_cp else None
+        cp_session = (
+            cached.checkpoint.workspace_session
+            if (cached is not None and cached.checkpoint.workspace_session is not None)
+            else None
+        )
+
+        is_legacy = bool(
+            not has_we
+            and not has_ut
+            and ui_meta is None
+            and cp_session is None
+            and ((run_dir / "events.jsonl").is_file() or (run_dir / "trajectories.jsonl").is_file())
+        )
+        is_ui_launched = ui_meta is not None
+        is_external = not is_ui_launched and not is_legacy
+
+        (
+            last_lifecycle,
+            finalized_in_events,
+            live_rev,
+            latest_board,
+            ev_turns,
+            ev_calls,
+            pending_asks,
+            queued_list,
+            delivered_list,
+            last_turn_epoch,
+        ) = self._inspect_events_and_interventions(run_dir, cp_session)
+
+        (
+            usage,
+            cp_turns,
+            cp_calls,
+            active_turn_started_utc,
+            active_model_id,
+            _,
+        ) = self._compute_usage_and_active_turn(
+            run_dir, cp_session, run_summary, latest_board
+        )
+
+        pid = _read_pid_from_run_dir(run_dir)
+        pid_alive = _is_pid_alive(pid)
+        last_mtime = _latest_activity_mtime(run_dir)
+        now = time.time()
+        secs_since = round(max(0.0, now - last_mtime), 2) if last_mtime is not None else None
+
+        is_finalized = bool(
+            finalized_in_events
+            or (cp_session is not None and cp_session.finalized)
+            or (run_summary is not None and bool(run_summary.get("finalized")))
+        )
+
+        # Determine RunStatus cleanly
+        status: RunStatus
+        if is_legacy:
+            status = "legacy"
+        elif is_finalized:
+            status = "finalized"
+        elif pending_asks and (pid_alive or (secs_since is not None and secs_since < 180.0)):
+            status = "waiting"
+        elif last_lifecycle == "paused" and (
+            pid_alive or (secs_since is not None and secs_since < 180.0)
+        ):
+            status = "paused"
+        elif pid_alive or (pid is None and secs_since is not None and secs_since < 60.0):
+            status = "live"
+        elif run_summary is not None:
+            status = "stopped"
+        elif has_we or has_cp or has_ut:
+            # Check if a stop action was written cleanly to inbox
+            inbox_path = run_dir / "interventions_inbox.jsonl"
+            had_stop = False
+            if inbox_path.is_file():
+                rows, _ = read_complete_jsonl_lines(inbox_path, 0)
+                had_stop = any(rec.get("action") == "stop" for _, rec in rows)
+            status = "stopped" if had_stop else "crashed"
+        else:
+            status = "unknown"
+
+        kind: RunKind
+        if is_legacy:
+            kind = "legacy"
+        elif is_ui_launched:
+            kind = "ui_launched"
+        elif status in ("finalized", "stopped", "crashed") and not pid_alive:
+            kind = "historical"
+        else:
+            kind = "external"
+
+        with self._lock:
+            steering_unlocked = run_id in self._unlocked_external_runs
+
+        read_only = bool(
+            kind in ("historical", "legacy")
+            or status == "finalized"
+            or (is_external and not steering_unlocked)
+        )
+
+        # Inbox acknowledgement check (§7.1)
+        inbox_path = run_dir / "interventions_inbox.jsonl"
+        inbox_size = inbox_path.stat().st_size if inbox_path.is_file() else 0
+        cp_inbox_offset = int(cp_session.inbox_offset) if cp_session is not None else 0
+        inbox_unacked = False
+        if inbox_size > cp_inbox_offset and inbox_path.is_file():
+            try:
+                inbox_mtime = inbox_path.stat().st_mtime
+            except OSError:
+                inbox_mtime = now
+            cp_mtime = cp_path.stat().st_mtime if has_cp else 0.0
+            turn_passed_after_write = (
+                (last_turn_epoch is not None and last_turn_epoch > inbox_mtime + 0.2)
+                or (cp_mtime > inbox_mtime + 0.2)
+                or (status == "live" and (now - inbox_mtime) > 15.0)
+            )
+            if turn_passed_after_write:
+                inbox_unacked = True
+
+        hydrated_rev = (
+            cp_session.latest_snapshot.rev if cp_session is not None else (0 if has_we else None)
+        )
+        effective_latest_rev = max(
+            hydrated_rev if hydrated_rev is not None else 0,
+            live_rev,
+        )
+        dataset_id: str | None = None
+        taxon_count = 0
+        concept_count = 0
+        include_paradigms = False
+        if cp_session is not None:
+            dataset_id = cp_session.dataset_id
+            taxon_count = len(cp_session.wordlist_input.taxa)
+            concept_count = len(cp_session.wordlist_input.concept_ids)
+            include_paradigms = bool(cp_session.wordlist_input.include_paradigms)
+        elif latest_board is not None:
+            dataset_id = str(latest_board.get("dataset_id") or "") or None
+            rollups = latest_board.get("node_rollups")
+            if isinstance(rollups, list):
+                taxon_count = sum(
+                    1
+                    for r in rollups
+                    if isinstance(r, Mapping) and r.get("proto_status") == "leaf"
+                )
+        elif run_summary is not None:
+            dataset_id = str(run_summary.get("dataset_id") or "") or None
+
+        is_hierarchical = bool(
+            (run_dir / "hierarchical_manifest.json").is_file()
+            or (run_dir / "triage_manifest.json").is_file()
+            or (run_dir / "subsessions").is_dir()
+            or (run_dir / "stage3").is_dir()
+        )
+
+        summary_dto = RunSummaryDTO(
+            run_id=run_id,
+            display_name=run_dir.name,
+            run_dir=str(run_dir),
+            dataset_id=dataset_id,
+            model_id=active_model_id,
+            kind=kind,
+            is_external=is_external,
+            read_only=read_only,
+            steering_unlocked=steering_unlocked,
+            status=status,
+            latest_rev=effective_latest_rev,
+            hydrated_snapshot_rev=hydrated_rev,
+            live_board_rev=live_rev if has_we else hydrated_rev,
+            turn_count=max(cp_turns, ev_turns),
+            tool_call_count=max(cp_calls, ev_calls),
+            taxon_count=taxon_count,
+            concept_count=concept_count,
+            include_paradigms=include_paradigms,
+            is_hierarchical=is_hierarchical,
+            has_pending_ask_linguist=bool(pending_asks),
+            created_utc=(
+                str(ui_meta.get("created_utc"))
+                if (ui_meta and ui_meta.get("created_utc"))
+                else None
+            ),
+            last_activity_utc=_mtime_to_iso(last_mtime),
+            usage=usage,
+        )
+
+        liveness_dto = RunLivenessInfo(
+            status=status,
+            pid=pid,
+            pid_alive=pid_alive,
+            last_activity_utc=_mtime_to_iso(last_mtime),
+            seconds_since_activity=secs_since,
+            has_ui_trace=has_ut,
+            has_checkpoint=has_cp,
+            has_workspace_events=has_we,
+            has_request_journal=has_rq,
+            is_legacy_fixed_tree=is_legacy,
+            inbox_path=str(inbox_path),
+            inbox_size_bytes=inbox_size,
+            checkpoint_inbox_offset=cp_inbox_offset,
+            inbox_unacknowledged=inbox_unacked,
+            active_turn_started_utc=active_turn_started_utc,
+            active_model_id=active_model_id,
+        )
+
+        if not include_detail_extras:
+            return summary_dto, liveness_dto, None
+
+        hierarchical = self._build_hierarchical_summary(run_dir)
+        available_artifacts = [
+            name
+            for name in sorted(ALLOWLISTED_ARTIFACT_FILES)
+            if (run_dir / name).is_file() or (name == "tree.nwk" and cp_session is not None)
+        ]
+        available_revs = (
+            sorted(cached.snapshots_by_rev.keys())
+            if cached is not None
+            else ([0] if has_we else [])
+        )
+        rev_meta: list[RevisionMetaDTO] = (
+            _enrich_rev_metadata_with_events(
+                cached.rev_metadata,
+                run_dir / "workspace_events.jsonl",
+            )
+            if cached is not None
+            else []
+        )
+        substance_audit = _read_json_if_exists(run_dir / "substance_v2_audit.json")
+
+        detail = RunDetailResponse(
+            run=summary_dto,
+            liveness=liveness_dto,
+            hierarchical=hierarchical,
+            pending_ask_linguist=(pending_asks[0] if pending_asks else None),
+            pending_ask_linguist_queue=pending_asks,
+            queued_interventions=queued_list,
+            delivered_interventions=delivered_list,
+            available_artifacts=available_artifacts,
+            available_revs=available_revs,
+            rev_metadata=rev_meta,
+            substance_v2_audit=substance_audit,
+        )
+        return summary_dto, liveness_dto, detail
+
+    def list_runs(self) -> RunListResponse:
+        run_map = self._discover_run_map()
+        summaries: list[RunSummaryDTO] = []
+        for rid, rdir in run_map.items():
+            try:
+                summary, _, _ = self._inspect_run_state(rid, rdir)
+                summaries.append(summary)
+            except Exception:
+                continue
+        # Sort active runs first, then newest activity descending.
+        status_priority = {
+            "waiting": 0,
+            "live": 1,
+            "paused": 2,
+            "finalized": 3,
+            "stopped": 4,
+            "crashed": 5,
+            "legacy": 6,
+            "unknown": 7,
+        }
+        summaries.sort(
+            key=lambda s: (
+                status_priority.get(s.status, 9),
+                "" if s.last_activity_utc is None else s.last_activity_utc,
+            ),
+            reverse=False,
+        )
+        # Re-sort within same priority by last_activity_utc descending.
+        summaries.sort(
+            key=lambda s: (
+                status_priority.get(s.status, 9),
+                -(
+                    datetime.fromisoformat(
+                        s.last_activity_utc.replace("Z", "+00:00")
+                    ).timestamp()
+                    if s.last_activity_utc
+                    else 0.0
+                ),
+            )
+        )
+        return RunListResponse(
+            runs=summaries,
+            runs_dir=str(self.runs_dir),
+            explicit_runs=[str(p) for p in self.explicit_runs],
+        )
+
+    def get_run_detail(self, run_id: str) -> RunDetailResponse:
+        run_dir = self.resolve_run_dir(run_id)
+        _, _, detail = self._inspect_run_state(
+            run_id, run_dir, include_detail_extras=True
+        )
+        assert detail is not None
+        return detail
+
+    def get_liveness(self, run_id: str) -> RunLivenessInfo:
+        run_dir = self.resolve_run_dir(run_id)
+        _, liveness, _ = self._inspect_run_state(run_id, run_dir)
+        return liveness
+
+    def get_usage_update(self, run_id: str) -> UsageUpdateEventDTO:
+        run_dir = self.resolve_run_dir(run_id)
+        cp_path = run_dir / "checkpoint.json"
+        cached = self.replay_cache.get_or_load(cp_path) if cp_path.is_file() else None
+        cp_session = (
+            cached.checkpoint.workspace_session
+            if (cached is not None and cached.checkpoint.workspace_session is not None)
+            else None
+        )
+        run_summary = _read_json_if_exists(run_dir / "run_summary.json")
+        _, _, _, latest_board, ev_turns, ev_calls, _, _, _, _ = (
+            self._inspect_events_and_interventions(run_dir, cp_session)
+        )
+        (
+            usage,
+            cp_turns,
+            cp_calls,
+            active_turn_started_utc,
+            active_model_id,
+            last_req_event,
+        ) = self._compute_usage_and_active_turn(
+            run_dir, cp_session, run_summary, latest_board
+        )
+        return UsageUpdateEventDTO(
+            usage=usage,
+            turn_count=max(cp_turns, ev_turns),
+            tool_call_count=max(cp_calls, ev_calls),
+            active_turn_started_utc=active_turn_started_utc,
+            active_model_id=active_model_id,
+            last_request_event=last_req_event,
+        )
+
+    def get_wordlist(
+        self,
+        run_id: str,
+        *,
+        stage: HierarchicalStage = "single",
+        subsession_id: str | None = None,
+    ) -> WordlistResponse:
+        run_dir = self.resolve_run_dir(run_id)
+        cp_path = resolve_stage_checkpoint_path(
+            run_dir, stage=stage, subsession_id=subsession_id
+        )
+        cached = self.replay_cache.get_or_load(cp_path)
+        if cached is None or cached.checkpoint.workspace_session is None:
+            raise FileNotFoundError(
+                f"No checkpoint wordlist available for run {run_id!r} (stage={stage}, subsession={subsession_id})"
+            )
+        wl = cached.checkpoint.workspace_session.wordlist_input
+        return WordlistResponse(
+            dataset_id=wl.dataset_id,
+            taxa=[t.model_dump(mode="json") for t in wl.taxa],
+            concept_ids=list(wl.concept_ids),
+            forms=[f.model_dump(mode="json") for f in wl.forms],
+            include_paradigms=wl.include_paradigms,
+            paradigms=[p.model_dump(mode="json") for p in wl.paradigms],
+        )
+
+    # ------------------------------------------------------------------
+    # External Run Unlock & Write Guard (§7.4)
+    # ------------------------------------------------------------------
+
+    def unlock_external_steering(self, run_id: str) -> UnlockSteeringResponse:
+        run_dir = self.resolve_run_dir(run_id)
+        summary, _, _ = self._inspect_run_state(run_id, run_dir)
+        if summary.kind in ("historical", "legacy") or summary.status == "finalized":
+            raise ExternalRunReadOnlyError(
+                f"Run {run_id!r} is {summary.kind}/{summary.status} and cannot be steered."
+            )
+        with self._lock:
+            self._unlocked_external_runs.add(run_id)
+        inbox_path = run_dir / "interventions_inbox.jsonl"
+        return UnlockSteeringResponse(
+            run_id=run_id,
+            steering_unlocked=True,
+            read_only=False,
+            inbox_path=str(inbox_path),
+            warning=(
+                "Blind Benchmark Warning: steering this external CLI run writes to "
+                f"{inbox_path} and compromises zero-prior benchmark integrity. "
+                "Unlock is session-only and resets when the UI server restarts."
+            ),
+        )
+
+    def _assert_writable(self, run_id: str) -> tuple[Path, RunSummaryDTO, RunLivenessInfo]:
+        run_dir = self.resolve_run_dir(run_id)
+        summary, liveness, _ = self._inspect_run_state(run_id, run_dir)
+        if summary.read_only:
+            if summary.is_external and summary.kind == "external":
+                raise ExternalRunReadOnlyError(
+                    f"External run {run_id!r} is Read-Only by default. "
+                    "Call POST /api/runs/{id}/unlock-steering after reviewing the Blind Benchmark Warning."
+                )
+            raise ExternalRunReadOnlyError(
+                f"Run {run_id!r} is Read-Only (kind={summary.kind}, status={summary.status})."
+            )
+        return run_dir, summary, liveness
+
+    # ------------------------------------------------------------------
+    # Detached Subprocess Launch (§1.2, §7.1)
+    # ------------------------------------------------------------------
+
+    def launch_run(self, req: CreateRunRequest) -> CreateRunResponse:
+        allowed_ds = self.allowed_dataset_roots()
+        dataset_path = resolve_allowed_path(req.dataset_path, allowed_ds)
+        paradigms_path = (
+            resolve_allowed_path(req.paradigms_path, allowed_ds)
+            if req.paradigms_path
+            else None
+        )
+        provider_cfg_path = (
+            resolve_allowed_path(req.provider_config_path, (*allowed_ds, self.runs_dir))
+            if req.provider_config_path
+            else None
+        )
+
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        base_name = _sanitize_run_slug(
+            req.run_name or f"{dataset_path.stem}_{stamp}"
+        )
+        run_dir = (self.runs_dir / base_name).resolve()
+        if run_dir.exists():
+            run_dir = (self.runs_dir / f"{base_name}_{uuid.uuid4().hex[:6]}").resolve()
+        # Verify final run_dir stays strictly under runs_dir
+        resolve_allowed_path(run_dir, (self.runs_dir,))
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        effective_input = materialize_run_input_wordlist(
+            dataset_path=dataset_path,
+            run_dir=run_dir,
+            include_paradigms=req.include_paradigms,
+            paradigms_path=paradigms_path,
+            selected_taxa=req.selected_taxa,
+            selected_concepts=req.selected_concepts,
+            partial_priors=req.partial_priors,
+            initial_prior_text=req.initial_prior_text,
+        )
+
+        effective_provider_cfg = provider_cfg_path
+        if req.provider_options:
+            merged_opts: dict[str, Any] = {}
+            if provider_cfg_path is not None and provider_cfg_path.is_file():
+                merged_opts = json.loads(provider_cfg_path.read_text(encoding="utf-8"))
+            merged_opts.update(req.provider_options)
+            cfg_out = run_dir / "provider_config.json"
+            cfg_out.write_text(json.dumps(merged_opts, indent=2) + "\n", encoding="utf-8")
+            effective_provider_cfg = cfg_out
+
+        cmd: list[str] = [
+            sys.executable,
+            "-m",
+            "cognate_reconstruction.cli",
+            "infer",
+            "--mode",
+            "blind-workspace",
+            "--ui-trace",
+            "--input",
+            str(effective_input),
+            "--output",
+            str(run_dir / "reconstruction_result.json"),
+            "--checkpoint",
+            str(run_dir / "checkpoint.json"),
+            "--model",
+            req.model,
+            "--hierarchical-threshold",
+            str(req.hierarchical_threshold),
+        ]
+        if req.include_paradigms:
+            cmd.append("--include-paradigms")
+        else:
+            cmd.append("--no-include-paradigms")
+        if req.enable_ask_linguist:
+            cmd.extend(
+                [
+                    "--enable-ask-linguist",
+                    "--max-ask-linguist-calls",
+                    str(req.max_ask_linguist_calls),
+                ]
+            )
+        if effective_provider_cfg is not None:
+            cmd.extend(["--provider-config", str(effective_provider_cfg)])
+        if req.reasoning_effort:
+            cmd.extend(["--reasoning-effort", req.reasoning_effort])
+        if req.reasoning_history:
+            cmd.extend(["--reasoning-history", req.reasoning_history])
+        if req.max_turns is not None:
+            cmd.extend(["--max-turns", str(req.max_turns)])
+        if req.max_tool_calls is not None:
+            cmd.extend(["--max-tool-calls", str(req.max_tool_calls)])
+        if req.max_cost_usd is not None:
+            cmd.extend(["--max-total-cost-usd", str(req.max_cost_usd)])
+        if req.max_run_seconds is not None:
+            cmd.extend(["--max-run-seconds", str(req.max_run_seconds)])
+
+        stdout_log = (run_dir / "subprocess.stdout.log").open("wb")
+        stderr_log = (run_dir / "subprocess.stderr.log").open("wb")
+        try:
+            proc = self._popen_factory(
+                cmd,
+                stdout=stdout_log,
+                stderr=stderr_log,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            stdout_log.close()
+            stderr_log.close()
+
+        pid = int(proc.pid)
+        (run_dir / "run.pid").write_text(f"{pid}\n", encoding="utf-8")
+        launch_meta = {
+            "launched_by": "cognate_ui",
+            "created_utc": _utc_now_iso(),
+            "pid": pid,
+            "model": req.model,
+            "dataset_path": str(effective_input),
+            "include_paradigms": req.include_paradigms,
+            "enable_ask_linguist": req.enable_ask_linguist,
+            "max_ask_linguist_calls": req.max_ask_linguist_calls,
+            "hierarchical_threshold": req.hierarchical_threshold,
+            "command_preview": cmd,
+        }
+        (run_dir / ".ui_launched.json").write_text(
+            json.dumps(launch_meta, indent=2) + "\n", encoding="utf-8"
+        )
+
+        # Resolve assigned run_id from discovery map
+        run_map = self._discover_run_map()
+        assigned_id = next(
+            (rid for rid, rpath in run_map.items() if rpath == run_dir),
+            run_dir.name,
+        )
+        return CreateRunResponse(
+            run_id=assigned_id,
+            run_dir=str(run_dir),
+            pid=pid,
+            command_preview=cmd,
+            status="live",
+        )
+
+    # ------------------------------------------------------------------
+    # Mid-Run Steering, Queue Edit/Cancel, Focus & Lifecycle Controls
+    # ------------------------------------------------------------------
+
+    def enqueue_intervention(
+        self,
+        run_id: str,
+        req: EnqueueInterventionRequest,
+    ) -> InterventionActionResponse:
+        run_dir, _, liveness = self._assert_writable(run_id)
+        cleaned = req.text.strip()
+        if not cleaned:
+            raise ValueError("Intervention text must not be empty.")
+        inbox_path = run_dir / "interventions_inbox.jsonl"
+        msg_id = f"ui_{uuid.uuid4().hex[:10]}"
+        ts = _utc_now_iso()
+        record: dict[str, Any] = {
+            "intervention_id": msg_id,
+            "timestamp_utc": ts,
+            "source": "web_ui",
+            "text": cleaned,
+            "pause_after_delivery": bool(req.pause_after_delivery),
+        }
+        if req.subsession_id:
+            record["subsession_id"] = req.subsession_id
+        if req.resume_if_paused:
+            record["resume"] = True
+        inbox_size = _append_jsonl_atomic(inbox_path, record)
+        if req.resume_if_paused:
+            resume_rec: dict[str, Any] = {"action": "resume"}
+            if req.subsession_id:
+                resume_rec["subsession_id"] = req.subsession_id
+            inbox_size = _append_jsonl_atomic(inbox_path, resume_rec)
+        warning = (
+            "Inbox not acknowledged — external CLI process may not be polling interventions_inbox.jsonl"
+            if liveness.inbox_unacknowledged
+            else None
+        )
+        return InterventionActionResponse(
+            ok=True,
+            intervention=QueuedInterventionDTO(
+                intervention_id=msg_id,
+                timestamp_utc=ts,
+                source="web_ui",
+                text=cleaned,
+                pause_after_delivery=bool(req.pause_after_delivery),
+                subsession_id=req.subsession_id,
+                status="queued",
+            ),
+            inbox_size_bytes=inbox_size,
+            warning=warning,
+        )
+
+    def edit_intervention(
+        self,
+        run_id: str,
+        msg_id: str,
+        req: EditInterventionRequest,
+    ) -> InterventionActionResponse:
+        run_dir, _, liveness = self._assert_writable(run_id)
+        detail = self.get_run_detail(run_id)
+        delivered_ids = {m.intervention_id for m in detail.delivered_interventions}
+        if msg_id in delivered_ids:
+            raise InterventionConflictError(
+                f"Intervention {msg_id!r} was already delivered and cannot be edited."
+            )
+        queued_match = next(
+            (m for m in detail.queued_interventions if m.intervention_id == msg_id),
+            None,
+        )
+        if queued_match is None:
+            raise InterventionConflictError(
+                f"Intervention {msg_id!r} is no longer pending (already drained or cancelled)."
+            )
+        cleaned = req.text.strip()
+        if not cleaned:
+            raise ValueError("Edited intervention text must not be empty.")
+        inbox_path = run_dir / "interventions_inbox.jsonl"
+        record: dict[str, Any] = {
+            "action": "edit_pending",
+            "intervention_id": msg_id,
+            "text": cleaned,
+        }
+        if req.pause_after_delivery is not None:
+            record["pause_after_delivery"] = bool(req.pause_after_delivery)
+        if req.subsession_id or queued_match.subsession_id:
+            record["subsession_id"] = req.subsession_id or queued_match.subsession_id
+        inbox_size = _append_jsonl_atomic(inbox_path, record)
+        updated = queued_match.model_copy(
+            update={
+                "text": cleaned,
+                "pause_after_delivery": (
+                    bool(req.pause_after_delivery)
+                    if req.pause_after_delivery is not None
+                    else queued_match.pause_after_delivery
+                ),
+            }
+        )
+        warning = (
+            "Inbox not acknowledged — external CLI process may not be polling interventions_inbox.jsonl"
+            if liveness.inbox_unacknowledged
+            else None
+        )
+        return InterventionActionResponse(
+            ok=True,
+            intervention=updated,
+            inbox_size_bytes=inbox_size,
+            warning=warning,
+        )
+
+    def cancel_intervention(
+        self,
+        run_id: str,
+        msg_id: str,
+        *,
+        subsession_id: str | None = None,
+    ) -> InterventionActionResponse:
+        run_dir, _, liveness = self._assert_writable(run_id)
+        detail = self.get_run_detail(run_id)
+        delivered_ids = {m.intervention_id for m in detail.delivered_interventions}
+        if msg_id in delivered_ids:
+            raise InterventionConflictError(
+                f"Intervention {msg_id!r} was already delivered and cannot be cancelled."
+            )
+        queued_match = next(
+            (m for m in detail.queued_interventions if m.intervention_id == msg_id),
+            None,
+        )
+        if queued_match is None:
+            raise InterventionConflictError(
+                f"Intervention {msg_id!r} is no longer pending (already drained or cancelled)."
+            )
+        inbox_path = run_dir / "interventions_inbox.jsonl"
+        record: dict[str, Any] = {
+            "action": "cancel_pending",
+            "intervention_id": msg_id,
+        }
+        if subsession_id or queued_match.subsession_id:
+            record["subsession_id"] = subsession_id or queued_match.subsession_id
+        inbox_size = _append_jsonl_atomic(inbox_path, record)
+        cancelled = queued_match.model_copy(update={"status": "cancelled"})
+        warning = (
+            "Inbox not acknowledged — external CLI process may not be polling interventions_inbox.jsonl"
+            if liveness.inbox_unacknowledged
+            else None
+        )
+        return InterventionActionResponse(
+            ok=True,
+            intervention=cancelled,
+            inbox_size_bytes=inbox_size,
+            warning=warning,
+        )
+
+    def submit_ask_linguist_answer(
+        self,
+        run_id: str,
+        req: AskLinguistAnswerRequest,
+    ) -> LifecycleControlResponse:
+        run_dir, _, liveness = self._assert_writable(run_id)
+        cleaned = req.text.strip()
+        if not cleaned:
+            raise ValueError("ask_linguist answer text must not be empty.")
+        inbox_path = run_dir / "interventions_inbox.jsonl"
+        record: dict[str, Any] = {
+            "action": "ask_linguist_answer",
+            "text": cleaned,
+            "selected_option_index": req.selected_option_index,
+            "timestamp_utc": _utc_now_iso(),
+        }
+        if req.subsession_id:
+            record["subsession_id"] = req.subsession_id
+        inbox_size = _append_jsonl_atomic(inbox_path, record)
+        return LifecycleControlResponse(
+            ok=True,
+            action="ask_linguist_answer",
+            run_id=run_id,
+            inbox_size_bytes=inbox_size,
+            warning=(
+                "Inbox not acknowledged — external CLI process may not be polling interventions_inbox.jsonl"
+                if liveness.inbox_unacknowledged
+                else None
+            ),
+        )
+
+    def request_focus_shift(
+        self,
+        run_id: str,
+        req: FocusShiftRequest,
+    ) -> LifecycleControlResponse:
+        run_dir, _, liveness = self._assert_writable(run_id)
+        unique_nodes = list(
+            dict.fromkeys(str(n).strip() for n in req.node_ids if str(n).strip())
+        )
+        if not (1 <= len(unique_nodes) <= 4):
+            raise ValueError("focus_shift requires 1..4 unique non-empty node IDs.")
+        inbox_path = run_dir / "interventions_inbox.jsonl"
+        record: dict[str, Any] = {
+            "action": "focus_shift",
+            "node_ids": unique_nodes,
+        }
+        if req.subsession_id:
+            record["subsession_id"] = req.subsession_id
+        inbox_size = _append_jsonl_atomic(inbox_path, record)
+        return LifecycleControlResponse(
+            ok=True,
+            action="focus_shift",
+            run_id=run_id,
+            inbox_size_bytes=inbox_size,
+            warning=(
+                "Inbox not acknowledged — external CLI process may not be polling interventions_inbox.jsonl"
+                if liveness.inbox_unacknowledged
+                else None
+            ),
+        )
+
+    def send_lifecycle_action(
+        self,
+        run_id: str,
+        action: str,
+        *,
+        subsession_id: str | None = None,
+    ) -> LifecycleControlResponse:
+        if action not in ("pause", "resume", "stop"):
+            raise ValueError(f"Unsupported lifecycle action: {action!r}")
+        run_dir, _, liveness = self._assert_writable(run_id)
+        inbox_path = run_dir / "interventions_inbox.jsonl"
+        record: dict[str, Any] = {"action": action}
+        if subsession_id:
+            record["subsession_id"] = subsession_id
+        inbox_size = _append_jsonl_atomic(inbox_path, record)
+        return LifecycleControlResponse(
+            ok=True,
+            action=action,  # type: ignore[arg-type]
+            run_id=run_id,
+            inbox_size_bytes=inbox_size,
+            warning=(
+                "Inbox not acknowledged — external CLI process may not be polling interventions_inbox.jsonl"
+                if liveness.inbox_unacknowledged
+                else None
+            ),
+        )
+
+
+__all__ = [
+    "ALLOWLISTED_ARTIFACT_FILES",
+    "ExternalRunReadOnlyError",
+    "InterventionConflictError",
+    "RunManager",
+    "RunNotFoundError",
+    "snapshot_to_newick",
+]

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "cognate-reconstructor",
+  "displayName": "Cognate Reconstructor",
+  "version": "0.1.0",
+  "description": "Comparative historical linguistics workbench for joint phylogenetic tree, sound-change chronology, borrowing, and proto-lexicon reconstruction with live side-pane visualization.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Load examples/reconstruction_input.json into a FamilyWorkspace and reconstruct its phylogeny, ordered sound changes, and proto-lexicons",
+    "Load a SynthPhylo solver_input or CLDF dataset, quarantine borrowings, infer subgroups and root asymmetry, and finalize with R07 audit",
+    "Inspect the active FamilyWorkspace working board, verify branch derivations, and export synthphylo_submission.json"
+  ],
+  "author": {
+    "name": "Cognate Reconstruction Project"
+  },
+  "license": "MIT",
+  "keywords": [
+    "linguistics",
+    "historical-linguistics",
+    "phylogenetics",
+    "cognates",
+    "sound-changes",
+    "mcp-app"
+  ]
+}

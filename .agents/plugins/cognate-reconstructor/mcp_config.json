@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "cognate-workspace": {
+      "command": "/opt/anaconda3/envs/llm_reconstruction/bin/python",
+      "args": [
+        "-m",
+        "cognate_reconstruction.mcp_server"
+      ],
+      "cwd": "${PLUGIN_ROOT}/../../..",
+      "env": {
+        "PYTHONPATH": "${PLUGIN_ROOT}/../../.."
+      }
+    }
+  }
+}

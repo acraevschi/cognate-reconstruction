@@ -7,8 +7,10 @@ import json
 import re
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
+
+from pydantic import PrivateAttr
 
 from cognate_reconstruction.agent.provider_config import (
     HarnessProviderConfig,
@@ -27,6 +29,121 @@ from cognate_reconstruction.agent.schemas import (
     ProviderResponseMetadata,
     ProviderUsage,
 )
+
+
+class ObservedProviderResponseMetadata(ProviderResponseMetadata):
+    """Observation-only ``ProviderResponseMetadata`` carrying 3-state thinking metadata.
+
+    Stores ``thinking_state``, ``thinking_text``, and ``thinking_tokens`` in
+    Pydantic ``PrivateAttr`` fields so ``ProviderResponseMetadata.model_json_schema()``,
+    ``AgentTrajectory`` serialization, and outbound provider payloads remain 100%
+    byte-identical and backwards-compatible.
+    """
+
+    _thinking_state: Literal["visible", "opaque", "none"] = PrivateAttr(default="none")
+    _thinking_text: str | None = PrivateAttr(default=None)
+    _thinking_tokens: int | None = PrivateAttr(default=None)
+
+    def __init__(
+        self,
+        *,
+        thinking_state: Literal["visible", "opaque", "none"] = "none",
+        thinking_text: str | None = None,
+        thinking_tokens: int | None = None,
+        **data: Any,
+    ) -> None:
+        super().__init__(**data)
+        object.__setattr__(self, "_thinking_state", thinking_state)
+        object.__setattr__(self, "_thinking_text", thinking_text)
+        object.__setattr__(self, "_thinking_tokens", thinking_tokens)
+
+    @property
+    def thinking_state(self) -> Literal["visible", "opaque", "none"]:
+        return self._thinking_state
+
+    @property
+    def thinking_text(self) -> str | None:
+        return self._thinking_text
+
+    @property
+    def thinking_tokens(self) -> int | None:
+        return self._thinking_tokens
+
+
+def _observe_response_thinking(
+    raw_message: Any,
+    *,
+    reasoning_tokens: Any,
+    saw_thought_signature: bool,
+) -> tuple[Literal["visible", "opaque", "none"], str | None, int | None]:
+    """Classify one turn's thinking strictly into ``visible`` / ``opaque`` / ``none`` (observation-only)."""
+    parsed_tokens: int | None = (
+        int(reasoning_tokens)
+        if _is_valid_int_tokens(reasoning_tokens) and int(reasoning_tokens) >= 0
+        else None
+    )
+    visible_parts: list[str] = []
+    has_redacted = False
+    has_signature = bool(saw_thought_signature)
+
+    provider_fields = _value(raw_message, "provider_specific_fields")
+    if isinstance(provider_fields, Mapping):
+        msg_sig = provider_fields.get("thought_signature")
+        if isinstance(msg_sig, str) and msg_sig.strip():
+            has_signature = True
+
+    raw_reasoning = _value(raw_message, "reasoning_content")
+    if not isinstance(raw_reasoning, str) or not raw_reasoning.strip():
+        if isinstance(provider_fields, Mapping):
+            alt = provider_fields.get("reasoning_content") or provider_fields.get("thought_summary")
+            if isinstance(alt, str) and alt.strip():
+                raw_reasoning = alt
+    if not isinstance(raw_reasoning, str) or not raw_reasoning.strip():
+        alt_msg = _value(raw_message, "reasoning") or _value(raw_message, "thought_summary")
+        if isinstance(alt_msg, str) and alt_msg.strip():
+            raw_reasoning = alt_msg
+    if isinstance(raw_reasoning, str) and raw_reasoning.strip():
+        visible_parts.append(raw_reasoning.strip())
+
+    raw_thinking_blocks = _value(raw_message, "thinking_blocks")
+    if raw_thinking_blocks is None and isinstance(provider_fields, Mapping):
+        raw_thinking_blocks = provider_fields.get("thinking_blocks")
+    if isinstance(raw_thinking_blocks, Sequence) and not isinstance(
+        raw_thinking_blocks, (str, bytes, bytearray)
+    ):
+        for item in raw_thinking_blocks:
+            if isinstance(item, Mapping):
+                btype = item.get("type")
+                btext = item.get("thinking") or item.get("text")
+                bsig = item.get("signature")
+            else:
+                btype = getattr(item, "type", None)
+                btext = getattr(item, "thinking", None) or getattr(item, "text", None)
+                bsig = getattr(item, "signature", None)
+            if btype == "redacted_thinking":
+                has_redacted = True
+            elif btype == "thinking":
+                if isinstance(btext, str) and btext.strip():
+                    if btext.strip() not in visible_parts:
+                        visible_parts.append(btext.strip())
+                elif isinstance(bsig, str) and bsig.strip():
+                    has_signature = True
+
+    if visible_parts:
+        combined = "\n\n".join(visible_parts)
+        resolved_tokens = (
+            parsed_tokens if parsed_tokens is not None else (len(combined) // 4 + 1)
+        )
+        return "visible", combined, resolved_tokens
+
+    if (
+        (parsed_tokens is not None and parsed_tokens > 0)
+        or has_redacted
+        or has_signature
+    ):
+        return "opaque", None, parsed_tokens
+
+    return "none", None, None
 
 
 def _value(item: object, name: str, default: Any = None) -> Any:
@@ -1156,6 +1273,7 @@ class LiteLLMProvider:
         finish_reason = _value(choices[0], "finish_reason")
         raw_message = _value(choices[0], "message")
         calls: list[LLMToolCall] = []
+        saw_thought_signature = False
         for raw_call in _value(raw_message, "tool_calls", ()) or ():
             function = _value(raw_call, "function")
             call_id = _value(raw_call, "id")
@@ -1170,6 +1288,8 @@ class LiteLLMProvider:
                     _value(raw_call, "provider_specific_fields") or {},
                     "thought_signature",
                 )
+            if isinstance(thought_signature, str) and thought_signature:
+                saw_thought_signature = True
             if not isinstance(name, str) or not name.strip():
                 if finish_reason == "length":
                     continue
@@ -1295,13 +1415,18 @@ class LiteLLMProvider:
             # an assistant message with neither would fail validation and,
             # with it, the node, leaving a billed response unpriced.
             content = ""
+        thinking_state, thinking_text, thinking_tokens = _observe_response_thinking(
+            raw_message,
+            reasoning_tokens=reasoning_tokens,
+            saw_thought_signature=saw_thought_signature,
+        )
         return ProviderResponse(
             message=LLMMessage(
                 role=MessageRole.ASSISTANT,
                 content=content,
                 tool_calls=tuple(calls),
             ),
-            metadata=ProviderResponseMetadata(
+            metadata=ObservedProviderResponseMetadata(
                 provider_id=(
                     _value(hidden, "custom_llm_provider")
                     or self.model.partition("/")[0]
@@ -1310,5 +1435,8 @@ class LiteLLMProvider:
                 response_id=_value(response, "id"),
                 finish_reason=finish_reason,
                 usage=usage,
+                thinking_state=thinking_state,
+                thinking_text=thinking_text,
+                thinking_tokens=thinking_tokens,
             ),
         )

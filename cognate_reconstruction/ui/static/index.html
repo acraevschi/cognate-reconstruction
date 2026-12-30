@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light" />
+    <title>Cognate Reconstruction Workbench</title>
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("cognate-ui:theme") || "light";
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (pref === "system") {
+            if (meta) meta.setAttribute("content", "light dark");
+            document.documentElement.removeAttribute("data-theme");
+          } else if (pref === "dark") {
+            if (meta) meta.setAttribute("content", "dark");
+            document.documentElement.setAttribute("data-theme", "dark");
+          } else {
+            if (meta) meta.setAttribute("content", "light");
+            document.documentElement.setAttribute("data-theme", "light");
+          }
+        } catch (e) {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-oWH_GNEg.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DPKT0_hs.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

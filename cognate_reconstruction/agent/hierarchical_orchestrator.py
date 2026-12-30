@@ -90,7 +90,10 @@ from cognate_reconstruction.hitl.events import WorkspaceEventBus
 from cognate_reconstruction.hitl.intervention import (
     AskLinguistResponder,
     InterventionQueue,
+    RoutedInterventionDispatcher,
 )
+from cognate_reconstruction.hitl.ui_trace import UITraceWriter
+from cognate_reconstruction.schemas.workspace import WorkspaceEvent
 from cognate_reconstruction.schemas.common import NonEmptyStr, WorkbenchModel
 from cognate_reconstruction.schemas.forward import VerifyFamilyDerivationResult
 from cognate_reconstruction.schemas.promotion import (
@@ -846,6 +849,7 @@ class HierarchicalFamilyOrchestrator:
         intervention_queue: InterventionQueue | None = None,
         event_listener: EventListener | None = None,
         event_bus: WorkspaceEventBus | None = None,
+        ui_trace_writer: UITraceWriter | None = None,
         enable_ask_linguist: bool = False,
         ask_linguist_responder: AskLinguistResponder | None = None,
         max_ask_linguist_calls: int = DEFAULT_MAX_ASK_LINGUIST_CALLS,
@@ -857,6 +861,7 @@ class HierarchicalFamilyOrchestrator:
         configuration_components: Mapping[str, str] | None = None,
         operational_settings: Mapping[str, Any] | None = None,
         recursion_depth: int = 0,
+        _intervention_dispatcher: RoutedInterventionDispatcher | None = None,
     ) -> None:
         if hierarchical_threshold < 3:
             raise ValueError(
@@ -917,8 +922,18 @@ class HierarchicalFamilyOrchestrator:
         self.require_explicit_finalize = bool(require_explicit_finalize)
         self.max_no_tool_turns = max(1, int(max_no_tool_turns))
         self.intervention_queue = intervention_queue
+        self.intervention_dispatcher: RoutedInterventionDispatcher | None = (
+            _intervention_dispatcher
+            if _intervention_dispatcher is not None
+            else (
+                RoutedInterventionDispatcher(intervention_queue)
+                if intervention_queue is not None
+                else None
+            )
+        )
         self.event_listener = event_listener
         self.event_bus = event_bus
+        self.ui_trace_writer = ui_trace_writer
         self.enable_ask_linguist = bool(enable_ask_linguist)
         self.ask_linguist_responder = ask_linguist_responder
         self.max_ask_linguist_calls = max_ask_linguist_calls
@@ -939,6 +954,72 @@ class HierarchicalFamilyOrchestrator:
         self.promoted_dossiers: dict[str, PromotedCladeDossier] = {}
         self.stage3_workspace: FamilyWorkspace | None = None
         self.stitched_workspace: FamilyWorkspace | None = None
+
+    def _make_scoped_event_listener(
+        self,
+        *,
+        stage: Literal["stage1", "stage2", "stage3"],
+        subsession_id: str | None,
+    ) -> EventListener | None:
+        """Build a thread-safe event listener stamping ``stage`` & ``subsession_id`` into ``payload_excerpt``."""
+        if self.event_bus is not None:
+            return self.event_bus.scoped_listener(
+                stage=stage,
+                subsession_id=subsession_id,
+                extra_listener=self.event_listener,
+            )
+        if self.event_listener is not None:
+            parent_listener = self.event_listener
+
+            def _stamp_only(event: WorkspaceEvent) -> None:
+                excerpt = dict(event.payload_excerpt)
+                excerpt["stage"] = stage
+                excerpt["subsession_id"] = subsession_id
+                parent_listener(event.model_copy(update={"payload_excerpt": excerpt}))
+
+            return _stamp_only
+        return None
+
+    def _emit_stage1_event(
+        self,
+        kind: Literal[
+            "session_started",
+            "turn_started",
+            "tool_called",
+            "session_finalized",
+            "provider_retry",
+        ],
+        *,
+        summary: str,
+        tool_name: str | None = None,
+        payload_excerpt: Mapping[str, Any] | None = None,
+    ) -> None:
+        if self.event_bus is None and self.event_listener is None:
+            return
+        from datetime import datetime, timezone
+
+        ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        excerpt = dict(payload_excerpt or {})
+        excerpt["stage"] = "stage1"
+        excerpt["subsession_id"] = "stage1"
+        ev = WorkspaceEvent(
+            event_id=1,
+            timestamp_utc=ts,
+            rev=0,
+            kind=kind,
+            tool_name=tool_name,
+            summary=summary,
+            board=None,
+            payload_excerpt=excerpt,
+        )
+        if self.event_bus is not None:
+            stamped = self.event_bus.publish_scoped(
+                ev, stage="stage1", subsession_id="stage1"
+            )
+            if self.event_listener is not None:
+                self.event_listener(stamped)
+        elif self.event_listener is not None:
+            self.event_listener(ev)
 
     def _resolve_provider(
         self,
@@ -1074,6 +1155,23 @@ class HierarchicalFamilyOrchestrator:
             if self.recursion_depth == 0
             else f"Proto_Macro_D{self.recursion_depth + 1}"
         )
+        stage1_trace = (
+            self.ui_trace_writer.scoped(stage="stage1", subsession_id="stage1")
+            if self.ui_trace_writer is not None
+            else None
+        )
+        self._emit_stage1_event(
+            "session_started",
+            summary=(
+                f"Started Stage-1 Macro-Triage for {self.wordlist_input.dataset_id} "
+                f"({len(self.wordlist_input.taxa)} taxa, mode={self.triage_mode})"
+            ),
+            payload_excerpt={
+                "dataset_id": self.wordlist_input.dataset_id,
+                "taxon_count": len(self.wordlist_input.taxa),
+                "triage_mode": self.triage_mode,
+            },
+        )
         if self.triage_mode == "deterministic":
             part = propose_deterministic_macro_triage_partition(
                 self.wordlist_input,
@@ -1081,6 +1179,18 @@ class HierarchicalFamilyOrchestrator:
                 diagnostics=diagnostics,
                 subsession_prefix=sub_prefix,
                 clade_prefix=clade_prefix,
+            )
+            self._emit_stage1_event(
+                "session_finalized",
+                tool_name="commit_macro_triage",
+                summary=(
+                    f"Deterministic Stage-1 Macro-Triage partitioned {len(self.wordlist_input.taxa)} taxa "
+                    f"into {len(part.fat_clades)} clades and {len(part.untouched_isolates)} isolates"
+                ),
+                payload_excerpt={
+                    "clade_count": len(part.fat_clades),
+                    "isolate_count": len(part.untouched_isolates),
+                },
             )
             return part, 0, 0, 0.0, SessionUsageTotals()
 
@@ -1110,23 +1220,83 @@ class HierarchicalFamilyOrchestrator:
         )
         for _ in range(max_stage1_turns):
             turns += 1
+            self._emit_stage1_event(
+                "turn_started",
+                summary=f"Stage-1 Macro-Triage turn {turns} started",
+                payload_excerpt={"turn_count": turns},
+            )
+            turn_t0 = self.clock_fn()
             response = self._complete_stage1_with_retry(
                 triage_provider,
                 messages,
                 definitions,
                 run_started=effective_run_started,
             )
+            turn_dur = max(0.0, self.clock_fn() - turn_t0)
             usage = getattr(getattr(response, "metadata", None), "usage", None)
             stage1_usage = stage1_usage.record_turn(usage)
             if usage is not None and getattr(usage, "cost_usd", None) is not None:
                 cost += float(usage.cost_usd)
             reply = response.message
+            if stage1_trace is not None:
+                meta = getattr(response, "metadata", None)
+                t_state = getattr(meta, "thinking_state", "none")
+                if t_state not in ("visible", "opaque", "none"):
+                    t_state = (
+                        "opaque"
+                        if (usage is not None and (getattr(usage, "reasoning_output_tokens", None) or 0) > 0)
+                        else "none"
+                    )
+                stage1_trace.write_model_turn(
+                    turn=turns,
+                    rev=0,
+                    model_id=getattr(meta, "model_id", None),
+                    provider_id=getattr(meta, "provider_id", None),
+                    finish_reason=getattr(meta, "finish_reason", None),
+                    duration_seconds=turn_dur,
+                    assistant_text=reply.content,
+                    thinking_state=t_state,
+                    thinking_text=getattr(meta, "thinking_text", None),
+                    thinking_tokens=getattr(meta, "thinking_tokens", None),
+                    tool_calls=[
+                        {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
+                        for c in reply.tool_calls
+                    ],
+                    usage=(usage.model_dump(mode="json") if usage is not None else None),
+                )
             messages.append(reply)
             if not reply.tool_calls:
                 break
             for call in reply.tool_calls:
                 tool_calls += 1
+                tc_t0 = self.clock_fn()
                 outcome = registry.execute(call, ctx)
+                tc_dur = max(0.0, self.clock_fn() - tc_t0)
+                self._emit_stage1_event(
+                    "tool_called",
+                    tool_name=call.name,
+                    summary=f"{call.name}({call.call_id}) -> {'ok' if outcome.ok else 'error'}",
+                    payload_excerpt={
+                        "call_id": call.call_id,
+                        "ok": outcome.ok,
+                    },
+                )
+                if stage1_trace is not None:
+                    stage1_trace.write_tool_detail(
+                        turn=turns,
+                        rev=0,
+                        call_id=call.call_id,
+                        tool_name=call.name,
+                        ok=outcome.ok,
+                        arguments=call.arguments,
+                        result=outcome.result,
+                        error=(
+                            outcome.error.model_dump(mode="json")
+                            if outcome.error is not None
+                            else None
+                        ),
+                        duration_seconds=tc_dur,
+                    )
                 messages.append(
                     LLMMessage(
                         role=MessageRole.TOOL,
@@ -1136,6 +1306,18 @@ class HierarchicalFamilyOrchestrator:
                     )
                 )
             if ctx.committed_partition is not None:
+                self._emit_stage1_event(
+                    "session_finalized",
+                    tool_name="commit_macro_triage",
+                    summary=(
+                        f"Committed macro-triage ({len(ctx.committed_partition.fat_clades)} clades, "
+                        f"{len(ctx.committed_partition.untouched_isolates)} isolates)"
+                    ),
+                    payload_excerpt={
+                        "clade_count": len(ctx.committed_partition.fat_clades),
+                        "isolate_count": len(ctx.committed_partition.untouched_isolates),
+                    },
+                )
                 return ctx.committed_partition, turns, tool_calls, cost, stage1_usage
 
         if self.triage_mode == "llm":
@@ -1183,6 +1365,31 @@ class HierarchicalFamilyOrchestrator:
             "stage2", clade.subsession_id, clade.clade_id, sub_input
         )
         sub_workspace = FamilyWorkspace(sub_input)
+        sub_event_listener = self._make_scoped_event_listener(
+            stage="stage2", subsession_id=clade.subsession_id
+        )
+        sub_trace_writer = (
+            self.ui_trace_writer.scoped(stage="stage2", subsession_id=clade.subsession_id)
+            if self.ui_trace_writer is not None
+            else None
+        )
+        sub_intervention_queue = (
+            self.intervention_dispatcher.child_queue(clade.subsession_id)
+            if self.intervention_dispatcher is not None
+            else None
+        )
+
+        def _save_sub_cp(active_sub: FamilySessionOrchestrator) -> None:
+            if sub_dir is not None:
+                _save_workspace_v4_checkpoint(
+                    sub_dir / "checkpoint.json",
+                    active_sub.workspace,
+                    run_id=active_sub.run_id,
+                    finalized=active_sub.session_context.finalized,
+                    orchestrator=active_sub,
+                    configuration_sha256=self.configuration_sha256,
+                )
+
         sub_orch = FamilySessionOrchestrator(
             sub_provider,
             sub_workspace,
@@ -1203,6 +1410,10 @@ class HierarchicalFamilyOrchestrator:
             jitter_fn=self.jitter_fn,
             require_explicit_finalize=self.require_explicit_finalize,
             max_no_tool_turns=self.max_no_tool_turns,
+            intervention_queue=sub_intervention_queue,
+            event_listener=sub_event_listener,
+            ui_trace_writer=sub_trace_writer,
+            checkpoint_callback=(_save_sub_cp if sub_dir is not None else None),
             enable_ask_linguist=self.enable_ask_linguist,
             ask_linguist_responder=self.ask_linguist_responder,
             max_ask_linguist_calls=self.max_ask_linguist_calls,
@@ -1312,6 +1523,7 @@ class HierarchicalFamilyOrchestrator:
                 intervention_queue=self.intervention_queue,
                 event_listener=self.event_listener,
                 event_bus=self.event_bus,
+                ui_trace_writer=self.ui_trace_writer,
                 enable_ask_linguist=self.enable_ask_linguist,
                 ask_linguist_responder=self.ask_linguist_responder,
                 max_ask_linguist_calls=self.max_ask_linguist_calls,
@@ -1485,6 +1697,10 @@ class HierarchicalFamilyOrchestrator:
                 sleep_fn=self.sleep_fn,
                 clock_fn=self.clock_fn,
                 jitter_fn=self.jitter_fn,
+                intervention_queue=self.intervention_queue,
+                event_listener=self.event_listener,
+                event_bus=self.event_bus,
+                ui_trace_writer=self.ui_trace_writer,
                 enable_ask_linguist=self.enable_ask_linguist,
                 ask_linguist_responder=self.ask_linguist_responder,
                 max_ask_linguist_calls=self.max_ask_linguist_calls,
@@ -1493,6 +1709,7 @@ class HierarchicalFamilyOrchestrator:
                 run_id=f"{self.run_id}__d{self.recursion_depth + 1}",
                 configuration_sha256=self.configuration_sha256,
                 recursion_depth=self.recursion_depth + 1,
+                _intervention_dispatcher=self.intervention_dispatcher,
             )
             rec_res = recursive_orch.run()
             assert recursive_orch.stitched_workspace is not None
@@ -1508,6 +1725,38 @@ class HierarchicalFamilyOrchestrator:
             stage3_provider = self._resolve_provider(
                 "stage3", "stage3", "Root", stage3_input
             )
+            stage3_sub_id = (
+                "stage3"
+                if self.recursion_depth == 0
+                else f"d{self.recursion_depth}_stage3"
+            )
+            stage3_event_listener = self._make_scoped_event_listener(
+                stage="stage3", subsession_id=stage3_sub_id
+            )
+            stage3_trace_writer = (
+                self.ui_trace_writer.scoped(stage="stage3", subsession_id=stage3_sub_id)
+                if self.ui_trace_writer is not None
+                else None
+            )
+            if self.intervention_dispatcher is not None:
+                self.intervention_dispatcher.set_default_subsession(stage3_sub_id)
+                stage3_intervention_queue: InterventionQueue | None = (
+                    self.intervention_dispatcher.child_queue(stage3_sub_id)
+                )
+            else:
+                stage3_intervention_queue = self.intervention_queue
+
+            def _save_stage3_cp(active_s3: FamilySessionOrchestrator) -> None:
+                if stage3_dir is not None:
+                    _save_workspace_v4_checkpoint(
+                        stage3_dir / "checkpoint.json",
+                        active_s3.workspace,
+                        run_id=active_s3.run_id,
+                        finalized=active_s3.session_context.finalized,
+                        orchestrator=active_s3,
+                        configuration_sha256=self.configuration_sha256,
+                    )
+
             stage3_orch = FamilySessionOrchestrator(
                 stage3_provider,
                 stage3_ws,
@@ -1528,9 +1777,10 @@ class HierarchicalFamilyOrchestrator:
                 jitter_fn=self.jitter_fn,
                 require_explicit_finalize=self.require_explicit_finalize,
                 max_no_tool_turns=self.max_no_tool_turns,
-                intervention_queue=self.intervention_queue,
-                event_listener=self.event_listener,
-                event_bus=self.event_bus,
+                intervention_queue=stage3_intervention_queue,
+                event_listener=stage3_event_listener,
+                ui_trace_writer=stage3_trace_writer,
+                checkpoint_callback=(_save_stage3_cp if stage3_dir is not None else None),
                 enable_ask_linguist=self.enable_ask_linguist,
                 ask_linguist_responder=self.ask_linguist_responder,
                 max_ask_linguist_calls=self.max_ask_linguist_calls,

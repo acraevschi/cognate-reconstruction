@@ -1,0 +1,640 @@
+/**
+ * Special Lifecycle Cards (§4.4):
+ * - CompactionDividerCard
+ * - RevertWorkspaceCard
+ * - HumanSteeringBubble
+ * - FinalizeAuditCard
+ */
+
+import * as Accordion from "@radix-ui/react-accordion";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileCheck2,
+  GitCompare,
+  Image as ImageIcon,
+  PauseCircle,
+  Play,
+  RotateCcw,
+  UserCheck,
+} from "lucide-react";
+import type { UIStreamItem } from "@/types/api";
+
+function asObj(val: unknown): Record<string, unknown> | null {
+  return val !== null && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+function asNum(val: unknown): number | null {
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function asStr(val: unknown): string | null {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
+function asArr(val: unknown): unknown[] | null {
+  return Array.isArray(val) ? val : null;
+}
+
+function fmtK(tokens: number | null): string {
+  if (tokens === null) return "?";
+  if (tokens >= 1000) return `${Math.round(tokens / 1000)}k`;
+  return String(tokens);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 1. Context Compaction Divider                                              */
+/* -------------------------------------------------------------------------- */
+
+export interface CompactionDividerCardProps {
+  item: UIStreamItem;
+  onResume?: () => void;
+}
+
+export function CompactionDividerCard({ item, onResume }: CompactionDividerCardProps) {
+  const excerpt = item.payload_excerpt ?? {};
+  const res = asObj(item.result);
+  const compactionNumber =
+    asNum(excerpt.compaction_count) ??
+    asNum(item.board?.compaction_count) ??
+    asNum(res?.compaction_count) ??
+    1;
+  const tokensBefore =
+    asNum(excerpt.tokens_before) ??
+    asNum(excerpt.context_tokens_before) ??
+    asNum(res?.tokens_before) ??
+    null;
+  const tokensAfter =
+    asNum(excerpt.tokens_after) ??
+    asNum(excerpt.context_tokens_after) ??
+    asNum(item.board?.context_tokens_used) ??
+    asNum(res?.tokens_after) ??
+    null;
+  const phase = asStr(excerpt.phase_completed) ?? asStr(item.arguments?.phase_completed);
+  const isPrespillPaused = item.kind === "compaction_prespill_paused";
+
+  const tokenSpan =
+    tokensBefore !== null || tokensAfter !== null
+      ? ` · ${fmtK(tokensBefore)} → ${fmtK(tokensAfter)} tok`
+      : "";
+
+  return (
+    <div className="space-y-2 py-1" data-lifecycle="compaction">
+      <Accordion.Root type="single" collapsible>
+        <Accordion.Item value="notebook" className="border-0">
+          <div className="flex items-center gap-2 text-[11px] text-[var(--fg-subtle)]">
+            <div className="h-px flex-1 bg-[var(--border-strong)]" />
+            <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-0.5">
+              <span className="font-medium text-[var(--fg-muted)]">
+                Context compacted #{compactionNumber}
+              </span>
+              <span className="font-mono tabular-nums">{tokenSpan}</span>
+              <span className="hidden sm:inline">
+                · WorkingBoard &amp; interventions retained
+              </span>
+              <Accordion.Header className="m-0 inline-flex">
+                <Accordion.Trigger className="ml-1 font-medium text-[var(--accent-focus)] hover:underline">
+                  [View Notebook]
+                </Accordion.Trigger>
+              </Accordion.Header>
+            </div>
+            <div className="h-px flex-1 bg-[var(--border-strong)]" />
+          </div>
+
+          <Accordion.Content className="mt-2 rounded-md border border-[var(--border)] bg-[var(--surface)] p-2.5 text-[11.5px] text-[var(--fg-muted)]">
+            {phase && (
+              <div className="mb-1 text-[11px] font-medium text-[var(--fg)]">
+                Completed phase: {phase}
+              </div>
+            )}
+            {item.board?.topology_ascii ? (
+              <pre className="ipa-msa max-h-48 overflow-auto rounded border border-[var(--border)] bg-[var(--bg)] p-2 text-[10.5px] text-[var(--fg)]">
+                {item.board.topology_ascii}
+              </pre>
+            ) : (
+              <div className="text-[11.5px]">{item.summary || "Context compacted."}</div>
+            )}
+          </Accordion.Content>
+        </Accordion.Item>
+      </Accordion.Root>
+
+      {isPrespillPaused && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--accent-attention)]/45 bg-[var(--accent-attention-soft)] px-3 py-2 text-[12px]">
+          <div className="flex items-center gap-2 text-[var(--fg)]">
+            <PauseCircle className="h-4 w-4 shrink-0 text-[var(--accent-attention)]" />
+            <span>
+              <strong>Pre-spill pause:</strong> Context compaction completed cleanly and paused before the next turn.
+            </span>
+          </div>
+          {onResume && (
+            <button
+              type="button"
+              onClick={onResume}
+              className="inline-flex items-center gap-1 rounded border border-[var(--accent-attention)]/50 bg-[var(--surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-attention)] hover:bg-[var(--bg)]"
+            >
+              <Play className="h-3 w-3" />
+              <span>Resume</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. Revert Workspace Monotonic Marker                                       */
+/* -------------------------------------------------------------------------- */
+
+export interface RevertWorkspaceCardProps {
+  item: UIStreamItem;
+  onOpenDiff?: (fromRev: number, toRev: number) => void;
+}
+
+export function RevertWorkspaceCard({ item, onOpenDiff }: RevertWorkspaceCardProps) {
+  const res = asObj(item.result);
+  const args = item.arguments ?? {};
+  const excerpt = item.payload_excerpt ?? {};
+
+  const newRev = asNum(res?.new_rev) ?? asNum(excerpt.new_rev) ?? item.rev;
+  const prevRev = newRev > 0 ? newRev - 1 : 0;
+  const restoredFromRev =
+    asNum(args.target_rev) ??
+    asNum(args.to_rev) ??
+    asNum(res?.reverted_to_rev) ??
+    asNum(excerpt.reverted_to_rev) ??
+    asNum(excerpt.to_rev);
+  const rationale = asStr(args.rationale) ?? asStr(res?.rationale);
+
+  return (
+    <div className="flex items-stretch gap-2" data-lifecycle="revert_workspace">
+      <div className="flex w-[54px] shrink-0 justify-end pt-1.5">
+        <span className="inline-flex h-5 items-center rounded border border-[var(--accent-attention)]/45 bg-[var(--accent-attention-soft)] px-1.5 font-mono text-[10.5px] font-semibold tabular-nums text-[var(--accent-attention)]">
+          rev {newRev}
+        </span>
+      </div>
+
+      <div className="min-w-0 flex-1 rounded-md border border-[var(--accent-attention)]/45 bg-[var(--accent-attention-soft)] px-3 py-2 text-[12px]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 text-[var(--fg)]">
+            <RotateCcw className="h-3.5 w-3.5 shrink-0 text-[var(--accent-attention)]" />
+            <span className="font-mono font-semibold tabular-nums">
+              rev {prevRev} → rev {newRev}
+            </span>
+            {restoredFromRev !== null && (
+              <span className="text-[var(--fg-muted)]">
+                (restored from rev {restoredFromRev})
+              </span>
+            )}
+            <span className="text-[var(--fg-muted)]">· lexical annotations preserved</span>
+          </div>
+
+          {onOpenDiff && (
+            <button
+              type="button"
+              onClick={() => onOpenDiff(prevRev, newRev)}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+            >
+              <GitCompare className="h-3 w-3" />
+              <span>
+                Diff rev {prevRev} vs rev {newRev} ↗
+              </span>
+            </button>
+          )}
+        </div>
+
+        {rationale && (
+          <p className="mt-1 text-[11.5px] text-[var(--fg-muted)]">{rationale}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. Human Steering Bubble                                                   */
+/* -------------------------------------------------------------------------- */
+
+export interface HumanSteeringBubbleProps {
+  item: UIStreamItem;
+}
+
+export function HumanSteeringBubble({ item }: HumanSteeringBubbleProps) {
+  const excerpt = item.payload_excerpt ?? {};
+  const text = asStr(excerpt.text) ?? asStr(excerpt.human_reply) ?? item.summary;
+  const turn = item.turn ?? asNum(excerpt.delivered_at_turn);
+  const rev = item.rev ?? asNum(excerpt.delivered_at_rev) ?? 0;
+
+  return (
+    <div
+      className="flex items-stretch gap-2"
+      data-lifecycle="human_steering"
+    >
+      <div className="w-[54px] shrink-0" aria-hidden="true" />
+      <div className="min-w-0 flex-1 rounded-lg border border-[var(--accent-human)]/50 bg-[var(--accent-human-soft)] px-3 py-2 text-[12.5px]">
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--accent-human)]">
+            <UserCheck className="h-3.5 w-3.5 shrink-0" />
+            <span>Linguist Steering</span>
+          </div>
+          <span className="rounded border border-[var(--accent-human)]/30 bg-[var(--surface)] px-1.5 py-px font-mono text-[10.5px] tabular-nums text-[var(--accent-human)]">
+            {turn !== null ? `Delivered at turn ${turn} · rev ${rev}` : `Delivered · rev ${rev}`}
+          </span>
+        </div>
+        <p className="whitespace-pre-wrap break-words leading-relaxed text-[var(--fg)]">
+          {text}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4. Finalize Reconstruction Audit & Export Card                             */
+/* -------------------------------------------------------------------------- */
+
+export interface FinalizeAuditCardProps {
+  item: UIStreamItem;
+  substanceAudit?: Record<string, unknown> | null;
+  availableArtifacts?: string[];
+  onExportArtifact?: (name: string) => void;
+  onExportSvg?: () => void;
+}
+
+export function FinalizeAuditCard({
+  item,
+  substanceAudit = null,
+  availableArtifacts = [],
+  onExportArtifact,
+  onExportSvg,
+}: FinalizeAuditCardProps) {
+  const res = asObj(item.result);
+  const excerpt = item.payload_excerpt ?? {};
+
+  const finalNewick =
+    asStr(res?.newick) ?? asStr(res?.final_newick) ?? asStr(excerpt.newick) ?? null;
+  const protoCoverage =
+    asStr(res?.proto_coverage) ??
+    (asNum(res?.proto_form_count) !== null && asNum(res?.total_expected_proto_forms) !== null
+      ? `${res?.proto_form_count}/${res?.total_expected_proto_forms}`
+      : null);
+  const rawFit =
+    asNum(res?.forward_exact_match_rate) ??
+    asNum(res?.family_exact_match_rate) ??
+    asNum(excerpt.forward_exact_match_rate);
+  const fitPct =
+    rawFit !== null
+      ? `${(rawFit <= 1 && rawFit >= 0 ? rawFit * 100 : rawFit).toFixed(1)}%`
+      : null;
+
+  const declaredAmbiguities =
+    asArr(res?.declared_ambiguities) ?? asArr(excerpt.declared_ambiguities) ?? [];
+
+  const auditSource = substanceAudit ?? asObj(res?.substance_v2_audit);
+  const auditPassed =
+    typeof auditSource?.passed === "boolean" ? auditSource.passed : null;
+  const evaluatorVersion = asStr(auditSource?.evaluator_version);
+  const blockingCount =
+    asNum(auditSource?.blocking_count) ?? asNum(auditSource?.tier1_defects);
+  const advisoryCount =
+    asNum(auditSource?.advisory_count) ?? asNum(auditSource?.tier2_warnings);
+  const backfilledSlotCount = asNum(auditSource?.backfilled_proto_slot_count);
+  const backfilledByNode = asObj(auditSource?.backfilled_proto_slots_by_node);
+  const checksExecuted = asArr(auditSource?.checks_executed)?.filter(
+    (c): c is string => typeof c === "string",
+  );
+  const countsByCheck = asObj(auditSource?.counts_by_check);
+  const auditFindings = (asArr(auditSource?.findings) ?? [])
+    .map((f) => asObj(f))
+    .filter((f): f is Record<string, unknown> => f !== null);
+
+  // Fallback primitive-only entries for simple custom audit dicts (never String(object)!)
+  const extraScalarChecks = auditSource
+    ? Object.entries(auditSource).filter(
+        ([k, v]) =>
+          ![
+            "passed",
+            "evaluator_version",
+            "audit_mode",
+            "dataset_id",
+            "rev",
+            "blocking_count",
+            "advisory_count",
+            "tier1_defects",
+            "tier2_warnings",
+            "backfilled_proto_slot_count",
+          ].includes(k) &&
+          (typeof v === "boolean" || typeof v === "number" || typeof v === "string"),
+      )
+    : [];
+
+  const exportTargets =
+    availableArtifacts.length > 0
+      ? availableArtifacts.filter(
+          (name) =>
+            name.endsWith(".json") ||
+            name.endsWith(".nwk") ||
+            name.endsWith(".newick") ||
+            name.endsWith(".md"),
+        )
+      : ["synthphylo_submission.json", "substance_v2_audit.json"];
+
+  return (
+    <div className="flex items-stretch gap-2" data-lifecycle="finalize_audit">
+      <div className="flex w-[54px] shrink-0 justify-end pt-1.5">
+        <span className="inline-flex h-5 items-center rounded border border-[var(--accent-focus)]/50 bg-[var(--accent-focus-soft)] px-1.5 font-mono text-[10.5px] font-semibold tabular-nums text-[var(--accent-focus)]">
+          rev {item.rev}
+        </span>
+      </div>
+
+      <div className="min-w-0 flex-1 space-y-3 overflow-hidden rounded-lg border-2 border-[var(--accent-focus)]/50 bg-[var(--surface)] p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--fg)]">
+            <FileCheck2 className="h-4 w-4 shrink-0 text-[var(--accent-focus)]" />
+            <span>Reconstruction Finalized</span>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-focus)]/40 bg-[var(--accent-focus-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-focus)]">
+            <CheckCircle2 className="h-3 w-3" />
+            rev {item.rev}
+          </span>
+        </div>
+
+        {/* KPI strip */}
+        {(protoCoverage || fitPct) && (
+          <div className="grid grid-cols-2 gap-2 text-[11.5px] sm:grid-cols-3">
+            {fitPct && (
+              <div className="rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-[var(--fg-subtle)]">
+                  Exact-Match Fit
+                </div>
+                <div className="font-mono text-[14px] font-semibold tabular-nums text-[var(--accent-focus)]">
+                  {fitPct}
+                </div>
+              </div>
+            )}
+            {protoCoverage && (
+              <div className="rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-[var(--fg-subtle)]">
+                  Proto Coverage
+                </div>
+                <div className="font-mono text-[14px] font-semibold tabular-nums text-[var(--fg)]">
+                  {protoCoverage}
+                </div>
+              </div>
+            )}
+            <div className="rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
+              <div className="text-[10px] uppercase tracking-wider text-[var(--fg-subtle)]">
+                Ambiguities
+              </div>
+              <div className="font-mono text-[14px] font-semibold tabular-nums text-[var(--fg)]">
+                {declaredAmbiguities.length}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Final Newick */}
+        {finalNewick && (
+          <div>
+            <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--fg-subtle)]">
+              Final Newick
+            </div>
+            <pre className="ipa-msa overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[11px] text-[var(--fg)]">
+              {finalNewick}
+            </pre>
+          </div>
+        )}
+
+        {/* Structured substance_v2_audit summary (never renders raw [object Object]) */}
+        {auditSource && (
+          <div className="space-y-2 rounded border border-[var(--border)] bg-[var(--bg)] p-2.5 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-1.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--fg-subtle)]">
+                  substance_v2_audit
+                </span>
+                {evaluatorVersion && (
+                  <span className="ipa-dsl rounded bg-[var(--surface-subtle)] px-1.5 py-px text-[10px] text-[var(--fg-muted)]">
+                    {evaluatorVersion}
+                  </span>
+                )}
+              </div>
+              {auditPassed !== null && (
+                <span
+                  className={`rounded-full px-2 py-px font-mono text-[10.5px] font-semibold ${
+                    auditPassed
+                      ? "bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
+                      : "bg-[var(--error-soft)] text-[var(--error)]"
+                  }`}
+                >
+                  {auditPassed ? "PASS" : "FAIL"}
+                </span>
+              )}
+            </div>
+
+            {/* Key audit counts */}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
+              {blockingCount !== null && (
+                <span className="tabular-nums">
+                  <span className="text-[var(--fg-muted)]">Blocking: </span>
+                  <strong
+                    className={
+                      blockingCount > 0 ? "text-[var(--error)]" : "text-[var(--accent-focus)]"
+                    }
+                  >
+                    {blockingCount}
+                  </strong>
+                </span>
+              )}
+              {advisoryCount !== null && (
+                <span className="tabular-nums">
+                  <span className="text-[var(--fg-muted)]">Advisory: </span>
+                  <strong
+                    className={
+                      advisoryCount > 0 ? "text-[var(--accent-attention)]" : "text-[var(--fg)]"
+                    }
+                  >
+                    {advisoryCount}
+                  </strong>
+                </span>
+              )}
+              {backfilledSlotCount !== null && (
+                <span
+                  className="tabular-nums"
+                  title={
+                    backfilledByNode
+                      ? Object.entries(backfilledByNode)
+                          .map(([n, c]) => `${n}: ${String(c)}`)
+                          .join(", ")
+                      : undefined
+                  }
+                >
+                  <span className="text-[var(--fg-muted)]">Backfilled slots: </span>
+                  <strong className="text-[var(--fg)]">{backfilledSlotCount}</strong>
+                </span>
+              )}
+              {checksExecuted && checksExecuted.length > 0 && (
+                <span className="tabular-nums text-[var(--fg-muted)]">
+                  Checks run: <strong className="text-[var(--fg)]">{checksExecuted.length}</strong>
+                </span>
+              )}
+              {auditFindings.length > 0 && (
+                <span className="tabular-nums text-[var(--fg-muted)]">
+                  Findings: <strong className="text-[var(--fg)]">{auditFindings.length}</strong>
+                </span>
+              )}
+            </div>
+
+            {/* Per-check counts_by_check pills */}
+            {countsByCheck && Object.keys(countsByCheck).length > 0 && (
+              <div className="grid grid-cols-1 gap-x-4 gap-y-1 border-t border-[var(--border)] pt-1.5 sm:grid-cols-2">
+                {Object.entries(countsByCheck).map(([checkName, rawCount]) => {
+                  const count = typeof rawCount === "number" ? rawCount : 0;
+                  return (
+                    <div
+                      key={checkName}
+                      className="flex min-w-0 items-center justify-between gap-2"
+                    >
+                      <span
+                        className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-[var(--fg-muted)]"
+                        title={checkName}
+                      >
+                        {checkName.replaceAll("_", " ")}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-px font-mono text-[10px] font-semibold tabular-nums ${
+                          count === 0
+                            ? "bg-[var(--surface-subtle)] text-[var(--accent-focus)]"
+                            : "bg-[var(--accent-attention-soft)] text-[var(--accent-attention)]"
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Collapsible findings details */}
+            {auditFindings.length > 0 && (
+              <details className="border-t border-[var(--border)] pt-1.5">
+                <summary className="cursor-pointer select-none text-[11px] font-medium text-[var(--fg-muted)] hover:text-[var(--fg)]">
+                  Inspect {auditFindings.length} audit finding{auditFindings.length === 1 ? "" : "s"}
+                </summary>
+                <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto pr-1">
+                  {auditFindings.slice(0, 12).map((finding, idx) => {
+                    const sev = asStr(finding.severity) ?? "advisory";
+                    const subj = asStr(finding.subject_id) ?? asStr(finding.node_id);
+                    const msg =
+                      asStr(finding.summary) ??
+                      asStr(finding.check_kind) ??
+                      "Audit finding";
+                    return (
+                      <li
+                        key={idx}
+                        className="flex items-start gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[10.5px]"
+                      >
+                        <span
+                          className={`mt-px shrink-0 rounded px-1 py-px font-mono text-[9.5px] uppercase ${
+                            sev === "blocking" || sev === "error"
+                              ? "bg-[var(--error-soft)] text-[var(--error)]"
+                              : "bg-[var(--accent-attention-soft)] text-[var(--accent-attention)]"
+                          }`}
+                        >
+                          {sev}
+                        </span>
+                        <span className="min-w-0 flex-1 break-words text-[var(--fg-muted)]">
+                          {subj && (
+                            <span className="ipa-dsl mr-1 font-medium text-[var(--fg)]">
+                              {subj}
+                            </span>
+                          )}
+                          {msg}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </details>
+            )}
+
+            {/* Extra primitive scalar fields if no counts_by_check */}
+            {!countsByCheck && extraScalarChecks.length > 0 && (
+              <div className="grid grid-cols-1 gap-x-4 gap-y-1 border-t border-[var(--border)] pt-1.5 sm:grid-cols-2">
+                {extraScalarChecks.slice(0, 8).map(([k, v]) => {
+                  const isPass = v === true || v === "pass" || v === "ok";
+                  const isFail = v === false || v === "fail";
+                  return (
+                    <div key={k} className="flex min-w-0 items-center justify-between gap-2">
+                      <span className="min-w-0 flex-1 truncate font-mono text-[var(--fg-muted)]" title={k}>
+                        {k}
+                      </span>
+                      <span
+                        className={`shrink-0 font-mono font-medium ${
+                          isPass
+                            ? "text-[var(--accent-focus)]"
+                            : isFail
+                              ? "text-[var(--error)]"
+                              : "text-[var(--fg)]"
+                        }`}
+                      >
+                        {typeof v === "boolean" ? (v ? "PASS" : "FAIL") : String(v)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Declared ambiguities */}
+        {declaredAmbiguities.length > 0 && (
+          <div className="rounded border border-[var(--accent-attention)]/35 bg-[var(--accent-attention-soft)] p-2 text-[11.5px]">
+            <div className="mb-1 flex items-center gap-1 font-medium text-[var(--accent-attention)]">
+              <AlertTriangle className="h-3.5 w-3.5" />
+              <span>Declared Ambiguities ({declaredAmbiguities.length})</span>
+            </div>
+            <ul className="list-disc space-y-0.5 pl-4 text-[var(--fg-muted)]">
+              {declaredAmbiguities.map((amb, idx) => (
+                <li key={idx}>{typeof amb === "string" ? amb : JSON.stringify(amb)}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* Export actions */}
+        {(onExportArtifact || onExportSvg) && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            {onExportArtifact &&
+              exportTargets.slice(0, 4).map((name) => (
+                <button
+                  key={name}
+                  type="button"
+                  onClick={() => onExportArtifact(name)}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg)] px-2 py-1 text-[11px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+                >
+                  <Download className="h-3 w-3 text-[var(--fg-muted)]" />
+                  <span className="font-mono">{name}</span>
+                </button>
+              ))}
+            {onExportSvg && (
+              <button
+                type="button"
+                onClick={onExportSvg}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg)] px-2 py-1 text-[11px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+              >
+                <ImageIcon className="h-3 w-3 text-[var(--fg-muted)]" />
+                <span>Publication Light SVG</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

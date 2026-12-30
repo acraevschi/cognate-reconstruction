@@ -93,6 +93,7 @@ from cognate_reconstruction.hitl.intervention import (
     AskLinguistResponder,
     InterventionQueue,
 )
+from cognate_reconstruction.hitl.ui_trace import UITraceWriter
 from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
     is_tone_token,
@@ -972,6 +973,7 @@ class FamilySessionOrchestrator:
         intervention_queue: InterventionQueue | None = None,
         event_listener: EventListener | None = None,
         event_bus: WorkspaceEventBus | None = None,
+        ui_trace_writer: UITraceWriter | None = None,
         checkpoint_callback: Callable[[FamilySessionOrchestrator], None] | None = None,
         enable_ask_linguist: bool = False,
         ask_linguist_responder: AskLinguistResponder | None = None,
@@ -1041,6 +1043,7 @@ class FamilySessionOrchestrator:
         self.hitl_drain_fn = hitl_drain_fn
         self.intervention_queue = intervention_queue
         self.event_bus = event_bus
+        self.ui_trace_writer = ui_trace_writer
         self.checkpoint_callback = checkpoint_callback
         self.request_journal = request_journal
         self.run_dir: Path | None = (
@@ -1175,6 +1178,9 @@ class FamilySessionOrchestrator:
                 "Human linguist shifted Live Board Tier-B focus.",
                 valid,
             )
+            if self.checkpoint_callback is not None:
+                self._sync_context_telemetry()
+                self.checkpoint_callback(self)
 
     def _wait_if_paused_at_turn_boundary(self) -> bool:
         """Pause cleanly at turn boundary (emit session_paused + checkpoint + 0-tok idle)."""
@@ -1254,7 +1260,9 @@ class FamilySessionOrchestrator:
                 payload_excerpt={
                     "intervention_id": msg.intervention_id,
                     "source": msg.source,
+                    "text": msg.text,
                     "text_preview": msg.text[:160],
+                    "turn_count": self._turn_count,
                 },
             )
         if not recorded:
@@ -1524,6 +1532,57 @@ class FamilySessionOrchestrator:
                 return self._complete_with_retry(definitions, tool_choice="auto")
             raise
 
+    def _emit_ui_trace_model_turn(
+        self,
+        response: ProviderResponse,
+        *,
+        duration_seconds: float,
+    ) -> None:
+        if self.ui_trace_writer is None:
+            return
+        meta = response.metadata
+        raw_state = getattr(meta, "thinking_state", None)
+        thinking_text = getattr(meta, "thinking_text", None)
+        thinking_tokens = getattr(meta, "thinking_tokens", None)
+        if raw_state in ("visible", "opaque", "none"):
+            thinking_state = raw_state
+        elif isinstance(thinking_text, str) and thinking_text.strip():
+            thinking_state = "visible"
+        elif (
+            meta.usage is not None
+            and meta.usage.reasoning_output_tokens is not None
+            and meta.usage.reasoning_output_tokens > 0
+        ):
+            thinking_state = "opaque"
+            thinking_tokens = int(meta.usage.reasoning_output_tokens)
+        else:
+            thinking_state = "none"
+        tool_calls_payload = [
+            {
+                "call_id": call.call_id,
+                "name": call.name,
+                "arguments": dict(call.arguments),
+            }
+            for call in response.message.tool_calls
+        ]
+        usage_payload = (
+            meta.usage.model_dump(mode="json") if meta.usage is not None else None
+        )
+        self.ui_trace_writer.write_model_turn(
+            turn=self._turn_count,
+            rev=self.workspace.rev,
+            model_id=meta.model_id,
+            provider_id=meta.provider_id,
+            finish_reason=meta.finish_reason,
+            duration_seconds=duration_seconds,
+            assistant_text=response.message.content,
+            thinking_state=thinking_state,
+            thinking_text=thinking_text,
+            thinking_tokens=thinking_tokens,
+            tool_calls=tool_calls_payload,
+            usage=usage_payload,
+        )
+
     def _execute_single_tool(
         self,
         call: LLMToolCall,
@@ -1531,6 +1590,7 @@ class FamilySessionOrchestrator:
         staged: bool = False,
     ) -> tuple[ToolExecutionResult, str]:
         self._tool_call_args_by_id[call.call_id] = dict(call.arguments)
+        tool_started = self.clock_fn()
         if staged:
             self.session_context.begin_staged_preview()
         try:
@@ -1538,6 +1598,7 @@ class FamilySessionOrchestrator:
         finally:
             if staged:
                 self.session_context.end_staged_preview()
+        tool_duration = max(0.0, self.clock_fn() - tool_started)
         if outcome.ok and call.name in INITIAL_SURVEY_TOOL_NAMES:
             self.session_context.initial_survey_tools_called.add(call.name)
         if outcome.ok and isinstance(outcome.result, Mapping):
@@ -1567,6 +1628,22 @@ class FamilySessionOrchestrator:
             ),
             payload_excerpt=excerpt,
         )
+        if self.ui_trace_writer is not None:
+            self.ui_trace_writer.write_tool_detail(
+                turn=self._turn_count,
+                rev=self.workspace.rev,
+                call_id=call.call_id,
+                tool_name=call.name,
+                ok=outcome.ok,
+                arguments=call.arguments,
+                result=outcome.result,
+                error=(
+                    outcome.error.model_dump(mode="json")
+                    if outcome.error is not None
+                    else None
+                ),
+                duration_seconds=tool_duration,
+            )
         result_json = outcome.model_dump_json()
         return outcome, result_json
 
@@ -2003,6 +2080,13 @@ class FamilySessionOrchestrator:
                 compaction_count=self.telemetry.total_compactions,
             ),
         )
+        if (
+            self.ui_trace_writer is not None
+            and self.checkpoint_callback is not None
+            and self.workspace.rev == 0
+        ):
+            self._sync_context_telemetry()
+            self.checkpoint_callback(self)
 
         # Resume guard 1: heal any trailing ASSISTANT(tool_calls) with missing TOOL responses
         # independently on prompt and audit (preserving KV-cache prefix on already-answered calls).
@@ -2071,9 +2155,13 @@ class FamilySessionOrchestrator:
             self.workspace.emit_event(
                 "turn_started",
                 summary=f"Turn {self._turn_count} started (rev={self.workspace.rev}, tokens={self._latest_prompt_tokens})",
+                payload_excerpt={"turn_count": self._turn_count},
             )
 
+            turn_started_mono = self.clock_fn()
             response = self._complete_provider_turn(definitions, tool_choice="auto")
+            turn_duration = max(0.0, self.clock_fn() - turn_started_mono)
+            self._emit_ui_trace_model_turn(response, duration_seconds=turn_duration)
             reply = response.message
             self._messages.append(reply)
 
@@ -2635,6 +2723,7 @@ class FamilySessionOrchestrator:
         intervention_queue: InterventionQueue | None = None,
         event_listener: EventListener | None = None,
         event_bus: WorkspaceEventBus | None = None,
+        ui_trace_writer: UITraceWriter | None = None,
         checkpoint_callback: Callable[[FamilySessionOrchestrator], None] | None = None,
         enable_ask_linguist: bool = False,
         ask_linguist_responder: AskLinguistResponder | None = None,
@@ -2687,6 +2776,7 @@ class FamilySessionOrchestrator:
             intervention_queue=intervention_queue,
             event_listener=event_listener,
             event_bus=event_bus,
+            ui_trace_writer=ui_trace_writer,
             checkpoint_callback=checkpoint_callback,
             enable_ask_linguist=enable_ask_linguist,
             ask_linguist_responder=ask_linguist_responder,

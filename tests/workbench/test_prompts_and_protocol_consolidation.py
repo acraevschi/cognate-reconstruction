@@ -82,7 +82,12 @@ def test_extracted_prompt_files_and_legacy_cleanup() -> None:
 def test_pyproject_packages_py_typed_and_all_prompt_markdown_files() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     package_data = pyproject["tool"]["setuptools"]["package-data"]
-    assert package_data["cognate_reconstruction"] == ["py.typed", "**/prompts/*.md"]
+    assert package_data["cognate_reconstruction"] == [
+        "py.typed",
+        "**/prompts/*.md",
+        "ui/static/**/*",
+        "mcp_app_static/**/*",
+    ]
 
     dist = Distribution(
         {
@@ -99,13 +104,19 @@ def test_pyproject_packages_py_typed_and_all_prompt_markdown_files() -> None:
         if pkg == "cognate_reconstruction"
         for filename in filenames
     }
-    assert packaged_files == {
+    required_core_files = {
         "py.typed",
         "agent/prompts/family_workspace_prompt.md",
         "agent/prompts/system_prompt.md",
         "agent/prompts/stored_hypothesis.md",
         "evaluation/prompts/critic_system.md",
     }
+    assert required_core_files <= packaged_files
+    extra_packaged = packaged_files - required_core_files
+    assert all(
+        path.startswith(("ui/static/", "mcp_app_static/"))
+        for path in extra_packaged
+    ), f"Unexpected packaged files: {sorted(extra_packaged)}"
 
 
 def test_protocol_consolidation_digests_settings_and_v2_alias_equivalence() -> None:

@@ -1,0 +1,208 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-ui);
+    font-size: 13.5px;
+    line-height: 1.48;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent-focus);
+    outline-offset: 1px;
+  }
+}
+
+/* Scholarly IPA & Typography Utility Classes (§2.3) */
+.ipa-form {
+  font-family: var(--font-ipa-prose);
+  font-size: 1.06em;
+  line-height: 1.62;
+  unicode-bidi: isolate;
+}
+
+.ipa-dsl,
+.ipa-msa {
+  font-family: var(--font-ipa-mono);
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+  unicode-bidi: isolate;
+}
+
+.taxon-label {
+  font-family: var(--font-ui);
+  font-variant-caps: all-small-caps;
+  letter-spacing: 0.04em;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.chao-tone {
+  font-family: var(--font-ipa-prose);
+  font-size: 0.74em;
+  line-height: 0;
+  vertical-align: super;
+  padding-inline-start: 0.04em;
+  font-weight: 500;
+}
+
+.morph-chip {
+  display: inline-flex;
+  align-items: baseline;
+  padding: 0 0.28em;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-family: var(--font-ipa-prose);
+  line-height: 1.5;
+}
+
+.morph-boundary {
+  color: var(--fg-subtle);
+  font-family: var(--font-ipa-mono);
+  font-size: 0.88em;
+  padding: 0 0.1em;
+}
+
+/* SVG label halo bound to canvas background */
+.svg-halo {
+  paint-order: stroke;
+  stroke: var(--tree-canvas-bg);
+  stroke-width: var(--svg-halo-width);
+  stroke-linejoin: round;
+  font-weight: var(--svg-label-weight);
+}
+
+/* Off-screen stream item deferred rendering (modern-web-guidance) */
+.deferred-stream-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 110px;
+}
+
+/* Auto-growing textarea with field-sizing: content + @supports fallback */
+.growable-textarea-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.growable-textarea-field {
+  field-sizing: content;
+  width: 100%;
+  height: auto;
+  min-block-size: 2.4lh;
+  max-block-size: 9lh;
+  resize: none;
+}
+
+@supports not (field-sizing: content) {
+  .growable-textarea-wrap {
+    display: grid;
+  }
+
+  .growable-textarea-wrap::after,
+  .growable-textarea-wrap > .growable-textarea-field {
+    grid-area: 1 / 1 / 2 / 2;
+    font: inherit;
+    padding: 0.5rem 0.625rem;
+    line-height: 1.45;
+  }
+
+  .growable-textarea-wrap::after {
+    content: attr(data-replicated-value) " ";
+    white-space: pre-wrap;
+    visibility: hidden;
+    max-block-size: 9lh;
+    overflow: hidden;
+  }
+
+  .growable-textarea-wrap > .growable-textarea-field {
+    min-block-size: 2.4lh;
+    max-block-size: 9lh;
+    overflow-y: auto;
+  }
+}
+
+/* Native <dialog> styling */
+dialog.workbench-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: 0 24px 64px -16px rgba(20, 20, 18, 0.35);
+  max-width: min(920px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  width: 100%;
+  overflow: hidden;
+}
+
+dialog.workbench-dialog::backdrop {
+  background: rgba(20, 20, 18, 0.48);
+  backdrop-filter: blur(2px);
+}
+
+/* Accessible form validation (:user-invalid + synced aria-invalid) */
+:is(input, select, textarea):is(:user-invalid, [aria-invalid="true"]) {
+  border-color: var(--error);
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Respect prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Subtle archival scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--fg-subtle);
+}

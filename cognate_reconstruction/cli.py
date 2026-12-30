@@ -161,6 +161,7 @@ from cognate_reconstruction.hitl import (
     InterventionQueue,
     WorkspaceEventBus,
 )
+from cognate_reconstruction.hitl.ui_trace import UITraceWriter
 from cognate_reconstruction.schemas.wordlist_input import (
     InitialPromptPriors,
     WordlistInput,
@@ -2369,6 +2370,8 @@ def _load_wordlist_input_for_cli(
 ) -> tuple[WordlistInput, str]:
     if input_path.is_dir():
         manifest_path = input_path / "solver_input" / "blind_manifest.json"
+        if not manifest_path.exists():
+            manifest_path = input_path / "blind_manifest.json"
         if manifest_path.exists():
             if include_paradigms is None:
                 manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -2486,6 +2489,11 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
     output_dir = output_path.parent
     output_dir.mkdir(parents=True, exist_ok=True)
     event_bus = WorkspaceEventBus(jsonl_path=output_dir / "workspace_events.jsonl")
+    ui_trace_writer = (
+        UITraceWriter(output_dir / "ui_trace.jsonl")
+        if bool(getattr(args, "ui_trace", False))
+        else None
+    )
     enable_ask_linguist = bool(getattr(args, "enable_ask_linguist", False))
     max_ask_linguist_calls = int(getattr(args, "max_ask_linguist_calls", 3))
     min_turns_between_asks = int(getattr(args, "min_turns_between_asks", 5))
@@ -2621,6 +2629,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             require_explicit_finalize=True,
             intervention_queue=intervention_queue,
             event_bus=event_bus,
+            ui_trace_writer=ui_trace_writer,
             enable_ask_linguist=enable_ask_linguist,
             max_ask_linguist_calls=max_ask_linguist_calls,
             min_turns_between_asks=min_turns_between_asks,
@@ -2779,6 +2788,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             require_explicit_finalize=True,
             intervention_queue=intervention_queue,
             event_bus=event_bus,
+            ui_trace_writer=ui_trace_writer,
             checkpoint_callback=_save_pause_checkpoint,
             enable_ask_linguist=enable_ask_linguist,
             max_ask_linguist_calls=max_ask_linguist_calls,
@@ -2820,6 +2830,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             require_explicit_finalize=True,
             intervention_queue=intervention_queue,
             event_bus=event_bus,
+            ui_trace_writer=ui_trace_writer,
             checkpoint_callback=_save_pause_checkpoint,
             enable_ask_linguist=enable_ask_linguist,
             max_ask_linguist_calls=max_ask_linguist_calls,
@@ -2919,6 +2930,7 @@ def _command_infer(args: argparse.Namespace) -> None:
             ("--initial-prior", getattr(args, "initial_prior", None) is not None),
             ("--initial-prior-file", getattr(args, "initial_prior_file", None) is not None),
             ("--live-board", bool(getattr(args, "live_board", False))),
+            ("--ui-trace", bool(getattr(args, "ui_trace", False))),
             ("--enable-ask-linguist", bool(getattr(args, "enable_ask_linguist", False))),
             ("--hierarchical-threshold", "hierarchical_threshold" in explicit_flags),
         )
@@ -3907,6 +3919,26 @@ def _command_visualize_run(args: argparse.Namespace) -> None:
     print(f"wrote {destination}")
 
 
+def _command_ui(args: argparse.Namespace) -> None:
+    """Launch the local FastAPI + SSE Cognate Reconstruction Agent UI workbench."""
+    try:
+        from cognate_reconstruction.ui.server import run_ui_server
+    except ImportError as error:
+        raise RuntimeError(
+            "cognate-reconstruct ui requires optional UI dependencies; install with "
+            "`pip install -e '.[ui]'`."
+        ) from error
+    run_ui_server(
+        runs_dir=args.runs_dir,
+        explicit_runs=tuple(args.run or ()),
+        datasets_dir=args.datasets_dir,
+        host=args.host,
+        port=args.port,
+        open_browser=(not args.no_browser),
+        dev_mode=bool(args.dev),
+    )
+
+
 def _command_export_trajectories(args: argparse.Namespace) -> None:
     trajectories = TrajectoryDatasetBuilder.read_jsonl(args.input)
     examples = TrajectoryDatasetBuilder().build(
@@ -4314,6 +4346,16 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "Render live split-pane Two-Tier WorkingBoard & HITL steering dashboard "
             "(blind-workspace mode; zero extra terminal dependencies required)."
+        ),
+    )
+    infer.add_argument(
+        "--ui-trace",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in rich telemetry sidecar writing ui_trace.jsonl (assistant prose, "
+            "3-state thinking metadata, capped read-only tool details) in blind-workspace "
+            "mode. OFF by default for CLI and benchmark sweeps."
         ),
     )
     infer.add_argument(
@@ -4974,6 +5016,54 @@ def _parser() -> argparse.ArgumentParser:
     export.add_argument("--high-quality-only", action="store_true")
     export.add_argument("--max-anomaly-rate", type=float)
     export.set_defaults(handler=_command_export_trajectories)
+
+    ui_cmd = subparsers.add_parser(
+        "ui",
+        help="Launch the local browser-based Cognate Reconstruction Agent UI workbench.",
+    )
+    ui_cmd.add_argument(
+        "--runs-dir",
+        type=str,
+        default="./runs",
+        help="Root directory scanned for reconstruction runs (default ./runs).",
+    )
+    ui_cmd.add_argument(
+        "--run",
+        action="append",
+        default=[],
+        help="Optional explicit run directory to attach and open (may be repeated).",
+    )
+    ui_cmd.add_argument(
+        "--datasets-dir",
+        type=str,
+        default="./data/lexibank",
+        help="Lazy-indexed local datasets directory (default ./data/lexibank).",
+    )
+    ui_cmd.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Bind host (default 127.0.0.1 loopback-only).",
+    )
+    ui_cmd.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Bind port (default 8765).",
+    )
+    ui_cmd.add_argument(
+        "--no-browser",
+        action="store_true",
+        default=False,
+        help="Do not automatically open the launch URL in a browser.",
+    )
+    ui_cmd.add_argument(
+        "--dev",
+        action="store_true",
+        default=False,
+        help="Enable development mode (OpenAPI docs at /api/docs).",
+    )
+    ui_cmd.set_defaults(handler=_command_ui)
     return parser
 
 
