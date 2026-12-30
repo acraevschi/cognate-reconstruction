@@ -198,15 +198,15 @@ export function ExplorationEpisodeCard({
     }
 
     return (
-      <div className="deferred-stream-item" data-activity-group="clean">
+      <div className="deferred-stream-item min-w-0 max-w-full" data-activity-group="clean">
         <Accordion.Root
           type="single"
           collapsible
           defaultValue={defaultOpen ? "activity" : undefined}
-          className="border-0 bg-transparent"
+          className="min-w-0 max-w-full border-0 bg-transparent"
         >
-          <Accordion.Item value="activity" className="border-0">
-            <Accordion.Header className="m-0">
+          <Accordion.Item value="activity" className="min-w-0 max-w-full border-0">
+            <Accordion.Header className="m-0 min-w-0">
               <Accordion.Trigger className="group inline-flex max-w-full items-center gap-1.5 py-0.5 text-left text-[12.5px] text-[var(--fg-muted)] transition-colors hover:text-[var(--fg)]">
                 <span className="truncate">{cleanTitle}</span>
                 {summary.checkCount > 0 && durationText && (
@@ -221,7 +221,7 @@ export function ExplorationEpisodeCard({
               </Accordion.Trigger>
             </Accordion.Header>
 
-            <Accordion.Content className="mt-1 ml-1.5 space-y-0.5 border-l border-[var(--border)]/60 pl-3">
+            <Accordion.Content className="mt-1 ml-1.5 min-w-0 max-w-full space-y-0.5 overflow-hidden border-l border-[var(--border)]/60 pl-2.5 sm:pl-3">
               {effectiveSteps.map((step, idx) => {
                 if (step.kind === "thought") {
                   const it = step.item;

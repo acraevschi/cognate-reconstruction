@@ -269,6 +269,44 @@ export interface LocalModelsResponse {
   error: string | null;
 }
 
+export interface ProviderStatusItem {
+  id: ProviderPreset;
+  label: string;
+  is_local: boolean;
+  default_api_base: string;
+  key_configured: boolean;
+  key_env_hint: string;
+  reachable: boolean | null;
+}
+
+export interface ProvidersStatusResponse {
+  internet_available: boolean;
+  checked_utc: string;
+  providers: ProviderStatusItem[];
+}
+
+export interface ProviderModelsRequest {
+  provider: ProviderPreset;
+  api_base?: string | null;
+  api_key?: string | null;
+  include_all?: boolean;
+}
+
+export interface ProviderModelOption {
+  id: string;
+  label: string;
+  loaded: boolean | null;
+  recommended: boolean;
+}
+
+export interface ProviderModelsResponse {
+  ok: boolean;
+  provider: ProviderPreset;
+  api_base: string;
+  models: ProviderModelOption[];
+  error: string | null;
+}
+
 export interface UsageUpdateEventDTO {
   usage: RunUsageSummary;
   turn_count: number;
@@ -375,6 +413,7 @@ export interface CreateRunRequest {
   model: string;
   preset?: ProviderPreset | null;
   api_base?: string | null;
+  api_key?: string | null;
   provider_config_path?: string | null;
   provider_options?: Record<string, unknown>;
   reasoning_effort?: string | null;

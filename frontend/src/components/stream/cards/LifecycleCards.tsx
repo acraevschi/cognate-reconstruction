@@ -6,11 +6,14 @@
  * - FinalizeAuditCard
  */
 
+import { useState } from "react";
 import * as Accordion from "@radix-ui/react-accordion";
 import {
   AlertOctagon,
   AlertTriangle,
   CheckCircle2,
+  ChevronRight,
+  Code2,
   Download,
   FileCheck2,
   GitCompare,
@@ -21,6 +24,10 @@ import {
   UserCheck,
   Wrench,
 } from "lucide-react";
+import {
+  extractNotebookFromStreamItem,
+  type ParsedCompactionNotebook,
+} from "@/lib/streamTimeline";
 import type { UIStreamItem } from "@/types/api";
 
 function asObj(val: unknown): Record<string, unknown> | null {
@@ -53,71 +60,181 @@ function fmtK(tokens: number | null): string {
 
 export interface CompactionDividerCardProps {
   item: UIStreamItem;
+  notebook?: ParsedCompactionNotebook | null;
+  mergedItems?: UIStreamItem[];
   onResume?: () => void;
 }
 
-export function CompactionDividerCard({ item, onResume }: CompactionDividerCardProps) {
-  const excerpt = item.payload_excerpt ?? {};
-  const res = asObj(item.result);
-  const compactionNumber =
-    asNum(excerpt.compaction_count) ??
-    asNum(item.board?.compaction_count) ??
-    asNum(res?.compaction_count) ??
-    1;
-  const tokensBefore =
-    asNum(excerpt.tokens_before) ??
-    asNum(excerpt.context_tokens_before) ??
-    asNum(res?.tokens_before) ??
-    null;
-  const tokensAfter =
-    asNum(excerpt.tokens_after) ??
-    asNum(excerpt.context_tokens_after) ??
-    asNum(item.board?.context_tokens_used) ??
-    asNum(res?.tokens_after) ??
-    null;
-  const phase = asStr(excerpt.phase_completed) ?? asStr(item.arguments?.phase_completed);
-  const isPrespillPaused = item.kind === "compaction_prespill_paused";
+export function CompactionDividerCard({
+  item,
+  notebook: propNotebook,
+  mergedItems = [],
+  onResume,
+}: CompactionDividerCardProps) {
+  const [showRawJson, setShowRawJson] = useState(false);
 
-  const tokenSpan =
-    tokensBefore !== null || tokensAfter !== null
-      ? ` · ${fmtK(tokensBefore)} → ${fmtK(tokensAfter)} tok`
-      : "";
+  const allItems = mergedItems.length > 0 ? mergedItems : [item];
+  const notebook =
+    propNotebook ??
+    allItems.reduce<ParsedCompactionNotebook | null>(
+      (acc, cur) => acc ?? extractNotebookFromStreamItem(cur),
+      null,
+    );
+
+  // Merge metadata across coalesced compaction items (triggered + notebook turn + completed)
+  let tokensBefore: number | null = null;
+  let tokensAfter: number | null = null;
+  let phase: string | null = null;
+  let isPrespillPaused = item.kind === "compaction_prespill_paused";
+
+  for (const it of allItems) {
+    const ex = it.payload_excerpt ?? {};
+    const r = asObj(it.result);
+    if (tokensBefore === null) {
+      tokensBefore =
+        asNum(ex.tokens_before) ??
+        asNum(ex.context_tokens_before) ??
+        asNum(r?.tokens_before);
+    }
+    if (tokensAfter === null) {
+      tokensAfter =
+        asNum(ex.tokens_after) ??
+        asNum(ex.context_tokens_after) ??
+        asNum(it.board?.context_tokens_used) ??
+        asNum(r?.tokens_after);
+    }
+    if (phase === null) {
+      phase = asStr(ex.phase_completed) ?? asStr(it.arguments?.phase_completed);
+    }
+    if (it.kind === "compaction_prespill_paused") {
+      isPrespillPaused = true;
+    }
+  }
+
+  const activeCount = notebook?.active_hypotheses_in_flight.length ?? 0;
+  const puzzleCount = notebook?.open_concept_puzzles.length ?? 0;
+  const ruledOutCount = notebook?.ruled_out_ideas.length ?? 0;
+  const nextStepsCount = notebook?.immediate_next_steps.length ?? 0;
+
+  const summaryBits: string[] = [];
+  if (activeCount > 0) {
+    summaryBits.push(
+      `${activeCount} active ${activeCount === 1 ? "hypothesis" : "hypotheses"}`,
+    );
+  }
+  if (puzzleCount > 0) {
+    summaryBits.push(`${puzzleCount} open ${puzzleCount === 1 ? "puzzle" : "puzzles"}`);
+  }
+  if (summaryBits.length === 0 && nextStepsCount > 0) {
+    summaryBits.push(`${nextStepsCount} next ${nextStepsCount === 1 ? "step" : "steps"}`);
+  }
+  if (summaryBits.length === 0 && (tokensBefore !== null || tokensAfter !== null)) {
+    summaryBits.push(`${fmtK(tokensBefore)} → ${fmtK(tokensAfter)} tok`);
+  }
+
+  const headline =
+    summaryBits.length > 0
+      ? `Memory summarized · ${summaryBits.join(", ")}`
+      : "Memory summarized";
+
+  const rawJsonString = notebook
+    ? JSON.stringify(notebook.raw, null, 2)
+    : JSON.stringify(
+        {
+          kind: item.kind,
+          rev: item.rev,
+          summary: item.summary,
+          payload_excerpt: item.payload_excerpt,
+          result: item.result ?? null,
+        },
+        null,
+        2,
+      );
+
+  const sections = notebook
+    ? (
+        [
+          { title: "Working Summary", items: notebook.active_hypotheses_in_flight },
+          { title: "Ruled-Out Ideas", items: notebook.ruled_out_ideas },
+          { title: "Open Puzzles", items: notebook.open_concept_puzzles },
+          { title: "Next Steps", items: notebook.immediate_next_steps },
+        ] as const
+      ).filter((s) => s.items.length > 0)
+    : [];
 
   return (
-    <div className="space-y-2 py-1" data-lifecycle="compaction">
+    <div className="min-w-0 max-w-full space-y-2 py-1" data-lifecycle="compaction">
       <Accordion.Root type="single" collapsible>
         <Accordion.Item value="notebook" className="border-0">
-          <div className="flex items-center gap-2 text-[11px] text-[var(--fg-subtle)]">
-            <div className="h-px flex-1 bg-[var(--border-strong)]" />
-            <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-0.5">
-              <span className="font-medium text-[var(--fg-muted)]">
-                Context compacted #{compactionNumber}
-              </span>
-              <span className="font-mono tabular-nums">{tokenSpan}</span>
-              <span className="hidden sm:inline">
-                · WorkingBoard &amp; interventions retained
-              </span>
-              <Accordion.Header className="m-0 inline-flex">
-                <Accordion.Trigger className="ml-1 font-medium text-[var(--accent-focus)] hover:underline">
-                  [View Notebook]
-                </Accordion.Trigger>
-              </Accordion.Header>
-            </div>
-            <div className="h-px flex-1 bg-[var(--border-strong)]" />
+          <div className="flex min-w-0 items-center gap-2 text-[11px] text-[var(--fg-subtle)]">
+            <div className="h-px flex-1 bg-[var(--border)]" />
+            <Accordion.Header className="m-0 min-w-0">
+              <Accordion.Trigger className="group inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)]/80 px-2.5 py-0.5 text-[11px] text-[var(--fg-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg)]">
+                <span className="truncate font-medium">{headline}</span>
+                <ChevronRight
+                  className="h-3 w-3 shrink-0 text-[var(--fg-subtle)] transition-transform duration-150 group-data-[state=open]:rotate-90"
+                  aria-hidden="true"
+                />
+              </Accordion.Trigger>
+            </Accordion.Header>
+            <div className="h-px flex-1 bg-[var(--border)]" />
           </div>
 
-          <Accordion.Content className="mt-2 rounded-md border border-[var(--border)] bg-[var(--surface)] p-2.5 text-[11.5px] text-[var(--fg-muted)]">
-            {phase && (
-              <div className="mb-1 text-[11px] font-medium text-[var(--fg)]">
-                Completed phase: {phase}
+          <Accordion.Content className="mt-2 min-w-0 max-w-full overflow-hidden rounded-md border border-[var(--border)] bg-[var(--surface)] p-3 text-[12px] text-[var(--fg-muted)]">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)]/70 pb-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2 text-[var(--fg-subtle)]">
+                {phase && (
+                  <span>
+                    Phase: <strong className="font-medium text-[var(--fg)]">{phase}</strong>
+                  </span>
+                )}
+                {(tokensBefore !== null || tokensAfter !== null) && (
+                  <span className="font-mono tabular-nums">
+                    {fmtK(tokensBefore)} → {fmtK(tokensAfter)} tok
+                  </span>
+                )}
+                {ruledOutCount > 0 && (
+                  <span>
+                    {ruledOutCount} ruled-out {ruledOutCount === 1 ? "idea" : "ideas"}
+                  </span>
+                )}
               </div>
-            )}
-            {item.board?.topology_ascii ? (
-              <pre className="ipa-msa max-h-48 overflow-auto rounded border border-[var(--border)] bg-[var(--bg)] p-2 text-[10.5px] text-[var(--fg)]">
-                {item.board.topology_ascii}
+              <button
+                type="button"
+                onClick={() => setShowRawJson((v) => !v)}
+                aria-pressed={showRawJson}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fg-muted)] hover:text-[var(--fg)]"
+              >
+                <Code2 className="h-3 w-3" aria-hidden="true" />
+                <span>{showRawJson ? "Summary" : "Technical JSON"}</span>
+              </button>
+            </div>
+
+            {showRawJson ? (
+              <pre className="ipa-msa max-h-64 max-w-full overflow-x-auto whitespace-pre-wrap break-words rounded border border-[var(--border)] bg-[var(--bg)] p-2.5 text-[10.5px] leading-relaxed text-[var(--fg)]">
+                {rawJsonString}
               </pre>
+            ) : sections.length > 0 ? (
+              <div className="space-y-3">
+                {sections.map((sec) => (
+                  <div key={sec.title} className="min-w-0">
+                    <h4 className="mb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--fg-subtle)]">
+                      {sec.title}
+                    </h4>
+                    <ul className="list-disc space-y-1 pl-4 text-[12px] leading-relaxed text-[var(--fg)]">
+                      {sec.items.map((line, i) => (
+                        <li key={i} className="break-words">
+                          {line}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
             ) : (
-              <div className="text-[11.5px]">{item.summary || "Context compacted."}</div>
+              <div className="break-words text-[11.5px] text-[var(--fg-muted)]">
+                {item.summary || "Conversation memory was summarized while retaining the full family tree, sound changes, and your notes."}
+              </div>
             )}
           </Accordion.Content>
         </Accordion.Item>
@@ -128,7 +245,7 @@ export function CompactionDividerCard({ item, onResume }: CompactionDividerCardP
           <div className="flex items-center gap-2 text-[var(--fg)]">
             <PauseCircle className="h-4 w-4 shrink-0 text-[var(--accent-attention)]" />
             <span>
-              <strong>Pre-spill pause:</strong> Context compaction completed cleanly and paused before the next turn.
+              <strong>Pre-spill pause:</strong> Memory summarization completed cleanly and paused before the next turn.
             </span>
           </div>
           {onResume && (

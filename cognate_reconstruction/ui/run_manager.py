@@ -28,11 +28,26 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from cognate_reconstruction.cli import (
+    ANTHROPIC_MODEL_PREFIX,
+    DEFAULT_LM_STUDIO_BASE,
+    DEFAULT_UNSLOTH_STUDIO_BASE,
+    GEMINI_MODEL_PREFIX,
+    OPENAI_MODEL_PREFIX,
+    _EXPLICIT_ANTHROPIC_PREFIXES,
+    _EXPLICIT_GEMINI_PREFIXES,
+    _EXPLICIT_OPENAI_PREFIXES,
+)
 from cognate_reconstruction.schemas.workspace import TreeNodeState, WorkspaceSnapshot
 from cognate_reconstruction.ui.dataset_api import (
     PathNotAllowedError,
     materialize_run_input_wordlist,
     resolve_allowed_path,
+)
+from cognate_reconstruction.ui.provider_api import (
+    PROVIDER_SPECS,
+    provider_key_env_name,
+    resolve_provider_api_key,
 )
 from cognate_reconstruction.ui.replay import (
     RunReplayCache,
@@ -98,6 +113,10 @@ _RUN_MARKER_FILES: tuple[str, ...] = (
     "hierarchical_manifest.json",
     "events.jsonl",
     "trajectories.jsonl",
+)
+
+VALID_CLI_INFER_PRESETS: frozenset[str] = frozenset(
+    {"lm-studio", "unsloth-studio", "gemini", "openai", "anthropic"}
 )
 
 _SLUG_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -334,6 +353,11 @@ def _latest_activity_mtime(run_dir: Path) -> float | None:
         "run_summary.json",
         "subprocess.stderr.log",
         ".exit_status.json",
+        ".ui_launched.json",
+        "hierarchical_manifest.json",
+        "reconstruction_result.json",
+        "events.jsonl",
+        "trajectories.jsonl",
     ):
         fp = run_dir / name
         if fp.is_file():
@@ -341,7 +365,34 @@ def _latest_activity_mtime(run_dir: Path) -> float | None:
                 mtimes.append(fp.stat().st_mtime)
             except OSError:
                 continue
-    return max(mtimes) if mtimes else None
+    if mtimes:
+        return max(mtimes)
+    try:
+        return run_dir.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _iso_to_timestamp(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _run_sort_timestamp(summary: RunSummaryDTO) -> float:
+    ts = _iso_to_timestamp(summary.last_activity_utc)
+    if ts is not None:
+        return ts
+    ts = _iso_to_timestamp(summary.created_utc)
+    if ts is not None:
+        return ts
+    try:
+        return Path(summary.run_dir).stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _append_jsonl_atomic(path: Path, record: Mapping[str, Any]) -> int:
@@ -1379,37 +1430,9 @@ class RunManager:
                 summaries.append(summary)
             except Exception:
                 continue
-        # Sort active runs first, then newest activity descending.
-        status_priority = {
-            "waiting": 0,
-            "live": 1,
-            "paused": 2,
-            "finalized": 3,
-            "stopped": 4,
-            "crashed": 5,
-            "legacy": 6,
-            "unknown": 7,
-        }
-        summaries.sort(
-            key=lambda s: (
-                status_priority.get(s.status, 9),
-                "" if s.last_activity_utc is None else s.last_activity_utc,
-            ),
-            reverse=False,
-        )
-        # Re-sort within same priority by last_activity_utc descending.
-        summaries.sort(
-            key=lambda s: (
-                status_priority.get(s.status, 9),
-                -(
-                    datetime.fromisoformat(
-                        s.last_activity_utc.replace("Z", "+00:00")
-                    ).timestamp()
-                    if s.last_activity_utc
-                    else 0.0
-                ),
-            )
-        )
+        # Sort purely chronologically by most recent activity/date descending
+        # (last_activity_utc -> created_utc -> run directory mtime), with run_id tie-breaker.
+        summaries.sort(key=lambda s: (-_run_sort_timestamp(s), s.run_id.lower()))
         return RunListResponse(
             runs=summaries,
             runs_dir=str(self.runs_dir),
@@ -1614,9 +1637,34 @@ class RunManager:
             if is_loopback:
                 effective_preset = "lm-studio" if port == 1234 else "unsloth-studio"
 
-        # Pass api_base via CLI --api-base rather than duplicating in provider_config.json.
+        # Fill canonical local server defaults when omitted (Unsloth :8888, LM Studio :1234).
+        if effective_preset == "unsloth-studio" and effective_api_base is None:
+            effective_api_base = DEFAULT_UNSLOTH_STUDIO_BASE
+        elif effective_preset == "lm-studio" and effective_api_base is None:
+            effective_api_base = DEFAULT_LM_STUDIO_BASE
+
+        # Match cli.py cloud model prefix normalization cleanly.
+        effective_model = req.model.strip()
+        if not effective_model:
+            raise ValueError("Model identifier must not be empty.")
+        if effective_preset == "gemini" and not effective_model.startswith(
+            _EXPLICIT_GEMINI_PREFIXES
+        ):
+            effective_model = f"{GEMINI_MODEL_PREFIX}{effective_model}"
+        elif effective_preset == "openai" and not effective_model.startswith(
+            _EXPLICIT_OPENAI_PREFIXES
+        ):
+            effective_model = f"{OPENAI_MODEL_PREFIX}{effective_model}"
+        elif effective_preset == "anthropic" and not effective_model.startswith(
+            _EXPLICIT_ANTHROPIC_PREFIXES
+        ):
+            effective_model = f"{ANTHROPIC_MODEL_PREFIX}{effective_model}"
+
+        # Pass api_base via CLI --api-base rather than duplicating in provider_config.json,
+        # and ensure api_key is NEVER written into provider_config.json.
         if effective_api_base is not None:
             merged_opts.pop("api_base", None)
+        merged_opts.pop("api_key", None)
 
         effective_provider_cfg: Path | None = None
         if merged_opts:
@@ -1625,6 +1673,33 @@ class RunManager:
             effective_provider_cfg = cfg_out
         elif provider_cfg_path is not None and not req.provider_options and effective_api_base is None:
             effective_provider_cfg = provider_cfg_path
+
+        cleaned_api_key = (
+            req.api_key.strip()
+            if isinstance(req.api_key, str) and req.api_key.strip()
+            else None
+        )
+        # If no ephemeral api_key was provided and the env var is not already set in
+        # os.environ, also check runs_dir.parent/.env so launches match /api/providers/status.
+        if (
+            cleaned_api_key is None
+            and effective_preset is not None
+            and effective_preset in PROVIDER_SPECS
+            and (self.runs_dir.parent / ".env").is_file()
+        ):
+            candidates = PROVIDER_SPECS[effective_preset].key_env_candidates
+            if not any((os.environ.get(name) or "").strip() for name in candidates):
+                dotenv_key = resolve_provider_api_key(
+                    effective_preset, runs_dir=self.runs_dir
+                )
+                if dotenv_key:
+                    cleaned_api_key = dotenv_key
+
+        ephemeral_key_env_var: str | None = (
+            provider_key_env_name(effective_preset, effective_model)
+            if cleaned_api_key is not None
+            else None
+        )
 
         cmd: list[str] = [
             sys.executable,
@@ -1641,14 +1716,23 @@ class RunManager:
             "--checkpoint",
             str(run_dir / "checkpoint.json"),
             "--model",
-            req.model,
+            effective_model,
             "--hierarchical-threshold",
             str(req.hierarchical_threshold),
         ]
-        if effective_preset is not None:
+        if effective_preset is not None and effective_preset in VALID_CLI_INFER_PRESETS:
             cmd.extend(["--preset", effective_preset])
         if effective_api_base is not None:
             cmd.extend(["--api-base", effective_api_base])
+        # cli.py auto-reads GEMINI/OPENAI/ANTHROPIC/UNSLOTH_STUDIO env vars for their
+        # presets, while lm-studio and custom (preset=None) need --api-key-env NAME.
+        if ephemeral_key_env_var is not None and effective_preset not in (
+            "gemini",
+            "openai",
+            "anthropic",
+            "unsloth-studio",
+        ):
+            cmd.extend(["--api-key-env", ephemeral_key_env_var])
         if req.include_paradigms:
             cmd.append("--include-paradigms")
         else:
@@ -1678,14 +1762,18 @@ class RunManager:
 
         stdout_log = (run_dir / "subprocess.stdout.log").open("wb")
         stderr_log = (run_dir / "subprocess.stderr.log").open("wb")
+        popen_kwargs: dict[str, Any] = {
+            "stdout": stdout_log,
+            "stderr": stderr_log,
+            "start_new_session": True,
+            "close_fds": True,
+        }
+        if cleaned_api_key is not None and ephemeral_key_env_var is not None:
+            sub_env = dict(os.environ)
+            sub_env[ephemeral_key_env_var] = cleaned_api_key
+            popen_kwargs["env"] = sub_env
         try:
-            proc = self._popen_factory(
-                cmd,
-                stdout=stdout_log,
-                stderr=stderr_log,
-                start_new_session=True,
-                close_fds=True,
-            )
+            proc = self._popen_factory(cmd, **popen_kwargs)
         finally:
             stdout_log.close()
             stderr_log.close()
@@ -1721,11 +1809,12 @@ class RunManager:
                 daemon=True,
             ).start()
 
+        # Ephemeral api_key is strictly excluded from .ui_launched.json, logs, and preview.
         launch_meta = {
             "launched_by": "cognate_ui",
             "created_utc": _utc_now_iso(),
             "pid": pid,
-            "model": req.model,
+            "model": effective_model,
             "preset": effective_preset,
             "api_base": effective_api_base,
             "dataset_path": str(effective_input),
@@ -2080,5 +2169,6 @@ __all__ = [
     "InterventionConflictError",
     "RunManager",
     "RunNotFoundError",
+    "VALID_CLI_INFER_PRESETS",
     "snapshot_to_newick",
 ]

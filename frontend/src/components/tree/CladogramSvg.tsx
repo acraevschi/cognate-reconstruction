@@ -135,14 +135,6 @@ export const CladogramSvg = React.forwardRef<CladogramSvgHandle, CladogramSvgPro
       return () => ro.disconnect();
     }, []);
 
-    // Detect if any external/unknown donor exists so top rail reserves space cleanly
-    const hasExternalBorrowings = useMemo(() => {
-      return Object.values(snapshot.borrowings).some((b) => {
-        if (!showClearedInherited && b.status === "inherited") return false;
-        return b.donor === "?" || !snapshot.nodes[b.donor];
-      });
-    }, [snapshot.borrowings, snapshot.nodes, showClearedInherited]);
-
     const layout: CladogramLayout = useMemo(
       () =>
         computeCladogramLayout(snapshot, {
@@ -150,9 +142,9 @@ export const CladogramSvg = React.forwardRef<CladogramSvgHandle, CladogramSvgPro
           viewportHeight: viewport.height,
           collapsedNodeIds,
           denseMacroMode,
-          showExternalRail: hasExternalBorrowings,
+          showExternalRail: false,
         }),
-      [snapshot, viewport.width, viewport.height, collapsedNodeIds, denseMacroMode, hasExternalBorrowings],
+      [snapshot, viewport.width, viewport.height, collapsedNodeIds, denseMacroMode],
     );
 
     const borrowingGeometry = useMemo(

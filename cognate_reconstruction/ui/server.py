@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import (
     FileResponse,
@@ -43,6 +42,13 @@ from cognate_reconstruction.ui.dataset_api import (
     inspect_dataset,
     list_local_datasets,
     stage_uploaded_files,
+)
+from cognate_reconstruction.ui.provider_api import (
+    InvalidApiBaseError,
+    SSRFGuardError,
+    fetch_local_models,
+    fetch_provider_models,
+    get_providers_status,
 )
 from cognate_reconstruction.ui.replay import (
     CompositeCursor,
@@ -85,7 +91,10 @@ from cognate_reconstruction.ui.schemas import (
     LifecycleControlResponse,
     LocalDatasetsResponse,
     LocalModelsResponse,
+    ProviderModelsRequest,
+    ProviderModelsResponse,
     ProviderPreset,
+    ProvidersStatusResponse,
     RevisionDiffResponse,
     RunDetailResponse,
     RunHistoryResponse,
@@ -117,10 +126,6 @@ _SSE_WATCHED_FILENAMES: tuple[str, ...] = (
 _TERMINAL_RUN_STATUSES: frozenset[str] = frozenset(
     {"finalized", "stopped", "crashed", "legacy"}
 )
-_LOCAL_PRESET_DEFAULT_BASES: dict[str, str] = {
-    "unsloth-studio": "http://127.0.0.1:8888/v1",
-    "lm-studio": "http://127.0.0.1:1234/v1",
-}
 
 
 def _utc_now_iso() -> str:
@@ -153,35 +158,6 @@ def _stable_liveness_signature(liveness: RunLivenessInfo) -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
-
-
-def _validate_loopback_base_url(raw_url: str) -> str:
-    """Strict SSRF guard allowing ONLY loopback ``127.0.0.1`` / ``localhost`` / ``::1`` URLs."""
-    cleaned = raw_url.strip()
-    try:
-        parsed = urlparse(cleaned)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid api_base URL: {raw_url!r}") from exc
-    if parsed.scheme not in ("http", "https"):
-        raise HTTPException(
-            status_code=403,
-            detail=f"SSRF guard: unsupported URL scheme {parsed.scheme!r}; only http/https loopback URLs are allowed.",
-        )
-    if parsed.username or parsed.password:
-        raise HTTPException(
-            status_code=403,
-            detail="SSRF guard: credentials in api_base URL are not allowed.",
-        )
-    host = (parsed.hostname or "").strip().lower()
-    if host not in DEFAULT_LOOPBACK_HOSTS:
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                f"SSRF guard: host {host!r} is not allowed. "
-                "Local model discovery only permits 127.0.0.1, localhost, or ::1."
-            ),
-        )
-    return cleaned.rstrip("/")
 
 
 def _extract_host_without_port(raw_host: str) -> str:
@@ -353,13 +329,13 @@ def create_app(
     # ------------------------------------------------------------------
 
     def _raise_http(exc: Exception) -> None:
-        if isinstance(exc, (PathNotAllowedError, ExternalRunReadOnlyError)):
+        if isinstance(exc, (PathNotAllowedError, ExternalRunReadOnlyError, SSRFGuardError)):
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         if isinstance(exc, InterventionConflictError):
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if isinstance(exc, (RunNotFoundError, FileNotFoundError, KeyError)):
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        if isinstance(exc, ValueError):
+        if isinstance(exc, (InvalidApiBaseError, ValueError)):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         raise exc
 
@@ -388,104 +364,39 @@ def create_app(
         )
 
     # ------------------------------------------------------------------
-    # Local Provider Model Discovery (Strict Loopback SSRF Guard)
+    # Provider Status, Offline Auto-Detection & Live Model Discovery
     # ------------------------------------------------------------------
+
+    @app.get("/api/providers/status", response_model=ProvidersStatusResponse)
+    def api_providers_status(
+        refresh: bool = Query(default=False),
+    ) -> ProvidersStatusResponse:
+        return get_providers_status(refresh=refresh, runs_dir=manager.runs_dir)
+
+    @app.post("/api/providers/models", response_model=ProviderModelsResponse)
+    def api_provider_models(
+        req: ProviderModelsRequest,
+    ) -> ProviderModelsResponse:
+        try:
+            return fetch_provider_models(req, runs_dir=manager.runs_dir)
+        except Exception as exc:
+            _raise_http(exc)
+            raise AssertionError("unreachable")
 
     @app.get("/api/providers/local-models", response_model=LocalModelsResponse)
     def api_local_models(
         preset: ProviderPreset = Query(default="unsloth-studio"),
         api_base: str | None = Query(default=None),
     ) -> LocalModelsResponse:
-        raw_base = (
-            api_base.strip()
-            if isinstance(api_base, str) and api_base.strip()
-            else _LOCAL_PRESET_DEFAULT_BASES.get(preset)
-        )
-        if not raw_base:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Preset {preset!r} has no default local api_base; "
-                    "pass a loopback api_base or use preset=unsloth-studio / lm-studio."
-                ),
-            )
-        base_url = _validate_loopback_base_url(raw_base)
-        models_url = f"{base_url}/models"
         try:
-            resp = httpx.get(
-                models_url,
-                headers={"Accept": "application/json"},
-                timeout=2.5,
-                follow_redirects=False,
+            return fetch_local_models(
+                preset=preset,
+                api_base=api_base,
+                runs_dir=manager.runs_dir,
             )
         except Exception as exc:
-            return LocalModelsResponse(
-                ok=False,
-                api_base=base_url,
-                models=[],
-                loaded_models=[],
-                error=f"Could not reach local model server at {base_url}: {exc}",
-            )
-
-        if resp.status_code < 200 or resp.status_code >= 300:
-            return LocalModelsResponse(
-                ok=False,
-                api_base=base_url,
-                models=[],
-                loaded_models=[],
-                error=f"Local model server returned HTTP {resp.status_code} for {models_url}.",
-            )
-
-        try:
-            payload = resp.json()
-        except Exception as exc:
-            return LocalModelsResponse(
-                ok=False,
-                api_base=base_url,
-                models=[],
-                loaded_models=[],
-                error=f"Invalid JSON from {models_url}: {exc}",
-            )
-
-        raw_entries: list[Any] = []
-        if isinstance(payload, dict):
-            if isinstance(payload.get("data"), list):
-                raw_entries = payload["data"]
-            elif isinstance(payload.get("models"), list):
-                raw_entries = payload["models"]
-        elif isinstance(payload, list):
-            raw_entries = payload
-
-        loaded: list[str] = []
-        others: list[str] = []
-        seen: set[str] = set()
-        for entry in raw_entries:
-            if isinstance(entry, str) and entry.strip():
-                mid = entry.strip()
-                if mid not in seen:
-                    seen.add(mid)
-                    others.append(mid)
-            elif isinstance(entry, dict):
-                raw_id = entry.get("id") or entry.get("name")
-                if not raw_id:
-                    continue
-                mid = str(raw_id).strip()
-                if not mid or mid in seen:
-                    continue
-                seen.add(mid)
-                if entry.get("loaded") is True:
-                    loaded.append(mid)
-                else:
-                    others.append(mid)
-
-        ordered_models = [*loaded, *others]
-        return LocalModelsResponse(
-            ok=True,
-            api_base=base_url,
-            models=ordered_models,
-            loaded_models=loaded,
-            error=None,
-        )
+            _raise_http(exc)
+            raise AssertionError("unreachable")
 
     # ------------------------------------------------------------------
     # Runs Discovery, Creation, Unlock & Metadata (§7.5)

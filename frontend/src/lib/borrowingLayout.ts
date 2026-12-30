@@ -56,8 +56,52 @@ export interface BorrowingOverlayGeometry {
 }
 
 /**
- * Walk ancestors of nodeId up to Root (excluding nodeId itself).
+ * Format a clean plain-English label for a borrowing pill right on the recipient branch.
+ * - Unknown/external donor (`?` or `unknown`): `← external / unknown (1)`
+ * - Named external donor (e.g. `Arabic`): `← Arabic (4)`
+ * - Internal tree donor (e.g. `L06`): `← L06 (2)`
  */
+export function formatBorrowingBranchPill(bundle: BundledBorrowing): string {
+  if (bundle.isUnknownDonor) {
+    return `← external / unknown (${bundle.count})`;
+  }
+  const donorShort = bundle.donor.length > 14 ? `${bundle.donor.slice(0, 13)}…` : bundle.donor;
+  return `← ${donorShort} (${bundle.count})`;
+}
+
+/**
+ * Produce a plain-English explanation of when a borrowing entered relative to sound changes
+ * along its recipient branch (for hover tooltips and subtle timing brackets).
+ */
+export function describeBorrowingTiming(
+  bundle: BundledBorrowing,
+  branchRules: readonly OrderedSoundRule[] = [],
+): string {
+  const indexById = new Map<string, number>();
+  branchRules.forEach((r, idx) => indexById.set(r.rule_id, idx + 1));
+
+  const formatRuleRef = (ruleId: string): string => {
+    const ord = indexById.get(ruleId);
+    return ord !== undefined ? `rule #${ord}` : ruleId;
+  };
+
+  let timingText: string;
+  if (bundle.afterRule && bundle.beforeRule) {
+    timingText = `Entered after ${formatRuleRef(bundle.afterRule)}, before ${formatRuleRef(bundle.beforeRule)}`;
+  } else if (bundle.afterRule) {
+    timingText = `Entered after ${formatRuleRef(bundle.afterRule)}`;
+  } else if (bundle.beforeRule) {
+    timingText = `Entered before ${formatRuleRef(bundle.beforeRule)}`;
+  } else {
+    timingText = "Timing relative to sound changes: anywhere along this branch";
+  }
+
+  const warningNotes = bundle.warnings.map((w) => w.detail).filter(Boolean);
+  if (warningNotes.length > 0) {
+    return `${timingText} · ${warningNotes.join(" · ")}`;
+  }
+  return timingText;
+}
 export function getAncestorIds(
   nodes: Record<string, TreeNodeState>,
   nodeId: string,
@@ -535,40 +579,10 @@ export function computeBorrowingBundles(
     });
   }
 
-  // Build top External Contact Rail anchors for unknown / external donors
-  const extCounts = new Map<string, { count: number; isUnknown: boolean }>();
-  for (const bundle of bundles) {
-    if (!bundle.isExternalDonor) continue;
-    const prev = extCounts.get(bundle.donor) ?? { count: 0, isUnknown: bundle.isUnknownDonor };
-    prev.count += bundle.count;
-    extCounts.set(bundle.donor, prev);
-  }
-
-  const externalDonors = Array.from(extCounts.entries()).sort((a, b) => {
-    if (a[1].isUnknown !== b[1].isUnknown) return a[1].isUnknown ? -1 : 1;
-    return b[1].count - a[1].count || a[0].localeCompare(b[0]);
-  });
-
+  // External / unknown-source loans render plainly right on the recipient branch
+  // (no top External Contact Rail or "? Unresolved" rail pill).
   const externalRailAnchors: ExternalDonorAnchor[] = [];
   const externalAnchorByDonor: Record<string, ExternalDonorAnchor> = {};
-
-  if (externalDonors.length > 0) {
-    const startX = layout.leftPad + 36;
-    const usableW = Math.max(220, layout.width - layout.leftPad - layout.rightPad);
-    const step = Math.min(160, usableW / Math.max(externalDonors.length, 1));
-    externalDonors.forEach(([donor, meta], idx) => {
-      const anchor: ExternalDonorAnchor = {
-        donor,
-        label: meta.isUnknown ? "? Unresolved" : `External: ${donor}`,
-        isUnknown: meta.isUnknown,
-        totalCount: meta.count,
-        x: startX + idx * step + Math.min(step / 2, 70),
-        y: layout.topRailY,
-      };
-      externalRailAnchors.push(anchor);
-      externalAnchorByDonor[donor] = anchor;
-    });
-  }
 
   return {
     bundles,
@@ -580,15 +594,15 @@ export function computeBorrowingBundles(
 }
 
 /**
- * Compute smooth bundled cubic Bézier path for on-demand contact arc (§5.4).
- * Routes internal-to-internal contact cleanly via right-hand gutter when spanning multiple levels
- * or smoothly bows above/below branches to avoid text collision.
+ * Compute smooth bundled cubic Bézier path for on-demand internal-to-internal contact arcs (§5.4).
+ * External / unknown donors render plainly on the recipient branch and have no curved rail arc.
  */
 export function computeBorrowingArcPath(
   bundle: BundledBorrowing,
   layout: CladogramLayout,
-  externalAnchorByDonor: Record<string, ExternalDonorAnchor>,
+  _externalAnchorByDonor?: Record<string, ExternalDonorAnchor>,
 ): { path: string; sx: number; sy: number; tx: number; ty: number; strokeWidth: number } | null {
+  if (bundle.isExternalDonor) return null;
   if (!bundle.recipientEdgeKey) return null;
   const targetEdge = layout.edgesByKey[bundle.recipientEdgeKey];
   if (!targetEdge) return null;
@@ -597,17 +611,6 @@ export function computeBorrowingArcPath(
   const ty = targetEdge.horizontalY;
   // Logarithmic stroke width scaling 1.25..2.5px by form count (§5.4)
   const strokeWidth = Math.min(2.5, 1.25 + Math.log2(Math.max(1, bundle.count)) * 0.35);
-
-  if (bundle.isExternalDonor) {
-    const ext = externalAnchorByDonor[bundle.donor];
-    if (!ext) return null;
-    const sx = ext.x;
-    const sy = ext.y + 12;
-    const ctrlY1 = sy + Math.max(28, (ty - sy) * 0.35);
-    const ctrlY2 = ty - Math.max(28, (ty - sy) * 0.25);
-    const path = `M ${sx} ${sy} C ${sx} ${ctrlY1}, ${tx} ${ctrlY2}, ${tx} ${ty}`;
-    return { path, sx, sy, tx, ty, strokeWidth };
-  }
 
   const donorNode = layout.nodesById[bundle.donor];
   if (!donorNode) return null;

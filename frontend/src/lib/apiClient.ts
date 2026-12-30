@@ -21,7 +21,10 @@ import type {
   LifecycleControlResponse,
   LocalDatasetsResponse,
   LocalModelsResponse,
+  ProviderModelsRequest,
+  ProviderModelsResponse,
   ProviderPreset,
+  ProvidersStatusResponse,
   RevisionDiffResponse,
   RunDetailResponse,
   RunHistoryResponse,
@@ -326,6 +329,29 @@ export const apiClient = {
       }),
       { signal: opts?.signal },
     );
+  },
+
+  getProvidersStatus(opts?: {
+    refresh?: boolean;
+    signal?: AbortSignal;
+  }): Promise<ProvidersStatusResponse> {
+    return requestJson<ProvidersStatusResponse>(
+      withQuery("/api/providers/status", {
+        refresh: opts?.refresh ? 1 : undefined,
+      }),
+      { signal: opts?.signal },
+    );
+  },
+
+  getProviderModels(
+    payload: ProviderModelsRequest,
+    opts?: { signal?: AbortSignal },
+  ): Promise<ProviderModelsResponse> {
+    return requestJson<ProviderModelsResponse>("/api/providers/models", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: opts?.signal,
+    });
   },
 
   listLocalDatasets(): Promise<LocalDatasetsResponse> {

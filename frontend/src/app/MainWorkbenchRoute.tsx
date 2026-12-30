@@ -5,12 +5,13 @@ import { NewRunDialog, type NewRunInitialConfig } from "@/components/launcher";
 import {
   AppHeader,
   CommandJumpPalette,
+  MethodsGuideDialog,
   RunSidebar,
   UnlockExternalModal,
 } from "@/components/shell";
+import { formatRunTimestamp } from "@/components/shell/RunSidebar";
 import { AgentStreamPane } from "@/components/stream";
 import { TreeWorkbench } from "@/components/tree";
-import { WorkingBoardDrawer } from "@/components/workbench/WorkingBoardDrawer";
 import { apiClient, getWorkbenchAuthToken } from "@/lib/apiClient";
 import {
   createPopoutSyncBridge,
@@ -57,6 +58,7 @@ export function MainWorkbenchRoute() {
   const [unlockBusy, setUnlockBusy] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [jumpOpen, setJumpOpen] = useState(false);
+  const [methodsGuideOpen, setMethodsGuideOpen] = useState(false);
   const [loadingRuns, setLoadingRuns] = useState(false);
 
   const ownerTabIdRef = useRef<string>(getOrCreateOwnerTabId());
@@ -301,7 +303,7 @@ export function MainWorkbenchRoute() {
     return () => window.clearInterval(watchdog);
   }, [store.isPoppedOut]);
 
-  // Fetch latest WorkingBoard lazily when drawer opens if not yet populated
+  // Fetch latest WorkingBoard on run activation (for sticky summary bar) & on explicit refresh
   const fetchWorkingBoard = useCallback(
     async (runId: string, stage: HierarchicalStage, subsessionId: string | null) => {
       setBoardLoading(true);
@@ -318,8 +320,8 @@ export function MainWorkbenchRoute() {
   );
 
   useEffect(() => {
-    if (!store.boardDrawerOpen || !store.activeRunId) return;
-    if (!store.latestBoard) {
+    if (!store.activeRunId) return;
+    if (!store.latestBoard && !store.loadingRun) {
       void fetchWorkingBoard(
         store.activeRunId,
         store.activeStage,
@@ -327,11 +329,11 @@ export function MainWorkbenchRoute() {
       );
     }
   }, [
-    store.boardDrawerOpen,
     store.activeRunId,
     store.activeStage,
     store.activeSubsessionId,
     store.latestBoard,
+    store.loadingRun,
     fetchWorkingBoard,
   ]);
 
@@ -565,6 +567,7 @@ export function MainWorkbenchRoute() {
   }, [currentSnapshot]);
 
   const run = store.runDetail?.run;
+  const runStatus = store.liveness?.status ?? run?.status ?? "unknown";
   const isLegacy = Boolean(run?.kind === "legacy" || run?.status === "legacy");
   const canControlAgent = Boolean(
     run && !run.read_only && (!run.is_external || run.steering_unlocked),
@@ -665,16 +668,14 @@ export function MainWorkbenchRoute() {
         latestRev={store.latestRev}
         theme={theme}
         isPoppedOut={store.isPoppedOut}
-        boardDrawerOpen={store.boardDrawerOpen}
-        hasBoard={Boolean(store.latestBoard)}
         canControlAgent={canControlAgent}
         onToggleSidebar={() => store.setSidebarOpen(!store.sidebarOpen)}
-        onToggleBoardDrawer={store.toggleBoardDrawer}
         onOpenNewRun={() => {
           setCloneConfig(null);
           setNewRunOpen(true);
         }}
         onOpenCommandJump={() => setJumpOpen(true)}
+        onOpenMethodsGuide={() => setMethodsGuideOpen(true)}
         onChangeTheme={handleChangeTheme}
         onPause={() => {
           if (store.activeRunId) {
@@ -785,6 +786,9 @@ export function MainWorkbenchRoute() {
                             </span>
                           </span>
                           <span className="shrink-0 tabular-nums text-[11px] text-[var(--fg-muted)]">
+                            {formatRunTimestamp(r.last_activity_utc ?? r.created_utc)
+                              ? `${formatRunTimestamp(r.last_activity_utc ?? r.created_utc)} · `
+                              : ""}
                             {r.status} · rev {r.latest_rev}
                           </span>
                         </button>
@@ -827,6 +831,19 @@ export function MainWorkbenchRoute() {
               highlightedEventId={store.highlightedEventId}
               entityContext={entityContext}
               expandedWidth={true}
+              workingBoard={store.latestBoard}
+              workingBoardOpen={store.boardDrawerOpen}
+              workingBoardLoading={boardLoading}
+              onToggleWorkingBoard={store.toggleBoardDrawer}
+              onRefreshWorkingBoard={() => {
+                if (store.activeRunId) {
+                  void fetchWorkingBoard(
+                    store.activeRunId,
+                    store.activeStage,
+                    store.activeSubsessionId,
+                  );
+                }
+              }}
               onFilterChange={store.setStreamFilter}
               onSubsessionFilterChange={store.setStreamSubsessionFilter}
               onComposerDraftChange={store.setComposerDraft}
@@ -873,6 +890,19 @@ export function MainWorkbenchRoute() {
                   canControlAgent={canControlAgent}
                   highlightedEventId={store.highlightedEventId}
                   entityContext={entityContext}
+                  workingBoard={store.latestBoard}
+                  workingBoardOpen={store.boardDrawerOpen}
+                  workingBoardLoading={boardLoading}
+                  onToggleWorkingBoard={store.toggleBoardDrawer}
+                  onRefreshWorkingBoard={() => {
+                    if (store.activeRunId) {
+                      void fetchWorkingBoard(
+                        store.activeRunId,
+                        store.activeStage,
+                        store.activeSubsessionId,
+                      );
+                    }
+                  }}
                   onFilterChange={store.setStreamFilter}
                   onSubsessionFilterChange={store.setStreamSubsessionFilter}
                   onComposerDraftChange={store.setComposerDraft}
@@ -907,6 +937,7 @@ export function MainWorkbenchRoute() {
                   hydratedSnapshotRev={store.hydratedSnapshotRev}
                   liveBoardRev={store.liveBoardRev}
                   isLiveLocked={store.isLiveLocked}
+                  runStatus={runStatus}
                   availableRevs={store.availableRevs}
                   revisions={store.revisions}
                   nodeRollups={store.nodeRollups}
@@ -978,28 +1009,14 @@ export function MainWorkbenchRoute() {
             </Group>
           )}
         </main>
-
-        {/* Live Toggleable WorkingBoard Drawer (Hidden by default; shortcut B) */}
-        {store.boardDrawerOpen && store.activeRunId && !isLegacy && (
-          <WorkingBoardDrawer
-            board={store.latestBoard}
-            loading={boardLoading}
-            onClose={() => store.setBoardDrawerOpen(false)}
-            onRefresh={() => {
-              if (store.activeRunId) {
-                void fetchWorkingBoard(
-                  store.activeRunId,
-                  store.activeStage,
-                  store.activeSubsessionId,
-                );
-              }
-            }}
-            onSelectEntity={(ent) => handleViewOnTree({ entity: ent, tab: "tree" })}
-          />
-        )}
       </div>
 
       {/* Modals */}
+      <MethodsGuideDialog
+        open={methodsGuideOpen}
+        onClose={() => setMethodsGuideOpen(false)}
+      />
+
       <NewRunDialog
         open={newRunOpen}
         initialConfig={cloneConfig}

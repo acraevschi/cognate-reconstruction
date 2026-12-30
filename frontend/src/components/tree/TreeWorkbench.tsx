@@ -47,6 +47,7 @@ export function TreeWorkbench({
   hydratedSnapshotRev,
   liveBoardRev,
   isLiveLocked,
+  runStatus,
   availableRevs,
   revisions = [],
   nodeRollups,
@@ -501,6 +502,7 @@ export function TreeWorkbench({
             hydratedSnapshotRev={hydratedSnapshotRev}
             liveBoardRev={liveBoardRev}
             isLiveLocked={isLiveLocked}
+            runStatus={runStatus}
             availableRevs={effectiveRevs}
             revisions={revisions}
             skipFocusOnlyRevs={prefs.skipFocusOnlyRevs}

@@ -13,6 +13,8 @@ import type {
   UIStreamItem,
 } from "@/types/api";
 import type { TreeFocusTarget, WorkbenchTab } from "@/types/workbench";
+import type { WorkingBoard } from "@/types/workspace";
+import { WorkingBoardBar } from "@/components/workbench/WorkingBoardBar";
 import {
   AskLinguistCard,
   CompactionDividerCard,
@@ -49,6 +51,11 @@ export interface AgentStreamPaneProps {
   highlightedEventId: number | null;
   entityContext?: EntityLinkerContext;
   expandedWidth?: boolean;
+  workingBoard?: WorkingBoard | null;
+  workingBoardOpen?: boolean;
+  workingBoardLoading?: boolean;
+  onToggleWorkingBoard?: () => void;
+  onRefreshWorkingBoard?: () => void;
   onFilterChange: (filter: StreamFilterMode) => void;
   onSubsessionFilterChange: (sub: string | null) => void;
   onComposerDraftChange: (val: string) => void;
@@ -98,6 +105,11 @@ export function AgentStreamPane({
   highlightedEventId,
   entityContext,
   expandedWidth = false,
+  workingBoard = null,
+  workingBoardOpen = false,
+  workingBoardLoading = false,
+  onToggleWorkingBoard,
+  onRefreshWorkingBoard,
   onFilterChange,
   onSubsessionFilterChange,
   onComposerDraftChange,
@@ -252,6 +264,18 @@ export function AgentStreamPane({
         </div>
       </div>
 
+      {/* Digestible Foldable Sticky Working Board pinned at top of left chat pane (Shortcut: B) */}
+      {onToggleWorkingBoard && (
+        <WorkingBoardBar
+          board={workingBoard}
+          open={workingBoardOpen}
+          loading={workingBoardLoading}
+          onToggleOpen={onToggleWorkingBoard}
+          onRefresh={onRefreshWorkingBoard}
+          onSelectEntity={(ent) => onViewOnTree({ entity: ent, tab: "tree" })}
+        />
+      )}
+
       {/* External CLI Run Read-Only Banner & Inbox Ack Warning (only for live external CLI runs) */}
       <ExternalRunBanner
         isExternal={isExternal}
@@ -301,14 +325,14 @@ export function AgentStreamPane({
       )}
 
       {/* Scrollable Execution Feed */}
-      <div className="relative min-h-0 flex-1 overflow-hidden">
+      <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
         <div
           ref={scrollRef}
-          className={`h-full overflow-y-auto ${isCleanMode ? "px-5 py-4" : "px-3 py-3"}`}
+          className={`h-full min-w-0 overflow-x-hidden overflow-y-auto ${isCleanMode ? "px-4 py-4 sm:px-5" : "px-3 py-3"}`}
         >
           <div
             ref={contentRef}
-            className={`${isCleanMode ? "space-y-3" : "space-y-2.5"} ${
+            className={`min-w-0 max-w-full ${isCleanMode ? "space-y-3" : "space-y-2.5"} ${
               expandedWidth ? "mx-auto max-w-[820px]" : ""
             }`}
           >
@@ -419,6 +443,8 @@ export function AgentStreamPane({
                     <CompactionDividerCard
                       key={entry.id}
                       item={entry.item}
+                      notebook={entry.notebook}
+                      mergedItems={entry.mergedItems}
                       onResume={canControlAgent ? () => void onResume() : undefined}
                     />
                   );

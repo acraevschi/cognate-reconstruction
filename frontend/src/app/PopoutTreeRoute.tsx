@@ -386,6 +386,7 @@ export function PopoutTreeRoute() {
           hydratedSnapshotRev={store.hydratedSnapshotRev}
           liveBoardRev={store.liveBoardRev}
           isLiveLocked={store.isLiveLocked}
+          runStatus={store.liveness?.status ?? run?.status}
           availableRevs={store.availableRevs}
           revisions={store.revisions}
           nodeRollups={store.nodeRollups}

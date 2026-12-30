@@ -446,6 +446,7 @@ class CreateRunRequest(UIModel):
     model: str = Field(min_length=1)
     preset: ProviderPreset | None = None
     api_base: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
     provider_config_path: str | None = None
     provider_options: dict[str, Any] = Field(default_factory=dict)
     reasoning_effort: str | None = None
@@ -463,6 +464,44 @@ class CreateRunRequest(UIModel):
     selected_concepts: list[str] | None = None
     partial_priors: dict[str, Any] | None = None
     initial_prior_text: str | None = None
+
+
+class ProviderStatusItem(UIModel):
+    id: ProviderPreset
+    label: str
+    is_local: bool
+    default_api_base: str
+    key_configured: bool
+    key_env_hint: str
+    reachable: bool | None = None
+
+
+class ProvidersStatusResponse(UIModel):
+    internet_available: bool
+    checked_utc: str
+    providers: list[ProviderStatusItem] = Field(default_factory=list)
+
+
+class ProviderModelsRequest(UIModel):
+    provider: ProviderPreset
+    api_base: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
+    include_all: bool = False
+
+
+class ProviderModelOption(UIModel):
+    id: str
+    label: str
+    loaded: bool | None = None
+    recommended: bool = False
+
+
+class ProviderModelsResponse(UIModel):
+    ok: bool
+    provider: ProviderPreset
+    api_base: str
+    models: list[ProviderModelOption] = Field(default_factory=list)
+    error: str | None = None
 
 
 class LocalModelsResponse(UIModel):
@@ -714,7 +753,12 @@ __all__ = [
     "LocalModelsResponse",
     "PendingAskLinguistDTO",
     "ProtoLexiconDiffItem",
+    "ProviderModelOption",
+    "ProviderModelsRequest",
+    "ProviderModelsResponse",
     "ProviderPreset",
+    "ProviderStatusItem",
+    "ProvidersStatusResponse",
     "QueuedInterventionDTO",
     "RevisionDiffResponse",
     "RevisionMetaDTO",

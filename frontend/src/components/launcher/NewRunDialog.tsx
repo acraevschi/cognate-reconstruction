@@ -1,13 +1,27 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type MouseEvent,
+} from "react";
+import {
+  Check,
   ChevronDown,
   ChevronRight,
   Database,
+  Eye,
+  EyeOff,
   FileCode2,
+  KeyRound,
   Loader2,
   Play,
-  Radar,
+  RefreshCw,
   Upload,
+  WifiOff,
   X,
   XCircle,
 } from "lucide-react";
@@ -16,7 +30,10 @@ import type {
   CreateRunResponse,
   DatasetInspectResponse,
   DatasetUploadResponse,
+  ProviderModelOption,
   ProviderPreset,
+  ProvidersStatusResponse,
+  ProviderStatusItem,
 } from "@/types/api";
 import { CustomFormatConverterDrawer } from "./CustomFormatConverterDrawer";
 import { DatasetPreviewPanel } from "./DatasetPreviewPanel";
@@ -41,78 +58,144 @@ export interface NewRunDialogProps {
 type SourceTab = "local" | "upload" | "convert";
 type ReasoningEffortChoice = "auto" | "off" | "low" | "medium" | "high";
 
-interface ModelPreset {
-  id: string;
+export type ProviderChoiceId =
+  | "anthropic"
+  | "openai"
+  | "gemini"
+  | "unsloth-studio"
+  | "lm-studio"
+  | "custom"
+  | "custom-local";
+
+interface ProviderChoiceDef {
+  id: ProviderChoiceId;
   label: string;
-  provider: string;
   backendPreset: ProviderPreset | null;
-  model: string;
+  fetchProvider: ProviderPreset | null;
+  isLocal: boolean;
+  defaultModel: string;
+  defaultApiBase: string;
+  keyEnvHint: string;
   subtitle: string;
-  apiBase?: string;
-  isLocal?: boolean;
 }
 
-const MODEL_PRESETS: ModelPreset[] = [
+export const DEFAULT_UNSLOTH_API_BASE = "http://127.0.0.1:8888/v1";
+export const DEFAULT_LM_STUDIO_API_BASE = "http://localhost:1234/v1";
+
+const ONLINE_PROVIDER_CHOICES: readonly ProviderChoiceDef[] = [
   {
-    id: "anthropic-sonnet-4-5",
-    label: "Claude Sonnet 4.5",
-    provider: "Anthropic",
+    id: "anthropic",
+    label: "Anthropic",
     backendPreset: "anthropic",
-    model: "claude-sonnet-4-5",
-    subtitle: "claude-sonnet-4-5",
+    fetchProvider: "anthropic",
+    isLocal: false,
+    defaultModel: "claude-sonnet-4-5",
+    defaultApiBase: "",
+    keyEnvHint: "ANTHROPIC_API_KEY",
+    subtitle: "Claude models",
   },
   {
-    id: "openai-gpt-5",
-    label: "GPT-5",
-    provider: "OpenAI",
+    id: "openai",
+    label: "OpenAI",
     backendPreset: "openai",
-    model: "gpt-5",
-    subtitle: "gpt-5",
+    fetchProvider: "openai",
+    isLocal: false,
+    defaultModel: "gpt-5",
+    defaultApiBase: "",
+    keyEnvHint: "OPENAI_API_KEY",
+    subtitle: "GPT & o-series",
   },
   {
-    id: "gemini-2-5-pro",
-    label: "Gemini 2.5 Pro",
-    provider: "Gemini",
+    id: "gemini",
+    label: "Gemini",
     backendPreset: "gemini",
-    model: "gemini-2.5-pro",
-    subtitle: "gemini-2.5-pro",
+    fetchProvider: "gemini",
+    isLocal: false,
+    defaultModel: "gemini-2.5-pro",
+    defaultApiBase: "",
+    keyEnvHint: "GEMINI_API_KEY",
+    subtitle: "Google Gemini",
   },
   {
-    id: "lm-studio-local",
-    label: "LM Studio (local)",
-    provider: "Local",
-    backendPreset: "lm-studio",
-    model: "",
-    subtitle: "127.0.0.1:1234/v1",
-    apiBase: "http://127.0.0.1:1234/v1",
-    isLocal: true,
-  },
-  {
-    id: "unsloth-studio-local",
+    id: "unsloth-studio",
     label: "Unsloth Studio (local)",
-    provider: "Local",
     backendPreset: "unsloth-studio",
-    model: "",
-    subtitle: "127.0.0.1:8000/v1",
-    apiBase: "http://127.0.0.1:8000/v1",
+    fetchProvider: "unsloth-studio",
     isLocal: true,
+    defaultModel: "",
+    defaultApiBase: DEFAULT_UNSLOTH_API_BASE,
+    keyEnvHint: "UNSLOTH_STUDIO_API_KEY",
+    subtitle: "127.0.0.1:8888/v1",
+  },
+  {
+    id: "lm-studio",
+    label: "LM Studio (local)",
+    backendPreset: "lm-studio",
+    fetchProvider: "lm-studio",
+    isLocal: true,
+    defaultModel: "",
+    defaultApiBase: DEFAULT_LM_STUDIO_API_BASE,
+    keyEnvHint: "LM_STUDIO_API_KEY",
+    subtitle: "localhost:1234/v1",
   },
   {
     id: "custom",
-    label: "Custom Model",
-    provider: "Custom",
+    label: "Custom",
     backendPreset: null,
-    model: "",
-    subtitle: "specify below",
+    fetchProvider: null,
+    isLocal: false,
+    defaultModel: "",
+    defaultApiBase: "",
+    keyEnvHint: "API Key / Token",
+    subtitle: "Any OpenAI-compatible endpoint",
   },
 ];
+
+const OFFLINE_PROVIDER_CHOICES: readonly ProviderChoiceDef[] = [
+  ONLINE_PROVIDER_CHOICES[3], // Unsloth Studio (local)
+  ONLINE_PROVIDER_CHOICES[4], // LM Studio (local)
+  {
+    id: "custom-local",
+    label: "Custom Local Server",
+    backendPreset: null,
+    fetchProvider: "unsloth-studio",
+    isLocal: true,
+    defaultModel: "",
+    defaultApiBase: DEFAULT_UNSLOTH_API_BASE,
+    keyEnvHint: "Local auth token",
+    subtitle: "Custom localhost URL",
+  },
+];
+
+function findProviderChoice(id: ProviderChoiceId): ProviderChoiceDef {
+  return (
+    ONLINE_PROVIDER_CHOICES.find((p) => p.id === id) ??
+    OFFLINE_PROVIDER_CHOICES.find((p) => p.id === id) ??
+    ONLINE_PROVIDER_CHOICES[0]
+  );
+}
 
 /**
  * Unified "New Run" modal using native `<dialog closedby="any">` with Safari
  * bounding-box light-dismiss fallback (§6.1 & Modern Web Guidance).
+ *
+ * Features:
+ * - Automatic offline detection (`GET /api/providers/status` + `navigator.onLine`)
+ *   restricting cleanly to local servers with `[Retry connection]` (`?refresh=1`).
+ * - Two-step Provider -> Live Searchable Model Dropdown (`POST /api/providers/models`)
+ *   preserving the chosen provider even when typing arbitrary custom model IDs.
+ * - Optional memory-only Session API key / Unsloth token (never saved to disk).
  */
-export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated }: NewRunDialogProps) {
+export function NewRunDialog({
+  open,
+  initialConfig = null,
+  onClose,
+  onRunCreated,
+}: NewRunDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const modelPickerRef = useRef<HTMLDivElement>(null);
+  const modelsAbortRef = useRef<AbortController | null>(null);
+  const statusAbortRef = useRef<AbortController | null>(null);
   const titleId = useId();
   const statusId = useId();
 
@@ -131,15 +214,28 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
   const [datasetUpload, setDatasetUpload] = useState<DatasetUploadResponse | null>(null);
   const [paradigmsUpload, setParadigmsUpload] = useState<DatasetUploadResponse | null>(null);
 
-  // Run configuration state
+  // Connectivity & Provider status state
+  const [browserOnline, setBrowserOnline] = useState<boolean>(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine !== false,
+  );
+  const [providerStatus, setProviderStatus] = useState<ProvidersStatusResponse | null>(null);
+  const [checkingConnection, setCheckingConnection] = useState(false);
+
+  // Run configuration state (Two-Step Provider -> Live Model Dropdown)
   const [runName, setRunName] = useState("");
-  const [presetId, setPresetId] = useState<string>(MODEL_PRESETS[0].id);
-  const [modelInput, setModelInput] = useState<string>(MODEL_PRESETS[0].model);
+  const [providerId, setProviderId] = useState<ProviderChoiceId>("anthropic");
+  const [modelInput, setModelInput] = useState<string>("claude-sonnet-4-5");
+  const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
   const [apiBase, setApiBase] = useState("");
-  const [detectedModels, setDetectedModels] = useState<string[]>([]);
-  const [loadedLocalModels, setLoadedLocalModels] = useState<Set<string>>(() => new Set());
-  const [detectingModels, setDetectingModels] = useState(false);
-  const [detectModelsError, setDetectModelsError] = useState<string | null>(null);
+  const [sessionApiKey, setSessionApiKey] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [keySectionOpen, setKeySectionOpen] = useState(false);
+  const [includeAllModels, setIncludeAllModels] = useState(false);
+
+  const [liveModels, setLiveModels] = useState<ProviderModelOption[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchModelsError, setFetchModelsError] = useState<string | null>(null);
+
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffortChoice>("auto");
   const [includeParadigms, setIncludeParadigms] = useState(false);
   const [enableAskLinguist, setEnableAskLinguist] = useState(true);
@@ -160,36 +256,261 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
-  const activePreset = MODEL_PRESETS.find((p) => p.id === presetId) ?? MODEL_PRESETS[0];
+  const isOffline =
+    !browserOnline || (providerStatus !== null && !providerStatus.internet_available);
+
+  const visibleProviders = isOffline ? OFFLINE_PROVIDER_CHOICES : ONLINE_PROVIDER_CHOICES;
+  const activeProvider = findProviderChoice(providerId);
+
+  const statusByProvider = useMemo(() => {
+    const map = new Map<ProviderPreset, ProviderStatusItem>();
+    for (const item of providerStatus?.providers ?? []) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [providerStatus]);
+
+  const activeProviderStatus = activeProvider.backendPreset
+    ? statusByProvider.get(activeProvider.backendPreset) ?? null
+    : null;
+
   const resolvedModel = modelInput.trim();
-  const isLocalPreset = Boolean(activePreset.isLocal);
   const effectiveParadigmsPath =
-    paradigmsUpload?.paradigms_path ?? paradigmsUpload?.staged_path ?? datasetUpload?.paradigms_path ?? null;
+    paradigmsUpload?.paradigms_path ??
+    paradigmsUpload?.staged_path ??
+    datasetUpload?.paradigms_path ??
+    null;
+
+  // Listen to browser online/offline transitions
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOnline = () => setBrowserOnline(true);
+    const onOffline = () => setBrowserOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  // Close model dropdown on outside click
+  useEffect(() => {
+    if (!modelDropdownOpen) return;
+    const onDocClick = (e: globalThis.MouseEvent) => {
+      if (
+        modelPickerRef.current &&
+        !modelPickerRef.current.contains(e.target as Node)
+      ) {
+        setModelDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [modelDropdownOpen]);
+
+  // Fetch provider status (`GET /api/providers/status`)
+  const loadProviderStatus = useCallback(async (refresh = false) => {
+    statusAbortRef.current?.abort();
+    const controller = new AbortController();
+    statusAbortRef.current = controller;
+    setCheckingConnection(true);
+    try {
+      const res = await apiClient.getProvidersStatus({
+        refresh,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      setProviderStatus(res);
+      if (res.internet_available && typeof navigator !== "undefined" && navigator.onLine !== false) {
+        setBrowserOnline(true);
+      }
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        return;
+      }
+      // Do not block dialog usage if status check fails transiently
+    } finally {
+      if (!controller.signal.aborted) {
+        setCheckingConnection(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setBrowserOnline(typeof navigator === "undefined" ? true : navigator.onLine !== false);
+    void loadProviderStatus(false);
+    return () => {
+      statusAbortRef.current?.abort();
+    };
+  }, [open, loadProviderStatus]);
+
+  // Automatically switch to a localhost provider when entering offline mode
+  useEffect(() => {
+    if (!open) return;
+    if (isOffline && !activeProvider.isLocal) {
+      const lmReachable = statusByProvider.get("lm-studio")?.reachable === true;
+      const unslothReachable = statusByProvider.get("unsloth-studio")?.reachable === true;
+      const nextLocal: ProviderChoiceId =
+        !unslothReachable && lmReachable ? "lm-studio" : "unsloth-studio";
+      const def = findProviderChoice(nextLocal);
+      setProviderId(nextLocal);
+      setApiBase(
+        statusByProvider.get(nextLocal as ProviderPreset)?.default_api_base ||
+          def.defaultApiBase,
+      );
+      if (
+        ONLINE_PROVIDER_CHOICES.some(
+          (p) => !p.isLocal && p.defaultModel && p.defaultModel === modelInput.trim(),
+        )
+      ) {
+        setModelInput("");
+      }
+    } else if (!isOffline && providerId === "custom-local") {
+      setProviderId("custom");
+    }
+  }, [open, isOffline, activeProvider.isLocal, providerId, statusByProvider, modelInput]);
+
+  // Fetch live models via `POST /api/providers/models`
+  const fetchLiveModels = useCallback(
+    async (opts: {
+      choiceId: ProviderChoiceId;
+      overrideApiBase?: string;
+      overrideApiKey?: string;
+      includeAll?: boolean;
+      autoSelectFirstIfEmpty?: boolean;
+    }) => {
+      const def = findProviderChoice(opts.choiceId);
+      const targetProvider = def.fetchProvider;
+      if (!targetProvider) {
+        setLiveModels([]);
+        setFetchModelsError(null);
+        return;
+      }
+
+      modelsAbortRef.current?.abort();
+      const controller = new AbortController();
+      modelsAbortRef.current = controller;
+
+      const baseToSend =
+        (opts.overrideApiBase ?? "").trim() ||
+        statusByProvider.get(targetProvider)?.default_api_base ||
+        def.defaultApiBase ||
+        null;
+      const keyToSend = (opts.overrideApiKey ?? "").trim() || null;
+
+      setFetchingModels(true);
+      setFetchModelsError(null);
+
+      try {
+        const res = await apiClient.getProviderModels(
+          {
+            provider: targetProvider,
+            api_base: def.isLocal ? baseToSend : baseToSend || undefined,
+            api_key: keyToSend,
+            include_all: opts.includeAll ?? false,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+
+        if (!res.ok) {
+          setLiveModels([]);
+          setFetchModelsError(
+            res.error ||
+              (def.isLocal
+                ? `Could not reach ${res.api_base || baseToSend || def.defaultApiBase} — ensure the local server is running.`
+                : `Could not fetch models for ${def.label}.`),
+          );
+          return;
+        }
+
+        setLiveModels(res.models ?? []);
+        setFetchModelsError(null);
+        if (def.isLocal && res.api_base && !(opts.overrideApiBase ?? "").trim()) {
+          setApiBase(res.api_base);
+        }
+        if (opts.autoSelectFirstIfEmpty && (res.models?.length ?? 0) > 0) {
+          setModelInput((cur) => {
+            if (cur.trim()) return cur;
+            const preferred =
+              res.models.find((m) => m.loaded) ??
+              res.models.find((m) => m.recommended) ??
+              res.models[0];
+            return preferred?.id ?? cur;
+          });
+        }
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+          return;
+        }
+        setLiveModels([]);
+        setFetchModelsError(err instanceof ApiError ? err.detail : String(err));
+      } finally {
+        if (!controller.signal.aborted) {
+          setFetchingModels(false);
+        }
+      }
+    },
+    [statusByProvider],
+  );
+
+  // Auto-fetch live models whenever dialog opens or provider / includeAllModels changes
+  useEffect(() => {
+    if (!open) return;
+    const def = findProviderChoice(providerId);
+    if (!def.fetchProvider) {
+      setLiveModels([]);
+      setFetchModelsError(null);
+      return;
+    }
+    // Avoid attempting cloud model fetch when offline
+    if (isOffline && !def.isLocal) return;
+
+    void fetchLiveModels({
+      choiceId: providerId,
+      overrideApiBase: def.isLocal ? apiBase || def.defaultApiBase : "",
+      overrideApiKey: sessionApiKey,
+      includeAll: includeAllModels,
+      autoSelectFirstIfEmpty: def.isLocal,
+    });
+
+    return () => {
+      modelsAbortRef.current?.abort();
+    };
+    // Intentionally triggered on dialog open, provider switch, offline toggle, or includeAll toggle
+    // (manual typing of apiKey / apiBase uses the explicit [Fetch models] button to avoid hammering APIs per keystroke)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, providerId, isOffline, includeAllModels]);
 
   // Apply initialConfig whenever opening from `[Clone & Fix Config]`
   useEffect(() => {
     if (!open || !initialConfig) return;
     if (initialConfig.runName !== undefined) setRunName(initialConfig.runName);
     if (initialConfig.preset) {
-      const match = MODEL_PRESETS.find((p) => p.backendPreset === initialConfig.preset);
-      if (match) {
-        setPresetId(match.id);
-        setApiBase(initialConfig.apiBase ?? match.apiBase ?? "");
-      }
+      const def = findProviderChoice(initialConfig.preset);
+      setProviderId(def.id);
+      setApiBase(initialConfig.apiBase ?? def.defaultApiBase ?? "");
     } else if (initialConfig.model) {
       const lower = initialConfig.model.toLowerCase();
-      if (lower.includes("claude")) setPresetId("anthropic-sonnet-4-5");
-      else if (lower.includes("gemini")) setPresetId("gemini-2-5-pro");
-      else if (lower.startsWith("gpt-")) setPresetId("openai-gpt-5");
-      else if (lower.includes("mlx") || lower.includes("unsloth") || lower.startsWith("openai/")) {
-        setPresetId("unsloth-studio-local");
-        setApiBase(initialConfig.apiBase ?? "http://127.0.0.1:8000/v1");
+      if (lower.includes("claude")) setProviderId("anthropic");
+      else if (lower.includes("gemini")) setProviderId("gemini");
+      else if (lower.startsWith("gpt-") || lower.startsWith("o1") || lower.startsWith("o3")) {
+        setProviderId("openai");
+      } else if (
+        lower.includes("mlx") ||
+        lower.includes("unsloth") ||
+        lower.startsWith("openai/")
+      ) {
+        setProviderId("unsloth-studio");
+        setApiBase(initialConfig.apiBase ?? DEFAULT_UNSLOTH_API_BASE);
       } else {
-        setPresetId("custom");
+        setProviderId("custom");
       }
     }
     if (initialConfig.model !== undefined) {
-      setModelInput(initialConfig.model.replace(/^openai\//, ""));
+      setModelInput(initialConfig.model.replace(/^openai\//, "").replace(/^gemini\//, ""));
     }
     if (initialConfig.apiBase !== undefined) setApiBase(initialConfig.apiBase);
     if (initialConfig.datasetPath) setDatasetPath(initialConfig.datasetPath);
@@ -286,21 +607,34 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
     topKConcepts,
   ]);
 
-  const handleSelectPreset = (preset: ModelPreset) => {
-    setPresetId(preset.id);
-    setDetectedModels([]);
-    setLoadedLocalModels(new Set());
-    setDetectModelsError(null);
-    if (preset.isLocal) {
-      setApiBase(preset.apiBase ?? "");
-      // Clear default cloud model strings when switching into a local preset so user can pick/detect cleanly
-      if (MODEL_PRESETS.some((p) => !p.isLocal && p.model && p.model === modelInput.trim())) {
+  const handleSelectProvider = (choice: ProviderChoiceDef) => {
+    setProviderId(choice.id);
+    setLiveModels([]);
+    setFetchModelsError(null);
+    setModelDropdownOpen(false);
+
+    const statusInfo = choice.backendPreset
+      ? statusByProvider.get(choice.backendPreset)
+      : null;
+
+    if (choice.isLocal) {
+      setApiBase(statusInfo?.default_api_base || choice.defaultApiBase);
+      // Clear default cloud model names when switching to local so fetched local models populate cleanly
+      if (
+        ONLINE_PROVIDER_CHOICES.some(
+          (p) => !p.isLocal && p.defaultModel && p.defaultModel === modelInput.trim(),
+        )
+      ) {
         setModelInput("");
       }
-    } else if (preset.id !== "custom") {
-      setModelInput(preset.model);
+    } else if (choice.id !== "custom") {
+      setModelInput(choice.defaultModel);
       setApiBase("");
+      if (statusInfo && !statusInfo.key_configured) {
+        setKeySectionOpen(true);
+      }
     }
+
     setFieldErrors((prev) => {
       const next = { ...prev };
       delete next.model;
@@ -308,40 +642,26 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
     });
   };
 
-  const handleDetectLocalModels = async () => {
-    setDetectingModels(true);
-    setDetectModelsError(null);
-    try {
-      const res = await apiClient.getLocalModels({
-        preset: activePreset.backendPreset,
-        apiBase: apiBase.trim() || activePreset.apiBase || null,
-      });
-      if (!res.ok) {
-        setDetectedModels([]);
-        setLoadedLocalModels(new Set());
-        setDetectModelsError(
-          res.error || `Could not reach ${res.api_base} — ensure local server is running.`,
-        );
-        return;
-      }
-      setDetectedModels(res.models);
-      setLoadedLocalModels(new Set(res.loaded_models ?? []));
-      if (res.api_base && !apiBase.trim()) {
-        setApiBase(res.api_base);
-      }
-      if (res.models.length === 0) {
-        setDetectModelsError(`Server at ${res.api_base} reported 0 models.`);
-      } else if (!modelInput.trim()) {
-        setModelInput(res.models[0]);
-      }
-    } catch (err) {
-      setDetectedModels([]);
-      setLoadedLocalModels(new Set());
-      setDetectModelsError(err instanceof ApiError ? err.detail : String(err));
-    } finally {
-      setDetectingModels(false);
+  // Filter live models cleanly as the user types in the model input (free-text ALWAYS allowed!)
+  const filteredModels = useMemo(() => {
+    const q = modelInput.trim().toLowerCase();
+    if (!q) return liveModels;
+    // If input matches an exact model ID already selected, show all options so user can switch easily
+    if (liveModels.some((m) => m.id.toLowerCase() === q)) {
+      return liveModels;
     }
-  };
+    return liveModels.filter(
+      (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q),
+    );
+  }, [liveModels, modelInput]);
+
+  const showKeyField =
+    keySectionOpen ||
+    Boolean(sessionApiKey) ||
+    (!activeProvider.isLocal &&
+      activeProvider.backendPreset !== null &&
+      activeProviderStatus !== null &&
+      !activeProviderStatus.key_configured);
 
   const handleLocalSelection = (sel: LocalDatasetSelection) => {
     setDatasetPath(sel.datasetPath);
@@ -474,7 +794,7 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
     }
 
     if (!resolvedModel) {
-      errors.model = "Provide a model identifier (or pick a preset).";
+      errors.model = "Provide or choose a model identifier.";
     }
 
     const parsedMaxTurns = maxTurns.trim() === "" ? null : Number(maxTurns);
@@ -507,7 +827,11 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
     setFieldErrors({});
     setSubmitting(true);
     try {
-      const trimmedBase = apiBase.trim() || null;
+      const trimmedBase =
+        activeProvider.isLocal || activeProvider.id === "custom"
+          ? apiBase.trim() || activeProvider.defaultApiBase || null
+          : null;
+      const trimmedKey = sessionApiKey.trim() || null;
 
       const effortWire =
         reasoningEffort === "auto"
@@ -520,8 +844,9 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
         dataset_path: datasetPath!,
         run_name: runName.trim() || null,
         model: resolvedModel,
-        preset: activePreset.backendPreset,
+        preset: activeProvider.backendPreset,
         api_base: trimmedBase,
+        api_key: trimmedKey,
         provider_options: trimmedBase ? { api_base: trimmedBase } : {},
         reasoning_effort: effortWire,
         include_paradigms: includeParadigms,
@@ -582,7 +907,7 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
                 New Reconstruction Run
               </h2>
               <p className="text-[11.5px] text-[var(--fg-muted)]">
-                Provision a dataset, configure model &amp; budget caps, and launch a detached CLI session.
+                Choose your wordlist, pick a provider &amp; model, and launch a live reconstruction.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -665,7 +990,7 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
                   />
                   <span className="font-medium text-[var(--fg)]">Include Paradigms</span>
                   <span className="hidden text-[11px] text-[var(--fg-muted)] sm:inline">
-                    (Off = <code>inspect_paradigms</code> unregistered, 0 prompt tokens)
+                    (inflectional alternation evidence)
                   </span>
                 </label>
               </div>
@@ -734,27 +1059,86 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
               />
             </section>
 
-            {/* Section 2: Model & Provider Presets */}
-            <section className="space-y-2.5 border-t border-[var(--border)] pt-3.5" aria-label="Model Configuration">
-              <div className="flex items-center justify-between">
+            {/* Section 2: Two-Step Provider -> Live Model Dropdown + Automatic Offline Mode */}
+            <section
+              className="space-y-3 border-t border-[var(--border)] pt-3.5"
+              aria-label="Model Configuration"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-[12.5px] font-semibold text-[var(--fg)]">
-                  Model &amp; Provider
+                  1. Provider &amp; 2. Model
                 </h3>
-                <span className="text-[11px] text-[var(--fg-muted)]">
-                  Full LiteLLMProvider parity
-                </span>
+                {!isOffline && (
+                  <span className="text-[11px] text-[var(--fg-muted)]">
+                    Select a provider to list live models, or type any model ID
+                  </span>
+                )}
               </div>
 
+              {/* Automatic Offline Mode Banner */}
+              {isOffline && (
+                <div
+                  role="status"
+                  data-testid="offline-mode-banner"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--accent-attention)]/40 bg-[var(--accent-attention-soft)] px-3 py-2 text-[11.5px] text-[var(--fg)]"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <WifiOff className="h-3.5 w-3.5 shrink-0 text-[var(--accent-attention)]" />
+                    <span>Offline mode — showing local servers only</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void loadProviderStatus(true)}
+                    disabled={checkingConnection}
+                    className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)] disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${checkingConnection ? "animate-spin" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span>Retry connection</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Step 1: Provider Selector Grid */}
               <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                {MODEL_PRESETS.map((preset) => {
-                  const selected = presetId === preset.id;
+                {visibleProviders.map((choice) => {
+                  const selected = providerId === choice.id;
+                  const st = choice.backendPreset
+                    ? statusByProvider.get(choice.backendPreset)
+                    : null;
+
+                  let dotColor = "var(--fg-subtle)";
+                  let statusText = choice.subtitle;
+
+                  if (!choice.isLocal && choice.backendPreset) {
+                    const hasKey = Boolean(
+                      st?.key_configured || (selected && sessionApiKey.trim()),
+                    );
+                    dotColor = hasKey ? "var(--accent-focus)" : "var(--fg-subtle)";
+                    statusText = st
+                      ? hasKey
+                        ? "Key detected"
+                        : "No key set"
+                      : choice.subtitle;
+                  } else if (choice.isLocal && st) {
+                    if (st.reachable === true) {
+                      dotColor = "var(--accent-focus)";
+                      statusText = `Reachable · ${choice.subtitle}`;
+                    } else if (st.reachable === false) {
+                      dotColor = "var(--fg-subtle)";
+                      statusText = `Local · ${choice.subtitle}`;
+                    }
+                  }
+
                   return (
                     <button
-                      key={preset.id}
+                      key={choice.id}
                       type="button"
                       aria-pressed={selected}
-                      onClick={() => handleSelectPreset(preset)}
-                      className={`rounded border px-2.5 py-1.5 text-left transition-colors ${
+                      onClick={() => handleSelectProvider(choice)}
+                      className={`rounded border px-2.5 py-2 text-left transition-colors ${
                         selected
                           ? "border-[var(--accent-focus)] bg-[var(--accent-focus-soft)]"
                           : "border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-strong)]"
@@ -765,58 +1149,202 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
                           selected ? "text-[var(--accent-focus)]" : "text-[var(--fg)]"
                         }`}
                       >
-                        {preset.label}
+                        {choice.label}
                       </div>
-                      <div className="truncate font-mono text-[10px] text-[var(--fg-subtle)]">
-                        {preset.subtitle}
+                      <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-[var(--fg-subtle)]">
+                        {choice.backendPreset && (
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{ background: dotColor }}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="truncate">{statusText}</span>
                       </div>
                     </button>
                   );
                 })}
               </div>
 
+              {/* Step 2: Live Searchable Model Dropdown + Free-Text Model Input + Reasoning */}
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <label
-                    htmlFor="new-run-model"
-                    className="mb-1 block text-[11.5px] text-[var(--fg-muted)]"
-                  >
-                    Model Identifier *
-                  </label>
-                  <input
-                    id="new-run-model"
-                    type="text"
-                    required
-                    value={modelInput}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      setModelInput(nextVal);
-                      // Preserve local preset selection when typing a local model ID!
-                      if (!isLocalPreset && presetId !== "custom" && nextVal !== activePreset.model) {
-                        setPresetId("custom");
+                <div className="relative sm:col-span-2" ref={modelPickerRef}>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="new-run-model"
+                      className="text-[11.5px] font-medium text-[var(--fg-muted)]"
+                    >
+                      Model ({activeProvider.label}) *
+                    </label>
+                    <div className="flex items-center gap-2">
+                      {activeProvider.fetchProvider && !activeProvider.isLocal && (
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-[10.5px] text-[var(--fg-subtle)]">
+                          <input
+                            type="checkbox"
+                            checked={includeAllModels}
+                            onChange={(e) => setIncludeAllModels(e.target.checked)}
+                            className="h-3 w-3"
+                          />
+                          <span>All models</span>
+                        </label>
+                      )}
+                      {activeProvider.fetchProvider && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void fetchLiveModels({
+                              choiceId: providerId,
+                              overrideApiBase: apiBase,
+                              overrideApiKey: sessionApiKey,
+                              includeAll: includeAllModels,
+                              autoSelectFirstIfEmpty: activeProvider.isLocal,
+                            })
+                          }
+                          disabled={fetchingModels}
+                          className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--accent-focus)] hover:underline disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${fetchingModels ? "animate-spin" : ""}`}
+                            aria-hidden="true"
+                          />
+                          <span>Fetch models</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="relative flex items-center">
+                    <input
+                      id="new-run-model"
+                      type="text"
+                      required
+                      role="combobox"
+                      aria-expanded={modelDropdownOpen}
+                      aria-autocomplete="list"
+                      value={modelInput}
+                      onFocus={() => {
+                        if (liveModels.length > 0) setModelDropdownOpen(true);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") setModelDropdownOpen(false);
+                        if (e.key === "ArrowDown" && liveModels.length > 0) {
+                          setModelDropdownOpen(true);
+                        }
+                      }}
+                      onChange={(e) => {
+                        // CRITICAL: Keep the chosen provider active when typing ANY custom model ID!
+                        setModelInput(e.target.value);
+                        if (liveModels.length > 0) setModelDropdownOpen(true);
+                        if (fieldErrors.model) {
+                          setFieldErrors((prev) => {
+                            const next = { ...prev };
+                            delete next.model;
+                            return next;
+                          });
+                        }
+                      }}
+                      placeholder={
+                        activeProvider.isLocal
+                          ? `Search or type a ${activeProvider.label} model ID…`
+                          : `Search live ${activeProvider.label} models or type any model ID…`
                       }
-                      if (fieldErrors.model) {
-                        setFieldErrors((prev) => {
-                          const next = { ...prev };
-                          delete next.model;
-                          return next;
-                        });
-                      }
-                    }}
-                    placeholder={
-                      isLocalPreset
-                        ? "e.g. mlx-community/Qwen3-30B or click Detect Models below"
-                        : "e.g. claude-sonnet-4-5, gpt-5, gemini-2.5-pro"
-                    }
-                    aria-invalid={Boolean(fieldErrors.model)}
-                    className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--fg)]"
-                  />
-                  {isLocalPreset && (
-                    <p className="mt-1 text-[10.5px] text-[var(--fg-subtle)]">
-                      Enter the exact model ID served by {activePreset.label} — no{" "}
-                      <code className="ipa-dsl">openai/</code> prefix needed (applied automatically).
+                      aria-invalid={Boolean(fieldErrors.model)}
+                      className="w-full rounded border border-[var(--border)] bg-[var(--bg)] py-1.5 pr-8 pl-2.5 font-mono text-[12px] text-[var(--fg)] focus:border-[var(--accent-focus)] focus:outline-none"
+                    />
+                    {liveModels.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setModelDropdownOpen((v) => !v)}
+                        aria-label="Toggle live model list"
+                        className="absolute right-1.5 rounded p-1 text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                      >
+                        <ChevronDown
+                          className={`h-3.5 w-3.5 transition-transform ${
+                            modelDropdownOpen ? "rotate-180" : ""
+                          }`}
+                        />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Live Searchable Model Dropdown Menu */}
+                  {modelDropdownOpen && liveModels.length > 0 && (
+                    <div
+                      role="listbox"
+                      aria-label={`Live models for ${activeProvider.label}`}
+                      className="absolute z-40 mt-1 max-h-56 w-full overflow-y-auto rounded-md border border-[var(--border-strong)] bg-[var(--surface)] py-1 shadow-xl"
+                    >
+                      {filteredModels.length === 0 ? (
+                        <div className="px-2.5 py-2 text-[11px] text-[var(--fg-muted)]">
+                          No listed models match &ldquo;{modelInput}&rdquo; — press Launch to use this exact model ID with {activeProvider.label}.
+                        </div>
+                      ) : (
+                        filteredModels.map((opt) => {
+                          const selected = modelInput.trim() === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="option"
+                              aria-selected={selected}
+                              onClick={() => {
+                                setModelInput(opt.id);
+                                setModelDropdownOpen(false);
+                                setFieldErrors((prev) => {
+                                  const next = { ...prev };
+                                  delete next.model;
+                                  return next;
+                                });
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                selected
+                                  ? "bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
+                                  : "text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-mono text-[11.5px] font-medium">
+                                  {opt.id}
+                                </div>
+                                {opt.label && opt.label !== opt.id && (
+                                  <div className="truncate text-[10.5px] text-[var(--fg-subtle)]">
+                                    {opt.label}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {opt.loaded && (
+                                  <span className="rounded-full bg-[var(--accent-focus-soft)] px-1.5 py-px text-[9.5px] font-semibold text-[var(--accent-focus)]">
+                                    Loaded
+                                  </span>
+                                )}
+                                {opt.recommended && !opt.loaded && (
+                                  <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-px text-[9.5px] font-medium text-[var(--fg-muted)]">
+                                    Recommended
+                                  </span>
+                                )}
+                                {selected && <Check className="h-3.5 w-3.5" />}
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+
+                  {fetchModelsError && (
+                    <p className="mt-1 text-[11px] text-[var(--accent-attention)]" role="status">
+                      {fetchModelsError}
                     </p>
                   )}
+
+                  {!fetchModelsError && liveModels.length > 0 && (
+                    <p className="mt-1 text-[10.5px] text-[var(--fg-subtle)]">
+                      {liveModels.length} live {liveModels.length === 1 ? "model" : "models"} discovered for{" "}
+                      <strong>{activeProvider.label}</strong> — click the input to choose or type any model ID.
+                    </p>
+                  )}
+
                   {fieldErrors.model && (
                     <p className="mt-0.5 text-[11px] text-[var(--error)]" role="alert">
                       {fieldErrors.model}
@@ -846,98 +1374,133 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
                 </div>
               </div>
 
-              {(presetId === "lm-studio-local" ||
-                presetId === "unsloth-studio-local" ||
-                presetId === "custom") && (
-                <div className="space-y-2">
-                  <div>
-                    <label
-                      htmlFor="new-run-api-base"
-                      className="mb-1 block text-[11.5px] text-[var(--fg-muted)]"
-                    >
-                      OpenAI-Compatible API Base {isLocalPreset ? "" : "(optional)"}
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="new-run-api-base"
-                        type="url"
-                        value={apiBase}
-                        onChange={(e) => setApiBase(e.target.value)}
-                        placeholder={
-                          presetId === "unsloth-studio-local"
-                            ? "http://127.0.0.1:8000/v1"
-                            : "http://127.0.0.1:1234/v1"
+              {/* Local / Custom API Base URL */}
+              {(activeProvider.isLocal || activeProvider.id === "custom") && (
+                <div>
+                  <label
+                    htmlFor="new-run-api-base"
+                    className="mb-1 block text-[11.5px] text-[var(--fg-muted)]"
+                  >
+                    Server URL {activeProvider.isLocal ? "(localhost)" : "(optional)"}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="new-run-api-base"
+                      type="url"
+                      value={apiBase}
+                      onChange={(e) => setApiBase(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && activeProvider.fetchProvider) {
+                          e.preventDefault();
+                          void fetchLiveModels({
+                            choiceId: providerId,
+                            overrideApiBase: apiBase,
+                            overrideApiKey: sessionApiKey,
+                            includeAll: includeAllModels,
+                            autoSelectFirstIfEmpty: true,
+                          });
                         }
-                        className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--fg)]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleDetectLocalModels()}
-                        disabled={detectingModels}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--fg)] hover:border-[var(--accent-focus)] hover:text-[var(--accent-focus)] disabled:opacity-50"
-                      >
-                        {detectingModels ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                        ) : (
-                          <Radar className="h-3.5 w-3.5" aria-hidden="true" />
-                        )}
-                        <span>Detect Models</span>
-                      </button>
-                    </div>
+                      }}
+                      placeholder={
+                        activeProvider.id === "lm-studio"
+                          ? DEFAULT_LM_STUDIO_API_BASE
+                          : DEFAULT_UNSLOTH_API_BASE
+                      }
+                      className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--fg)]"
+                    />
                   </div>
-
-                  {detectModelsError && (
-                    <p className="text-[11px] text-[var(--error)]" role="alert">
-                      {detectModelsError}
-                    </p>
-                  )}
-
-                  {detectedModels.length > 0 && (
-                    <div className="space-y-1">
-                      <div className="text-[10.5px] text-[var(--fg-muted)]">
-                        Detected local models (click to select):
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {detectedModels.map((mid) => {
-                          const isLoaded = loadedLocalModels.has(mid);
-                          const active = modelInput.trim() === mid;
-                          return (
-                            <button
-                              key={mid}
-                              type="button"
-                              onClick={() => {
-                                setModelInput(mid);
-                                setFieldErrors((prev) => {
-                                  const next = { ...prev };
-                                  delete next.model;
-                                  return next;
-                                });
-                              }}
-                              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
-                                active
-                                  ? "border-[var(--accent-focus)] bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
-                                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] hover:border-[var(--border-strong)]"
-                              }`}
-                            >
-                              {isLoaded && (
-                                <span
-                                  className="h-1.5 w-1.5 rounded-full bg-[var(--accent-focus)]"
-                                  title="Currently loaded in memory"
-                                />
-                              )}
-                              <span>{mid}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
                 </div>
               )}
+
+              {/* Optional Collapsible / Inline Session API Key / Unsloth Token */}
+              <div className="rounded-md border border-[var(--border)] bg-[var(--surface-subtle)]/30 px-3 py-2">
+                <button
+                  type="button"
+                  onClick={() => setKeySectionOpen((v) => !v)}
+                  aria-expanded={showKeyField}
+                  className="flex w-full items-center justify-between gap-2 text-left text-[11.5px] font-medium text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <KeyRound className="h-3.5 w-3.5 text-[var(--fg-subtle)]" aria-hidden="true" />
+                    <span>Session API key / auth token (memory only — never saved to disk)</span>
+                  </span>
+                  {showKeyField ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                </button>
+
+                {showKeyField && (
+                  <div className="mt-2 space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex min-w-0 flex-1 items-center">
+                        <input
+                          id="new-run-session-api-key"
+                          type={showApiKey ? "text" : "password"}
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={sessionApiKey}
+                          onChange={(e) => setSessionApiKey(e.target.value)}
+                          placeholder={`Optional ${
+                            activeProviderStatus?.key_env_hint || activeProvider.keyEnvHint
+                          } override…`}
+                          className="w-full rounded border border-[var(--border)] bg-[var(--bg)] py-1.5 pr-8 pl-2.5 font-mono text-[12px] text-[var(--fg)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowApiKey((v) => !v)}
+                          aria-label={showApiKey ? "Hide session key" : "Show session key"}
+                          className="absolute right-1.5 rounded p-1 text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                        >
+                          {showApiKey ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      {activeProvider.fetchProvider && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void fetchLiveModels({
+                              choiceId: providerId,
+                              overrideApiBase: apiBase,
+                              overrideApiKey: sessionApiKey,
+                              includeAll: includeAllModels,
+                              autoSelectFirstIfEmpty: activeProvider.isLocal,
+                            })
+                          }
+                          disabled={fetchingModels}
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--fg)] hover:border-[var(--accent-focus)] hover:text-[var(--accent-focus)] disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${fetchingModels ? "animate-spin" : ""}`}
+                            aria-hidden="true"
+                          />
+                          <span>Test &amp; fetch</span>
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[10.5px] text-[var(--fg-subtle)]">
+                      Passed only to this session&apos;s process environment (
+                      <code className="ipa-dsl">
+                        {activeProviderStatus?.key_env_hint || activeProvider.keyEnvHint}
+                      </code>
+                      ); never written to disk, run logs, or browser storage.
+                    </p>
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* Section 3: Run Name, Guardrails & Budget Caps */}
-            <section className="space-y-2.5 border-t border-[var(--border)] pt-3.5" aria-label="Execution and Budget Caps">
+            <section
+              className="space-y-2.5 border-t border-[var(--border)] pt-3.5"
+              aria-label="Execution and Budget Caps"
+            >
               <h3 className="text-[12.5px] font-semibold text-[var(--fg)]">
                 Session Controls &amp; Budget Caps
               </h3>
@@ -1000,7 +1563,9 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
                     className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 tabular-nums text-[12px] text-[var(--fg)]"
                   />
                   {fieldErrors.maxCostUsd && (
-                    <p className="mt-0.5 text-[11px] text-[var(--error)]">{fieldErrors.maxCostUsd}</p>
+                    <p className="mt-0.5 text-[11px] text-[var(--error)]">
+                      {fieldErrors.maxCostUsd}
+                    </p>
                   )}
                 </div>
               </div>
@@ -1044,7 +1609,10 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
             </section>
 
             {/* Section 4: Pre-run Guidance & Collapsible PartialStructuredPriors */}
-            <section className="space-y-2.5 border-t border-[var(--border)] pt-3.5" aria-label="Linguist Priors">
+            <section
+              className="space-y-2.5 border-t border-[var(--border)] pt-3.5"
+              aria-label="Linguist Priors"
+            >
               <div>
                 <label
                   htmlFor="new-run-prior-text"
@@ -1178,7 +1746,8 @@ export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated
             <div className="truncate text-[11.5px] text-[var(--fg-muted)]">
               {datasetPath ? (
                 <span>
-                  Dataset: <strong className="text-[var(--fg)]">{inspect?.dataset_id ?? datasetPath}</strong>
+                  Dataset:{" "}
+                  <strong className="text-[var(--fg)]">{inspect?.dataset_id ?? datasetPath}</strong>
                   {inspect && ` (${inspect.taxon_count}t · ${inspect.concept_count}c)`}
                 </span>
               ) : (

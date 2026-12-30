@@ -9,6 +9,7 @@ import type {
   QueuedInterventionDTO,
   RevisionDiffResponse,
   RevisionMetaDTO,
+  RunStatus,
 } from "./api";
 import type {
   BorrowingAnnotation,
@@ -56,6 +57,8 @@ export interface TreeWorkbenchProps {
   liveBoardRev?: number | null;
   /** Whether the scrubber is locked to live updates */
   isLiveLocked: boolean;
+  /** Optional active/completed run status controlling LIVE vs Latest pill on scrubber */
+  runStatus?: RunStatus;
   /** Optional list of available revision numbers */
   availableRevs?: number[];
   /** Per-rev metadata for milestone ticks, skip-focus filtering, and revert markers */

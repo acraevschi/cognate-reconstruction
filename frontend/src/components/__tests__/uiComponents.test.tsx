@@ -5,17 +5,24 @@ import { FixturesGalleryRoute } from "@/app/FixturesGalleryRoute";
 import { DatasetPreviewPanel } from "@/components/launcher/DatasetPreviewPanel";
 import { LocalDatasetPicker } from "@/components/launcher/LocalDatasetPicker";
 import { NewRunDialog } from "@/components/launcher/NewRunDialog";
+import { MethodsGuideDialog } from "@/components/shell/MethodsGuideDialog";
+import { formatRunTimestamp, RunSidebar } from "@/components/shell/RunSidebar";
 import { AgentStreamPane } from "@/components/stream/AgentStreamPane";
 import { ElapsedTimerRow } from "@/components/stream/ElapsedTimerRow";
 import {
+  CompactionDividerCard,
   FinalizeAuditCard,
   RevertWorkspaceCard,
   RunErrorCard,
 } from "@/components/stream/cards/LifecycleCards";
 import { ProseBlock } from "@/components/stream/ProseBlock";
 import { ThinkingAccordion } from "@/components/stream/cards/ThinkingAccordion";
+import { ToolCallCard } from "@/components/stream/cards/ToolCallCard";
+import { ToolDetailView } from "@/components/stream/primitives/DetailPrimitives";
 import { StreamComposer } from "@/components/stream/StreamComposer";
+import { RevisionScrubber } from "@/components/tree/RevisionScrubber";
 import { TreeWorkbench } from "@/components/tree/TreeWorkbench";
+import { WorkingBoardBar } from "@/components/workbench/WorkingBoardBar";
 import { WorkingBoardDrawer } from "@/components/workbench/WorkingBoardDrawer";
 import { apiClient } from "@/lib/apiClient";
 import {
@@ -27,7 +34,11 @@ import {
   FIXTURE_STREAM_GALLERY_ITEMS,
   FIXTURE_TAXA,
 } from "@/lib/fixtures";
-import type { DatasetInspectResponse, UIStreamItem } from "@/types/api";
+import type {
+  DatasetInspectResponse,
+  RunSummaryDTO,
+  UIStreamItem,
+} from "@/types/api";
 import type { WorkingBoard } from "@/types/workspace";
 
 describe("Strict 3-State ThinkingAccordion (§4.2)", () => {
@@ -655,24 +666,106 @@ describe("Antigravity-Clean Stream, WorkingBoard Drawer, Crash Card & Cancellabl
     });
   });
 
-  it("supports Unsloth Studio preset + Detect Models pills and preserves preset when editing model ID", async () => {
+  it("supports two-step Provider -> live model dropdown, Unsloth :8888, session API key, and keeps Gemini active when typing gemini-helium", async () => {
     vi.spyOn(apiClient, "listLocalDatasets").mockResolvedValue({ datasets: [], roots: [] });
-    const detectSpy = vi.spyOn(apiClient, "getLocalModels").mockResolvedValue({
-      ok: true,
-      api_base: "http://127.0.0.1:8000/v1",
-      models: ["mlx-community/Muse-Glimmer-1.5-30B-oQ4e", "mlx-community/Qwen3-14B"],
-      loaded_models: ["mlx-community/Muse-Glimmer-1.5-30B-oQ4e"],
-      error: null,
+    vi.spyOn(apiClient, "getProvidersStatus").mockResolvedValue({
+      internet_available: true,
+      checked_utc: "2026-12-30T18:00:00Z",
+      providers: [
+        {
+          id: "anthropic",
+          label: "Anthropic",
+          is_local: false,
+          default_api_base: "",
+          key_configured: true,
+          key_env_hint: "ANTHROPIC_API_KEY",
+          reachable: true,
+        },
+        {
+          id: "openai",
+          label: "OpenAI",
+          is_local: false,
+          default_api_base: "",
+          key_configured: false,
+          key_env_hint: "OPENAI_API_KEY",
+          reachable: true,
+        },
+        {
+          id: "gemini",
+          label: "Gemini",
+          is_local: false,
+          default_api_base: "",
+          key_configured: true,
+          key_env_hint: "GEMINI_API_KEY",
+          reachable: true,
+        },
+        {
+          id: "unsloth-studio",
+          label: "Unsloth Studio (local)",
+          is_local: true,
+          default_api_base: "http://127.0.0.1:8888/v1",
+          key_configured: false,
+          key_env_hint: "UNSLOTH_STUDIO_API_KEY",
+          reachable: true,
+        },
+        {
+          id: "lm-studio",
+          label: "LM Studio (local)",
+          is_local: true,
+          default_api_base: "http://localhost:1234/v1",
+          key_configured: false,
+          key_env_hint: "LM_STUDIO_API_KEY",
+          reachable: false,
+        },
+      ],
+    });
+    const modelsSpy = vi.spyOn(apiClient, "getProviderModels").mockImplementation(async (req) => {
+      if (req.provider === "gemini") {
+        return {
+          ok: true,
+          provider: "gemini",
+          api_base: "",
+          models: [
+            { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", loaded: null, recommended: true },
+            { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", loaded: null, recommended: false },
+          ],
+          error: null,
+        };
+      }
+      if (req.provider === "unsloth-studio") {
+        return {
+          ok: true,
+          provider: "unsloth-studio",
+          api_base: "http://127.0.0.1:8888/v1",
+          models: [
+            {
+              id: "mlx-community/Qwen3-14B",
+              label: "mlx-community/Qwen3-14B",
+              loaded: true,
+              recommended: true,
+            },
+          ],
+          error: null,
+        };
+      }
+      return {
+        ok: true,
+        provider: req.provider,
+        api_base: "",
+        models: [
+          { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", loaded: null, recommended: true },
+        ],
+        error: null,
+      };
     });
     const createSpy = vi.spyOn(apiClient, "createRun").mockResolvedValue({
-      run_id: "run-local-1",
-      run_dir: "/tmp/run-local-1",
+      run_id: "run-gemini-1",
+      run_dir: "/tmp/run-gemini-1",
       pid: 12345,
       command_preview: [],
       status: "live",
     });
 
-    // Mock dialog showModal/close for jsdom (setting open attribute so elements are accessible)
     HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
       this.setAttribute("open", "");
     });
@@ -690,28 +783,518 @@ describe("Antigravity-Clean Stream, WorkingBoard Drawer, Crash Card & Cancellabl
     );
 
     await screen.findByText(/No local datasets matched/i);
+
+    // Check Unsloth Studio uses :8888
     fireEvent.click(screen.getByRole("button", { name: /Unsloth Studio \(local\)/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Detect Models/i }));
+    await waitFor(() => {
+      expect(modelsSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: "unsloth-studio",
+          api_base: "http://127.0.0.1:8888/v1",
+        }),
+        expect.any(Object),
+      );
+    });
 
-    await screen.findByRole("button", { name: "mlx-community/Qwen3-14B" });
-    expect(detectSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        preset: "unsloth-studio",
-        apiBase: "http://127.0.0.1:8000/v1",
-      }),
-    );
+    // Switch to Gemini, type custom model ID "gemini-helium" -> MUST keep Gemini active!
+    fireEvent.click(screen.getByRole("button", { name: /^Gemini/i }));
+    await waitFor(() => {
+      expect(modelsSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: "gemini" }),
+        expect.any(Object),
+      );
+    });
 
-    fireEvent.click(screen.getByRole("button", { name: "mlx-community/Qwen3-14B" }));
+    const modelInput = screen.getByRole("combobox", { name: /Model \(Gemini\)/i });
+    fireEvent.change(modelInput, { target: { value: "gemini-helium" } });
+
+    // Gemini button stays pressed (never silently jumps to Custom!)
+    expect(screen.getByRole("button", { name: /^Gemini/i })).toHaveAttribute("aria-pressed", "true");
+
+    // Expand session key field and provide memory-only key
+    fireEvent.click(screen.getByRole("button", { name: /Session API key/i }));
+    const keyInput = screen.getByPlaceholderText(/GEMINI_API_KEY/i);
+    fireEvent.change(keyInput, { target: { value: "secret-ephemeral-key" } });
+
     fireEvent.click(screen.getByRole("button", { name: /Launch Reconstruction/i }));
 
     await waitFor(() => {
       expect(createSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          model: "mlx-community/Qwen3-14B",
-          preset: "unsloth-studio",
-          api_base: "http://127.0.0.1:8000/v1",
+          model: "gemini-helium",
+          preset: "gemini",
+          api_key: "secret-ephemeral-key",
         }),
       );
     });
+  });
+
+  it("activates Automatic Offline Mode when internet_available=false, hiding cloud providers and retrying with ?refresh=1", async () => {
+    vi.spyOn(apiClient, "listLocalDatasets").mockResolvedValue({ datasets: [], roots: [] });
+    const statusSpy = vi.spyOn(apiClient, "getProvidersStatus").mockResolvedValue({
+      internet_available: false,
+      checked_utc: "2026-12-30T18:00:00Z",
+      providers: [
+        {
+          id: "anthropic",
+          label: "Anthropic",
+          is_local: false,
+          default_api_base: "",
+          key_configured: true,
+          key_env_hint: "ANTHROPIC_API_KEY",
+          reachable: false,
+        },
+        {
+          id: "unsloth-studio",
+          label: "Unsloth Studio (local)",
+          is_local: true,
+          default_api_base: "http://127.0.0.1:8888/v1",
+          key_configured: false,
+          key_env_hint: "UNSLOTH_STUDIO_API_KEY",
+          reachable: true,
+        },
+        {
+          id: "lm-studio",
+          label: "LM Studio (local)",
+          is_local: true,
+          default_api_base: "http://localhost:1234/v1",
+          key_configured: false,
+          key_env_hint: "LM_STUDIO_API_KEY",
+          reachable: false,
+        },
+      ],
+    });
+    vi.spyOn(apiClient, "getProviderModels").mockResolvedValue({
+      ok: true,
+      provider: "unsloth-studio",
+      api_base: "http://127.0.0.1:8888/v1",
+      models: [],
+      error: null,
+    });
+
+    HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    });
+    HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+      this.removeAttribute("open");
+    });
+
+    render(<NewRunDialog open={true} onClose={() => {}} onRunCreated={() => {}} />);
+
+    await screen.findByTestId("offline-mode-banner");
+    expect(screen.getByText(/Offline mode — showing local servers only/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Unsloth Studio \(local\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /LM Studio \(local\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Custom Local Server/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Anthropic/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^OpenAI/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Gemini/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Retry connection/i }));
+    await waitFor(() => {
+      expect(statusSpy).toHaveBeenCalledWith(expect.objectContaining({ refresh: true }));
+    });
+  });
+});
+
+describe("Batch 2 Linguist-First UX (WorkingBoardBar, Compaction, Tool Formatters, Borrowings, Scrubber, RunSidebar, Methods Guide)", () => {
+  it("renders foldable sticky WorkingBoardBar with Overview progress bars & Raw Board tab", () => {
+    const onSelectEntity = vi.fn();
+    const onToggle = vi.fn();
+    const board: WorkingBoard = {
+      rev: 14,
+      dataset_id: "PROTO_MANDARIN",
+      topology_ascii: "Root(Proto_West,Proto_East)",
+      polytomy_nodes: ["Root"],
+      node_rollups: [
+        {
+          node_id: "Proto_West",
+          origin: "agent_proposed",
+          input_taxon_origin: null,
+          epistemic_badge: null,
+          proto_draft_count: 99,
+          proto_target_count: 100,
+          proto_status: "finalized",
+          forward_fit_pct: 96,
+          rule_count: 5,
+          quarantined_loan_count: 0,
+          unresolved_donor_count: 0,
+          semantic_shift_count: 0,
+          repair_count: 0,
+        },
+        {
+          node_id: "Proto_East",
+          origin: "agent_proposed",
+          input_taxon_origin: null,
+          epistemic_badge: null,
+          proto_draft_count: 85,
+          proto_target_count: 100,
+          proto_status: "draft",
+          forward_fit_pct: 88,
+          rule_count: 6,
+          quarantined_loan_count: 1,
+          unresolved_donor_count: 1,
+          semantic_shift_count: 0,
+          repair_count: 0,
+        },
+      ],
+      total_archived_clades: 1,
+      total_unresolved_donors: 1,
+      active_focus_node_ids: ["Proto_East"],
+      focused_branch_rules: { "Root->Proto_East": ["R1: p > f / #_"] },
+      focused_open_borrowings_and_shifts: ["b1: L02 ← ? (WATER)"],
+      focused_repairs_summary: [],
+      focused_open_diagnostics: ["Check palatalization residue in L04"],
+      focused_archived_clade_tombstones: ["arch1: Old_Group rejected"],
+      reverted_history_notes: [],
+      overflow_hints: [],
+      board_token_estimate: 1957,
+      context_tokens_used: 64000,
+      context_ceiling_tokens: 300000,
+      soft_compaction_watermark_tokens: 210000,
+      hard_reserve_watermark_tokens: 270000,
+      compaction_count: 0,
+    };
+
+    const { rerender } = render(
+      <WorkingBoardBar
+        board={board}
+        open={false}
+        onToggleOpen={onToggle}
+        onSelectEntity={onSelectEntity}
+      />,
+    );
+
+    expect(screen.getByText(/Focusing on Proto_East/)).toBeInTheDocument();
+    expect(screen.getByText(/1\/2 proto-nodes/)).toBeInTheDocument();
+    expect(screen.getByText(/3 open puzzles/)).toBeInTheDocument();
+    expect(screen.queryByText("Currently Working On")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Working Board/i }));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <WorkingBoardBar
+        board={board}
+        open={true}
+        onToggleOpen={onToggle}
+        onSelectEntity={onSelectEntity}
+      />,
+    );
+
+    expect(screen.getByText("Currently Working On")).toBeInTheDocument();
+    expect(screen.getByText(/99\/100 forms/)).toBeInTheDocument();
+    expect(screen.getByText(/Check palatalization residue in L04/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Proto_West" }));
+    expect(onSelectEntity).toHaveBeenCalledWith({ kind: "node", nodeId: "Proto_West" });
+
+    fireEvent.click(screen.getByRole("tab", { name: "Raw Board" }));
+    expect(screen.getByText("1,957 / 3,500 tok")).toBeInTheDocument();
+    expect(screen.getByText(/"board_token_estimate": 1957/)).toBeInTheDocument();
+  });
+
+  it("renders CompactionDividerCard as quiet collapsed divider expanding to plain-English bulleted sections + Technical JSON toggle", () => {
+    const nb = {
+      rev: 12,
+      active_hypotheses_in_flight: ["Proto_East lenition", "Tone split on voiced onsets"],
+      ruled_out_ideas: ["Rejected North-South split"],
+      open_concept_puzzles: ["WATER in L04"],
+      immediate_next_steps: ["Commit Proto_East forms"],
+    };
+    const item: UIStreamItem = {
+      ...FIXTURE_STREAM_GALLERY_ITEMS[3],
+      assistant_text: JSON.stringify(nb),
+    };
+
+    const { container } = render(<CompactionDividerCard item={item} />);
+    expect(
+      screen.getByText(/Memory summarized · 2 active hypotheses, 1 open puzzle/i),
+    ).toBeInTheDocument();
+    // Collapsed by default -> raw JSON keys must NOT be visible!
+    expect(container.textContent).not.toContain("active_hypotheses_in_flight");
+
+    fireEvent.click(screen.getByRole("button", { name: /Memory summarized/i }));
+    expect(screen.getByText("Working Summary")).toBeInTheDocument();
+    expect(screen.getByText("Ruled-Out Ideas")).toBeInTheDocument();
+    expect(screen.getByText("Open Puzzles")).toBeInTheDocument();
+    expect(screen.getByText("Next Steps")).toBeInTheDocument();
+    expect(screen.getByText("Proto_East lenition")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Technical JSON/i }));
+    expect(container.textContent).toContain('"active_hypotheses_in_flight"');
+  });
+
+  it("renders polarize & test_clade_consistency cleanly with Summary | Technical JSON toggle and ZERO raw JSON strings", () => {
+    const polarizeRes = {
+      rev: 6,
+      node_id: "Proto_East",
+      pattern_id: "P12",
+      reflexes: ["u", "ʊ", "y"],
+      outgroup_node_ids: ["L01", "L02", "L03", "L04"],
+      matched_concept_ids: ["WATER", "FIRE"],
+      candidates: [
+        {
+          candidate_segment: "u",
+          outgroup_attestation_count: 3,
+          outgroup_branch_fraction: 0.75,
+          naturalness_log_prior: -0.45,
+          paradigm_ir_supported: true,
+          combined_score: 4.3,
+        },
+        {
+          candidate_segment: "ʊ",
+          outgroup_attestation_count: 1,
+          outgroup_branch_fraction: 0.25,
+          naturalness_log_prior: -1.4,
+          paradigm_ir_supported: false,
+          combined_score: -0.65,
+        },
+      ],
+      internal_reconstruction_signals: [],
+      note: "Polarized P12 across 2 concepts with 4 outgroup branches.",
+    };
+
+    const { container: polContainer } = render(
+      <ToolDetailView toolName="polarize" args={{ node_id: "Proto_East" }} result={polarizeRes} />,
+    );
+    expect(screen.getByRole("button", { name: /Summary/i })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: /Technical JSON/i })).toBeInTheDocument();
+    expect(polContainer.textContent).not.toContain('{"candidate_segment"');
+    expect(polContainer.textContent).toContain("75%");
+    expect(polContainer.textContent).toContain("Paradigm IR ✓");
+
+    const consistencyRes = {
+      rev: 8,
+      node_id: "Proto_West",
+      member_leaves: ["L01", "L02", "L03"],
+      outgroup_leaves: ["L04", "L05"],
+      consistent_synapomorphies: [
+        {
+          pattern_id: "P4",
+          support: 7,
+          ingroup_reflexes: ["f"],
+          outgroup_reflexes: ["p"],
+          dominant_context: "word-initial",
+          is_merger_participant: true,
+          example_concepts: ["FIRE", "FISH"],
+        },
+      ],
+      consistent_witness_total: 7,
+      consistent_weighted_score: 24.5,
+      cross_branch_conflicts: [
+        {
+          pattern_id: "P19",
+          support: 2,
+          crossing_state: "kʰ",
+          crossing_taxa: ["L03", "L04"],
+          shared_conflict_states: ["k", "kʰ"],
+          example_concepts: ["BONE"],
+        },
+      ],
+      total_cross_branch_conflict_patterns: 1,
+      conflicting_witness_total: 2,
+      conflicting_weighted_score: 4.0,
+      net_weighted_score: 20.5,
+      chronology_prefix_violations: [],
+      alternative_clade_suggestions: [
+        {
+          partition: [
+            ["L03", "L04"],
+            ["L01", "L02", "L05"],
+          ],
+          net_weighted_score: 4.0,
+          summary: "(L03, L04) vs. (L01, L02, L05) resolves 2 conflicting witnesses.",
+        },
+      ],
+    };
+
+    const { container: conContainer } = render(
+      <ToolDetailView
+        toolName="test_clade_consistency"
+        args={{ node_id: "Proto_West" }}
+        result={consistencyRes}
+      />,
+    );
+    expect(conContainer.textContent).toContain("Shared innovations supporting clade");
+    expect(conContainer.textContent).toContain("Cross-branch conflicts");
+    expect(conContainer.textContent).toContain("Supporting witnesses");
+    expect(conContainer.textContent).toContain("Net support");
+    expect(conContainer.textContent).toContain("+20.5");
+    expect(conContainer.textContent).not.toContain("consistent_synapomo");
+    expect(conContainer.textContent).not.toContain("[1 items]");
+  });
+
+  it("renders BorrowingsLayer with SVG arrowheads, NO External Contact Rail, hover-only brackets, and RevisionScrubber LIVE vs Latest", () => {
+    const { container } = render(
+      <TreeWorkbench
+        snapshot={FIXTURE_SNAPSHOT_REV14}
+        latestRev={14}
+        viewRev={14}
+        isLiveLocked={true}
+        runStatus="finalized"
+        preferences={{ contactDisplayMode: "arcs" }}
+        activeTab="tree"
+        selectedEntity={null}
+      />,
+    );
+
+    // ZERO External Contact Rail or "? Unresolved" top pill
+    expect(container.querySelector(".external-contact-rail")).toBeNull();
+    expect(container.textContent).not.toContain("External Contact Rail");
+    expect(container.textContent).not.toContain("? Unresolved");
+
+    // Crisp SVG arrowhead <marker> + marker-end on curved borrowing arcs
+    expect(container.querySelector("marker#borrowing-arrow-contact")).not.toBeNull();
+    const arcPaths = container.querySelectorAll('g.contact-arcs path[marker-end^="url(#borrowing-arrow-"]');
+    expect(arcPaths.length).toBeGreaterThan(0);
+
+    // Heavy translucent timing brackets hidden by default when unhovered/unselected
+    expect(container.querySelectorAll("[data-timing-bracket]").length).toBe(0);
+
+    // External / unknown loan pill rendered plainly on branch
+    expect(container.textContent).toContain("← external / unknown (1)");
+
+    // RevisionScrubber shows calm "Latest" on finalized runs and "LIVE" ONLY on active runs
+    expect(screen.getByRole("button", { name: "Latest" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "LIVE" })).toBeNull();
+
+    const { rerender } = render(
+      <RevisionScrubber
+        viewRev={5}
+        latestRev={5}
+        isLiveLocked={true}
+        runStatus="live"
+        skipFocusOnlyRevs={true}
+        onToggleSkipFocus={() => {}}
+        onScrubRev={() => {}}
+        onOpenDiff={() => {}}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "LIVE" })).toBeInTheDocument();
+
+    rerender(
+      <RevisionScrubber
+        viewRev={5}
+        latestRev={5}
+        isLiveLocked={true}
+        runStatus="crashed"
+        skipFocusOnlyRevs={true}
+        onToggleSkipFocus={() => {}}
+        onScrubRev={() => {}}
+        onOpenDiff={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "LIVE" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Latest" }).length).toBeGreaterThan(0);
+  });
+
+  it("sorts RunSidebar chronologically newest-first with clean date labels and opens searchable MethodsGuideDialog + inline ToolCallCard ? tooltip", () => {
+    const now = new Date(2026, 11, 30, 19, 0, 0);
+    expect(formatRunTimestamp(new Date(2026, 11, 30, 17, 50, 0).toISOString(), now)).toBe(
+      "Today 17:50",
+    );
+    expect(formatRunTimestamp(new Date(2026, 11, 20, 13, 15, 0).toISOString(), now)).toBe(
+      "Dec 20 · 13:15",
+    );
+
+    const makeRun = (id: string, status: RunSummaryDTO["status"], ts: string): RunSummaryDTO => ({
+      run_id: id,
+      display_name: id,
+      run_dir: `/runs/${id}`,
+      dataset_id: "ds",
+      model_id: "gemini-2.5-pro",
+      kind: "ui_launched",
+      is_external: false,
+      read_only: false,
+      steering_unlocked: false,
+      status,
+      latest_rev: 3,
+      hydrated_snapshot_rev: 3,
+      live_board_rev: 3,
+      turn_count: 5,
+      tool_call_count: 10,
+      taxon_count: 8,
+      concept_count: 100,
+      include_paradigms: false,
+      is_hierarchical: false,
+      has_pending_ask_linguist: false,
+      created_utc: ts,
+      last_activity_utc: ts,
+      usage: {
+        provider_turn_count: 0,
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+        total_tokens: 0,
+        cost_usd: 0,
+        elapsed_seconds: 0,
+        context_tokens_used: 0,
+        context_ceiling_tokens: 0,
+        soft_compaction_watermark_tokens: 0,
+        hard_reserve_watermark_tokens: 0,
+        compaction_count: 0,
+      },
+    });
+
+    const { container } = render(
+      <RunSidebar
+        runs={[
+          makeRun("older_live", "live", "2026-12-28T10:00:00Z"),
+          makeRun("newest_finalized", "finalized", "2026-12-30T17:50:00Z"),
+          makeRun("middle_crashed", "crashed", "2026-12-29T12:00:00Z"),
+        ]}
+        runsDir="/runs"
+        activeRunId={null}
+        onSelectRun={() => {}}
+        onRefresh={() => {}}
+        onOpenNewRun={() => {}}
+      />,
+    );
+
+    const runButtons = Array.from(container.querySelectorAll("aside button")).filter((b) =>
+      ["older_live", "newest_finalized", "middle_crashed"].some((id) =>
+        b.textContent?.includes(id),
+      ),
+    );
+    expect(runButtons.map((b) => b.textContent)).toEqual([
+      expect.stringContaining("newest_finalized"),
+      expect.stringContaining("middle_crashed"),
+      expect.stringContaining("older_live"),
+    ]);
+
+    // ToolCallCard renders subtle inline ? tooltip button
+    render(
+      <ToolCallCard
+        item={{
+          ...FIXTURE_STREAM_GALLERY_ITEMS[0],
+          kind: "tool_detail",
+          tool_name: "polarize",
+          arguments: { node_id: "Proto_East" },
+          result: {},
+        }}
+        variant="clean"
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: /What does Determine Original vs\. Innovated Sound do/i }),
+    ).toBeInTheDocument();
+
+    // MethodsGuideDialog lists all 40 tools and filters by search
+    HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    });
+    HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+      this.removeAttribute("open");
+    });
+
+    render(<MethodsGuideDialog open={true} onClose={() => {}} />);
+    expect(screen.getByText(/Methods & Tools Guide/i)).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "All (40)" })).toBeInTheDocument();
+
+    const search = screen.getByLabelText("Search methods guide");
+    fireEvent.change(search, { target: { value: "polarize" } });
+    expect(screen.getByText("Determine Original vs. Innovated Sound")).toBeInTheDocument();
   });
 });

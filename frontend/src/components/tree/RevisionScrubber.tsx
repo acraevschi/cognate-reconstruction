@@ -9,7 +9,7 @@ import {
   Play,
   Radio,
 } from "lucide-react";
-import type { RevisionMetaDTO } from "@/types/api";
+import type { RevisionMetaDTO, RunStatus } from "@/types/api";
 
 export interface RevisionScrubberProps {
   viewRev: number;
@@ -17,6 +17,7 @@ export interface RevisionScrubberProps {
   hydratedSnapshotRev?: number | null;
   liveBoardRev?: number | null;
   isLiveLocked: boolean;
+  runStatus?: RunStatus;
   availableRevs?: number[];
   revisions?: RevisionMetaDTO[];
   skipFocusOnlyRevs: boolean;
@@ -36,6 +37,7 @@ export function RevisionScrubber({
   hydratedSnapshotRev,
   liveBoardRev,
   isLiveLocked,
+  runStatus,
   availableRevs,
   revisions = [],
   skipFocusOnlyRevs,
@@ -43,6 +45,8 @@ export function RevisionScrubber({
   onScrubRev,
   onOpenDiff,
 }: RevisionScrubberProps) {
+  const isActiveRun =
+    runStatus === "live" || runStatus === "waiting" || runStatus === "paused";
   const [playing, setPlaying] = useState(false);
 
   const metaByRev = useMemo(() => {
@@ -138,14 +142,14 @@ export function RevisionScrubber({
               onClick={() => onOpenDiff(viewRev, latestRev)}
               className="rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
             >
-              Compare with Live
+              {isActiveRun ? "Compare with Live" : "Compare with Latest"}
             </button>
             <button
               type="button"
               onClick={() => onScrubRev("live")}
               className="inline-flex items-center gap-1 rounded bg-[var(--accent-focus)] px-2 py-0.5 text-[11px] font-medium text-white"
             >
-              Return to Live
+              {isActiveRun ? "Return to Live" : "Return to Latest"}
             </button>
           </div>
         </div>
@@ -266,18 +270,33 @@ export function RevisionScrubber({
           <span>Skip focus</span>
         </label>
 
-        {/* Live Lock pill */}
+        {/* Live Lock / Latest pill (LIVE with dot ONLY on active live/waiting/paused runs) */}
         <button
           type="button"
           onClick={() => onScrubRev("live")}
-          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-            isLiveLocked
-              ? "bg-[var(--accent-focus-soft)] text-[var(--accent-focus)] border border-[var(--accent-focus)]/40"
-              : "border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--fg-muted)] hover:text-[var(--fg)]"
+          className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+            isActiveRun && isLiveLocked
+              ? "border border-[var(--accent-focus)]/40 bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
+              : isLiveLocked
+                ? "border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--fg-muted)]"
+                : "border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--fg-muted)] hover:text-[var(--fg)]"
           }`}
         >
-          <Radio className="h-3 w-3" />
-          <span>{isLiveLocked ? "LIVE" : "Go Live"}</span>
+          {isActiveRun ? (
+            <>
+              {isLiveLocked ? (
+                <span
+                  className="h-1.5 w-1.5 rounded-full bg-[var(--accent-focus)]"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Radio className="h-3 w-3" aria-hidden="true" />
+              )}
+              <span>{isLiveLocked ? "LIVE" : "Go Live"}</span>
+            </>
+          ) : (
+            <span>{isLiveLocked ? "Latest" : "Jump to Latest"}</span>
+          )}
         </button>
       </div>
     </div>

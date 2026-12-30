@@ -1,4 +1,5 @@
 import React, { useEffect } from "react";
+import * as Tooltip from "@radix-ui/react-tooltip";
 import { setWorkbenchAuthToken } from "@/lib/apiClient";
 import { FixturesGalleryRoute } from "./FixturesGalleryRoute";
 import { MainWorkbenchRoute } from "./MainWorkbenchRoute";
@@ -23,11 +24,12 @@ export function App() {
   }, []);
 
   const pathname = window.location.pathname;
-  if (pathname.startsWith("/tree")) {
-    return <PopoutTreeRoute />;
-  }
-  if (pathname.startsWith("/dev/fixtures")) {
-    return <FixturesGalleryRoute />;
-  }
-  return <MainWorkbenchRoute />;
+  const page = pathname.startsWith("/tree") ? (
+    <PopoutTreeRoute />
+  ) : pathname.startsWith("/dev/fixtures") ? (
+    <FixturesGalleryRoute />
+  ) : (
+    <MainWorkbenchRoute />
+  );
+  return <Tooltip.Provider delayDuration={200}>{page}</Tooltip.Provider>;
 }

@@ -2,8 +2,8 @@ import React from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import {
+  CircleHelp,
   ExternalLink,
-  LayoutList,
   Menu,
   Monitor,
   Moon,
@@ -24,13 +24,11 @@ export interface AppHeaderProps {
   latestRev: number;
   theme: ThemePreference;
   isPoppedOut: boolean;
-  boardDrawerOpen: boolean;
-  hasBoard?: boolean;
   canControlAgent: boolean;
   onToggleSidebar: () => void;
-  onToggleBoardDrawer: () => void;
   onOpenNewRun: () => void;
   onOpenCommandJump: () => void;
+  onOpenMethodsGuide: () => void;
   onChangeTheme: (pref: ThemePreference) => void;
   onPause: () => void;
   onResume: () => void;
@@ -104,13 +102,11 @@ export function AppHeader({
   latestRev,
   theme,
   isPoppedOut,
-  boardDrawerOpen,
-  hasBoard = false,
   canControlAgent,
   onToggleSidebar,
-  onToggleBoardDrawer,
   onOpenNewRun,
   onOpenCommandJump,
+  onOpenMethodsGuide,
   onChangeTheme,
   onPause,
   onResume,
@@ -200,33 +196,6 @@ export function AppHeader({
               <kbd className="font-mono text-[10px]">⌘K</kbd>
             </button>
 
-            {/* Quiet Live WorkingBoard Drawer Toggle (Shortcut: B) */}
-            <button
-              type="button"
-              onClick={onToggleBoardDrawer}
-              aria-pressed={boardDrawerOpen}
-              title="Toggle live Working Board drawer (B)"
-              className={`relative inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors ${
-                boardDrawerOpen
-                  ? "bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
-                  : "text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
-              }`}
-            >
-              <LayoutList className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Board</span>
-              {(boardDrawerOpen || hasBoard) && (
-                <span
-                  className="h-1.5 w-1.5 rounded-full"
-                  style={{
-                    background: boardDrawerOpen
-                      ? "var(--accent-focus)"
-                      : "var(--fg-subtle)",
-                    opacity: boardDrawerOpen ? 1 : 0.55,
-                  }}
-                />
-              )}
-            </button>
-
             {/* Pause / Resume & Stop (Graceful + Force Stop for UI-launched runs) */}
             {canControlAgent && (status === "live" || status === "paused" || status === "waiting") && (
               <div className="flex items-center gap-1 border-l border-[var(--border)] pl-1.5">
@@ -311,6 +280,17 @@ export function AppHeader({
             )}
           </>
         )}
+
+        {/* Quiet Methods & Tools Guide button (?) */}
+        <button
+          type="button"
+          onClick={onOpenMethodsGuide}
+          title="Methods & Tools Guide — plain-English glossary of all 40 linguistic methods"
+          aria-label="Methods Guide"
+          className="rounded border border-[var(--border)] p-1.5 text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
+        >
+          <CircleHelp className="h-3.5 w-3.5" />
+        </button>
 
         {/* Theme Switcher (Warm Archival Paper Light / Warm Carbon Dark / System) */}
         <DropdownMenu.Root>

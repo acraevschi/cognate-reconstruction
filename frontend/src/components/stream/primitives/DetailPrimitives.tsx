@@ -1,13 +1,15 @@
 /**
- * 6 Shared Structural Detail Primitives (§4.3) + ToolDetailView wrapper.
+ * Shared Linguist-First Structural Detail Primitives (§4.3) + ToolDetailView wrapper.
  *
- * Replaces 40 bespoke components with:
- * - TplDetail (Topology & Clade Card)
- * - RulDetail (Ordered Rule Diff)
- * - DrvDetail (Derivation Accuracy & Residuals)
- * - MsaDetail (IPA Alignment & Correspondence Matrix)
- * - LexDetail (Lexical, Borrowing, Morpheme, Emendation & Paradigm Card)
- * - KvDetail  (Generic Formatted KV / Paginated Table)
+ * Designed for non-technical historical linguists with optional technical JSON depth:
+ * - Toggle cleanly named `Summary | Technical JSON` (default `Summary`)
+ * - Strict `min-w-0 max-w-full overflow-x-auto` containment & wrapping so zero text
+ *   ever escapes past card borders on narrow screens
+ * - Dedicated linguist-first renderers for `polarize` (candidate proto-segment table)
+ *   and `test_clade_consistency` (plain-English metrics + expandable synapomorphies,
+ *   conflicts, and alternative groupings)
+ * - Humanized `snake_case` keys and structured nested badges/mini-tables in generic
+ *   `KV` and `MSA` renderers (zero raw JSON string dumps or mid-word truncated labels!)
  */
 
 import React, { useMemo, useState } from "react";
@@ -24,6 +26,7 @@ import {
 } from "lucide-react";
 import { IpaText } from "@/components/common/IpaText";
 import { ruleOperationGlyph, ruleTierGlyph } from "@/lib/ipa";
+import { getToolGuide } from "@/lib/toolGuide";
 import { getToolSpec, type ToolPrimitive } from "@/lib/toolTemplates";
 
 export interface DetailPrimitiveProps {
@@ -64,18 +67,58 @@ function toSegments(val: unknown): string[] | null {
   return null;
 }
 
-function formatScalar(val: unknown): string {
+const KEY_ACRONYMS: Record<string, string> = {
+  id: "ID",
+  ids: "IDs",
+  ipa: "IPA",
+  dsl: "DSL",
+  msa: "MSA",
+  ir: "IR",
+  ned: "NED",
+  rev: "Revision",
+  pct: "%",
+};
+
+/**
+ * Convert technical `snake_case` or `camelCase` keys into clean, readable English labels.
+ */
+export function humanizeKey(rawKey: string): string {
+  const spaced = rawKey
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .trim();
+  if (!spaced) return rawKey;
+  const words = spaced.split(/\s+/).map((w, idx) => {
+    const low = w.toLowerCase();
+    if (KEY_ACRONYMS[low]) return KEY_ACRONYMS[low];
+    if (idx === 0) return low.charAt(0).toUpperCase() + low.slice(1);
+    return low;
+  });
+  return words.join(" ");
+}
+
+function formatScalarText(val: unknown): string {
   if (val === null || val === undefined) return "—";
-  if (typeof val === "boolean") return val ? "true" : "false";
+  if (typeof val === "boolean") return val ? "Yes" : "No";
   if (typeof val === "number") return Number.isInteger(val) ? String(val) : val.toFixed(3);
   if (typeof val === "string") return val;
   if (Array.isArray(val)) {
+    if (val.length === 0) return "None";
     if (val.every((x) => typeof x !== "object" || x === null)) {
-      return val.map((x) => String(x)).join(", ");
+      return val.map((x) => (x === null ? "∅" : String(x))).join(", ");
     }
-    return `[${val.length} items]`;
+    return `${val.length} ${val.length === 1 ? "entry" : "entries"}`;
   }
-  return JSON.stringify(val);
+  const obj = asObj(val);
+  if (obj) {
+    const keys = Object.keys(obj);
+    if (keys.length === 0) return "None";
+    return keys
+      .slice(0, 4)
+      .map((k) => `${humanizeKey(k)}: ${formatScalarText(obj[k])}`)
+      .join(" · ");
+  }
+  return String(val);
 }
 
 function SectionHeading({ children }: { children: React.ReactNode }) {
@@ -88,6 +131,744 @@ function SectionHeading({ children }: { children: React.ReactNode }) {
 
 function EmptyNote({ children }: { children: React.ReactNode }) {
   return <div className="text-[12px] italic text-[var(--fg-subtle)]">{children}</div>;
+}
+
+/**
+ * Structured, overflow-safe value renderer for arbitrary nested objects & arrays
+ * (never dumps raw single-line JSON strings or overflows card borders).
+ */
+function StructuredValue({
+  value,
+  depth = 0,
+}: {
+  value: unknown;
+  depth?: number;
+}) {
+  const [expandedList, setExpandedList] = useState(false);
+
+  if (value === null || value === undefined) {
+    return <span className="text-[var(--fg-subtle)]">—</span>;
+  }
+  if (typeof value === "boolean") {
+    return (
+      <span
+        className={`inline-block rounded px-1.5 py-px text-[10.5px] font-medium ${
+          value
+            ? "bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
+            : "bg-[var(--surface-subtle)] text-[var(--fg-muted)]"
+        }`}
+      >
+        {value ? "Yes" : "No"}
+      </span>
+    );
+  }
+  if (typeof value === "number") {
+    return (
+      <span className="font-mono tabular-nums text-[var(--fg)]">
+        {Number.isInteger(value) ? String(value) : value.toFixed(3)}
+      </span>
+    );
+  }
+  if (typeof value === "string") {
+    return <span className="break-words text-[var(--fg)]">{value}</span>;
+  }
+
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return <span className="text-[var(--fg-subtle)]">None</span>;
+    }
+
+    const allPrimitives = value.every(
+      (item) => item === null || item === undefined || typeof item !== "object",
+    );
+    if (allPrimitives) {
+      const limit = expandedList ? value.length : 12;
+      const visible = value.slice(0, limit);
+      const remaining = value.length - visible.length;
+      return (
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
+          {visible.map((item, idx) => (
+            <span
+              key={idx}
+              className="max-w-full break-words rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-px font-mono text-[10.5px] text-[var(--fg)]"
+            >
+              {item === null || item === undefined ? "∅" : String(item)}
+            </span>
+          ))}
+          {remaining > 0 && (
+            <button
+              type="button"
+              onClick={() => setExpandedList(true)}
+              className="rounded bg-[var(--surface-subtle)] px-1.5 py-px text-[10.5px] font-medium text-[var(--accent-focus)] hover:underline"
+            >
+              +{remaining} more
+            </button>
+          )}
+        </div>
+      );
+    }
+
+    // Array of objects -> clean collapsible list / mini-table
+    const objRows = value.map((v) => asObj(v)).filter((o): o is Record<string, unknown> => o !== null);
+    if (objRows.length > 0 && depth < 2) {
+      const cols = Array.from(
+        new Set(objRows.slice(0, 8).flatMap((r) => Object.keys(r))),
+      ).slice(0, 5);
+      const limit = expandedList ? objRows.length : 6;
+      return (
+        <div className="min-w-0 max-w-full space-y-1">
+          <details className="min-w-0 max-w-full rounded border border-[var(--border)] bg-[var(--surface)]">
+            <summary className="cursor-pointer select-none px-2 py-1 text-[11px] font-medium text-[var(--fg-muted)] hover:text-[var(--fg)]">
+              Inspect {objRows.length} {objRows.length === 1 ? "item" : "items"}
+            </summary>
+            <div className="min-w-0 max-w-full overflow-x-auto border-t border-[var(--border)]">
+              <table className="w-full border-collapse text-[11px]">
+                <thead>
+                  <tr className="border-b border-[var(--border)] bg-[var(--surface-subtle)] text-left text-[10px] text-[var(--fg-subtle)]">
+                    {cols.map((col) => (
+                      <th key={col} className="whitespace-nowrap px-2 py-1 font-medium">
+                        {humanizeKey(col)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {objRows.slice(0, limit).map((row, idx) => (
+                    <tr key={idx} className="border-b border-[var(--border)] last:border-b-0">
+                      {cols.map((col) => (
+                        <td
+                          key={col}
+                          className="max-w-[200px] break-words px-2 py-1 align-top text-[var(--fg)]"
+                        >
+                          {formatScalarText(row[col])}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {objRows.length > limit && (
+                <div className="border-t border-[var(--border)] px-2 py-1">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedList(true)}
+                    className="text-[10.5px] font-medium text-[var(--accent-focus)] hover:underline"
+                  >
+                    Show all {objRows.length} items
+                  </button>
+                </div>
+              )}
+            </div>
+          </details>
+        </div>
+      );
+    }
+
+    return (
+      <span className="text-[var(--fg-muted)]">
+        {value.length} {value.length === 1 ? "entry" : "entries"}
+      </span>
+    );
+  }
+
+  // Nested object
+  const obj = asObj(value);
+  if (obj) {
+    const entries = Object.entries(obj);
+    if (entries.length === 0) {
+      return <span className="text-[var(--fg-subtle)]">None</span>;
+    }
+    if (depth >= 2) {
+      return <span className="break-words text-[var(--fg-muted)]">{formatScalarText(obj)}</span>;
+    }
+    return (
+      <div className="min-w-0 max-w-full space-y-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[11px]">
+        {entries.slice(0, 10).map(([k, v]) => (
+          <div key={k} className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            <span className="break-words text-[10.5px] font-medium text-[var(--fg-subtle)]">
+              {humanizeKey(k)}:
+            </span>
+            <div className="min-w-0 flex-1 break-words">
+              <StructuredValue value={v} depth={depth + 1} />
+            </div>
+          </div>
+        ))}
+        {entries.length > 10 && (
+          <div className="text-[10px] text-[var(--fg-subtle)]">
+            +{entries.length - 10} more fields
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return <span className="break-words">{String(value)}</span>;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Dedicated Linguist-First Renderer A: `polarize`                            */
+/* -------------------------------------------------------------------------- */
+
+function naturalnessCue(logPrior: number): string {
+  if (logPrior >= -0.6) return "Very natural";
+  if (logPrior >= -1.8) return "Plausible";
+  if (logPrior >= -3.5) return "Moderate cost";
+  return "Costly change";
+}
+
+export function PolarizeDetail({ args, result }: DetailPrimitiveProps) {
+  const res = asObj(result);
+  const a = args ?? {};
+
+  if (!res) {
+    return <KvDetail args={args} result={result} />;
+  }
+
+  const nodeId = asStr(res.node_id) ?? asStr(a.node_id);
+  const patternId = asStr(res.pattern_id) ?? asStr(a.pattern_id) ?? asStr(res.set_id);
+  const reflexes = asArr(res.reflexes ?? res.correspondence ?? a.correspondence);
+  const outgroups = asArr(res.outgroup_node_ids);
+  const matchedConcepts = asArr(res.matched_concept_ids);
+  const note = asStr(res.note);
+  const irSignals = asArr(res.internal_reconstruction_signals);
+  const rawCandidates = asArr(res.candidates);
+  const legacyNodes = asArr(res.nodes);
+
+  // Normalize candidates from WorkspacePolarizeResult OR legacy PolarizeResult
+  const normalizedCandidates = useMemo(() => {
+    if (!rawCandidates) return [];
+    return rawCandidates
+      .map((item) => {
+        const obj = asObj(item);
+        if (!obj) return null;
+        const segment =
+          asStr(obj.candidate_segment) ?? asStr(obj.segment) ?? asStr(obj.proto_segment);
+        if (!segment) return null;
+
+        // WorkspacePolarizeResult shape
+        if ("outgroup_attestation_count" in obj || "outgroup_branch_fraction" in obj) {
+          const count = asNum(obj.outgroup_attestation_count) ?? 0;
+          const frac = asNum(obj.outgroup_branch_fraction) ?? 0;
+          const nat = asNum(obj.naturalness_log_prior);
+          const combined = asNum(obj.combined_score);
+          const irSupported = obj.paradigm_ir_supported === true;
+          return {
+            segment,
+            attestationCount: count,
+            outgroupSharePct: Math.round(Math.max(0, Math.min(1, frac)) * 100),
+            naturalnessLogPrior: nat,
+            combinedScore: combined,
+            paradigmIrSupported: irSupported,
+            observedNodeIds: [] as string[],
+            reconstructedNodeIds: [] as string[],
+          };
+        }
+
+        // Legacy PolarizeResult shape
+        const obs = (asArr(obj.observed_node_ids) ?? []).map(String);
+        const rec = (asArr(obj.reconstructed_node_ids) ?? []).map(String);
+        const totalOutside = Math.max(1, legacyNodes?.length ?? obs.length + rec.length);
+        const count = obs.length + rec.length;
+        return {
+          segment,
+          attestationCount: count,
+          outgroupSharePct: Math.round((count / totalOutside) * 100),
+          naturalnessLogPrior: null,
+          combinedScore: null,
+          paradigmIrSupported: false,
+          observedNodeIds: obs,
+          reconstructedNodeIds: rec,
+        };
+      })
+      .filter((c): c is NonNullable<typeof c> => c !== null);
+  }, [rawCandidates, legacyNodes]);
+
+  return (
+    <div className="min-w-0 max-w-full space-y-3 text-[12px]" data-detail-kind="polarize">
+      {/* Scope header pills */}
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        {nodeId && (
+          <span className="rounded border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono font-medium text-[var(--fg)]">
+            {nodeId}
+          </span>
+        )}
+        {patternId && (
+          <span className="rounded border border-[var(--border)] bg-[var(--bg)] px-1.5 py-0.5 font-mono text-[var(--fg-muted)]">
+            {patternId}
+          </span>
+        )}
+        {reflexes && reflexes.length > 0 && (
+          <span className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[var(--fg)]">
+            <span className="text-[10.5px] text-[var(--fg-subtle)]">Reflexes:</span>
+            <span className="ipa-form">
+              {reflexes.map((r) => (r === null || r === undefined ? "∅" : String(r))).join(" / ")}
+            </span>
+          </span>
+        )}
+        {outgroups && outgroups.length > 0 && (
+          <span className="text-[10.5px] text-[var(--fg-subtle)]">
+            {outgroups.length} outgroup {outgroups.length === 1 ? "witness" : "witnesses"}
+          </span>
+        )}
+      </div>
+
+      {/* Candidate proto-segments table (horizontally scrollable, ZERO raw JSON strings!) */}
+      {normalizedCandidates.length > 0 ? (
+        <div className="min-w-0 max-w-full">
+          <SectionHeading>
+            Candidate Proto-Segments ({normalizedCandidates.length})
+          </SectionHeading>
+          <div className="min-w-0 max-w-full overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)]">
+            <table className="w-full min-w-[420px] border-collapse text-[11.5px]">
+              <thead>
+                <tr className="border-b border-[var(--border)] bg-[var(--surface-subtle)] text-left text-[10.5px] text-[var(--fg-subtle)]">
+                  <th className="whitespace-nowrap px-2.5 py-1.5 font-medium">Candidate</th>
+                  <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">
+                    Outgroup attestations
+                  </th>
+                  <th className="whitespace-nowrap px-2 py-1.5 font-medium">
+                    Outgroup share
+                  </th>
+                  <th className="whitespace-nowrap px-2.5 py-1.5 font-medium">
+                    Directionality &amp; support
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {normalizedCandidates.map((cand, idx) => {
+                  const isTop = idx === 0;
+                  return (
+                    <tr
+                      key={`${cand.segment}-${idx}`}
+                      className={`border-b border-[var(--border)] last:border-b-0 ${
+                        isTop ? "bg-[var(--accent-focus-soft)]/35" : ""
+                      }`}
+                    >
+                      <td className="whitespace-nowrap px-2.5 py-1.5">
+                        <div className="inline-flex items-center gap-1.5">
+                          <IpaText
+                            text={cand.segment}
+                            proto
+                            className="text-[13px] font-semibold text-[var(--fg)]"
+                          />
+                          {isTop && (
+                            <span className="rounded-full bg-[var(--accent-focus-soft)] px-1.5 py-px text-[9.5px] font-semibold text-[var(--accent-focus)]">
+                              Top
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono tabular-nums text-[var(--fg)]">
+                        {cand.attestationCount}
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-1.5">
+                        <div className="flex items-center gap-2">
+                          <div className="h-1.5 w-14 overflow-hidden rounded-full bg-[var(--surface-subtle)]">
+                            <div
+                              className="h-full rounded-full"
+                              style={{
+                                width: `${cand.outgroupSharePct}%`,
+                                backgroundColor:
+                                  cand.outgroupSharePct >= 50
+                                    ? "var(--accent-focus)"
+                                    : "var(--fg-subtle)",
+                              }}
+                            />
+                          </div>
+                          <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+                            {cand.outgroupSharePct}%
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-2.5 py-1.5 text-[11px] text-[var(--fg-muted)]">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {cand.naturalnessLogPrior !== null && (
+                            <span
+                              className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-px text-[10.5px] text-[var(--fg)]"
+                              title={`Directional naturalness log-prior: ${cand.naturalnessLogPrior.toFixed(2)}`}
+                            >
+                              {naturalnessCue(cand.naturalnessLogPrior)} (
+                              <span className="font-mono tabular-nums">
+                                {cand.naturalnessLogPrior.toFixed(2)}
+                              </span>
+                              )
+                            </span>
+                          )}
+                          {cand.paradigmIrSupported && (
+                            <span className="rounded bg-[var(--accent-focus-soft)] px-1.5 py-px text-[10px] font-semibold text-[var(--accent-focus)]">
+                              Paradigm IR ✓
+                            </span>
+                          )}
+                          {cand.combinedScore !== null && (
+                            <span className="font-mono text-[10.5px] tabular-nums text-[var(--fg-subtle)]">
+                              score {cand.combinedScore >= 0 ? "+" : ""}
+                              {cand.combinedScore.toFixed(2)}
+                            </span>
+                          )}
+                          {cand.observedNodeIds.length > 0 && (
+                            <span className="text-[10.5px]">
+                              Observed in {cand.observedNodeIds.join(", ")}
+                            </span>
+                          )}
+                          {cand.reconstructedNodeIds.length > 0 && (
+                            <span className="text-[10.5px]">
+                              Reconstructed in {cand.reconstructedNodeIds.join(", ")}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <EmptyNote>No competing candidate proto-segments were returned.</EmptyNote>
+      )}
+
+      {/* Optional Paradigm Internal Reconstruction signals */}
+      {irSignals && irSignals.length > 0 && (
+        <div className="rounded border border-[var(--accent-focus)]/35 bg-[var(--accent-focus-soft)]/50 p-2 text-[11.5px]">
+          <SectionHeading>Paradigm Alternation Signals ({irSignals.length})</SectionHeading>
+          <ul className="list-disc space-y-0.5 pl-4 text-[var(--fg)]">
+            {irSignals.slice(0, 6).map((sig, idx) => (
+              <li key={idx} className="break-words">
+                {formatScalarText(sig)}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* Linguist Note */}
+      {note && (
+        <p className="break-words rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--fg-muted)]">
+          {note}
+        </p>
+      )}
+
+      {/* Matched example concepts */}
+      {matchedConcepts && matchedConcepts.length > 0 && (
+        <div className="min-w-0">
+          <SectionHeading>Matched Concepts ({matchedConcepts.length})</SectionHeading>
+          <StructuredValue value={matchedConcepts} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Dedicated Linguist-First Renderer B: `test_clade_consistency`              */
+/* -------------------------------------------------------------------------- */
+
+function formatReflexGroup(val: unknown): string {
+  const arr = asArr(val);
+  if (!arr || arr.length === 0) return "—";
+  return arr.map((x) => (x === null || x === undefined ? "∅" : String(x))).join(" / ");
+}
+
+export function CladeConsistencyDetail({ args, result }: DetailPrimitiveProps) {
+  const res = asObj(result);
+  const a = args ?? {};
+
+  if (!res) {
+    return <KvDetail args={args} result={result} />;
+  }
+
+  const nodeId = asStr(res.node_id) ?? asStr(a.node_id) ?? "Clade";
+  const memberLeaves = (asArr(res.member_leaves) ?? []).map(String);
+  const outgroupLeaves = (asArr(res.outgroup_leaves) ?? []).map(String);
+  const synapomorphies = (asArr(res.consistent_synapomorphies) ?? [])
+    .map((x) => asObj(x))
+    .filter((x): x is Record<string, unknown> => x !== null);
+  const conflicts = (asArr(res.cross_branch_conflicts) ?? [])
+    .map((x) => asObj(x))
+    .filter((x): x is Record<string, unknown> => x !== null);
+  const totalConflictPatterns =
+    asNum(res.total_cross_branch_conflict_patterns) ?? conflicts.length;
+  const consistentWitnessTotal = asNum(res.consistent_witness_total) ?? 0;
+  const conflictingWitnessTotal = asNum(res.conflicting_witness_total) ?? 0;
+  const consistentWeighted = asNum(res.consistent_weighted_score);
+  const netWeighted = asNum(res.net_weighted_score);
+  const chronViolations = asArr(res.chronology_prefix_violations) ?? [];
+  const alternatives = (asArr(res.alternative_clade_suggestions) ?? [])
+    .map((x) => asObj(x))
+    .filter((x): x is Record<string, unknown> => x !== null);
+
+  return (
+    <div
+      className="min-w-0 max-w-full space-y-3 text-[12px]"
+      data-detail-kind="test_clade_consistency"
+    >
+      {/* Scope badge */}
+      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+        <span className="rounded border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono font-semibold text-[var(--fg)]">
+          {nodeId === "Root" ? "Whole-Tree Consistency Audit" : `Clade ${nodeId}`}
+        </span>
+        {memberLeaves.length > 0 && (
+          <span className="text-[var(--fg-muted)]">
+            {memberLeaves.length} member {memberLeaves.length === 1 ? "language" : "languages"}
+            {outgroupLeaves.length > 0 ? ` · ${outgroupLeaves.length} outside` : ""}
+          </span>
+        )}
+      </div>
+
+      {/* 4 Plain-English Linguistic Summary Metrics */}
+      <div className="grid grid-cols-2 gap-2">
+        <div className="min-w-0 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2">
+          <div className="break-words text-[10.5px] text-[var(--fg-muted)]">
+            Shared innovations supporting clade
+          </div>
+          <div className="mt-0.5 flex items-baseline gap-1.5 font-mono tabular-nums">
+            <span className="text-[15px] font-semibold text-[var(--accent-focus)]">
+              {synapomorphies.length}
+            </span>
+            {consistentWeighted !== null && (
+              <span className="text-[10.5px] text-[var(--fg-subtle)]">
+                (score {consistentWeighted.toFixed(1)})
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="min-w-0 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2">
+          <div className="break-words text-[10.5px] text-[var(--fg-muted)]">
+            Cross-branch conflicts
+          </div>
+          <div className="mt-0.5 flex items-baseline gap-1.5 font-mono tabular-nums">
+            <span
+              className={`text-[15px] font-semibold ${
+                totalConflictPatterns > 0
+                  ? "text-[var(--accent-attention)]"
+                  : "text-[var(--accent-focus)]"
+              }`}
+            >
+              {totalConflictPatterns}
+            </span>
+            {conflictingWitnessTotal > 0 && (
+              <span className="text-[10.5px] text-[var(--fg-subtle)]">
+                ({conflictingWitnessTotal} words)
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="min-w-0 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2">
+          <div className="break-words text-[10.5px] text-[var(--fg-muted)]">
+            Supporting witnesses
+          </div>
+          <div className="mt-0.5 font-mono text-[15px] font-semibold tabular-nums text-[var(--fg)]">
+            {consistentWitnessTotal}
+          </div>
+        </div>
+
+        <div className="min-w-0 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2">
+          <div className="break-words text-[10.5px] text-[var(--fg-muted)]">
+            Net support
+          </div>
+          <div
+            className={`mt-0.5 font-mono text-[15px] font-semibold tabular-nums ${
+              netWeighted !== null && netWeighted > 0
+                ? "text-[var(--accent-focus)]"
+                : netWeighted !== null && netWeighted < 0
+                  ? "text-[var(--error)]"
+                  : "text-[var(--fg)]"
+            }`}
+          >
+            {netWeighted !== null
+              ? `${netWeighted >= 0 ? "+" : ""}${netWeighted.toFixed(1)}`
+              : "—"}
+          </div>
+        </div>
+      </div>
+
+      {/* Expandable 1: Shared Innovations (Synapomorphies) */}
+      {synapomorphies.length > 0 && (
+        <details className="min-w-0 max-w-full rounded border border-[var(--border)] bg-[var(--bg)]">
+          <summary className="cursor-pointer select-none px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]/50">
+            Shared innovations supporting clade ({synapomorphies.length})
+          </summary>
+          <div className="max-h-64 divide-y divide-[var(--border)]/70 overflow-y-auto border-t border-[var(--border)]">
+            {synapomorphies.slice(0, 30).map((syn, idx) => {
+              const pid = asStr(syn.pattern_id) ?? `#${idx + 1}`;
+              const cid = asStr(syn.clade_id);
+              const support = asNum(syn.support);
+              const inRef = formatReflexGroup(syn.ingroup_reflexes);
+              const outRef = formatReflexGroup(syn.outgroup_reflexes);
+              const ctx = asStr(syn.dominant_context);
+              const examples = (asArr(syn.example_concepts) ?? []).map(String);
+              return (
+                <div key={`${pid}-${idx}`} className="min-w-0 space-y-1 px-2.5 py-2 text-[11.5px]">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded bg-[var(--accent-focus-soft)] px-1.5 py-px font-mono text-[10.5px] font-semibold text-[var(--accent-focus)]">
+                        {pid}
+                      </span>
+                      {cid && (
+                        <span className="font-mono text-[10.5px] text-[var(--fg-muted)]">
+                          {cid}
+                        </span>
+                      )}
+                      <span className="ipa-form text-[var(--fg)]">
+                        ingroup <strong>{inRef}</strong> vs. outgroup <strong>{outRef}</strong>
+                      </span>
+                    </div>
+                    {support !== null && (
+                      <span className="font-mono text-[10.5px] tabular-nums text-[var(--fg-subtle)]">
+                        {support} {support === 1 ? "word" : "words"}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--fg-muted)]">
+                    {ctx && ctx !== "anywhere" && <span>Context: {ctx}</span>}
+                    {syn.is_merger_participant === true && (
+                      <span className="rounded bg-[var(--accent-focus-soft)] px-1.5 py-px text-[10px] text-[var(--accent-focus)]">
+                        merger
+                      </span>
+                    )}
+                    {syn.is_conditioned_homoplasy_prone === true && (
+                      <span className="rounded bg-[var(--accent-attention-soft)] px-1.5 py-px text-[10px] text-[var(--accent-attention)]">
+                        parallel-change prone
+                      </span>
+                    )}
+                    {examples.length > 0 && (
+                      <span className="break-words text-[var(--fg-subtle)]">
+                        Examples: {examples.slice(0, 5).join(", ")}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+            {synapomorphies.length > 30 && (
+              <div className="px-2.5 py-1.5 text-[10.5px] text-[var(--fg-subtle)]">
+                Showing top 30 of {synapomorphies.length} shared innovations.
+              </div>
+            )}
+          </div>
+        </details>
+      )}
+
+      {/* Expandable 2: Cross-Branch Conflicts */}
+      {conflicts.length > 0 && (
+        <details className="min-w-0 max-w-full rounded border border-[var(--accent-attention)]/40 bg-[var(--bg)]">
+          <summary className="cursor-pointer select-none px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--accent-attention)] hover:bg-[var(--accent-attention-soft)]/30">
+            Cross-branch conflicts ({totalConflictPatterns})
+          </summary>
+          <div className="max-h-64 divide-y divide-[var(--border)]/70 overflow-y-auto border-t border-[var(--border)]">
+            {conflicts.map((conf, idx) => {
+              const pid = asStr(conf.pattern_id) ?? `#${idx + 1}`;
+              const cid = asStr(conf.clade_id);
+              const support = asNum(conf.support);
+              const crossingState = asStr(conf.crossing_state);
+              const crossingTaxa = (asArr(conf.crossing_taxa) ?? []).map(String);
+              const sharedStates = (asArr(conf.shared_conflict_states) ?? []).map(String);
+              const examples = (asArr(conf.example_concepts) ?? []).map(String);
+              return (
+                <div key={`${pid}-${idx}`} className="min-w-0 space-y-1 px-2.5 py-2 text-[11.5px]">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded bg-[var(--accent-attention-soft)] px-1.5 py-px font-mono text-[10.5px] font-semibold text-[var(--accent-attention)]">
+                        {pid}
+                      </span>
+                      {cid && (
+                        <span className="font-mono text-[10.5px] text-[var(--fg-muted)]">
+                          {cid}
+                        </span>
+                      )}
+                      {crossingState && (
+                        <span className="ipa-form text-[var(--fg)]">
+                          shared sound <strong>{crossingState}</strong> across{" "}
+                          <span className="font-mono text-[11px]">{crossingTaxa.join(", ")}</span>
+                        </span>
+                      )}
+                    </div>
+                    {support !== null && (
+                      <span className="font-mono text-[10.5px] tabular-nums text-[var(--fg-subtle)]">
+                        {support} {support === 1 ? "word" : "words"}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--fg-muted)]">
+                    {sharedStates.length > 0 && (
+                      <span>Competing sounds: {sharedStates.join(" / ")}</span>
+                    )}
+                    {examples.length > 0 && (
+                      <span className="break-words text-[var(--fg-subtle)]">
+                        Examples: {examples.slice(0, 5).join(", ")}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      )}
+
+      {/* Expandable 3: Alternative Groupings */}
+      {alternatives.length > 0 && (
+        <details
+          open={synapomorphies.length === 0}
+          className="min-w-0 max-w-full rounded border border-[var(--border)] bg-[var(--bg)]"
+        >
+          <summary className="cursor-pointer select-none px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]/50">
+            Alternative groupings suggested ({alternatives.length})
+          </summary>
+          <div className="divide-y divide-[var(--border)]/70 border-t border-[var(--border)]">
+            {alternatives.map((alt, idx) => {
+              const part = asArr(alt.partition);
+              const sideA = part && Array.isArray(part[0]) ? part[0].map(String) : [];
+              const sideB = part && Array.isArray(part[1]) ? part[1].map(String) : [];
+              const summary = asStr(alt.summary);
+              const score = asNum(alt.net_weighted_score) ?? asNum(alt.weighted_specificity_score);
+              return (
+                <div key={idx} className="min-w-0 space-y-1 px-2.5 py-2 text-[11.5px]">
+                  {sideA.length > 0 && sideB.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="break-words font-mono text-[11px] font-medium text-[var(--fg)]">
+                        ({sideA.join(", ")}) vs. ({sideB.join(", ")})
+                      </span>
+                      {score !== null && (
+                        <span className="rounded bg-[var(--accent-focus-soft)] px-1.5 py-px font-mono text-[10.5px] font-semibold tabular-nums text-[var(--accent-focus)]">
+                          {score >= 0 ? "+" : ""}
+                          {score.toFixed(1)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {summary && (
+                    <p className="break-words text-[11px] leading-relaxed text-[var(--fg-muted)]">
+                      {summary}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      )}
+
+      {/* Expandable 4: Chronology Prefix Violations */}
+      {chronViolations.length > 0 && (
+        <details className="min-w-0 max-w-full rounded border border-[var(--error)]/40 bg-[var(--error-soft)]/35">
+          <summary className="cursor-pointer select-none px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--error)]">
+            Chronology violations ({chronViolations.length})
+          </summary>
+          <ul className="list-disc space-y-1 border-t border-[var(--error)]/25 px-6 py-2 text-[11px] text-[var(--fg)]">
+            {chronViolations.map((v, i) => (
+              <li key={i} className="break-words">
+                {formatScalarText(v)}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -125,7 +906,7 @@ export function TplDetail({ args, result }: DetailPrimitiveProps) {
   const isolates = asArr(a.isolates ?? res?.isolates);
 
   return (
-    <div className="space-y-2.5 text-[12px]">
+    <div className="min-w-0 max-w-full space-y-2.5 text-[12px]">
       {(nodeId || parentId || archiveId) && (
         <div className="flex flex-wrap items-center gap-2">
           {nodeId && (
@@ -154,19 +935,19 @@ export function TplDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {(childrenBefore || childrenAfter) && (
-        <div>
+        <div className="min-w-0">
           <SectionHeading>Parent / Children</SectionHeading>
           <div className="space-y-1 rounded border border-[var(--border)] bg-[var(--bg)] p-2 font-mono text-[11.5px]">
             {childrenBefore && (
-              <div className="flex items-start gap-1.5 text-[var(--fg-muted)]">
+              <div className="flex items-start gap-1.5 break-words text-[var(--fg-muted)]">
                 <span className="select-none text-[var(--error)]">−</span>
-                <span>{childrenBefore.map(String).join(", ") || "∅"}</span>
+                <span className="min-w-0 break-words">{childrenBefore.map(String).join(", ") || "∅"}</span>
               </div>
             )}
             {childrenAfter && (
-              <div className="flex items-start gap-1.5 text-[var(--fg)]">
+              <div className="flex items-start gap-1.5 break-words text-[var(--fg)]">
                 <span className="select-none text-[var(--accent-focus)]">+</span>
-                <span>{childrenAfter.map(String).join(", ") || "∅"}</span>
+                <span className="min-w-0 break-words">{childrenAfter.map(String).join(", ") || "∅"}</span>
               </div>
             )}
           </div>
@@ -174,15 +955,15 @@ export function TplDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {definingRules && definingRules.length > 0 && (
-        <div>
+        <div className="min-w-0">
           <SectionHeading>Defining Rules</SectionHeading>
           <div className="flex flex-wrap gap-1">
             {definingRules.map((r, i) => (
               <span
                 key={i}
-                className="ipa-dsl rounded border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--fg)]"
+                className="ipa-dsl break-words rounded border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--fg)]"
               >
-                {typeof r === "string" ? r : formatScalar(r)}
+                {typeof r === "string" ? r : formatScalarText(r)}
               </span>
             ))}
           </div>
@@ -192,15 +973,15 @@ export function TplDetail({ args, result }: DetailPrimitiveProps) {
       {conflictSummary && (
         <div className="rounded border border-[var(--accent-attention)]/35 bg-[var(--accent-attention-soft)] p-2 text-[11.5px] text-[var(--fg)]">
           <div className="mb-0.5 flex items-center gap-1 font-medium text-[var(--accent-attention)]">
-            <AlertTriangle className="h-3.5 w-3.5" />
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>Archived Conflict Summary</span>
           </div>
-          <p className="whitespace-pre-wrap text-[var(--fg-muted)]">{conflictSummary}</p>
+          <p className="whitespace-pre-wrap break-words text-[var(--fg-muted)]">{conflictSummary}</p>
         </div>
       )}
 
       {fatClades && (
-        <div>
+        <div className="min-w-0">
           <SectionHeading>Macro-Triage Partition</SectionHeading>
           <div className="space-y-1">
             {fatClades.map((c, idx) => {
@@ -213,14 +994,14 @@ export function TplDetail({ args, result }: DetailPrimitiveProps) {
                   className="flex flex-wrap items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 font-mono text-[11px]"
                 >
                   <span className="font-semibold text-[var(--fg)]">{label}</span>
-                  <span className="text-[var(--fg-muted)]">
-                    {members ? `{${members.map(String).join(", ")}}` : formatScalar(c)}
+                  <span className="break-words text-[var(--fg-muted)]">
+                    {members ? `{${members.map(String).join(", ")}}` : formatScalarText(c)}
                   </span>
                 </div>
               );
             })}
             {isolates && isolates.length > 0 && (
-              <div className="text-[11px] text-[var(--fg-muted)]">
+              <div className="break-words text-[11px] text-[var(--fg-muted)]">
                 Isolates: <span className="font-mono">{isolates.map(String).join(", ")}</span>
               </div>
             )}
@@ -229,17 +1010,21 @@ export function TplDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {rationale && (
-        <div>
+        <div className="min-w-0">
           <SectionHeading>Rationale</SectionHeading>
-          <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--fg-muted)]">
+          <p className="whitespace-pre-wrap break-words text-[12px] leading-relaxed text-[var(--fg-muted)]">
             {rationale}
           </p>
         </div>
       )}
 
-      {!nodeId && !childrenBefore && !childrenAfter && !definingRules && !conflictSummary && !fatClades && !rationale && (
-        <KvDetail args={args} result={result} />
-      )}
+      {!nodeId &&
+        !childrenBefore &&
+        !childrenAfter &&
+        !definingRules &&
+        !conflictSummary &&
+        !fatClades &&
+        !rationale && <KvDetail args={args} result={result} />}
     </div>
   );
 }
@@ -274,7 +1059,7 @@ function normalizeRuleList(raw: unknown): NormalizedRuleRow[] {
     }
     return {
       ruleId: asStr(obj.rule_id) ?? `#${idx + 1}`,
-      dsl: asStr(obj.dsl) ?? asStr(obj.rule) ?? formatScalar(obj),
+      dsl: asStr(obj.dsl) ?? asStr(obj.rule) ?? formatScalarText(obj),
       operation: asStr(obj.operation) ?? "",
       tier: asStr(obj.tier) ?? "segmental",
       status: asStr(obj.status) ?? "active",
@@ -299,14 +1084,17 @@ export function RulDetail({ args, result }: DetailPrimitiveProps) {
     res?.after_rules ?? res?.branch_rules ?? res?.updated_rules ?? a.rules,
   );
 
-  // Compute diff tags between beforeRules and afterRules
   const taggedRows = useMemo(() => {
     if (beforeRules.length === 0 && afterRules.length === 0) return [];
     if (beforeRules.length === 0) {
       return afterRules.map((r) => ({ ...r, diffKind: "added" as const }));
     }
-    const beforeIndex = new Map(beforeRules.map((r, i) => [r.ruleId !== `#${i + 1}` ? r.ruleId : r.dsl, i]));
-    const afterKeys = new Set(afterRules.map((r, i) => (r.ruleId !== `#${i + 1}` ? r.ruleId : r.dsl)));
+    const beforeIndex = new Map(
+      beforeRules.map((r, i) => [r.ruleId !== `#${i + 1}` ? r.ruleId : r.dsl, i]),
+    );
+    const afterKeys = new Set(
+      afterRules.map((r, i) => (r.ruleId !== `#${i + 1}` ? r.ruleId : r.dsl)),
+    );
     const rows: NormalizedRuleRow[] = [];
 
     afterRules.forEach((r, idx) => {
@@ -334,7 +1122,7 @@ export function RulDetail({ args, result }: DetailPrimitiveProps) {
   const singleDsl = taggedRows.length === 0 ? asStr(a.dsl) ?? asStr(res?.dsl) : null;
 
   return (
-    <div className="space-y-2.5 text-[12px]">
+    <div className="min-w-0 max-w-full space-y-2.5 text-[12px]">
       {(edgeLabel || action) && (
         <div className="flex flex-wrap items-center gap-2">
           {edgeLabel && (
@@ -345,14 +1133,14 @@ export function RulDetail({ args, result }: DetailPrimitiveProps) {
           )}
           {action && (
             <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px] text-[var(--fg-muted)]">
-              {action}
+              {humanizeKey(action)}
             </span>
           )}
         </div>
       )}
 
       {taggedRows.length > 0 && (
-        <div className="overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)]">
+        <div className="min-w-0 max-w-full overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)]">
           <table className="w-full border-collapse text-[11.5px]">
             <tbody>
               {taggedRows.map((row, idx) => {
@@ -386,11 +1174,11 @@ export function RulDetail({ args, result }: DetailPrimitiveProps) {
                     <td className={`w-6 px-2 py-1 text-center font-mono ${markerClass}`}>
                       {marker}
                     </td>
-                    <td className="w-10 px-1 py-1 font-mono text-[10.5px] text-[var(--fg-subtle)] tabular-nums">
+                    <td className="w-10 px-1 py-1 font-mono text-[10.5px] tabular-nums text-[var(--fg-subtle)]">
                       {row.ruleId}
                     </td>
                     <td className="px-1.5 py-1">
-                      <span className="ipa-dsl text-[var(--fg)]">{row.dsl}</span>
+                      <span className="ipa-dsl break-words text-[var(--fg)]">{row.dsl}</span>
                     </td>
                     <td className="whitespace-nowrap px-2 py-1 text-right">
                       <span className="inline-flex items-center gap-1.5">
@@ -429,15 +1217,15 @@ export function RulDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {singleDsl && (
-        <div className="rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
-          <span className="ipa-dsl text-[12px] text-[var(--fg)]">{singleDsl}</span>
+        <div className="min-w-0 max-w-full overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
+          <span className="ipa-dsl break-words text-[12px] text-[var(--fg)]">{singleDsl}</span>
         </div>
       )}
 
       {rationale && (
-        <div>
+        <div className="min-w-0">
           <SectionHeading>Rationale</SectionHeading>
-          <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--fg-muted)]">
+          <p className="whitespace-pre-wrap break-words text-[12px] leading-relaxed text-[var(--fg-muted)]">
             {rationale}
           </p>
         </div>
@@ -480,19 +1268,19 @@ export function DrvDetail({ args, result }: DetailPrimitiveProps) {
   const testedDsl = asStr(a.dsl) ?? asStr(res?.dsl);
 
   return (
-    <div className="space-y-3 text-[12px]">
+    <div className="min-w-0 max-w-full space-y-3 text-[12px]">
       {testedDsl && (
-        <div className="rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1">
+        <div className="min-w-0 max-w-full overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1">
           <span className="text-[11px] text-[var(--fg-subtle)]">Rule: </span>
-          <span className="ipa-dsl text-[11.5px] text-[var(--fg)]">{testedDsl}</span>
+          <span className="ipa-dsl break-words text-[11.5px] text-[var(--fg)]">{testedDsl}</span>
         </div>
       )}
 
       {pct !== null && (
-        <div>
-          <div className="mb-1 flex items-center justify-between text-[11.5px]">
+        <div className="min-w-0">
+          <div className="mb-1 flex items-center justify-between gap-2 text-[11.5px]">
             <span className="font-medium text-[var(--fg)]">Exact-match derivation fit</span>
-            <span className="font-mono tabular-nums text-[var(--fg-muted)]">
+            <span className="shrink-0 font-mono tabular-nums text-[var(--fg-muted)]">
               {exact !== null && total !== null ? `${exact}/${total} · ` : ""}
               {pct.toFixed(1)}%
             </span>
@@ -515,14 +1303,14 @@ export function DrvDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {swapRows && swapRows.length > 0 && (
-        <div>
-          <SectionHeading>Pairwise Order-Swap Sensitivity</SectionHeading>
-          <div className="overflow-x-auto rounded border border-[var(--border)]">
+        <div className="min-w-0 max-w-full">
+          <SectionHeading>Rule-Order Sensitivity</SectionHeading>
+          <div className="min-w-0 max-w-full overflow-x-auto rounded border border-[var(--border)]">
             <table className="w-full border-collapse text-[11px]">
               <thead>
                 <tr className="border-b border-[var(--border)] bg-[var(--surface-subtle)] text-left text-[var(--fg-subtle)]">
                   <th className="px-2 py-1 font-medium">Pair</th>
-                  <th className="px-2 py-1 font-medium text-right">Δ Exact</th>
+                  <th className="px-2 py-1 text-right font-medium">Δ Exact</th>
                   <th className="px-2 py-1 font-medium">Relation</th>
                 </tr>
               </thead>
@@ -536,11 +1324,11 @@ export function DrvDetail({ args, result }: DetailPrimitiveProps) {
                   const relation = asStr(ro?.relation) ?? asStr(ro?.status) ?? "—";
                   return (
                     <tr key={i} className="border-b border-[var(--border)] last:border-b-0">
-                      <td className="ipa-dsl px-2 py-1 text-[var(--fg)]">{pair}</td>
-                      <td className="px-2 py-1 text-right font-mono tabular-nums text-[var(--fg-muted)]">
+                      <td className="ipa-dsl whitespace-nowrap px-2 py-1 text-[var(--fg)]">{pair}</td>
+                      <td className="whitespace-nowrap px-2 py-1 text-right font-mono tabular-nums text-[var(--fg-muted)]">
                         {delta !== null ? (delta > 0 ? `+${delta}` : String(delta)) : "—"}
                       </td>
-                      <td className="px-2 py-1 text-[var(--fg-muted)]">{relation}</td>
+                      <td className="break-words px-2 py-1 text-[var(--fg-muted)]">{relation}</td>
                     </tr>
                   );
                 })}
@@ -551,9 +1339,9 @@ export function DrvDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {residuals && residuals.length > 0 && (
-        <div>
+        <div className="min-w-0 max-w-full">
           <SectionHeading>Failing Residual Stems ({residuals.length})</SectionHeading>
-          <div className="max-h-56 overflow-y-auto rounded border border-[var(--border)]">
+          <div className="max-h-56 min-w-0 max-w-full overflow-auto rounded border border-[var(--border)]">
             <table className="w-full border-collapse text-[11.5px]">
               <thead>
                 <tr className="border-b border-[var(--border)] bg-[var(--surface-subtle)] text-left text-[10.5px] text-[var(--fg-subtle)]">
@@ -611,7 +1399,11 @@ export function DrvDetail({ args, result }: DetailPrimitiveProps) {
 /* 4. MSA — IPA Alignment & Correspondence Matrix                             */
 /* -------------------------------------------------------------------------- */
 
-export function MsaDetail({ args, result }: DetailPrimitiveProps) {
+export function MsaDetail({ toolName, args, result }: DetailPrimitiveProps) {
+  if (toolName === "polarize") {
+    return <PolarizeDetail toolName={toolName} args={args} result={result} />;
+  }
+
   const res = asObj(result);
 
   const correspondences = asArr(
@@ -624,7 +1416,7 @@ export function MsaDetail({ args, result }: DetailPrimitiveProps) {
   const totalCount = asNum(res?.total_target_concepts) ?? asNum(res?.total_concepts);
 
   return (
-    <div className="space-y-3 text-[12px]">
+    <div className="min-w-0 max-w-full space-y-3 text-[12px]">
       {protoCount !== null && (
         <div className="flex items-center gap-2 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[11.5px]">
           <span className="text-[var(--fg-muted)]">Proto-lexicon coverage:</span>
@@ -635,13 +1427,13 @@ export function MsaDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {rebind && (
-        <div className="rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-focus-soft)] p-2 text-[11.5px]">
+        <div className="min-w-0 max-w-full rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-focus-soft)] p-2 text-[11.5px]">
           <SectionHeading>Overlay Rebind Summary</SectionHeading>
-          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-[var(--fg)]">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[var(--fg)]">
             {Object.entries(rebind).map(([k, v]) => (
-              <span key={k}>
-                <span className="text-[var(--fg-muted)]">{k}: </span>
-                {formatScalar(v)}
+              <span key={k} className="break-words">
+                <span className="text-[var(--fg-muted)]">{humanizeKey(k)}: </span>
+                <span className="font-mono">{formatScalarText(v)}</span>
               </span>
             ))}
           </div>
@@ -649,15 +1441,15 @@ export function MsaDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {correspondences && correspondences.length > 0 && (
-        <div>
+        <div className="min-w-0 max-w-full">
           <SectionHeading>Correspondence Sets ({correspondences.length})</SectionHeading>
-          <div className="max-h-56 overflow-auto rounded border border-[var(--border)] bg-[var(--bg)]">
+          <div className="max-h-56 min-w-0 max-w-full overflow-auto rounded border border-[var(--border)] bg-[var(--bg)]">
             <table className="w-full border-collapse text-[11.5px]">
               <thead>
                 <tr className="border-b border-[var(--border)] bg-[var(--surface-subtle)] text-left text-[10.5px] text-[var(--fg-subtle)]">
                   <th className="px-2 py-1 font-medium">Set / Reflex</th>
                   <th className="px-2 py-1 font-medium">Class</th>
-                  <th className="px-2 py-1 font-medium text-right">Support</th>
+                  <th className="px-2 py-1 text-right font-medium">Support</th>
                   <th className="px-2 py-1 font-medium">Proto</th>
                 </tr>
               </thead>
@@ -667,8 +1459,11 @@ export function MsaDetail({ args, result }: DetailPrimitiveProps) {
                   const label =
                     asStr(co?.pattern) ??
                     asStr(co?.reflexes) ??
+                    (Array.isArray(co?.segments)
+                      ? co.segments.map((s) => (s === null ? "∅" : String(s))).join(" / ")
+                      : null) ??
                     asStr(co?.set_id) ??
-                    formatScalar(item);
+                    formatScalarText(item);
                   const cls =
                     asStr(co?.class_tag) ??
                     asStr(co?.tag) ??
@@ -677,7 +1472,7 @@ export function MsaDetail({ args, result }: DetailPrimitiveProps) {
                   const proto = asStr(co?.proto_segment) ?? asStr(co?.proto);
                   return (
                     <tr key={idx} className="border-b border-[var(--border)] last:border-b-0">
-                      <td className="ipa-msa whitespace-pre px-2 py-1 text-[var(--fg)]">{label}</td>
+                      <td className="ipa-msa whitespace-nowrap px-2 py-1 text-[var(--fg)]">{label}</td>
                       <td className="px-2 py-1 font-mono text-[10.5px]">
                         <span
                           className={
@@ -707,22 +1502,25 @@ export function MsaDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {alignments && alignments.length > 0 && (
-        <div>
+        <div className="min-w-0 max-w-full">
           <SectionHeading>Alignment Matrix (MSA)</SectionHeading>
-          <div className="max-h-60 overflow-auto rounded border border-[var(--border)] bg-[var(--bg)] p-2">
+          <div className="max-h-60 min-w-0 max-w-full overflow-auto rounded border border-[var(--border)] bg-[var(--bg)] p-2">
             {alignments.slice(0, 20).map((row, idx) => {
               const ro = asObj(row);
               if (!ro) {
                 return (
                   <div key={idx} className="ipa-msa whitespace-pre text-[11.5px] text-[var(--fg)]">
-                    {formatScalar(row)}
+                    {formatScalarText(row)}
                   </div>
                 );
               }
               const header = asStr(ro.concept_id) ?? asStr(ro.taxon_id) ?? asStr(ro.label);
               const matrixRows = asArr(ro.rows ?? ro.alignment ?? ro.segments);
               return (
-                <div key={idx} className="mb-2 border-b border-[var(--border)] pb-1.5 last:mb-0 last:border-b-0 last:pb-0">
+                <div
+                  key={idx}
+                  className="mb-2 border-b border-[var(--border)] pb-1.5 last:mb-0 last:border-b-0 last:pb-0"
+                >
                   {header && (
                     <div className="mb-0.5 font-mono text-[10.5px] font-semibold text-[var(--fg-muted)]">
                       {header}
@@ -750,8 +1548,8 @@ export function MsaDetail({ args, result }: DetailPrimitiveProps) {
                       })}
                     </div>
                   ) : (
-                    <div className="ipa-msa whitespace-pre text-[11.5px] text-[var(--fg)]">
-                      {formatScalar(ro)}
+                    <div className="break-words text-[11.5px] text-[var(--fg)]">
+                      <StructuredValue value={ro} />
                     </div>
                   )}
                 </div>
@@ -762,7 +1560,7 @@ export function MsaDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {beam && beam.length > 0 && (
-        <div>
+        <div className="min-w-0 max-w-full">
           <SectionHeading>Proto Beam Candidates</SectionHeading>
           <div className="space-y-1">
             {beam.slice(0, 12).map((cand, idx) => {
@@ -772,26 +1570,36 @@ export function MsaDetail({ args, result }: DetailPrimitiveProps) {
                 return (
                   <div
                     key={idx}
-                    className="flex items-center justify-between rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11.5px]"
+                    className="flex items-center justify-between gap-2 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11.5px]"
                   >
-                    {segs ? <IpaText segments={segs} proto /> : <span className="ipa-msa">{String(cand[0])}</span>}
-                    <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+                    {segs ? (
+                      <IpaText segments={segs} proto />
+                    ) : (
+                      <span className="ipa-msa break-words">{String(cand[0])}</span>
+                    )}
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
                       {score !== null ? score.toFixed(3) : String(cand[1])}
                     </span>
                   </div>
                 );
               }
               const co = asObj(cand);
-              const segs = toSegments(co?.segments ?? co?.proto_segments ?? co?.form);
-              const score = asNum(co?.score) ?? asNum(co?.log_prob);
+              const segs = toSegments(
+                co?.segments ?? co?.proto_segments ?? co?.candidate_segment ?? co?.form,
+              );
+              const score = asNum(co?.score) ?? asNum(co?.combined_score) ?? asNum(co?.log_prob);
               return (
                 <div
                   key={idx}
-                  className="flex items-center justify-between rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11.5px]"
+                  className="flex items-center justify-between gap-2 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11.5px]"
                 >
-                  {segs ? <IpaText segments={segs} proto /> : <span className="ipa-msa">{formatScalar(cand)}</span>}
+                  {segs ? (
+                    <IpaText segments={segs} proto />
+                  ) : (
+                    <span className="break-words text-[var(--fg)]">{formatScalarText(cand)}</span>
+                  )}
                   {score !== null && (
-                    <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
                       {score.toFixed(3)}
                     </span>
                   )}
@@ -817,7 +1625,6 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
   const res = asObj(result);
   const a = args ?? {};
 
-  // Borrowing fields
   const donor = asStr(a.donor) ?? asStr(res?.donor);
   const recipient = asStr(a.recipient_node_id) ?? asStr(res?.recipient_node_id) ?? asStr(a.taxon_id);
   const status = asStr(a.status) ?? asStr(res?.status);
@@ -825,7 +1632,6 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
   const beforeRule = asStr(a.before_rule) ?? asStr(res?.before_rule);
   const stratum = asStr(a.stratum_label) ?? asStr(res?.stratum_label);
 
-  // Orthography emendation fields
   const origSegs = toSegments(res?.original_segments ?? a.original_segments);
   const emendedSegs = toSegments(a.emended_segments ?? res?.emended_segments ?? a.revised_segments);
   const ruleOut1 =
@@ -836,22 +1642,18 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
   const ruleOut3 =
     asStr(a.ruling_out_borrowing_or_analogy) ?? asStr(res?.ruling_out_borrowing_or_analogy);
 
-  // Morpheme pattern fields
   const affixSegs = toSegments(a.affix_segments ?? res?.affix_segments);
   const patternKind = asStr(a.pattern_kind) ?? asStr(res?.pattern_kind);
   const affectedForms = asArr(res?.affected_form_ids ?? res?.affected_forms);
 
-  // Paradigms
   const paradigms = asArr(res?.paradigms ?? res?.tables);
-
-  // Generic IPA forms
   const rationale = asStr(a.rationale) ?? asStr(res?.rationale);
   const hasRichContent = Boolean(
     donor || origSegs || emendedSegs || affixSegs || paradigms || ruleOut1 || ruleOut2 || ruleOut3,
   );
 
   return (
-    <div className="space-y-2.5 text-[12px]">
+    <div className="min-w-0 max-w-full space-y-2.5 text-[12px]">
       {(donor || status || afterRule || beforeRule || stratum) && (
         <div className="rounded border border-[var(--accent-contact)]/35 bg-[var(--accent-contact-soft)] p-2">
           <SectionHeading>Borrowing Chronology</SectionHeading>
@@ -871,7 +1673,7 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
             )}
             {donor && (
               <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--fg)]">
-                <span>{donor}</span>
+                <span>{donor === "?" ? "external / unknown" : donor}</span>
                 <ArrowRight className="h-3 w-3 text-[var(--fg-muted)]" />
                 <span>{recipient ?? "?"}</span>
               </span>
@@ -883,16 +1685,20 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
             )}
           </div>
           {(afterRule || beforeRule) && (
-            <div className="mt-1.5 flex flex-wrap gap-3 font-mono text-[11px] text-[var(--fg-muted)]">
-              <span>after_rule: {afterRule ?? "—"}</span>
-              <span>before_rule: {beforeRule ?? "—"}</span>
+            <div className="mt-1.5 flex flex-wrap gap-3 text-[11px] text-[var(--fg-muted)]">
+              <span>
+                After rule: <code className="font-mono text-[var(--fg)]">{afterRule ?? "branch start"}</code>
+              </span>
+              <span>
+                Before rule: <code className="font-mono text-[var(--fg)]">{beforeRule ?? "branch end"}</code>
+              </span>
             </div>
           )}
         </div>
       )}
 
       {(origSegs || emendedSegs) && (
-        <div>
+        <div className="min-w-0">
           <SectionHeading>Form Diff</SectionHeading>
           <div className="flex flex-wrap items-center gap-2 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
             {origSegs && (
@@ -911,18 +1717,18 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {(ruleOut1 || ruleOut2 || ruleOut3) && (
-        <div className="space-y-1.5">
+        <div className="min-w-0 space-y-1.5">
           <SectionHeading>Ruling-Out Justifications</SectionHeading>
           <div className="space-y-1 rounded border border-[var(--border)] bg-[var(--bg)] p-2 text-[11.5px]">
-            <div>
+            <div className="break-words">
               <span className="font-medium text-[var(--fg)]">1. Untouched retention: </span>
               <span className="text-[var(--fg-muted)]">{ruleOut1 ?? "—"}</span>
             </div>
-            <div>
+            <div className="break-words">
               <span className="font-medium text-[var(--fg)]">2. Unrecognized conditioning: </span>
               <span className="text-[var(--fg-muted)]">{ruleOut2 ?? "—"}</span>
             </div>
-            <div>
+            <div className="break-words">
               <span className="font-medium text-[var(--fg)]">3. Borrowing or analogy: </span>
               <span className="text-[var(--fg-muted)]">{ruleOut3 ?? "—"}</span>
             </div>
@@ -931,7 +1737,7 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {affixSegs && (
-        <div>
+        <div className="min-w-0">
           <SectionHeading>Morpheme Pattern</SectionHeading>
           <div className="flex flex-wrap items-center gap-2 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
             {patternKind && (
@@ -950,15 +1756,20 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {paradigms && paradigms.length > 0 && (
-        <div>
+        <div className="min-w-0 max-w-full">
           <SectionHeading>Inflectional Paradigms ({paradigms.length})</SectionHeading>
           <div className="max-h-60 space-y-2 overflow-y-auto">
             {paradigms.slice(0, 8).map((p, idx) => {
               const po = asObj(p);
-              const title = [asStr(po?.variety_id), asStr(po?.concept_id)].filter(Boolean).join(" · ") || `Table ${idx + 1}`;
+              const title =
+                [asStr(po?.variety_id), asStr(po?.concept_id)].filter(Boolean).join(" · ") ||
+                `Table ${idx + 1}`;
               const cells = asArr(po?.cells);
               return (
-                <div key={idx} className="overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)]">
+                <div
+                  key={idx}
+                  className="min-w-0 max-w-full overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)]"
+                >
                   <div className="border-b border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--fg)]">
                     {title}
                   </div>
@@ -981,7 +1792,7 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
                                 )}
                               </td>
                               <td className="px-2 py-0.5">
-                                {segs ? <IpaText segments={segs} /> : formatScalar(c)}
+                                {segs ? <IpaText segments={segs} /> : formatScalarText(c)}
                               </td>
                             </tr>
                           );
@@ -1001,9 +1812,9 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
       )}
 
       {rationale && (
-        <div>
+        <div className="min-w-0">
           <SectionHeading>Rationale</SectionHeading>
-          <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--fg-muted)]">
+          <p className="whitespace-pre-wrap break-words text-[12px] leading-relaxed text-[var(--fg-muted)]">
             {rationale}
           </p>
         </div>
@@ -1015,12 +1826,19 @@ export function LexDetail({ args, result }: DetailPrimitiveProps) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 6. KV — Generic Formatted Key-Value / Paginated Table                      */
+/* 6. KV — Generic Linguist-Friendly Key-Value / Paginated Table              */
 /* -------------------------------------------------------------------------- */
 
 const PAGE_SIZE = 15;
 
-export function KvDetail({ args, result }: DetailPrimitiveProps) {
+export function KvDetail({ toolName, args, result }: DetailPrimitiveProps) {
+  if (toolName === "test_clade_consistency") {
+    return <CladeConsistencyDetail toolName={toolName} args={args} result={result} />;
+  }
+  if (toolName === "polarize") {
+    return <PolarizeDetail toolName={toolName} args={args} result={result} />;
+  }
+
   const [page, setPage] = useState(0);
 
   // Detect primary tabular array inside result
@@ -1030,7 +1848,16 @@ export function KvDetail({ args, result }: DetailPrimitiveProps) {
     }
     const resObj = asObj(result);
     if (resObj) {
-      for (const key of ["entries", "rows", "items", "forms", "records", "candidates", "conflicts"]) {
+      for (const key of [
+        "entries",
+        "rows",
+        "items",
+        "forms",
+        "records",
+        "candidates",
+        "ranked_candidates",
+        "conflicts",
+      ]) {
         const arr = asArr(resObj[key]);
         if (arr && arr.length > 0 && asObj(arr[0])) {
           return { label: key, rows: arr.map((r) => asObj(r)!) };
@@ -1078,28 +1905,34 @@ export function KvDetail({ args, result }: DetailPrimitiveProps) {
   }
 
   return (
-    <div className="space-y-2.5 text-[11.5px]">
+    <div className="min-w-0 max-w-full space-y-2.5 text-[11.5px]">
       {scalarEntries.length > 0 && (
-        <dl className="grid grid-cols-[minmax(110px,34%)_1fr] gap-x-3 gap-y-1 rounded border border-[var(--border)] bg-[var(--bg)] p-2">
-          {scalarEntries.slice(0, 18).map(([k, v]) => (
-            <React.Fragment key={k}>
-              <dt className="truncate font-mono text-[10.5px] text-[var(--fg-subtle)]" title={k}>
-                {k}
+        <dl className="min-w-0 max-w-full divide-y divide-[var(--border)]/50 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1">
+          {scalarEntries.slice(0, 20).map(([k, v]) => (
+            <div
+              key={k}
+              className="grid min-w-0 grid-cols-1 gap-x-3 gap-y-0.5 py-1.5 sm:grid-cols-[minmax(120px,36%)_minmax(0,1fr)]"
+            >
+              <dt
+                className="min-w-0 break-words text-[11px] font-medium text-[var(--fg-muted)]"
+                title={k}
+              >
+                {humanizeKey(k)}
               </dt>
-              <dd className="break-words font-mono text-[11px] text-[var(--fg)]">
-                {formatScalar(v)}
+              <dd className="min-w-0 break-words text-[11.5px] text-[var(--fg)]">
+                <StructuredValue value={v} />
               </dd>
-            </React.Fragment>
+            </div>
           ))}
         </dl>
       )}
 
       {tableData && pageRows.length > 0 && (
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
+        <div className="min-w-0 max-w-full space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--fg-subtle)]">
-              <Table2 className="h-3 w-3" />
-              {tableData.label} ({tableData.rows.length})
+              <Table2 className="h-3 w-3 shrink-0" />
+              {humanizeKey(tableData.label)} ({tableData.rows.length})
             </span>
             {totalPages > 1 && (
               <div className="inline-flex items-center gap-1 text-[10.5px] text-[var(--fg-muted)]">
@@ -1127,13 +1960,13 @@ export function KvDetail({ args, result }: DetailPrimitiveProps) {
               </div>
             )}
           </div>
-          <div className="overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)]">
+          <div className="min-w-0 max-w-full overflow-x-auto rounded border border-[var(--border)] bg-[var(--bg)]">
             <table className="w-full border-collapse text-[11px]">
               <thead>
                 <tr className="border-b border-[var(--border)] bg-[var(--surface-subtle)] text-left text-[10px] text-[var(--fg-subtle)]">
                   {columns.map((col) => (
                     <th key={col} className="whitespace-nowrap px-2 py-1 font-medium">
-                      {col}
+                      {humanizeKey(col)}
                     </th>
                   ))}
                 </tr>
@@ -1144,10 +1977,9 @@ export function KvDetail({ args, result }: DetailPrimitiveProps) {
                     {columns.map((col) => (
                       <td
                         key={col}
-                        className="max-w-[200px] truncate px-2 py-1 font-mono text-[var(--fg)]"
-                        title={formatScalar(row[col])}
+                        className="max-w-[220px] break-words px-2 py-1 align-top text-[var(--fg)]"
                       >
-                        {formatScalar(row[col])}
+                        {formatScalarText(row[col])}
                       </td>
                     ))}
                   </tr>
@@ -1162,7 +1994,7 @@ export function KvDetail({ args, result }: DetailPrimitiveProps) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Wrapper: ToolDetailView with [Formatted | Raw JSON] + truncation notice    */
+/* Wrapper: ToolDetailView with [Summary | Technical JSON] + overflow guards  */
 /* -------------------------------------------------------------------------- */
 
 export interface ToolDetailViewProps {
@@ -1173,10 +2005,16 @@ export interface ToolDetailViewProps {
   ok?: boolean | null;
   truncated?: boolean;
   originalBytes?: number | null;
-  defaultView?: "formatted" | "json";
+  defaultView?: "summary" | "formatted" | "json";
 }
 
 function renderPrimitive(primitive: ToolPrimitive, props: DetailPrimitiveProps) {
+  if (props.toolName === "polarize") {
+    return <PolarizeDetail {...props} />;
+  }
+  if (props.toolName === "test_clade_consistency") {
+    return <CladeConsistencyDetail {...props} />;
+  }
   switch (primitive) {
     case "TPL":
       return <TplDetail {...props} />;
@@ -1201,47 +2039,56 @@ export function ToolDetailView({
   ok,
   truncated = false,
   originalBytes = null,
-  defaultView = "formatted",
+  defaultView = "summary",
 }: ToolDetailViewProps) {
-  const [mode, setMode] = useState<"formatted" | "json">(defaultView);
+  const [mode, setMode] = useState<"summary" | "json">(
+    defaultView === "json" ? "json" : "summary",
+  );
   const spec = getToolSpec(toolName);
+  const guide = getToolGuide(toolName);
   const primitive: ToolPrimitive = spec?.primitive ?? "KV";
 
   const rawJson = useMemo(() => {
     try {
-      return JSON.stringify({ arguments: args ?? null, result: result ?? null, error: error ?? null }, null, 2);
+      return JSON.stringify(
+        { arguments: args ?? null, result: result ?? null, error: error ?? null },
+        null,
+        2,
+      );
     } catch {
       return String(result ?? "");
     }
   }, [args, result, error]);
 
   return (
-    <div className="space-y-2 border-t border-[var(--border)] bg-[var(--surface)] p-2.5">
-      {/* Header bar with [Formatted | Raw JSON] toggle */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--fg-subtle)]">
-          <span>{toolName}</span>
-          <span className="rounded border border-[var(--border)] bg-[var(--surface-subtle)] px-1 py-px text-[9.5px]">
-            {primitive}
+    <div className="min-w-0 max-w-full space-y-2 overflow-hidden border-t border-[var(--border)] bg-[var(--surface)] p-2.5">
+      {/* Header bar with Friendly Title + [Summary | Technical JSON] toggle */}
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-[var(--fg-subtle)]">
+          <span className="truncate font-medium text-[var(--fg)]">
+            {guide?.title ?? humanizeKey(toolName)}
           </span>
+          <code className="rounded bg-[var(--surface-subtle)] px-1 py-px font-mono text-[10px] text-[var(--fg-subtle)]">
+            {toolName}
+          </code>
         </div>
         <div
-          className="inline-flex overflow-hidden rounded border border-[var(--border)] bg-[var(--bg)] text-[10.5px]"
+          className="inline-flex shrink-0 overflow-hidden rounded border border-[var(--border)] bg-[var(--bg)] text-[10.5px]"
           role="group"
           aria-label="Detail view mode"
         >
           <button
             type="button"
-            onClick={() => setMode("formatted")}
-            aria-pressed={mode === "formatted"}
+            onClick={() => setMode("summary")}
+            aria-pressed={mode === "summary"}
             className={`inline-flex items-center gap-1 px-2 py-0.5 transition-colors ${
-              mode === "formatted"
+              mode === "summary"
                 ? "bg-[var(--surface-subtle)] font-medium text-[var(--fg)]"
                 : "text-[var(--fg-muted)] hover:text-[var(--fg)]"
             }`}
           >
             <List className="h-3 w-3" />
-            Formatted
+            Summary
           </button>
           <button
             type="button"
@@ -1254,31 +2101,33 @@ export function ToolDetailView({
             }`}
           >
             <Code2 className="h-3 w-3" />
-            Raw JSON
+            Technical JSON
           </button>
         </div>
       </div>
 
       {/* Error banner */}
       {(ok === false || error) && (
-        <div className="rounded border border-[var(--error)]/40 bg-[var(--error-soft)] p-2 text-[11.5px] text-[var(--error)]">
+        <div className="min-w-0 max-w-full rounded border border-[var(--error)]/40 bg-[var(--error-soft)] p-2 text-[11.5px] text-[var(--error)]">
           <div className="flex items-center gap-1.5 font-medium">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>Tool Error</span>
           </div>
           {error && (
-            <div className="mt-1 font-mono text-[11px] text-[var(--fg)]">
-              {asStr(error.message) ?? formatScalar(error)}
+            <div className="mt-1 break-words font-mono text-[11px] text-[var(--fg)]">
+              {asStr(error.message) ?? formatScalarText(error)}
             </div>
           )}
         </div>
       )}
 
       {/* Body */}
-      {mode === "formatted" ? (
-        renderPrimitive(primitive, { toolName, args, result })
+      {mode === "summary" ? (
+        <div className="min-w-0 max-w-full overflow-x-auto">
+          {renderPrimitive(primitive, { toolName, args, result })}
+        </div>
       ) : (
-        <pre className="ipa-msa max-h-72 overflow-auto rounded border border-[var(--border)] bg-[var(--bg)] p-2 text-[11px] leading-relaxed text-[var(--fg)]">
+        <pre className="ipa-msa max-h-72 max-w-full overflow-x-auto whitespace-pre-wrap break-words rounded border border-[var(--border)] bg-[var(--bg)] p-2 text-[11px] leading-relaxed text-[var(--fg)]">
           {rawJson}
         </pre>
       )}
@@ -1287,7 +2136,7 @@ export function ToolDetailView({
       {truncated && (
         <div className="flex items-center gap-1.5 rounded border border-[var(--accent-attention)]/35 bg-[var(--accent-attention-soft)] px-2 py-1 text-[11px] text-[var(--accent-attention)]">
           <Info className="h-3.5 w-3.5 shrink-0" />
-          <span>
+          <span className="break-words">
             Payload truncated for stream display
             {originalBytes !== null
               ? ` (original ${(originalBytes / 1024).toFixed(1)} KB)`

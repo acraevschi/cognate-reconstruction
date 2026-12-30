@@ -72,7 +72,7 @@ export function ProseBlock({ text, entityContext, onClickEntity }: ProseBlockPro
   if (!text.trim()) return null;
 
   return (
-    <div className="prose-scholarly py-1 text-[13.5px] leading-[1.62] text-[var(--fg)] [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_code]:rounded [&_code]:bg-[var(--surface-subtle)]/80 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px]">
+    <div className="prose-scholarly min-w-0 max-w-full break-words py-1 text-[13.5px] leading-[1.62] text-[var(--fg)] [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_code]:break-words [&_code]:rounded [&_code]:bg-[var(--surface-subtle)]/80 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
       <Streamdown
         components={{
           p: ({ children }) => <p>{renderLinkedChildren(children, entityContext, onClickEntity)}</p>,

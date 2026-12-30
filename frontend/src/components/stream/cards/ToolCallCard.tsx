@@ -1,8 +1,10 @@
 /**
- * Tool Call Card with Milestone `rev N` Spine & Expandable Detail (§4.3).
+ * Tool Call Card with Milestone `rev N` Spine, Inline Methods Guide `?` Tooltip,
+ * Strict Narrow-Screen Overflow Containment & Expandable Detail (§4.3).
  */
 
 import * as Accordion from "@radix-ui/react-accordion";
+import * as Tooltip from "@radix-ui/react-tooltip";
 import {
   Activity,
   AlignLeft,
@@ -11,6 +13,7 @@ import {
   BookOpen,
   CheckCircle2,
   ChevronRight,
+  CircleHelp,
   Database,
   Eye,
   FileCheck2,
@@ -27,6 +30,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { ToolDetailView } from "@/components/stream/primitives";
+import { getToolGuide } from "@/lib/toolGuide";
 import {
   extractToolDeepLink,
   formatToolOneLineSummary,
@@ -116,6 +120,53 @@ function formatDuration(seconds: number | null): string | null {
   return `${seconds.toFixed(1)}s`;
 }
 
+/**
+ * Subtle inline `?` hover tooltip showing plain-English documentation for any workspace tool.
+ */
+function ToolHelpTooltip({ toolName }: { toolName: string }) {
+  const guide = getToolGuide(toolName);
+  if (!guide) return null;
+
+  return (
+    <Tooltip.Provider delayDuration={200}>
+      <Tooltip.Root>
+        <Tooltip.Trigger asChild>
+          <button
+            type="button"
+            onClick={(e) => e.stopPropagation()}
+            aria-label={`What does ${guide.title} do?`}
+            title={`${guide.title}: ${guide.explanation}`}
+            className="inline-flex shrink-0 items-center justify-center rounded p-0.5 text-[var(--fg-subtle)] opacity-55 transition-opacity hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)] hover:opacity-100 focus-visible:opacity-100"
+          >
+            <CircleHelp className="h-3 w-3" aria-hidden="true" />
+          </button>
+        </Tooltip.Trigger>
+        <Tooltip.Portal>
+          <Tooltip.Content
+            side="top"
+            align="center"
+            sideOffset={6}
+            className="z-50 max-w-[290px] rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 text-left text-[11.5px] leading-relaxed text-[var(--fg)] shadow-lg"
+          >
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="font-semibold text-[var(--fg)]">{guide.title}</span>
+              <span className="shrink-0 rounded bg-[var(--surface-subtle)] px-1.5 py-px text-[9.5px] text-[var(--fg-subtle)]">
+                {guide.category}
+              </span>
+            </div>
+            <p className="mt-1 text-[var(--fg-muted)]">{guide.explanation}</p>
+            <p className="mt-1.5 border-t border-[var(--border)]/70 pt-1 text-[10.5px] text-[var(--fg-subtle)]">
+              <strong className="font-medium text-[var(--fg-muted)]">How to read: </strong>
+              {guide.howToRead}
+            </p>
+            <Tooltip.Arrow className="fill-[var(--border-strong)]" />
+          </Tooltip.Content>
+        </Tooltip.Portal>
+      </Tooltip.Root>
+    </Tooltip.Provider>
+  );
+}
+
 export function ToolCallCard({
   item,
   onViewOnTree,
@@ -150,7 +201,7 @@ export function ToolCallCard({
   if (variant === "clean") {
     return (
       <div
-        className={`${nested || compact ? "" : "deferred-stream-item"} ${
+        className={`min-w-0 max-w-full ${nested || compact ? "" : "deferred-stream-item"} ${
           isError && !nested ? "border-l-2 border-[var(--error)] pl-2.5" : ""
         }`}
         data-tool-name={toolName}
@@ -160,10 +211,10 @@ export function ToolCallCard({
           type="single"
           collapsible
           defaultValue={defaultExpanded ? "detail" : undefined}
-          className="border-0 bg-transparent"
+          className="min-w-0 max-w-full border-0 bg-transparent"
         >
-          <Accordion.Item value="detail" className="border-0">
-            <div className="group/row flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[var(--surface-subtle)]/50">
+          <Accordion.Item value="detail" className="min-w-0 max-w-full border-0">
+            <div className="group/row flex min-w-0 items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[var(--surface-subtle)]/50">
               <Accordion.Header className="m-0 min-w-0 flex-1">
                 <Accordion.Trigger className="group flex w-full min-w-0 items-center gap-2 py-0.5 text-left">
                   {!nested && (
@@ -216,6 +267,8 @@ export function ToolCallCard({
                 </Accordion.Trigger>
               </Accordion.Header>
 
+              <ToolHelpTooltip toolName={toolName} />
+
               {isRevert && prevRev !== null && onOpenDiff && (
                 <button
                   type="button"
@@ -243,7 +296,7 @@ export function ToolCallCard({
               )}
             </div>
 
-            <Accordion.Content className="mt-1 mb-1.5 ml-4 overflow-hidden rounded-md border border-[var(--border)]/75 bg-[var(--surface)]">
+            <Accordion.Content className="mt-1 mb-1.5 ml-2 min-w-0 max-w-full overflow-hidden rounded-md border border-[var(--border)]/75 bg-[var(--surface)] sm:ml-4">
               <ToolDetailView
                 toolName={toolName}
                 args={item.arguments}
@@ -272,7 +325,7 @@ export function ToolCallCard({
 
   return (
     <div
-      className={`flex items-stretch gap-2 ${compact ? "" : "deferred-stream-item"}`}
+      className={`flex min-w-0 max-w-full items-stretch gap-2 ${compact ? "" : "deferred-stream-item"}`}
       data-tool-name={toolName}
       data-milestone={milestone ? "true" : "false"}
     >
@@ -298,10 +351,10 @@ export function ToolCallCard({
           type="single"
           collapsible
           defaultValue={defaultExpanded ? "detail" : undefined}
-          className={`overflow-hidden rounded-md border bg-[var(--surface)] ${accentBorder}`}
+          className={`min-w-0 max-w-full overflow-hidden rounded-md border bg-[var(--surface)] ${accentBorder}`}
         >
-          <Accordion.Item value="detail" className="border-0">
-            <div className="flex items-center gap-1 pr-2">
+          <Accordion.Item value="detail" className="min-w-0 max-w-full border-0">
+            <div className="flex min-w-0 items-center gap-1 pr-2">
               <Accordion.Header className="m-0 min-w-0 flex-1">
                 <Accordion.Trigger className="group flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--surface-subtle)]">
                   <Icon
@@ -340,6 +393,8 @@ export function ToolCallCard({
                 </Accordion.Trigger>
               </Accordion.Header>
 
+              <ToolHelpTooltip toolName={toolName} />
+
               {/* Inline quick actions */}
               {isRevert && prevRev !== null && onOpenDiff && (
                 <button
@@ -366,7 +421,7 @@ export function ToolCallCard({
               )}
             </div>
 
-            <Accordion.Content>
+            <Accordion.Content className="min-w-0 max-w-full overflow-hidden">
               <ToolDetailView
                 toolName={toolName}
                 args={item.arguments}

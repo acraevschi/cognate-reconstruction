@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   computeBorrowingArcPath,
   computeBorrowingBundles,
+  describeBorrowingTiming,
+  formatBorrowingBranchPill,
 } from "@/lib/borrowingLayout";
 import {
   buildFixture28LeafSnapshot,
@@ -234,16 +236,40 @@ describe("Borrowing bundling & ALL 6 relative-chronology edge cases (§5.4)", ()
     expect(b!.warnings.some((w) => w.kind === "anachronistic_donor")).toBe(true);
   });
 
-  it("places external & unresolved donors on the External Contact Rail and generates valid Bézier arcs", () => {
-    expect(geom.externalAnchorByDonor["?"]).toBeDefined();
-    expect(geom.externalAnchorByDonor["Arabic"]).toBeDefined();
+  it("removes External Contact Rail, formats external/unknown branch pills plainly, and generates valid internal Bézier arcs", () => {
+    expect(geom.externalRailAnchors).toHaveLength(0);
+    expect(Object.keys(geom.externalAnchorByDonor)).toHaveLength(0);
 
-    for (const bundle of geom.bundles) {
-      const arc = computeBorrowingArcPath(bundle, layout, geom.externalAnchorByDonor);
-      expect(arc).not.toBeNull();
-      expect(arc!.path).not.toContain("NaN");
-      expect(arc!.strokeWidth).toBeGreaterThanOrEqual(1.25);
-      expect(arc!.strokeWidth).toBeLessThanOrEqual(2.5);
-    }
+    const unknownBundle = geom.bundles.find((b) => b.donor === "?");
+    const arabicBundle = geom.bundles.find((b) => b.donor === "Arabic");
+    const internalBundle = geom.bundles.find((b) => b.donor === "L05" && b.recipientNodeId === "N01");
+
+    expect(unknownBundle).toBeDefined();
+    expect(formatBorrowingBranchPill(unknownBundle!)).toBe("← external / unknown (1)");
+    expect(computeBorrowingArcPath(unknownBundle!, layout)).toBeNull();
+
+    expect(arabicBundle).toBeDefined();
+    expect(formatBorrowingBranchPill(arabicBundle!)).toBe("← Arabic (1)");
+    expect(computeBorrowingArcPath(arabicBundle!, layout)).toBeNull();
+
+    expect(internalBundle).toBeDefined();
+    expect(formatBorrowingBranchPill(internalBundle!)).toBe("← L05 (2)");
+    const arc = computeBorrowingArcPath(internalBundle!, layout);
+    expect(arc).not.toBeNull();
+    expect(arc!.path).not.toContain("NaN");
+    expect(arc!.strokeWidth).toBeGreaterThanOrEqual(1.25);
+    expect(arc!.strokeWidth).toBeLessThanOrEqual(2.5);
+
+    // Plain-English timing explanations
+    const edgeRules = layout.edgesByKey[internalBundle!.recipientEdgeKey!]?.rules ?? [];
+    expect(describeBorrowingTiming(internalBundle!, edgeRules)).toMatch(
+      /Entered after rule #1, before rule #2/,
+    );
+    expect(
+      describeBorrowingTiming(
+        { ...unknownBundle!, afterRule: null, beforeRule: null, warnings: [] },
+        [],
+      ),
+    ).toBe("Timing relative to sound changes: anywhere along this branch");
   });
 });

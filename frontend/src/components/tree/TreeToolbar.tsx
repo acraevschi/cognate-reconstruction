@@ -35,8 +35,8 @@ const RULE_MODE_OPTIONS: { id: RuleDisplayMode; label: string }[] = [
 ];
 
 const CONTACT_MODE_OPTIONS: { id: ContactDisplayMode; label: string }[] = [
-  { id: "markers", label: "Markers" },
-  { id: "arcs", label: "All Contact Arcs" },
+  { id: "markers", label: "Borrowing pills (arrows on hover)" },
+  { id: "arcs", label: "Show all borrowing arrows" },
 ];
 
 /**

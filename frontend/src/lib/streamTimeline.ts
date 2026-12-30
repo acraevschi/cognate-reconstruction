@@ -1,10 +1,13 @@
 /**
- * Pure Cross-Turn Exploration Episode & Antigravity-Clean Activity Folding Engine (§4.1, §4.3).
+ * Pure Cross-Turn Exploration Episode, Compaction Notebook Detection &
+ * Antigravity-Clean Activity Folding Engine (§4.1, §4.3).
  *
+ * - Detects `CompactionNotebook` JSON payloads even when emitted inside assistant prose
+ *   turns and coalesces them with adjacent compaction lifecycle events into ONE quiet,
+ *   collapsed chapter divider so raw notebook JSON NEVER dumps into the chat stream.
  * - In `clean` mode (default): folds ALL consecutive intermediate thinking (`visible` AND `opaque`)
  *   and read-only tool steps between prose paragraphs and milestones into ONE quiet, borderless
- *   collapsible summary line (`activity_group`). Standalone opaque reasoning never renders as noisy
- *   turn-by-turn boxes.
+ *   collapsible summary line (`activity_group`).
  * - In `detailed` mode: preserves full turn-by-turn `T1`/`T2` markers, `ThinkingAccordion`s,
  *   cross-turn read-only `episode` folding, and boxed `rev N` milestone spine.
  */
@@ -12,6 +15,141 @@
 import { isMilestoneTool, isToolFoldable } from "@/lib/toolTemplates";
 import type { StreamFilterMode } from "@/store/workbenchStore";
 import type { UIStreamItem } from "@/types/api";
+
+export interface ParsedCompactionNotebook {
+  rev: number | null;
+  active_hypotheses_in_flight: string[];
+  ruled_out_ideas: string[];
+  open_concept_puzzles: string[];
+  immediate_next_steps: string[];
+  raw: Record<string, unknown>;
+}
+
+const COMPACTION_NOTEBOOK_KEYS = [
+  "active_hypotheses_in_flight",
+  "ruled_out_ideas",
+  "open_concept_puzzles",
+  "immediate_next_steps",
+] as const;
+
+function normalizeStringArray(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .map((entry) => {
+      if (typeof entry === "string") return entry.trim();
+      if (entry && typeof entry === "object") {
+        const obj = entry as Record<string, unknown>;
+        const preferred =
+          obj.summary ?? obj.description ?? obj.hypothesis ?? obj.text ?? obj.step;
+        if (typeof preferred === "string" && preferred.trim()) return preferred.trim();
+        return JSON.stringify(obj);
+      }
+      return entry === null || entry === undefined ? "" : String(entry).trim();
+    })
+    .filter((s) => s.length > 0);
+}
+
+function asNotebookRecord(obj: unknown): ParsedCompactionNotebook | null {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const rec = obj as Record<string, unknown>;
+  let hits = 0;
+  for (const key of COMPACTION_NOTEBOOK_KEYS) {
+    if (key in rec && Array.isArray(rec[key])) {
+      hits += 1;
+    }
+  }
+  if (hits < 2) return null;
+  return {
+    rev: typeof rec.rev === "number" && Number.isFinite(rec.rev) ? rec.rev : null,
+    active_hypotheses_in_flight: normalizeStringArray(rec.active_hypotheses_in_flight),
+    ruled_out_ideas: normalizeStringArray(rec.ruled_out_ideas),
+    open_concept_puzzles: normalizeStringArray(rec.open_concept_puzzles),
+    immediate_next_steps: normalizeStringArray(rec.immediate_next_steps),
+    raw: rec,
+  };
+}
+
+/**
+ * Parse a `CompactionNotebook` JSON payload from either a raw object or an
+ * assistant text block (raw JSON, fenced ```json ... ``` block, or embedded JSON object).
+ */
+export function extractCompactionNotebook(
+  input: unknown,
+): ParsedCompactionNotebook | null {
+  if (!input) return null;
+
+  if (typeof input === "object" && !Array.isArray(input)) {
+    const direct = asNotebookRecord(input);
+    if (direct) return direct;
+    const obj = input as Record<string, unknown>;
+    if (obj.notebook) {
+      const nested = extractCompactionNotebook(obj.notebook);
+      if (nested) return nested;
+    }
+    if (obj.compaction_notebook) {
+      const nested = extractCompactionNotebook(obj.compaction_notebook);
+      if (nested) return nested;
+    }
+    return null;
+  }
+
+  if (typeof input !== "string") return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  // Quick pre-filter so normal linguistic prose avoids JSON.parse work
+  let keyMatches = 0;
+  for (const k of COMPACTION_NOTEBOOK_KEYS) {
+    if (trimmed.includes(`"${k}"`)) keyMatches += 1;
+  }
+  if (keyMatches < 2) return null;
+
+  const candidates: string[] = [];
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    candidates.push(trimmed);
+  }
+  const fenceRe = /```(?:json)?\s*(\{[\s\S]*?\})\s*```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(trimmed)) !== null) {
+    if (match[1]) candidates.push(match[1].trim());
+  }
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+
+  for (const rawCandidate of candidates) {
+    try {
+      const parsed = JSON.parse(rawCandidate);
+      const nb = asNotebookRecord(parsed);
+      if (nb) return nb;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+export function extractNotebookFromStreamItem(
+  item: UIStreamItem,
+): ParsedCompactionNotebook | null {
+  return (
+    extractCompactionNotebook(item.assistant_text) ??
+    extractCompactionNotebook(item.payload_excerpt) ??
+    extractCompactionNotebook(item.result) ??
+    extractCompactionNotebook(item.summary)
+  );
+}
+
+function isCompactionLifecycleItem(item: UIStreamItem): boolean {
+  return (
+    item.kind === "compaction_triggered" ||
+    item.kind === "compaction_completed" ||
+    item.kind === "compaction_prespill_paused" ||
+    item.tool_name === "compact_context"
+  );
+}
 
 export type ActivityStep =
   | { kind: "thought"; item: UIStreamItem }
@@ -44,6 +182,8 @@ export type TimelineEntry =
       kind: "compaction";
       id: string;
       item: UIStreamItem;
+      notebook?: ParsedCompactionNotebook | null;
+      mergedItems?: UIStreamItem[];
     }
   | {
       kind: "revert";
@@ -98,6 +238,46 @@ function isRejectedFinalize(item: UIStreamItem): boolean {
   }
   if (item.payload_excerpt?.accepted === false) return true;
   return false;
+}
+
+/**
+ * Push a compaction entry onto `entries`, coalescing adjacent compaction events
+ * (e.g., `compaction_triggered` + `model_turn` CompactionNotebook JSON + `compaction_completed`
+ * + `compaction_prespill_paused`) into ONE unified quiet chapter divider!
+ */
+function pushOrMergeCompaction(
+  entries: TimelineEntry[],
+  item: UIStreamItem,
+  notebook: ParsedCompactionNotebook | null,
+): void {
+  const prev = entries[entries.length - 1];
+  if (prev && prev.kind === "compaction") {
+    const mergedItems = prev.mergedItems ? [...prev.mergedItems, item] : [prev.item, item];
+    // Prefer compaction_completed / prespill_paused as primary metadata item over raw model_turn
+    const primaryItem =
+      item.kind === "compaction_prespill_paused" ||
+      (item.kind === "compaction_completed" && prev.item.kind !== "compaction_prespill_paused") ||
+      (isCompactionLifecycleItem(item) && !isCompactionLifecycleItem(prev.item))
+        ? item
+        : prev.item;
+
+    entries[entries.length - 1] = {
+      kind: "compaction",
+      id: prev.id,
+      item: primaryItem,
+      notebook: notebook ?? prev.notebook ?? null,
+      mergedItems,
+    };
+    return;
+  }
+
+  entries.push({
+    kind: "compaction",
+    id: item.item_id,
+    item,
+    notebook,
+    mergedItems: [item],
+  });
 }
 
 /**
@@ -227,15 +407,10 @@ export function buildStreamTimeline(
   };
 
   for (const item of items) {
-    // Special lifecycle items always flush active exploration episodes
-    if (
-      item.kind === "compaction_triggered" ||
-      item.kind === "compaction_completed" ||
-      item.kind === "compaction_prespill_paused" ||
-      item.tool_name === "compact_context"
-    ) {
+    // Special lifecycle compaction events (coalesced into ONE chapter divider)
+    if (isCompactionLifecycleItem(item)) {
       flushEpisode();
-      rawEntries.push({ kind: "compaction", id: item.item_id, item });
+      pushOrMergeCompaction(rawEntries, item, extractNotebookFromStreamItem(item));
       continue;
     }
 
@@ -283,9 +458,15 @@ export function buildStreamTimeline(
       continue;
     }
 
-    // Model turn: if it has NO substantive prose AND NO visible thought and only calls foldable tools,
-    // allow the exploration episode to keep spanning across turns!
+    // Model turn: intercept CompactionNotebook JSON payloads so they NEVER dump raw JSON!
     if (item.kind === "model_turn") {
+      const parsedNotebook = extractCompactionNotebook(item.assistant_text);
+      if (parsedNotebook) {
+        flushEpisode();
+        pushOrMergeCompaction(rawEntries, item, parsedNotebook);
+        continue;
+      }
+
       const hasProse = isSubstantiveProse(item.assistant_text);
       const hasVisibleOrOpaqueThought = item.thinking_state !== "none";
       const allToolCallsFoldable =
@@ -334,6 +515,7 @@ export function buildStreamTimeline(
  * Antigravity-Clean Timeline Builder:
  * Folds ALL consecutive intermediate thinking (both visible & opaque) and read-only tool steps
  * between prose paragraphs and milestones into ONE quiet borderless `activity_group`.
+ * Absorbs CompactionNotebook JSON turns seamlessly into a single collapsed chapter divider.
  */
 function buildCleanTimeline(items: readonly UIStreamItem[]): TimelineEntry[] {
   const entries: TimelineEntry[] = [];
@@ -357,15 +539,10 @@ function buildCleanTimeline(items: readonly UIStreamItem[]): TimelineEntry[] {
       continue;
     }
 
-    // Special lifecycle items always flush active activity groups
-    if (
-      item.kind === "compaction_triggered" ||
-      item.kind === "compaction_completed" ||
-      item.kind === "compaction_prespill_paused" ||
-      item.tool_name === "compact_context"
-    ) {
+    // Special lifecycle compaction events (coalesced into ONE quiet divider)
+    if (isCompactionLifecycleItem(item)) {
       flushActivity();
-      entries.push({ kind: "compaction", id: item.item_id, item });
+      pushOrMergeCompaction(entries, item, extractNotebookFromStreamItem(item));
       continue;
     }
 
@@ -412,8 +589,15 @@ function buildCleanTimeline(items: readonly UIStreamItem[]): TimelineEntry[] {
       continue;
     }
 
-    // Model turn: fold intermediate thinking seamlessly; emit prose cleanly
+    // Model turn: intercept CompactionNotebook JSON turns, fold intermediate thinking, emit prose
     if (item.kind === "model_turn") {
+      const parsedNotebook = extractCompactionNotebook(item.assistant_text);
+      if (parsedNotebook) {
+        flushActivity();
+        pushOrMergeCompaction(entries, item, parsedNotebook);
+        continue;
+      }
+
       const hasText = Boolean(item.assistant_text?.trim());
       const hasThinking = item.thinking_state !== "none";
 

@@ -2,7 +2,12 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { shouldAcceptPopoutMessage } from "@/lib/broadcastSync";
 import { buildAll40ToolFixtureItems, FIXTURE_SNAPSHOT_REV0 } from "@/lib/fixtures";
 import { parseSseFrames } from "@/lib/sseClient";
-import { buildStreamTimeline, hasHitlTimelineItems } from "@/lib/streamTimeline";
+import {
+  buildStreamTimeline,
+  extractCompactionNotebook,
+  hasHitlTimelineItems,
+} from "@/lib/streamTimeline";
+import { TOOL_GUIDE, TOOL_GUIDE_CATEGORIES } from "@/lib/toolGuide";
 import {
   formatToolOneLineSummary,
   isMilestoneTool,
@@ -75,6 +80,78 @@ describe("40 Declarative Tool Templates (§4.3)", () => {
     expect(isMilestoneTool("revert_workspace")).toBe(true);
     expect(isMilestoneTool("set_board_focus")).toBe(false);
     expect(isMilestoneTool("get_alignments")).toBe(false);
+  });
+
+  it("documents all 40 workspace tools in plain-English TOOL_GUIDE across the 7 linguist categories", () => {
+    const registryNames = Object.keys(TOOL_REGISTRY).sort();
+    const guideNames = Object.keys(TOOL_GUIDE).sort();
+    expect(guideNames).toHaveLength(40);
+    expect(guideNames).toEqual(registryNames);
+
+    const validCategories = new Set<string>(TOOL_GUIDE_CATEGORIES);
+    for (const name of guideNames) {
+      const entry = TOOL_GUIDE[name];
+      expect(entry.title.trim().length).toBeGreaterThan(3);
+      expect(validCategories.has(entry.category)).toBe(true);
+      expect(entry.explanation.trim().length).toBeGreaterThan(15);
+      expect(entry.howToRead.trim().length).toBeGreaterThan(10);
+    }
+  });
+});
+
+describe("CompactionNotebook JSON detection & coalescing", () => {
+  it("detects raw and fenced CompactionNotebook JSON in assistant turns and coalesces into ONE compaction divider", () => {
+    const notebookJson = JSON.stringify({
+      rev: 12,
+      active_hypotheses_in_flight: [
+        "Proto_East shares *p > f lenition",
+        "Checking *t palatalization in L03",
+        "Comparing vowel harmony triggers",
+      ],
+      ruled_out_ideas: ["Rejected (L01, L06) grouping due to 9 conflicts"],
+      open_concept_puzzles: ["WATER in L04", "SUN in L06"],
+      immediate_next_steps: ["Verify Proto_East forward cascade"],
+    });
+
+    const parsed = extractCompactionNotebook(`\`\`\`json\n${notebookJson}\n\`\`\``);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.active_hypotheses_in_flight).toHaveLength(3);
+    expect(parsed!.open_concept_puzzles).toHaveLength(2);
+
+    const items: UIStreamItem[] = [
+      makeToolItem({
+        item_id: "c-trig",
+        kind: "compaction_triggered",
+        tool_name: null,
+        rev: 12,
+        payload_excerpt: { tokens_before: 185000 },
+      }),
+      makeToolItem({
+        item_id: "c-turn",
+        kind: "model_turn",
+        tool_name: null,
+        rev: 12,
+        assistant_text: notebookJson,
+      }),
+      makeToolItem({
+        item_id: "c-done",
+        kind: "compaction_completed",
+        tool_name: null,
+        rev: 12,
+        payload_excerpt: { tokens_after: 14000 },
+      }),
+    ];
+
+    for (const mode of ["clean", "detailed"] as const) {
+      const timeline = buildStreamTimeline(items, { filter: mode });
+      expect(timeline).toHaveLength(1);
+      expect(timeline[0].kind).toBe("compaction");
+      if (timeline[0].kind === "compaction") {
+        expect(timeline[0].notebook?.active_hypotheses_in_flight).toHaveLength(3);
+        expect(timeline[0].notebook?.open_concept_puzzles).toHaveLength(2);
+        expect(timeline[0].mergedItems).toHaveLength(3);
+      }
+    }
   });
 });
 
