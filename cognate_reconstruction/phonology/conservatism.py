@@ -125,6 +125,12 @@ def _is_front_vowel_seg(tok: str) -> bool:
     )
 
 
+def _is_low_vowel_seg(tok: str) -> bool:
+    return bool(tok) and tok != "#" and is_vowel_segment(tok) and segment_matches_builtin_class(
+        tok, "LOW_VOWEL"
+    )
+
+
 def _is_round_vowel_seg(tok: str) -> bool:
     return bool(tok) and tok != "#" and is_vowel_segment(tok) and segment_matches_builtin_class(
         tok, "ROUND_VOWEL"
@@ -313,6 +319,8 @@ def _build_taxon_segment_env_profiles(
             ] += 1
             p["left_front"]["V_front" if _is_front_vowel_seg(ltok) else "other"] += 1
             p["right_front"]["V_front" if _is_front_vowel_seg(rtok) else "other"] += 1
+            p["left_low"]["V_low" if _is_low_vowel_seg(ltok) else "other"] += 1
+            p["right_low"]["V_low" if _is_low_vowel_seg(rtok) else "other"] += 1
             p["left_nasal"]["N" if _is_nasal_seg(ltok) else "other"] += 1
             p["right_nasal"]["N" if _is_nasal_seg(rtok) else "other"] += 1
             p["intervocalic"][
@@ -376,6 +384,8 @@ def _is_conditioned_split_in_taxon(
         ("left_coarse", ("C", "V", "#")),
         ("right_front", ("V_front",)),
         ("left_front", ("V_front",)),
+        ("right_low", ("V_low",)),
+        ("left_low", ("V_low",)),
         ("intervocalic", ("V_V",)),
     ]
     if is_vowel_segment(seg1) and is_vowel_segment(seg2):
@@ -396,17 +406,19 @@ def _is_conditioned_split_in_taxon(
             continue
         t1 = sum(c1.values())
         t2 = sum(c2.values())
-        if t1 < min_n or t2 < min_n:
+        is_low_view = vname in {"right_low", "left_low"}
+        req_min_n = max(min_n, 3) if is_low_view else min_n
+        if t1 < req_min_n or t2 < req_min_n:
             continue
         for cat in cats:
             a_in = c1.get(cat, 0)
             b_in = c2.get(cat, 0)
             tvd = abs((a_in / float(t1)) - (b_in / float(t2)))
-            if allow_complete_comp and tvd >= 0.90 and min(t1, t2) >= 2:
+            if not is_low_view and allow_complete_comp and tvd >= 0.90 and min(t1, t2) >= 2:
                 return True
             if tvd >= tvd_thresh:
                 p_val = _fisher_exact_2x2(a_in, t1 - a_in, b_in, t2 - b_in)
-                if p_val < p_thresh:
+                if p_val < (min(p_thresh, 0.02) if is_low_view else p_thresh):
                     return True
     return False
 
@@ -1095,7 +1107,7 @@ def compute_child_conservatism_reports(
         dst_prof: dict[str, Counter[str]], src_prof: Mapping[str, Counter[str]]
     ) -> None:
         for vn, cnt in src_prof.items():
-            dst_prof[vn].update(cnt)
+            dst_prof.setdefault(vn, Counter()).update(cnt)
 
     for tid in ordered_taxa:
         raw_counts = seg_counts_by_taxon[tid]
@@ -1205,7 +1217,12 @@ def compute_child_conservatism_reports(
                             split_candidates_by_taxon[tid].get(seg, ()),
                             key=lambda p: (-raw_counts.get(p, 0), p),
                         ):
-                            if partner in eff_counts and partner != seg and partner not in candidate_bases:
+                            if (
+                                partner in eff_counts
+                                and partner != seg
+                                and partner not in candidate_bases
+                                and is_vowel_segment(partner) == is_vowel_segment(seg)
+                            ):
                                 candidate_bases.append(partner)
                 elif unitary_base is not None and unitary_base in eff_counts:
                     candidate_bases.append(unitary_base)

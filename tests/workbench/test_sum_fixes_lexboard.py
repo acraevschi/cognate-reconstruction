@@ -939,15 +939,27 @@ def test_finalize_post_repair_structural_only_loophole_regression_and_provenance
     )
     assert a_adv.evidence.get("downgraded_post_repair") is True
 
-    # Attempt #3 still downgrades unconditionally (deadlock escape) with provenance tag!
+    # Attempt #3 blocks strict regression vs Attempt #1 baseline (0.40 -> 0.10 on Root->B)!
     r3 = finalize_reconstruction(
-        FinalizeReconstructionArgs(rationale="Attempt #3 deadlock escape."),
+        FinalizeReconstructionArgs(rationale="Attempt #3 with strictly regressed Root->B still blocking."),
         ctx_reg,
         "reg-3",
     )
-    assert r3.accepted is True
-    b_adv = next(a for a in r3.advisory_warnings if a.edge_key == "Root->B")
+    assert r3.accepted is False
+    assert [d.edge_key for d in r3.blocking_defects] == ["Root->B"]
+
+    # Attempt #4 escapes deadlock while recording regressed_downgraded_edges provenance!
+    r4 = finalize_reconstruction(
+        FinalizeReconstructionArgs(rationale="Attempt #4 deadlock escape with regression audit provenance."),
+        ctx_reg,
+        "reg-4",
+    )
+    assert r4.accepted is True
+    assert r4.substance_v2_report.regressed_downgraded_edges == ("Root->B",)
+    assert r4.substance_v2_report.downgraded_post_repair_count == 2
+    b_adv = next(a for a in r4.advisory_warnings if a.edge_key == "Root->B")
     assert b_adv.evidence.get("downgraded_post_repair") is True
+    assert b_adv.evidence.get("regressed_vs_baseline") is True
 
 
 # =============================================================================

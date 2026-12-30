@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
+import os
 import re
+import warnings
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
@@ -88,6 +91,43 @@ _ANTHROPIC_ADAPTIVE_4_6_MARKERS = (
 # legacy checkpoint). LiteLLM does not inject this automatically, so the adapter
 # emits it on tool_calls[0] of an unsigned Gemini assistant turn.
 GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    "0.0.0.0",
+})
+_LOCAL_ZERO_COST_ROUTES: frozenset[str] = frozenset({
+    "ollama",
+    "ollama_chat",
+    "vllm",
+    "hosted_vllm",
+    "lm_studio",
+    "llamacpp",
+    "sglang",
+})
+_LITELLM_QUIET_LOGGERS: tuple[str, ...] = (
+    "LiteLLM",
+    "LiteLLM Router",
+    "LiteLLM Proxy",
+)
+
+
+def _configure_litellm_runtime_quiet(litellm_module: Any | None = None) -> None:
+    """Idempotently quiet noisy LiteLLM banners, INFO logs, and Pydantic serializer warnings."""
+    if litellm_module is None:
+        import litellm as litellm_module
+    litellm_module.suppress_debug_info = True
+    if not os.environ.get("LITELLM_LOG"):
+        for logger_name in _LITELLM_QUIET_LOGGERS:
+            logging.getLogger(logger_name).setLevel(logging.WARNING)
+    warnings.filterwarnings(
+        "ignore",
+        category=UserWarning,
+        module=r"^pydantic\.",
+        message=r"(?s).*PydanticSerializationUnexpectedValue.*",
+    )
 
 
 def _model_route_and_name(model: str) -> tuple[str, str]:
@@ -1067,16 +1107,39 @@ class LiteLLMProvider:
         return options
 
     def _is_loopback_endpoint(self) -> bool:
-        """Return True iff `api_base` parses to an explicit loopback host."""
-        raw_base = self.completion_kwargs.get("api_base")
-        if not isinstance(raw_base, str) or not raw_base.strip():
-            return False
-        try:
-            parsed = urlparse(raw_base.strip())
-        except ValueError:
-            return False
-        host = (parsed.hostname or "").strip().lower()
-        return host in {"127.0.0.1", "localhost", "::1"}
+        """Return True iff `api_base` or `base_url` parses to an explicit loopback/local host."""
+        for key in ("api_base", "base_url"):
+            raw_base = self.completion_kwargs.get(key)
+            if not isinstance(raw_base, str) or not raw_base.strip():
+                continue
+            candidate = raw_base.strip()
+            try:
+                parsed = urlparse(
+                    candidate if "://" in candidate else f"http://{candidate}"
+                )
+            except ValueError:
+                continue
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if host in _LOOPBACK_HOSTS or (
+                host.endswith(".local") and len(host) > len(".local")
+            ):
+                return True
+        return False
+
+    def _is_zero_cost_local_endpoint(self, hidden: object = None) -> bool:
+        """Return True when the endpoint is local/self-hosted so $0.00 cost is genuine."""
+        if self._is_loopback_endpoint():
+            return True
+        model_route = self.model.partition("/")[0].strip().lower()
+        if model_route in _LOCAL_ZERO_COST_ROUTES:
+            return True
+        custom_provider = _value(hidden, "custom_llm_provider")
+        if (
+            isinstance(custom_provider, str)
+            and custom_provider.strip().lower() in _LOCAL_ZERO_COST_ROUTES
+        ):
+            return True
+        return False
 
     def complete(
         self,
@@ -1092,6 +1155,7 @@ class LiteLLMProvider:
             try:
                 import litellm
                 from litellm import completion
+                _configure_litellm_runtime_quiet(litellm)
                 if litellm.num_retries:
                     raise ProviderError("global LiteLLM retries must be disabled", metadata=ProviderFailureMetadata(kind=ProviderFailureKind.AUTH))
             except ImportError as error:  # pragma: no cover - environment dependent
@@ -1218,6 +1282,17 @@ class LiteLLMProvider:
         response_cost = _value(hidden, "response_cost")
         reported_cost = float(response_cost) if response_cost is not None else None
         cost, cost_source = reported_cost, ("provider_reported" if reported_cost is not None else None)
+        nonzero_tokens = (int(prompt_tokens or 0) + int(completion_tokens or 0)) > 0
+        if (
+            self.price is None
+            and reported_cost == 0.0
+            and nonzero_tokens
+            and not self._is_zero_cost_local_endpoint(hidden)
+        ):
+            # Cloud model returned $0.00 for non-zero token usage without an explicit
+            # price table (e.g. model absent from LiteLLM's cost map). Preserve
+            # provider_reported_cost_usd=0.0 for provenance but treat cost as unknown.
+            cost, cost_source = None, None
         if self.price is not None:
             table_cost = priced_cost(
                 self.price,
@@ -1226,9 +1301,16 @@ class LiteLLMProvider:
                 int(cached_tokens) if cached_tokens is not None else None,
             )
             # Without both token counts the table cannot price the response;
-            # the reported figure, if any, is then the only known cost.
+            # the reported figure, if any, is then the only known cost (unless
+            # it is a bogus $0.00 from an unpriced cloud model).
             if table_cost is not None:
                 cost, cost_source = table_cost, "price_table"
+            elif (
+                reported_cost == 0.0
+                and nonzero_tokens
+                and not self._is_zero_cost_local_endpoint(hidden)
+            ):
+                cost, cost_source = None, None
         usage = None
         if any(
             value is not None

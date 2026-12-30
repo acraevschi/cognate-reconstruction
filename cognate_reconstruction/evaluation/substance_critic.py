@@ -187,6 +187,9 @@ class RealRunSubstanceV2Report(WorkbenchModel):
     counts_by_check: dict[SubstanceV2CheckKind, int] = Field(default_factory=dict)
     backfilled_proto_slot_count: int = Field(default=0, ge=0)
     backfilled_proto_slots_by_node: dict[NonEmptyStr, int] = Field(default_factory=dict)
+    downgraded_post_repair_count: int = Field(default=0, ge=0)
+    zero_improvement_downgraded_edges: tuple[str, ...] = ()
+    regressed_downgraded_edges: tuple[str, ...] = ()
     passed: bool = True
 
     def concise_advisories(self, *, max_items: int = 12) -> tuple[str, ...]:

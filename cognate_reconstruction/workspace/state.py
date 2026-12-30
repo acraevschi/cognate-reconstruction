@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+import hashlib
+import json
 from typing import Any
 
 from cognate_reconstruction.alignment.short_ids import (
@@ -339,8 +341,8 @@ class FamilyWorkspace:
         self._alignment_overlays: dict[str, tuple[WorkspaceAlignmentOverlayRecord, ...]] = {}
         self._node_beam_candidates: dict[str, dict[str, list[tuple[tuple[str, ...], float]]]] = {}
         self._node_anomalies: dict[str, tuple[Any, ...]] = {}
-        # O(1) rev-scoped live branch forward-fit cache populated by verify_branch_derivation
-        self._live_branch_fit_cache: dict[tuple[int, str], float] = {}
+        # Sticky edge-signature-keyed live branch forward-fit cache populated by branch verification
+        self._live_branch_fit_cache: dict[str, tuple[str, float, int]] = {}
         # Lazy read-only promotion dossier / Stage-2 subsession checkpoint caches (0 prompt tokens)
         self._promoted_clade_dossiers: dict[str, Any] = {}
         self._subsession_checkpoint_cache: dict[str, Any] = {}
@@ -949,28 +951,207 @@ class FamilyWorkspace:
             summary=f"Shifted WorkingBoard focus to {', '.join(unique_ids)}",
         )
 
+    def _snapshot_for_rev(self, rev: int) -> WorkspaceSnapshot:
+        """Resolve historical snapshot ``rev`` if present, else safely fall back to current snapshot."""
+        try:
+            return self._snapshots.get(int(rev))
+        except KeyError:
+            return self.current_snapshot
+
+    def _edge_fit_signature(self, snap: WorkspaceSnapshot, edge_key: str) -> str:
+        """Compute deterministic content signature for branch ``edge_key`` on ``snap``.
+
+        Ignores ``NodeProtoLexiconState.status`` and object identity so unrelated mutations
+        (e.g. ``mark_borrowing`` on another branch or ``finalize_reconstruction`` setting
+        ``status='finalized'``) keep cached ``forward_fit_pct`` values sticky, while any
+        change to parent proto forms, branch rules, child forms/overlays, or child-scoped
+        borrowings/clusters/shifts immediately invalidates the cached rate.
+        """
+        if "->" not in edge_key:
+            return hashlib.blake2b(edge_key.encode("utf-8"), digest_size=16).hexdigest()
+        parent_id, _, child_id = edge_key.partition("->")
+
+        parent_lex = snap.node_proto_lexicons.get(parent_id)
+        if parent_lex is not None:
+            parent_sig: Any = {
+                "forms": [
+                    [cid, list(segs)]
+                    for cid, segs in sorted(parent_lex.proto_forms_by_concept.items())
+                ],
+                "leveling_masks": sorted(
+                    [
+                        str(a.form_id or ""),
+                        str(a.concept_id or ""),
+                    ]
+                    for a in parent_lex.anomalies
+                    if getattr(a, "exclude_from_sound_law_fit", False)
+                ),
+            }
+        else:
+            parent_sig = None
+
+        rules_sig = [
+            [r.rule_id, r.operation, r.dsl, r.tier, r.status]
+            for r in snap.branch_rules.get(edge_key, ())
+        ]
+
+        # Collect descendant nodes & leaves under child_id strictly from ``snap.nodes``.
+        child_scope_nodes: set[str] = set()
+        child_desc_leaves: set[str] = set()
+        if child_id in snap.nodes:
+            stack = [child_id]
+            while stack:
+                cur = stack.pop()
+                if cur in child_scope_nodes:
+                    continue
+                node_obj = snap.nodes.get(cur)
+                if node_obj is None:
+                    continue
+                child_scope_nodes.add(cur)
+                if node_obj.is_leaf:
+                    child_desc_leaves.add(cur)
+                else:
+                    stack.extend(node_obj.children)
+        else:
+            child_scope_nodes.add(child_id)
+            child_desc_leaves.add(child_id)
+
+        def _form_taxon(fid: str) -> str | None:
+            f_obj = self.forms_by_id.get(fid)
+            if f_obj is not None:
+                return f_obj.taxon_id
+            return fid.split(":", 1)[0] if ":" in fid else None
+
+        child_node = snap.nodes.get(child_id)
+        if child_node is not None and not child_node.is_leaf:
+            child_lex = snap.node_proto_lexicons.get(child_id)
+            if child_lex is not None:
+                child_sig: Any = {
+                    "kind": "internal",
+                    "forms": [
+                        [cid, list(segs)]
+                        for cid, segs in sorted(child_lex.proto_forms_by_concept.items())
+                    ],
+                    "leveling_masks": sorted(
+                        [
+                            str(a.form_id or ""),
+                            str(a.concept_id or ""),
+                        ]
+                        for a in child_lex.anomalies
+                        if getattr(a, "exclude_from_sound_law_fit", False)
+                    ),
+                }
+            else:
+                child_sig = {"kind": "internal", "forms": None}
+        else:
+            active_seg_ov_id = snap.active_segmentation_overlay_id
+            seg_ov_entries: Mapping[str, tuple[str, ...]] = {}
+            if active_seg_ov_id is not None:
+                if active_seg_ov_id in snap.segmentation_overlays:
+                    seg_ov_entries = snap.segmentation_overlays[active_seg_ov_id]
+                elif active_seg_ov_id in self._segmentation_overlays:
+                    seg_ov_entries = self._segmentation_overlays[active_seg_ov_id]
+            child_sig = {
+                "kind": "leaf",
+                "emendations": [
+                    [fid, list(em.emended_segments)]
+                    for fid, em in sorted(snap.orthography_emendations.items())
+                    if em.taxon_id == child_id
+                ],
+                "morpheme_patterns": [
+                    [
+                        mp.pattern_id,
+                        mp.pattern_kind,
+                        list(mp.affix_segments),
+                        mp.boundary_marker,
+                        mp.pos_filter,
+                        mp.min_stem_length,
+                        list(mp.exclude_form_ids),
+                        mp.irregular_exception,
+                        list(mp.exception_form_ids),
+                        list(mp.affected_form_ids),
+                        mp.segmentation_overlay_id,
+                    ]
+                    for mp in snap.morpheme_patterns
+                    if mp.language_id == child_id
+                ],
+                "promoted_revisions": [
+                    [key, list(pr.revised_segments)]
+                    for key, pr in sorted(snap.promoted_proto_revisions.items())
+                    if pr.taxon_id == child_id
+                ],
+                "seg_overlay": [
+                    [fid, list(segs)]
+                    for fid, segs in sorted(seg_ov_entries.items())
+                    if _form_taxon(fid) == child_id
+                ],
+            }
+
+        scoped_borrowings = [
+            [
+                fid,
+                b.status,
+                b.donor,
+                b.recipient_node_id,
+                b.after_rule,
+                b.before_rule,
+            ]
+            for fid, b in sorted(snap.borrowings.items())
+            if b.taxon_id in child_desc_leaves
+            or (b.recipient_node_id is not None and b.recipient_node_id in child_scope_nodes)
+        ]
+        scoped_clusters = [
+            [cg.cluster_id, cg.concept_id, list(cg.form_ids)]
+            for _, cg in sorted(snap.cognate_clusters.items())
+            if any(_form_taxon(fid) in child_desc_leaves for fid in cg.form_ids)
+        ]
+        scoped_shifts = [
+            [
+                s.shift_id,
+                s.source_concept_id,
+                s.target_concept_id,
+                list(s.linked_form_ids),
+                s.preferred_root_concept_id,
+            ]
+            for s in snap.semantic_shifts
+            if any(_form_taxon(fid) in child_desc_leaves for fid in s.linked_form_ids)
+        ]
+
+        payload = {
+            "edge": edge_key,
+            "parent": parent_sig,
+            "rules": rules_sig,
+            "child": child_sig,
+            "borrowings": scoped_borrowings,
+            "clusters": scoped_clusters,
+            "shifts": scoped_shifts,
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        return hashlib.blake2b(encoded, digest_size=16).hexdigest()
+
     def record_live_branch_fit(self, rev: int, edge_key: str, rate: float) -> None:
-        """Cache a rev-scoped live (stress-adjusted) branch forward exact-match rate in O(1)."""
+        """Cache a sticky edge-signature-keyed live branch forward exact-match rate."""
         clean_rev = int(rev)
         clamped = max(0.0, min(1.0, float(rate)))
-        self._live_branch_fit_cache[(clean_rev, edge_key)] = clamped
-        min_keep_rev = clean_rev - 2
-        stale_keys = [k for k in self._live_branch_fit_cache if k[0] < min_keep_rev]
-        for k in stale_keys:
-            self._live_branch_fit_cache.pop(k, None)
+        snap = self._snapshot_for_rev(clean_rev)
+        sig = self._edge_fit_signature(snap, edge_key)
+        self._live_branch_fit_cache[edge_key] = (sig, clamped, clean_rev)
 
     def _live_forward_fit_by_node(self, rev: int) -> dict[str, float]:
-        """Compute O(1) mean cached branch forward-fit rate per parent node for ``rev``."""
-        snap = self.current_snapshot
+        """Compute mean cached branch forward-fit rate per parent node for ``rev``."""
+        snap = self._snapshot_for_rev(int(rev))
         rates_by_parent: dict[str, list[float]] = {}
-        for (cached_rev, edge_key), rate in self._live_branch_fit_cache.items():
-            if cached_rev != rev or "->" not in edge_key:
+        for edge_key, (cached_sig, rate, recorded_rev) in self._live_branch_fit_cache.items():
+            if "->" not in edge_key:
                 continue
             parent_id, _, child_id = edge_key.partition("->")
             parent_node = snap.nodes.get(parent_id)
             if parent_node is None or child_id not in parent_node.children:
                 continue
-            rates_by_parent.setdefault(parent_id, []).append(rate)
+            if recorded_rev == rev or self._edge_fit_signature(snap, edge_key) == cached_sig:
+                rates_by_parent.setdefault(parent_id, []).append(rate)
         return {
             parent_id: round(sum(vals) / len(vals), 6)
             for parent_id, vals in rates_by_parent.items()

@@ -54,6 +54,7 @@ from cognate_reconstruction.agent.orchestrator import (
     AgentLoopLimitError,
     RunBudgetExceeded,
     RunCancelled,
+    validate_unknown_cost_reserve_usd,
 )
 from cognate_reconstruction.agent.providers.errors import (
     ProviderError,
@@ -597,6 +598,7 @@ class HierarchicalSessionResult(WorkbenchModel):
     total_turn_count: int = Field(default=0, ge=0)
     total_tool_call_count: int = Field(default=0, ge=0)
     total_cost_usd: float = Field(default=0.0, ge=0.0)
+    responses_without_cost: int = Field(default=0, ge=0)
     elapsed_seconds: float = Field(default=0.0, ge=0.0)
     usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)
     manifest_path: str | None = None
@@ -623,6 +625,7 @@ def _save_workspace_v4_checkpoint(
     operational_settings: Mapping[str, Any] | None = None,
     cumulative_cost_usd: float = 0.0,
     cumulative_elapsed_seconds: float = 0.0,
+    responses_without_cost: int = 0,
     usage_totals: SessionUsageTotals | None = None,
 ) -> FamilyCheckpoint:
     """Persist a v4.0 ``FamilyCheckpoint`` for either an orchestrated session or stitched workspace."""
@@ -662,10 +665,11 @@ def _save_workspace_v4_checkpoint(
             last_event_id=workspace.last_event_id,
             stored_node_hypotheses=stored_hyps,
             units_v3_id_maps=units_maps,
-            cumulative_cost_usd=round(max(0.0, float(cumulative_cost_usd)), 6),
+            cumulative_cost_usd=round(max(0.0, float(cumulative_cost_usd or 0.0)), 6),
             cumulative_elapsed_seconds=round(
-                max(0.0, float(cumulative_elapsed_seconds)), 4
+                max(0.0, float(cumulative_elapsed_seconds or 0.0)), 4
             ),
+            responses_without_cost=max(0, int(responses_without_cost or 0)),
             usage_totals=(
                 usage_totals if usage_totals is not None else SessionUsageTotals()
             ),
@@ -833,6 +837,7 @@ class HierarchicalFamilyOrchestrator:
         max_tool_calls: int | str | None = None,
         max_tool_calls_explicit: bool = False,
         max_total_cost_usd: float | None = None,
+        unknown_cost_reserve_usd: float | None = None,
         max_run_seconds: float | None = None,
         max_retries: int = 6,
         retry_backoff_seconds: float = 10.0,
@@ -906,6 +911,10 @@ class HierarchicalFamilyOrchestrator:
         self.max_tool_calls = max_tool_calls
         self.max_tool_calls_explicit = max_tool_calls_explicit
         self.max_total_cost_usd = max_total_cost_usd
+        self.unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
+            unknown_cost_reserve_usd
+        )
+        self._responses_without_cost: int = 0
         self.max_run_seconds = max_run_seconds
         self.max_retries = int(max_retries)
         self.retry_backoff_seconds = float(retry_backoff_seconds)
@@ -940,6 +949,37 @@ class HierarchicalFamilyOrchestrator:
         self.stage3_workspace: FamilyWorkspace | None = None
         self.stitched_workspace: FamilyWorkspace | None = None
 
+    @property
+    def responses_without_cost(self) -> int:
+        return self._responses_without_cost
+
+    def _check_cost_budget(self, spent_cost_usd: float) -> None:
+        if self.max_total_cost_usd is None:
+            return
+        if self._responses_without_cost > 0:
+            if self.unknown_cost_reserve_usd is None:
+                raise RunBudgetExceeded(
+                    "Hierarchical session cannot enforce max_total_cost_usd "
+                    f"(${self.max_total_cost_usd:.4f}): {self._responses_without_cost} "
+                    "provider request(s) have unavailable cost. Supply --price-table "
+                    "for this model or pass --unknown-cost-reserve-usd with a worst-case "
+                    "per-request reserve."
+                )
+            reserved_cost = (
+                self._responses_without_cost * self.unknown_cost_reserve_usd
+            )
+            if spent_cost_usd + reserved_cost >= self.max_total_cost_usd:
+                raise RunBudgetExceeded(
+                    "Hierarchical session exceeded max_total_cost_usd including unknown-cost reserve "
+                    f"(${spent_cost_usd:.4f} reported + "
+                    f"{self._responses_without_cost} * ${self.unknown_cost_reserve_usd:.4f} reserve "
+                    f">= ${self.max_total_cost_usd:.4f})"
+                )
+        if spent_cost_usd >= self.max_total_cost_usd:
+            raise RunBudgetExceeded(
+                f"Hierarchical session exceeded max_total_cost_usd (${spent_cost_usd:.4f} >= ${self.max_total_cost_usd:.4f})"
+            )
+
     def _resolve_provider(
         self,
         stage: Literal["stage1", "stage2", "stage3"],
@@ -958,31 +998,47 @@ class HierarchicalFamilyOrchestrator:
         definitions: tuple[Any, ...],
         *,
         run_started: float,
+        spent_cost_usd: float = 0.0,
     ) -> Any:
-        def _check_budget() -> None:
-            if (
-                self.intervention_queue is not None
-                and self.intervention_queue.stop_requested
-            ):
-                raise RunCancelled(
-                    "Hierarchical Stage-1 triage stopped during provider retry backoff"
-                )
-            if self.max_run_seconds is not None:
-                elapsed_run = max(0.0, self.clock_fn() - run_started)
-                if elapsed_run >= self.max_run_seconds:
-                    raise RunBudgetExceeded(
-                        f"Hierarchical session exceeded max_run_seconds ({elapsed_run:.1f}s >= {self.max_run_seconds}s)"
+        def _check_budget(pending_error: ProviderError | None = None) -> None:
+            try:
+                if (
+                    self.intervention_queue is not None
+                    and self.intervention_queue.stop_requested
+                ):
+                    raise RunCancelled(
+                        "Hierarchical Stage-1 triage stopped during provider retry backoff"
                     )
+                if self.max_run_seconds is not None:
+                    elapsed_run = max(0.0, self.clock_fn() - run_started)
+                    if elapsed_run >= self.max_run_seconds:
+                        raise RunBudgetExceeded(
+                            f"Hierarchical session exceeded max_run_seconds ({elapsed_run:.1f}s >= {self.max_run_seconds}s)"
+                        )
+                self._check_cost_budget(spent_cost_usd)
+            except (RunBudgetExceeded, RunCancelled):
+                if (
+                    pending_error is not None
+                    and pending_error.metadata.response_state == "unknown"
+                    and pending_error.metadata.retryable
+                ):
+                    self._responses_without_cost += 1
+                raise
 
         request_started = self.clock_fn()
         last_error: ProviderError | None = None
         for retry_index in range(self.max_retries + 1):
-            _check_budget()
+            _check_budget(last_error)
             if (
                 last_error is not None
                 and self.clock_fn() - request_started >= self.max_retry_seconds
             ):
                 last_error.stop_reason = "retry_elapsed_limit"
+                if (
+                    last_error.metadata.response_state == "unknown"
+                    and last_error.metadata.retryable
+                ):
+                    self._responses_without_cost += 1
                 raise last_error
             try:
                 try:
@@ -1005,9 +1061,16 @@ class HierarchicalFamilyOrchestrator:
                     )
                 except (TimeoutError, ConnectionError) as error:
                     raise normalized_provider_error(error) from error
+                except ProviderError:
+                    raise
+                except (Exception, KeyboardInterrupt):
+                    self._responses_without_cost += 1
+                    raise
             except ProviderError as error:
                 last_error = error
                 metadata = error.metadata
+                if metadata.response_state == "unknown" and not metadata.retryable:
+                    self._responses_without_cost += 1
                 elapsed = max(0.0, self.clock_fn() - request_started)
                 remaining = self.max_retry_seconds - elapsed
                 if self.max_run_seconds is not None:
@@ -1047,18 +1110,22 @@ class HierarchicalFamilyOrchestrator:
                 )
                 if reason is not None:
                     error.stop_reason = reason
+                    if metadata.response_state == "unknown" and metadata.retryable:
+                        self._responses_without_cost += 1
                     raise
                 deadline = request_started + self.max_retry_seconds
                 rem_sleep = delay
                 while rem_sleep > 0:
-                    _check_budget()
+                    _check_budget(error)
                     if self.clock_fn() >= deadline:
                         error.stop_reason = "retry_elapsed_limit"
+                        if metadata.response_state == "unknown" and metadata.retryable:
+                            self._responses_without_cost += 1
                         raise error
                     interval = min(rem_sleep, 0.25)
                     self.sleep_fn(interval)
                     rem_sleep -= interval
-                _check_budget()
+                _check_budget(error)
         raise AssertionError("unreachable stage1 provider retry loop")
 
     def _run_stage1_macro_triage(
@@ -1066,7 +1133,7 @@ class HierarchicalFamilyOrchestrator:
         diagnostics: MacroTriageDiagnostics,
         *,
         run_started: float | None = None,
-    ) -> tuple[MacroTriagePartition, int, int, float, SessionUsageTotals]:
+    ) -> tuple[MacroTriagePartition, int, int, float, SessionUsageTotals, int]:
         """Run Stage-1 Macro-Triage (bounded fresh LLM session or deterministic UPGMA)."""
         sub_prefix = "s" if self.recursion_depth == 0 else f"d{self.recursion_depth + 1}_s"
         clade_prefix = (
@@ -1082,7 +1149,7 @@ class HierarchicalFamilyOrchestrator:
                 subsession_prefix=sub_prefix,
                 clade_prefix=clade_prefix,
             )
-            return part, 0, 0, 0.0, SessionUsageTotals()
+            return part, 0, 0, 0.0, SessionUsageTotals(), 0
 
         triage_provider = self._resolve_provider(
             "stage1", "stage1", "Root", self.wordlist_input
@@ -1103,6 +1170,7 @@ class HierarchicalFamilyOrchestrator:
         tool_calls = 0
         cost = 0.0
         stage1_usage = SessionUsageTotals()
+        stage1_unknown_cost = 0
         max_stage1_turns = 4
 
         effective_run_started = (
@@ -1115,11 +1183,16 @@ class HierarchicalFamilyOrchestrator:
                 messages,
                 definitions,
                 run_started=effective_run_started,
+                spent_cost_usd=cost,
             )
             usage = getattr(getattr(response, "metadata", None), "usage", None)
             stage1_usage = stage1_usage.record_turn(usage)
             if usage is not None and getattr(usage, "cost_usd", None) is not None:
                 cost += float(usage.cost_usd)
+            else:
+                stage1_unknown_cost += 1
+                self._responses_without_cost += 1
+            self._check_cost_budget(cost)
             reply = response.message
             messages.append(reply)
             if not reply.tool_calls:
@@ -1136,7 +1209,14 @@ class HierarchicalFamilyOrchestrator:
                     )
                 )
             if ctx.committed_partition is not None:
-                return ctx.committed_partition, turns, tool_calls, cost, stage1_usage
+                return (
+                    ctx.committed_partition,
+                    turns,
+                    tool_calls,
+                    cost,
+                    stage1_usage,
+                    stage1_unknown_cost,
+                )
 
         if self.triage_mode == "llm":
             raise RuntimeError(
@@ -1152,7 +1232,7 @@ class HierarchicalFamilyOrchestrator:
             subsession_prefix=sub_prefix,
             clade_prefix=clade_prefix,
         )
-        return part, turns, tool_calls, cost, stage1_usage
+        return part, turns, tool_calls, cost, stage1_usage, stage1_unknown_cost
 
     def _run_stage2_clade_subsession(
         self,
@@ -1167,6 +1247,7 @@ class HierarchicalFamilyOrchestrator:
         int,
         float,
         SessionUsageTotals,
+        int,
     ]:
         """Execute one isolated Stage-2 Fat Clade Sub-Session (fresh 0-token context, rev=0)."""
         sub_input = slice_wordlist_input_for_taxa(
@@ -1193,6 +1274,7 @@ class HierarchicalFamilyOrchestrator:
             max_tool_calls=self.max_tool_calls,
             max_tool_calls_explicit=self.max_tool_calls_explicit,
             max_total_cost_usd=self.max_total_cost_usd,
+            unknown_cost_reserve_usd=self.unknown_cost_reserve_usd,
             max_run_seconds=self.max_run_seconds,
             max_retries=self.max_retries,
             retry_backoff_seconds=self.retry_backoff_seconds,
@@ -1215,14 +1297,16 @@ class HierarchicalFamilyOrchestrator:
             sub_finalized = sub_result.finalized
             sub_turns = sub_result.turn_count
             sub_calls = sub_result.tool_call_count
-            sub_cost = sub_result.total_cost_usd
+            sub_cost = float(sub_result.total_cost_usd or 0.0)
             sub_usage = sub_result.usage_totals
+            sub_unknown_cost = sub_result.responses_without_cost
         except (AgentLoopLimitError, RunBudgetExceeded):
             sub_finalized = False
             sub_turns = sub_orch._turn_count
             sub_calls = sub_orch._tool_call_count
-            sub_cost = sub_orch._total_cost_usd
+            sub_cost = float(sub_orch._total_cost_usd or 0.0)
             sub_usage = sub_orch.usage_totals
+            sub_unknown_cost = sub_orch.responses_without_cost
 
         # Budget-stop resilience: materialize deterministic draft Root fallback if uncommitted
         if _ensure_stage2_draft_root_lexicon(sub_orch.workspace):
@@ -1280,6 +1364,7 @@ class HierarchicalFamilyOrchestrator:
             sub_calls,
             sub_cost,
             sub_usage,
+            sub_unknown_cost,
         )
 
     def run(self) -> HierarchicalSessionResult:
@@ -1299,6 +1384,7 @@ class HierarchicalFamilyOrchestrator:
                 max_tool_calls=self.max_tool_calls,
                 max_tool_calls_explicit=self.max_tool_calls_explicit,
                 max_total_cost_usd=self.max_total_cost_usd,
+                unknown_cost_reserve_usd=self.unknown_cost_reserve_usd,
                 max_run_seconds=self.max_run_seconds,
                 max_retries=self.max_retries,
                 retry_backoff_seconds=self.retry_backoff_seconds,
@@ -1319,7 +1405,10 @@ class HierarchicalFamilyOrchestrator:
                 run_dir=self.run_dir,
                 run_id=self.run_id,
             )
-            single_res = orch.run()
+            try:
+                single_res = orch.run()
+            finally:
+                self._responses_without_cost = orch.responses_without_cost
             self.stitched_workspace = orch.workspace
             self.stage3_workspace = orch.workspace
             sub_path_str: str | None = None
@@ -1362,6 +1451,7 @@ class HierarchicalFamilyOrchestrator:
                 total_turn_count=single_res.turn_count,
                 total_tool_call_count=single_res.tool_call_count,
                 total_cost_usd=single_res.total_cost_usd,
+                responses_without_cost=single_res.responses_without_cost,
                 elapsed_seconds=round(max(0.0, self.clock_fn() - started), 4),
                 usage_totals=single_res.usage_totals,
                 checkpoint_path=cp_path_str,
@@ -1378,18 +1468,25 @@ class HierarchicalFamilyOrchestrator:
         total_tool_calls = 0
         total_cost = 0.0
         total_usage = SessionUsageTotals()
+        total_responses_without_cost = 0
 
         # Stage 1: Macro-Triage
         diagnostics = compute_macro_triage_diagnostics(self.wordlist_input)
-        partition, s1_turns, s1_calls, s1_cost, s1_usage = self._run_stage1_macro_triage(
-            diagnostics, run_started=started
-        )
+        (
+            partition,
+            s1_turns,
+            s1_calls,
+            s1_cost,
+            s1_usage,
+            s1_unknown_cost,
+        ) = self._run_stage1_macro_triage(diagnostics, run_started=started)
         partition.validate_covers_taxa(self.wordlist_input.taxon_ids)
         self.triage_partition = partition
         total_turns += s1_turns
         total_tool_calls += s1_calls
-        total_cost += s1_cost
+        total_cost += float(s1_cost or 0.0)
         total_usage = total_usage.merge(s1_usage)
+        total_responses_without_cost += int(s1_unknown_cost or 0)
 
         triage_path_str: str | None = None
         if out_dir is not None:
@@ -1419,18 +1516,19 @@ class HierarchicalFamilyOrchestrator:
                     for clade in partition.fat_clades
                 ]
                 for clade, fut in futures:
-                    s_ws, dos, rec, t_cnt, c_cnt, c_usd, sub_usage = fut.result()
+                    s_ws, dos, rec, t_cnt, c_cnt, c_usd, sub_usage, sub_unknown = fut.result()
                     sub_workspaces[clade.clade_id] = s_ws
                     dossiers_by_id[clade.clade_id] = dos
                     dossiers_ordered.append(dos)
                     sub_records.append(rec)
                     total_turns += t_cnt
                     total_tool_calls += c_cnt
-                    total_cost += c_usd
+                    total_cost += float(c_usd or 0.0)
                     total_usage = total_usage.merge(sub_usage)
+                    total_responses_without_cost += int(sub_unknown or 0)
         else:
             for clade in partition.fat_clades:
-                s_ws, dos, rec, t_cnt, c_cnt, c_usd, sub_usage = (
+                s_ws, dos, rec, t_cnt, c_cnt, c_usd, sub_usage, sub_unknown = (
                     self._run_stage2_clade_subsession(clade, out_dir=out_dir)
                 )
                 sub_workspaces[clade.clade_id] = s_ws
@@ -1439,8 +1537,9 @@ class HierarchicalFamilyOrchestrator:
                 sub_records.append(rec)
                 total_turns += t_cnt
                 total_tool_calls += c_cnt
-                total_cost += c_usd
+                total_cost += float(c_usd or 0.0)
                 total_usage = total_usage.merge(sub_usage)
+                total_responses_without_cost += int(sub_unknown or 0)
 
         self.subsession_workspaces = dict(sub_workspaces)
         self.promoted_dossiers = dict(dossiers_by_id)
@@ -1477,6 +1576,7 @@ class HierarchicalFamilyOrchestrator:
                 max_tool_calls=self.max_tool_calls,
                 max_tool_calls_explicit=self.max_tool_calls_explicit,
                 max_total_cost_usd=self.max_total_cost_usd,
+                unknown_cost_reserve_usd=self.unknown_cost_reserve_usd,
                 max_run_seconds=self.max_run_seconds,
                 max_retries=self.max_retries,
                 retry_backoff_seconds=self.retry_backoff_seconds,
@@ -1500,8 +1600,9 @@ class HierarchicalFamilyOrchestrator:
             stage3_finalized = rec_res.finalized
             total_turns += rec_res.total_turn_count
             total_tool_calls += rec_res.total_tool_call_count
-            total_cost += rec_res.total_cost_usd
+            total_cost += float(rec_res.total_cost_usd or 0.0)
             total_usage = total_usage.merge(rec_res.usage_totals)
+            total_responses_without_cost += int(rec_res.responses_without_cost or 0)
         else:
             stage3_ws = FamilyWorkspace(stage3_input)
             stage3_ws.attach_promoted_clade_dossiers(dossiers_ordered)
@@ -1518,6 +1619,7 @@ class HierarchicalFamilyOrchestrator:
                 max_tool_calls=self.max_tool_calls,
                 max_tool_calls_explicit=self.max_tool_calls_explicit,
                 max_total_cost_usd=self.max_total_cost_usd,
+                unknown_cost_reserve_usd=self.unknown_cost_reserve_usd,
                 max_run_seconds=self.max_run_seconds,
                 max_retries=self.max_retries,
                 retry_backoff_seconds=self.retry_backoff_seconds,
@@ -1543,14 +1645,16 @@ class HierarchicalFamilyOrchestrator:
                 stage3_finalized = s3_res.finalized
                 total_turns += s3_res.turn_count
                 total_tool_calls += s3_res.tool_call_count
-                total_cost += s3_res.total_cost_usd
+                total_cost += float(s3_res.total_cost_usd or 0.0)
                 total_usage = total_usage.merge(s3_res.usage_totals)
+                total_responses_without_cost += int(s3_res.responses_without_cost or 0)
             except (AgentLoopLimitError, RunBudgetExceeded):
                 stage3_finalized = False
                 total_turns += stage3_orch._turn_count
                 total_tool_calls += stage3_orch._tool_call_count
-                total_cost += stage3_orch._total_cost_usd
+                total_cost += float(stage3_orch._total_cost_usd or 0.0)
                 total_usage = total_usage.merge(stage3_orch.usage_totals)
+                total_responses_without_cost += int(stage3_orch.responses_without_cost or 0)
             stage3_ws = stage3_orch.workspace
             if stage3_dir is not None:
                 _save_workspace_v4_checkpoint(
@@ -1562,6 +1666,7 @@ class HierarchicalFamilyOrchestrator:
                     configuration_sha256=self.configuration_sha256,
                 )
 
+        self._responses_without_cost = total_responses_without_cost
         self.stage3_workspace = stage3_ws
 
         # Final Stitching + Whole-Family Derivation Verification + R07 real_run_substance_v2 Audit
@@ -1606,6 +1711,7 @@ class HierarchicalFamilyOrchestrator:
                 operational_settings=self.operational_settings,
                 cumulative_cost_usd=total_cost,
                 cumulative_elapsed_seconds=elapsed_total,
+                responses_without_cost=total_responses_without_cost,
                 usage_totals=total_usage,
             )
             checkpoint_path_str = str(cp_path)
@@ -1667,6 +1773,7 @@ class HierarchicalFamilyOrchestrator:
             total_turn_count=total_turns,
             total_tool_call_count=total_tool_calls,
             total_cost_usd=round(total_cost, 6),
+            responses_without_cost=total_responses_without_cost,
             elapsed_seconds=elapsed_total,
             usage_totals=total_usage,
             manifest_path=manifest_path_str,

@@ -523,7 +523,10 @@ def compute_cldf_directory_sha256(cldf_dir: str | Path) -> str:
     if not root.is_dir():
         raise CLDFIngestionError(f"CLDF directory does not exist: {root}")
     entries: list[str] = []
-    for path in sorted((p for p in root.iterdir() if p.is_file()), key=lambda p: p.name):
+    for path in sorted(
+        (p for p in root.iterdir() if p.is_file() and p.name != ".DS_Store"),
+        key=lambda p: p.name,
+    ):
         file_digest = hashlib.sha256(path.read_bytes()).hexdigest()
         entries.append(f"{path.name}:{file_digest}")
     if not entries:
@@ -2433,7 +2436,9 @@ def verify_zero_leakage_bundle(
     errors: list[str] = []
     checked_files: list[str] = []
 
-    all_files = sorted(p for p in solver_dir.rglob("*") if p.is_file())
+    all_files = sorted(
+        p for p in solver_dir.rglob("*") if p.is_file() and p.name != ".DS_Store"
+    )
     for file_path in all_files:
         rel = file_path.relative_to(solver_dir).as_posix()
         checked_files.append(rel)

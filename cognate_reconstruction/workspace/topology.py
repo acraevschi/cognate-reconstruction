@@ -288,6 +288,15 @@ def _is_front_vowel(token: str | None) -> bool:
     return base in _FRONT_VOWELS or base[0] in {"i", "e", "y", "ɪ", "ɛ", "æ"}
 
 
+def _is_low_vowel(token: str | None) -> bool:
+    if not token or token == "#":
+        return False
+    base = strip_stress_marks(_norm_tok(token))
+    if not base or base == "#":
+        return False
+    return segment_matches_builtin_class(base, "LOW_VOWEL")
+
+
 def _strip_length_mark(token: str) -> str:
     stripped = token.replace("ː", "").replace("ˑ", "")
     return stripped if stripped else token
@@ -1312,9 +1321,9 @@ def _assess_merger_conditioning(
     """Test whether reflexes ``{ra, rb}`` in ``distinguishing_taxa`` are environmentally conditioned.
 
     Uses exact 2x2 Fisher tests across phonological views (coarse flanking class,
-    front vowel adjacency, intervocalic, nasal consonant adjacency ``$NASAL``,
-    plus syllable/stress views for vowels and onset-voicing views for tones) with
-    Bonferroni correction across all binary environment splits, requiring:
+    front vowel adjacency, low vowel adjacency, intervocalic, nasal consonant adjacency
+    ``$NASAL``, plus syllable/stress views for vowels and onset-voicing views for tones)
+    with Bonferroni correction across all binary environment splits, requiring:
     1. Minimum per-reflex support ``n1 >= 3`` and ``n2 >= 3``;
     2. Bonferroni-corrected significance ``p_bonf < 0.02``;
     3. Merged-taxa environment check: ``merged_reflex`` in ``merged_taxa`` must
@@ -1344,6 +1353,8 @@ def _assess_merger_conditioning(
         ("left_coarse", ("C", "V", "#")),
         ("right_front", ("V_front",)),
         ("left_front", ("V_front",)),
+        ("right_low", ("V_low",)),
+        ("left_low", ("V_low",)),
         ("intervocalic", ("V_V",)),
         ("left_nasal", ("N",)),
         ("right_nasal", ("N",)),
@@ -1401,6 +1412,8 @@ def _assess_merger_conditioning(
             "left_coarse": _coarse_env_class(ltok),
             "right_front": "V_front" if _is_front_vowel(rtok) else "other",
             "left_front": "V_front" if _is_front_vowel(ltok) else "other",
+            "right_low": "V_low" if _is_low_vowel(rtok) else "other",
+            "left_low": "V_low" if _is_low_vowel(ltok) else "other",
             "intervocalic": "V_V" if (_is_vowel(ltok) and _is_vowel(rtok)) else "other",
             "left_nasal": "N" if _is_nasal_consonant(ltok) else "other",
             "right_nasal": "N" if _is_nasal_consonant(rtok) else "other",

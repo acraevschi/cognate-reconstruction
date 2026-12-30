@@ -251,7 +251,18 @@ class WorkingBoardRenderer:
                 q_count = sum(quarantined_by_taxon.get(lid, 0) for lid in desc_leaves)
                 u_count = sum(unresolved_by_taxon.get(lid, 0) for lid in desc_leaves)
                 s_count = sum(shifts_by_taxon.get(lid, 0) for lid in desc_leaves)
-                r_count = sum(repairs_by_taxon.get(d, 0) for d in desc_all)
+                proto_repair_count = sum(
+                    (
+                        snapshot.node_proto_lexicons[d].override_count
+                        + snapshot.node_proto_lexicons[d].revision_count
+                    )
+                    for d in (desc_all | {nid})
+                    if d in snapshot.node_proto_lexicons
+                )
+                r_count = (
+                    sum(repairs_by_taxon.get(d, 0) for d in desc_all)
+                    + proto_repair_count
+                )
                 live_rate = (
                     live_forward_fit_by_node.get(nid)
                     if live_forward_fit_by_node is not None

@@ -2452,6 +2452,10 @@ def _resolve_blind_workspace_cli_budgets(
 def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
     """Execute or resume a unified FamilyWorkspace session under ``--mode blind-workspace``."""
     explicit: set[str] = set(getattr(args, "_explicit_cli_flags", ()))
+    unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
+        getattr(args, "unknown_cost_reserve_usd", None),
+        name="--unknown-cost-reserve-usd",
+    )
     resume_compaction_wm = _validate_compaction_watermark_tokens(
         getattr(args, "resume_compaction_watermark_tokens", None),
         flag_name="--resume-compaction-watermark-tokens",
@@ -2613,6 +2617,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_tool_calls=eff_max_tool_calls,
             max_tool_calls_explicit=True,
             max_total_cost_usd=args.max_total_cost_usd,
+            unknown_cost_reserve_usd=unknown_cost_reserve_usd,
             max_run_seconds=args.max_run_seconds,
             max_retries=args.max_retries,
             retry_backoff_seconds=args.retry_backoff_seconds,
@@ -2644,8 +2649,22 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
         hier_usage_totals = getattr(hier_result, "usage_totals", None)
         if hier_usage_totals is None:
             hier_usage_totals = SessionUsageTotals()
-        hier_total_cost = float(getattr(hier_result, "total_cost_usd", 0.0))
-        hier_elapsed = float(getattr(hier_result, "elapsed_seconds", 0.0))
+        hier_total_cost = float(getattr(hier_result, "total_cost_usd", 0.0) or 0.0)
+        hier_elapsed = float(getattr(hier_result, "elapsed_seconds", 0.0) or 0.0)
+        hier_responses_without_cost = int(
+            getattr(hier_result, "responses_without_cost", 0) or 0
+        )
+        hier_cost_known = hier_responses_without_cost == 0
+        hier_usage_block: dict[str, Any] = {
+            "turns": hier_result.total_turn_count,
+            "tool_calls": hier_result.total_tool_call_count,
+            "reported_cost_usd": hier_total_cost,
+            "responses_without_cost": hier_responses_without_cost,
+            "cost_known": hier_cost_known,
+            "elapsed_seconds": hier_elapsed,
+        }
+        if unknown_cost_reserve_usd is not None:
+            hier_usage_block["unknown_cost_reserve_usd"] = unknown_cost_reserve_usd
         if checkpoint_store is not None and hier_orch.stitched_workspace is not None:
             _save_workspace_v4_checkpoint(
                 checkpoint_store.path,
@@ -2658,6 +2677,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 operational_settings=op_settings,
                 cumulative_cost_usd=hier_total_cost,
                 cumulative_elapsed_seconds=hier_elapsed,
+                responses_without_cost=hier_responses_without_cost,
                 usage_totals=hier_usage_totals,
             )
 
@@ -2677,6 +2697,9 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 "finalized": hier_result.finalized,
                 "total_cost_usd": hier_total_cost,
                 "elapsed_seconds": hier_elapsed,
+                "responses_without_cost": hier_responses_without_cost,
+                "cost_known": hier_cost_known,
+                "usage": hier_usage_block,
                 "usage_totals": hier_usage_totals.model_dump(mode="json"),
                 "subsession_count": len(hier_result.subsession_records),
                 "untouched_isolate_count": (
@@ -2715,6 +2738,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 "turns": ws_sess.turn_count,
                 "tool_calls": ws_sess.tool_call_count,
                 "reported_cost_usd": ws_sess.cumulative_cost_usd,
+                "responses_without_cost": ws_sess.responses_without_cost,
                 "elapsed_seconds": ws_sess.cumulative_elapsed_seconds,
                 "provider_turn_count": ws_sess.usage_totals.provider_turn_count,
             },
@@ -2771,6 +2795,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_tool_calls=eff_max_tool_calls,
             max_tool_calls_explicit=True,
             max_total_cost_usd=args.max_total_cost_usd,
+            unknown_cost_reserve_usd=unknown_cost_reserve_usd,
             max_run_seconds=args.max_run_seconds,
             max_retries=args.max_retries,
             retry_backoff_seconds=args.retry_backoff_seconds,
@@ -2812,6 +2837,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             max_tool_calls=eff_max_tool_calls,
             max_tool_calls_explicit=True,
             max_total_cost_usd=args.max_total_cost_usd,
+            unknown_cost_reserve_usd=unknown_cost_reserve_usd,
             max_run_seconds=args.max_run_seconds,
             max_retries=args.max_retries,
             retry_backoff_seconds=args.retry_backoff_seconds,
@@ -2856,8 +2882,58 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
         dashboard = CliLiveDashboard(event_bus, intervention_queue)
         dashboard.start()
 
+    summary_path = Path(args.output).expanduser().with_name("run_summary.json")
     try:
         session_result = orch.run()
+    except (Exception, KeyboardInterrupt) as error:
+        interrupted_unknown = int(getattr(orch, "responses_without_cost", 0) or 0)
+        interrupted_cost = round(float(getattr(orch, "_total_cost_usd", 0.0) or 0.0), 6)
+        interrupted_elapsed = round(float(orch._elapsed_seconds()), 4)
+        interrupted_usage_block: dict[str, Any] = {
+            "turns": orch._turn_count,
+            "tool_calls": orch._tool_call_count,
+            "reported_cost_usd": interrupted_cost,
+            "responses_without_cost": interrupted_unknown,
+            "cost_known": interrupted_unknown == 0,
+            "elapsed_seconds": interrupted_elapsed,
+        }
+        if unknown_cost_reserve_usd is not None:
+            interrupted_usage_block["unknown_cost_reserve_usd"] = (
+                unknown_cost_reserve_usd
+            )
+        interrupted_summary = _with_reasoning_history(
+            {
+                "mode": "blind-workspace",
+                "status": "interrupted",
+                "failure": f"{type(error).__name__}: {error}",
+                "run_id": run_id,
+                "dataset_id": wordlist_input.dataset_id,
+                "configuration_sha256": configuration_sha256,
+                "final_rev": orch.workspace.rev,
+                "turn_count": orch._turn_count,
+                "tool_call_count": orch._tool_call_count,
+                "finalized": orch.session_context.finalized,
+                "total_cost_usd": interrupted_cost,
+                "elapsed_seconds": interrupted_elapsed,
+                "responses_without_cost": interrupted_unknown,
+                "cost_known": interrupted_unknown == 0,
+                "usage": interrupted_usage_block,
+                "usage_totals": orch.usage_totals.model_dump(mode="json"),
+                "compaction_watermark_tokens": effective_watermark,
+                "compaction": orch.telemetry.model_dump(mode="json"),
+                "tool_bpt_state": orch.tool_bpt_tracker.state().model_dump(mode="json"),
+                "effective_limits": {
+                    "max_turns": eff_max_turns,
+                    "max_tool_calls": eff_max_tool_calls,
+                    "max_run_seconds": args.max_run_seconds,
+                    "max_total_cost_usd": args.max_total_cost_usd,
+                    "unknown_cost_reserve_usd": unknown_cost_reserve_usd,
+                },
+            },
+            getattr(provider, "reasoning_decision", None),
+        )
+        _write_json(str(summary_path), json.dumps(interrupted_summary, indent=2))
+        raise
     finally:
         if dashboard is not None:
             dashboard.stop()
@@ -2875,10 +2951,25 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             _write_json(str(sub_path), submission.model_dump_json(indent=2))
 
     _write_json(args.output, session_result.model_dump_json(indent=2))
-    summary_path = Path(args.output).expanduser().with_name("run_summary.json")
     session_usage_totals = getattr(session_result, "usage_totals", None)
     if session_usage_totals is None:
         session_usage_totals = SessionUsageTotals()
+    session_total_cost = float(getattr(session_result, "total_cost_usd", 0.0) or 0.0)
+    session_elapsed = float(getattr(session_result, "elapsed_seconds", 0.0) or 0.0)
+    session_responses_without_cost = int(
+        getattr(session_result, "responses_without_cost", 0) or 0
+    )
+    session_cost_known = session_responses_without_cost == 0
+    session_usage_block: dict[str, Any] = {
+        "turns": session_result.turn_count,
+        "tool_calls": session_result.tool_call_count,
+        "reported_cost_usd": session_total_cost,
+        "responses_without_cost": session_responses_without_cost,
+        "cost_known": session_cost_known,
+        "elapsed_seconds": session_elapsed,
+    }
+    if unknown_cost_reserve_usd is not None:
+        session_usage_block["unknown_cost_reserve_usd"] = unknown_cost_reserve_usd
     summary_payload = _with_reasoning_history(
         {
             "mode": "blind-workspace",
@@ -2889,8 +2980,11 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
             "turn_count": session_result.turn_count,
             "tool_call_count": session_result.tool_call_count,
             "finalized": session_result.finalized,
-            "total_cost_usd": float(getattr(session_result, "total_cost_usd", 0.0)),
-            "elapsed_seconds": float(getattr(session_result, "elapsed_seconds", 0.0)),
+            "total_cost_usd": session_total_cost,
+            "elapsed_seconds": session_elapsed,
+            "responses_without_cost": session_responses_without_cost,
+            "cost_known": session_cost_known,
+            "usage": session_usage_block,
             "usage_totals": session_usage_totals.model_dump(mode="json"),
             "compaction_watermark_tokens": effective_watermark,
             "compaction": session_result.compaction_telemetry.model_dump(mode="json"),
@@ -2900,6 +2994,7 @@ def _command_infer_blind_workspace(args: argparse.Namespace) -> None:
                 "max_tool_calls": eff_max_tool_calls,
                 "max_run_seconds": args.max_run_seconds,
                 "max_total_cost_usd": args.max_total_cost_usd,
+                "unknown_cost_reserve_usd": unknown_cost_reserve_usd,
             },
         },
         getattr(provider, "reasoning_decision", None),

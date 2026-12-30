@@ -60,10 +60,26 @@ def test_bijective_braced_set_map_preserves_positional_alignment() -> None:
     assert step_boundary.remapped_analysis is not None
     step_boundary.remapped_analysis.validate_segments(6)
 
-    # Blocked across `+` compound boundary when trigger `p` is on left of `+`.
-    blocked = engine.apply_rule(env_rule, ("p", "+", "oː"))
+    # Blocked across `+` compound boundary when trigger `p` is on left of `+`
+    # between syllabically minimal compound stems (`a p + oː`), whereas a vowelless
+    # sub-minimal `p +` clitic integrates under default prosodic minimality unless
+    # `require_syllabic_compound_members=False`.
+    from cognate_reconstruction.phonology.prosody import SyllableGrammar
+
+    blocked = engine.apply_rule(env_rule, ("a", "p", "+", "oː"))
     assert blocked.applied is False
-    assert blocked.output_segments == ("p", "+", "oː")
+    assert blocked.output_segments == ("a", "p", "+", "oː")
+
+    strict_plus_engine = ForwardRuleEngine(
+        syllable_grammar=SyllableGrammar(require_syllabic_compound_members=False)
+    )
+    blocked_degen = strict_plus_engine.apply_rule(env_rule, ("p", "+", "oː"))
+    assert blocked_degen.applied is False
+    assert blocked_degen.output_segments == ("p", "+", "oː")
+
+    subminimal_plus = engine.apply_rule(env_rule, ("p", "+", "oː"))
+    assert subminimal_plus.applied is True
+    assert subminimal_plus.output_segments == ("p", "+", "ɔː")
 
 
 def test_non_bijective_merging_braced_set_map_keeps_duplicate_rhs_targets() -> None:
