@@ -471,9 +471,16 @@ def test_cognacy_tier1a_cap_5_per_clade_and_ext_substrate_subclade() -> None:
     leaf_idx = next(
         i for i, o in enumerate(scan.cluster_outliers) if o.form_id == "F_L05_C_LEAF_01"
     )
-    # Exactly 5 Proto_A entries rank ahead of Tier-1b F_L05_C_LEAF_01, and the rest rank AFTER it!
-    assert sum(1 for i in sub_indices if i < leaf_idx) == 5
-    assert sum(1 for i in sub_indices if i > leaf_idx) >= 2
+    # Round-robin global cap on unreplaced Tier-1a (global_cap = max(3, limit // 4) = 5 at limit=20;
+    # per-clade cap <= 2 when >= 2 clades have unreplaced hits: Proto_A & Proto_B each get 2 ahead of
+    # Tier-1b F_L05_C_LEAF_01, and the rest rank AFTER it!).
+    assert sum(1 for i in sub_indices if i < leaf_idx) == 2
+    assert sum(1 for i in sub_indices if i > leaf_idx) >= 5
+    unrep_before_leaf = [
+        o for o in scan.cluster_outliers[:leaf_idx]
+        if o.inferred_recipient_clade is not None and "EXT_SUBSTRATE" not in o.reason
+    ]
+    assert len(unrep_before_leaf) <= max(3, 20 // 4)
     # External-substrate subclade loan on C_EXTSUB surfaced with EXT_SUBSTRATE!
     assert any(
         o.concept_id == "C_EXTSUB"

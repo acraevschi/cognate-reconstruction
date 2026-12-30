@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from cognate_reconstruction.agent.error_codes import ToolInputError
 from cognate_reconstruction.agent.tools.node_assembly_tools import (
     CommitNodeProtoLexiconArgs,
     SurveyNodeDossierArgs,
@@ -704,10 +705,11 @@ def test_item6_incremental_patching_aligner_inheritance_drop_overrides_and_u_sta
     assert "U1" not in ws._node_hypotheses[h_u.hypothesis_id]["claims_by_pattern"]
     assert any("U1" in adv and "P*" in adv for adv in h_u.advisories)
 
-    # Topology arity change: patching stale h1 after grouping (A, B) into Proto_AB MUST record pruned claim!
+    # Topology arity change: patching stale h1 after grouping (A, B) into Proto_AB
+    # MUST reject base_hypothesis_id with code='hypothesis-stale'!
     propose_clade(
         ProposeCladeArgs(
-            rationale="Group A and B under Proto_AB to test arity change pruning.",
+            rationale="Group A and B under Proto_AB to test stale child_ids rejection.",
             parent_id="Root",
             proposed_node_id="Proto_AB",
             children=("A", "B"),
@@ -715,15 +717,16 @@ def test_item6_incremental_patching_aligner_inheritance_drop_overrides_and_u_sta
         ws,
         "clade-ab-i6",
     )
-    h3 = workspace_test_proto_assembly(
-        WorkspaceTestProtoAssemblyArgs(
-            node_id="Root",
-            base_hypothesis_id=h1.hypothesis_id,
-        ),
-        ws,
-        "asm-h3-stale",
-    )
-    assert any("Pruned unmatched pattern_id" in adv and p_pb in adv for adv in h3.advisories)
+    with pytest.raises(ToolInputError) as stale_exc:
+        workspace_test_proto_assembly(
+            WorkspaceTestProtoAssemblyArgs(
+                node_id="Root",
+                base_hypothesis_id=h1.hypothesis_id,
+            ),
+            ws,
+            "asm-h3-stale",
+        )
+    assert stale_exc.value.code == "hypothesis-stale"
 
 
 # ---------------------------------------------------------------------------

@@ -71,12 +71,15 @@ from cognate_reconstruction.morphology.reduplication import detect_reduplication
 from cognate_reconstruction.phonology.conservatism import (
     ChildConservatismReport,
     MarginalSegmentProfile,
+    _clean_non_tone,
+    _is_predictable_paragoge_peer,
     compute_child_conservatism_reports,
     compute_marginal_segment_profiles,
 )
 from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
     feature_distance,
+    has_stress_mark,
     is_consonant_segment,
     reattach_standalone_stress_tokens,
     sequence_feature_ned,
@@ -555,9 +558,22 @@ def _resolve_child_lexicons_for_node(
         if not is_leaf_child:
             # Meillet per-missing-concept fallback: committed proto-forms always take precedence,
             # while any concept absent from proto_concepts falls back to cid's best descendant
-            # leaf witness keyed by its native concept_id.
+            # leaf witness keyed by its native concept_id — preferring non-paragogic descendant
+            # leaves over predictable-paragoge leaves (e.g. uncommitted clade proxies above a
+            # paragogic subclade + clean subclade) so proxy forms don't stamp false apocope.
             desc_leaves = sorted(workspace.descendant_leaves(cid))
+            leaf_is_paragogic: dict[str, bool] = {}
+            for lid in desc_leaves:
+                full_cleaned = [
+                    cleaned
+                    for wf in workspace.wordlist_input.forms
+                    if wf.taxon_id == lid
+                    and wf.witness_role != "relic_archaism"
+                    and (cleaned := _clean_non_tone(wf.segments))
+                ]
+                leaf_is_paragogic[lid] = _is_predictable_paragoge_peer(full_cleaned)
             merged_desc: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
+            merged_rank: dict[str, tuple[int, int, str]] = {}
             for lid in desc_leaves:
                 l_map, _ = resolve_node_forms(
                     workspace,
@@ -567,6 +583,7 @@ def _resolve_child_lexicons_for_node(
                     apply_morpheme_patterns=True,
                     observer_node_id=node_id,
                 )
+                l_para_pen = 1 if leaf_is_paragogic.get(lid, False) else 0
                 for _c_orig, flist in l_map.items():
                     for rf in flist:
                         native_c = rf.concept_id
@@ -575,16 +592,15 @@ def _resolve_child_lexicons_for_node(
                         if fetch_concepts and native_c not in fetch_concepts:
                             continue
                         cg = form_to_cluster.get(rf.form_id)
+                        new_sz = len(cg.form_ids) if cg is not None else 0
+                        cand_rank = (l_para_pen, -new_sz, lid)
                         cur_list = merged_desc[native_c]
                         if not cur_list:
                             cur_list.append(rf)
-                        else:
-                            # Prefer a witness belonging to a larger multi-taxon cognate cluster.
-                            prev_cg = form_to_cluster.get(cur_list[0].form_id)
-                            prev_sz = len(prev_cg.form_ids) if prev_cg is not None else 0
-                            new_sz = len(cg.form_ids) if cg is not None else 0
-                            if new_sz > prev_sz:
-                                cur_list[0] = rf
+                            merged_rank[native_c] = cand_rank
+                        elif cand_rank < merged_rank[native_c]:
+                            cur_list[0] = rf
+                            merged_rank[native_c] = cand_rank
             if merged_desc:
                 forms_map = {**merged_desc, **forms_map}
 
@@ -1216,12 +1232,37 @@ def _extract_boundary_fusion_summary(
             col = [by_v[cid][c_idx] for cid in present]
             if not all(tok is None or tok in MORPHOLOGICAL_BOUNDARY_TOKENS for tok in col):
                 continue
-            seg_ch = [cid for cid, tok in zip(present, col) if tok in MORPHOLOGICAL_BOUNDARY_TOKENS]
-            fused_ch = [cid for cid, tok in zip(present, col) if tok is None]
+            seg_ch = [
+                cid
+                for cid, tok in zip(present, col)
+                if tok in MORPHOLOGICAL_BOUNDARY_TOKENS
+            ]
+            # Filter fused_ch strictly to children with non-empty phonetic tokens on BOTH
+            # sides of c_idx (prevents prefixless/suffixless children from inflating fused counts).
+            fused_ch = [
+                cid
+                for cid, tok in zip(present, col)
+                if tok is None
+                and any(
+                    t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    for t in by_v[cid][:c_idx]
+                )
+                and any(
+                    t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    for t in by_v[cid][c_idx + 1 :]
+                )
+            ]
             if not seg_ch or not fused_ch:
                 continue
             btok = next(tok for tok in col if tok in MORPHOLOGICAL_BOUNDARY_TOKENS)
-            # Check for shared suffix (phonetic tokens to the right in both segmented and fused children).
+            left_seg = [
+                tuple(
+                    t
+                    for t in by_v[cid][:c_idx]
+                    if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                for cid in seg_ch
+            ]
             right_seg = [
                 tuple(
                     t
@@ -1229,6 +1270,14 @@ def _extract_boundary_fusion_summary(
                     if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
                 )
                 for cid in seg_ch
+            ]
+            left_fused = [
+                tuple(
+                    t
+                    for t in by_v[cid][:c_idx]
+                    if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                for cid in fused_ch
             ]
             right_fused = [
                 tuple(
@@ -1238,35 +1287,35 @@ def _extract_boundary_fusion_summary(
                 )
                 for cid in fused_ch
             ]
+            has_right = any(right_seg) and any(right_fused)
+            has_left = any(left_seg) and any(left_fused)
             side: str | None = None
             affix_shape = ""
-            if any(right_seg) and any(right_fused):
-                non_empty_r = ["".join(r) for r in right_seg if r]
-                if non_empty_r:
-                    affix_shape = Counter(non_empty_r).most_common(1)[0][0]
-                    side = "suffix"
-            else:
-                left_seg = [
-                    tuple(
-                        t
-                        for t in by_v[cid][:c_idx]
-                        if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
-                    )
-                    for cid in seg_ch
-                ]
-                left_fused = [
-                    tuple(
-                        t
-                        for t in by_v[cid][:c_idx]
-                        if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
-                    )
-                    for cid in fused_ch
-                ]
-                if any(left_seg) and any(left_fused):
+            if has_left and has_right:
+                # Disambiguate prefix vs suffix when both sides are populated by comparing
+                # shorter affix side (e.g. 'u-teɟip' -> prefix 'u-' instead of suffix '-teɟip').
+                med_l = statistics.median(len(x) for x in left_seg if x)
+                med_r = statistics.median(len(x) for x in right_seg if x)
+                if med_l < med_r and med_l <= 3:
                     non_empty_l = ["".join(lf) for lf in left_seg if lf]
                     if non_empty_l:
                         affix_shape = Counter(non_empty_l).most_common(1)[0][0]
                         side = "prefix"
+                else:
+                    non_empty_r = ["".join(r) for r in right_seg if r]
+                    if non_empty_r:
+                        affix_shape = Counter(non_empty_r).most_common(1)[0][0]
+                        side = "suffix"
+            elif has_right:
+                non_empty_r = ["".join(r) for r in right_seg if r]
+                if non_empty_r:
+                    affix_shape = Counter(non_empty_r).most_common(1)[0][0]
+                    side = "suffix"
+            elif has_left:
+                non_empty_l = ["".join(lf) for lf in left_seg if lf]
+                if non_empty_l:
+                    affix_shape = Counter(non_empty_l).most_common(1)[0][0]
+                    side = "prefix"
             if side is None or not affix_shape:
                 continue
             key = (side, btok, affix_shape)
@@ -2708,7 +2757,13 @@ class AssembledConceptPreview(WorkbenchModel):
     top_candidates: tuple[tuple[str, ...], ...] = ()
     unaccounted_columns: int = Field(default=0, ge=0)
     changed_from_base: bool = False
-    source_kind: Literal["aligned", "outgroup_single_child", "cross_subtree", "override"] = "aligned"
+    source_kind: Literal[
+        "aligned",
+        "outgroup_single_child",
+        "cross_subtree",
+        "binary_root_etymon_tie_candidate",
+        "override",
+    ] = "aligned"
 
 
 class WorkspaceTestProtoAssemblyResult(WorkbenchModel):
@@ -3309,6 +3364,7 @@ def _collect_outgroup_corroborated_single_child_concepts(
     *,
     already_present_concepts: set[str],
     residue_witness_child_id: str | None = None,
+    allow_auto_stress: bool | None = None,
 ) -> dict[str, tuple[tuple[str, ...], list[tuple[tuple[str, ...], float]], str, str | None]]:
     """Recover Dollo-corroborated 1-child inherited concepts at non-Root internal node ``node_id``.
 
@@ -3363,7 +3419,11 @@ def _collect_outgroup_corroborated_single_child_concepts(
     if not cand_concepts:
         return {}
 
-    supports_stress = node_supports_proto_stress(workspace, node_id)
+    supports_stress = (
+        bool(allow_auto_stress)
+        if allow_auto_stress is not None
+        else node_supports_proto_stress(workspace, node_id)
+    )
 
     form_to_cluster: dict[str, Any] = {}
     for cg in sorted(snap.cognate_clusters.values(), key=lambda x: x.cluster_id):
@@ -3679,6 +3739,8 @@ def _recover_cross_subtree_and_singleton_root_concepts(
     *,
     already_present_concepts: set[str],
     conservatism_rank: Mapping[str, tuple[int, int, float, int]] | None = None,
+    allow_auto_stress: bool | None = None,
+    source_kind_out: dict[str, str] | None = None,
 ) -> dict[str, tuple[tuple[str, ...], list[tuple[tuple[str, ...], float]], str | None]]:
     """Recover missing concepts via cross-subtree >=2-branch cluster retention or single-lexeme Root attestation.
 
@@ -3715,7 +3777,11 @@ def _recover_cross_subtree_and_singleton_root_concepts(
         for fid in cg.form_ids:
             form_to_cluster[fid] = cg_id
 
-    supports_stress = node_supports_proto_stress(workspace, node_id)
+    supports_stress = (
+        bool(allow_auto_stress)
+        if allow_auto_stress is not None
+        else node_supports_proto_stress(workspace, node_id)
+    )
     target_tuple = tuple(target_concepts)
 
     # Resolve active non-borrowed (and non-suspect) leaf forms under node_id.
@@ -3797,6 +3863,7 @@ def _recover_cross_subtree_and_singleton_root_concepts(
             list[tuple[tuple[str, ...], float]],
             str | None,
         ] | None = None
+        wanderwort_vetoed_any = False
 
         for cg_id, subtrees_map in sorted(by_cg.items()):
             if cg_id.startswith("__singleton__:"):
@@ -3860,6 +3927,7 @@ def _recover_cross_subtree_and_singleton_root_concepts(
                                 child_stress_transcribed=leaf_stress_cache.get(l1, False),
                                 ext_stress_transcribed=leaf_stress_cache.get(l2, False),
                             ):
+                                wanderwort_vetoed_any = True
                                 continue
                             p1_list = preimages_by_leaf.get((c1, l1), ())
                             p2_list = preimages_by_leaf.get((c2, l2), ())
@@ -4087,6 +4155,204 @@ def _recover_cross_subtree_and_singleton_root_concepts(
                     beam_b,
                     only_cg_id if only_cg_id in snap.cognate_clusters else None,
                 )
+                if source_kind_out is not None:
+                    source_kind_out[cid] = "cross_subtree"
+                continue
+
+            # --- Case C: Binary Root competing-etymon tie candidate (STRICTLY Root & len(child_ids) == 2) ---
+            # When both root branches carry competing non-borrowed native clusters with no
+            # cross-branch cognate overlap, emit a tie candidate ranked by
+            # (has_committed_or_multi_leaf_support, distinct_attesting_leaves, conservatism_rank)
+            # while preserving BOTH branch pre-images in beam_by_concept (0.55 / 0.45).
+            # Exclude concepts targeted by an active cross-concept semantic shift (anchored on
+            # another concept_id != cid) so shifted clade targets never pollute Root!
+            if len(child_ids) == 2 and len(non_borrowed_cgs) >= 2 and not wanderwort_vetoed_any:
+                has_incoming_shift_target = any(
+                    (cg_obj := snap.cognate_clusters.get(cg_id)) is not None
+                    and cg_obj.origin == "semantic_shift"
+                    and cg_obj.concept_id != cid
+                    for cg_id in non_borrowed_cgs
+                )
+                if has_incoming_shift_target:
+                    continue
+                branch_candidates: list[
+                    tuple[tuple[Any, ...], tuple[str, ...], str | None, str]
+                ] = []
+                for ch_idx, ch in enumerate(child_ids):
+                    ch_entries_by_cg: dict[str, list[tuple[str, ResolvedNodeForm]]] = defaultdict(list)
+                    for e_ch, lid, rf, cg_id in entries:
+                        if e_ch == ch:
+                            ch_entries_by_cg[cg_id].append((lid, rf))
+                    committed_lex = snap.node_proto_lexicons.get(ch)
+                    committed_proto = (
+                        committed_lex.proto_forms_by_concept.get(cid)
+                        if committed_lex is not None
+                        else None
+                    )
+                    committed_cg = (
+                        committed_lex.source_cluster_by_concept.get(cid)
+                        if committed_lex is not None
+                        else None
+                    )
+                    if not ch_entries_by_cg and committed_proto is None:
+                        continue
+
+                    chosen_cg_ch: str | None = None
+                    chosen_leaf_items: list[tuple[str, ResolvedNodeForm]] = []
+                    if committed_cg and committed_cg in ch_entries_by_cg:
+                        chosen_cg_ch = committed_cg
+                        chosen_leaf_items = ch_entries_by_cg[committed_cg]
+                    elif ch_entries_by_cg:
+                        chosen_cg_ch = min(
+                            ch_entries_by_cg.items(),
+                            key=lambda kv: (
+                                -len({lid for lid, _ in kv[1]}),
+                                -len(kv[1]),
+                                kv[0],
+                            ),
+                        )[0]
+                        chosen_leaf_items = ch_entries_by_cg[chosen_cg_ch]
+                    else:
+                        chosen_cg_ch = committed_cg
+
+                    distinct_leaves = len({lid for lid, _ in chosen_leaf_items})
+                    has_multi_or_committed = bool(
+                        committed_proto is not None or distinct_leaves >= 2
+                    )
+                    # An internal clade child only supplies a Root etymon candidate when it
+                    # has an established clade-level etymon (committed proto-form or >= 2
+                    # attesting leaves); isolated singletons inside uncommitted clades stay
+                    # missing under the suppletion guard.
+                    if not snap.nodes[ch].is_leaf and not has_multi_or_committed:
+                        continue
+
+                    cand_proto_ch: tuple[str, ...] | None = None
+                    if committed_proto is not None:
+                        c_phon = _phonetic_tokens(committed_proto)
+                        if c_phon:
+                            edge_key_ch = f"Root->{ch}"
+                            if engine is not None and compiled_by_edge.get(edge_key_ch):
+                                c_pre = _invert_path_preimage_candidates(
+                                    engine,
+                                    compiled_by_edge,
+                                    (edge_key_ch,),
+                                    c_phon,
+                                    (c_phon,),
+                                    concept_id=cid,
+                                    leaf_stress_transcribed=taxon_has_explicit_stress(
+                                        workspace, ch
+                                    ),
+                                    strip_proto_stress=(not supports_stress),
+                                )
+                                cand_proto_ch = c_pre[0] if c_pre else c_phon
+                            else:
+                                cand_proto_ch = c_phon
+                    if cand_proto_ch is None and chosen_leaf_items:
+                        all_ch_phons = [rf.phonetic_segments for _lid, rf in chosen_leaf_items]
+                        cand_pool_ch: list[tuple[str, ...]] = []
+                        for lid, rf in chosen_leaf_items:
+                            cands_leaf = _invert_path_preimage_candidates(
+                                engine,
+                                compiled_by_edge,
+                                edge_path_cache.get(lid, ()),
+                                rf.phonetic_segments,
+                                all_ch_phons,
+                                concept_id=cid,
+                                leaf_stress_transcribed=leaf_stress_cache.get(lid, False),
+                                strip_proto_stress=(not supports_stress),
+                            )
+                            for c_item in cands_leaf:
+                                nc = (
+                                    strip_stress_from_segments(c_item)
+                                    if not supports_stress
+                                    else c_item
+                                )
+                                if nc and nc not in cand_pool_ch:
+                                    cand_pool_ch.append(nc)
+                        if cand_pool_ch:
+                            norm_ch_phons = [
+                                strip_stress_from_segments(p) if not supports_stress else p
+                                for p in all_ch_phons
+                            ]
+                            cand_proto_ch = min(
+                                cand_pool_ch,
+                                key=lambda cand: (
+                                    round(
+                                        sum(
+                                            stress_aware_feature_ned(
+                                                _phonetic_tokens(
+                                                    _cascade_edge_path(
+                                                        engine,
+                                                        compiled_by_edge,
+                                                        edge_path_cache.get(lid, ()),
+                                                        cand,
+                                                        concept_id=cid,
+                                                    )
+                                                )
+                                                if (
+                                                    engine is not None
+                                                    and any(
+                                                        compiled_by_edge.get(ek)
+                                                        for ek in edge_path_cache.get(lid, ())
+                                                    )
+                                                )
+                                                else cand,
+                                                rf.phonetic_segments,
+                                                target_stress_transcribed=(
+                                                    leaf_stress_cache.get(lid, False)
+                                                    and supports_stress
+                                                ),
+                                            )
+                                            for lid, rf in chosen_leaf_items
+                                        )
+                                        / float(len(chosen_leaf_items)),
+                                        6,
+                                    ),
+                                    -round(candidate_naturalness_score(cand, norm_ch_phons), 6),
+                                    cand,
+                                ),
+                            )
+
+                    if cand_proto_ch is not None:
+                        if not supports_stress:
+                            cand_proto_ch = (
+                                strip_stress_from_segments(cand_proto_ch) or cand_proto_ch
+                            )
+                        c_rank_ch = cons_rank.get(ch, (1, 99, 0.0, ch_idx))
+                        rank_key_ch = (
+                            0 if has_multi_or_committed else 1,
+                            -distinct_leaves,
+                            c_rank_ch,
+                            ch_idx,
+                        )
+                        branch_candidates.append(
+                            (
+                                rank_key_ch,
+                                cand_proto_ch,
+                                chosen_cg_ch
+                                if (chosen_cg_ch and chosen_cg_ch in snap.cognate_clusters)
+                                else None,
+                                ch,
+                            )
+                        )
+
+                if len(branch_candidates) == 2 and any(
+                    item[0][0] == 0 for item in branch_candidates
+                ):
+                    branch_candidates.sort(key=lambda item: item[0])
+                    win_proto = branch_candidates[0][1]
+                    win_cg = branch_candidates[0][2]
+                    lose_proto = branch_candidates[1][1]
+                    if lose_proto != win_proto:
+                        beam_tie: list[tuple[tuple[str, ...], float]] = [
+                            (win_proto, 0.55),
+                            (lose_proto, 0.45),
+                        ]
+                    else:
+                        beam_tie = [(win_proto, 1.0)]
+                    recovered[cid] = (win_proto, beam_tie, win_cg)
+                    if source_kind_out is not None:
+                        source_kind_out[cid] = "binary_root_etymon_tie_candidate"
 
     return recovered
 
@@ -5000,9 +5266,59 @@ def _assemble_aligned_rows(
                 )
                 for ch in dash_children
             )
-            if has_interior_dash_child and (
-                2 * n_dash >= n_pres or (n_dash >= 2 and has_shared_suffix)
-            ):
+            if n_pres == 2 and n_dash == 1:
+                # On binary width-1 '-' columns, require EITHER phonological compatibility
+                # on the shared affix side OR witness membership in dash_children before
+                # retaining '-' (kills unaligned stray '-' artifacts while preserving kat-s/kats).
+                d_ch = dash_children[0]
+                f_ch = fused_children[0]
+                r_dash = tuple(
+                    t
+                    for t in by_v[d_ch][col_idx + 1 :]
+                    if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                r_fused = tuple(
+                    t
+                    for t in by_v[f_ch][col_idx + 1 :]
+                    if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                l_dash = tuple(
+                    t
+                    for t in by_v[d_ch][:col_idx]
+                    if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                l_fused = tuple(
+                    t
+                    for t in by_v[f_ch][:col_idx]
+                    if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                suffix_compat = (
+                    bool(r_dash and r_fused)
+                    and abs(len(r_dash) - len(r_fused)) <= 1
+                    and (
+                        sequence_feature_ned(r_dash, r_fused) <= 0.30
+                        or r_dash[-len(r_fused) :] == r_fused
+                        or r_fused[-len(r_dash) :] == r_dash
+                    )
+                )
+                prefix_compat = (
+                    bool(l_dash and l_fused)
+                    and len(l_dash) <= 3
+                    and abs(len(l_dash) - len(l_fused)) <= 1
+                    and (
+                        sequence_feature_ned(l_dash, l_fused) <= 0.30
+                        or l_dash[: len(l_fused)] == l_fused
+                        or l_fused[: len(l_dash)] == l_dash
+                    )
+                )
+                retain_dash = has_interior_dash_child and (
+                    suffix_compat or prefix_compat or eff_witness_ch in dash_children
+                )
+            else:
+                retain_dash = has_interior_dash_child and (
+                    2 * n_dash >= n_pres or (n_dash >= 2 and has_shared_suffix)
+                )
+            if retain_dash:
                 step_options.append([(("-",), 0.0)])
             else:
                 step_options.append([((), 0.0)])
@@ -5164,6 +5480,23 @@ def _assemble_node_proto_candidates(
     """Deterministically assemble proto-forms, adaptive top-K beam, advisories, and cluster provenance."""
     snap_cur = workspace.current_snapshot
     supports_stress = node_supports_proto_stress(workspace, node_id)
+    witness_idx = (
+        child_ids.index(residue_witness_child_id)
+        if residue_witness_child_id in child_ids
+        else 0
+    )
+    default_witness_ch = child_ids[witness_idx] if child_ids else ""
+    any_claim_has_explicit_stress = any(
+        has_stress_mark(spec.proto_segment)
+        for spec in claims_by_pattern.values()
+        if spec.proto_segment
+    )
+    default_witness_has_stress = bool(
+        default_witness_ch and taxon_has_explicit_stress(workspace, default_witness_ch)
+    )
+    effective_auto_stress = supports_stress and (
+        default_witness_has_stress or any_claim_has_explicit_stress
+    )
     inv = build_correspondence_sets(aln_map, node_ids=child_ids)
     pat_sets = inv.recurrence_patterns if inv.recurrence_patterns else inv.sets
     claim_by_reflexes: dict[tuple[str | None, ...], WorkspaceSharedClaimSpec] = {}
@@ -5192,7 +5525,7 @@ def _assemble_node_proto_candidates(
             return cached
         raw_proj = _project_claims_to_subset(child_ids, pres_children, claim_by_reflexes)
         norm_proj: dict[tuple[str | None, ...], WorkspaceSharedClaimSpec] = {}
-        if not supports_stress and raw_proj:
+        if not effective_auto_stress and raw_proj:
             grouped_norm: dict[
                 tuple[str | None, ...], list[WorkspaceSharedClaimSpec]
             ] = defaultdict(list)
@@ -5208,13 +5541,6 @@ def _assemble_node_proto_candidates(
         result = (raw_proj, norm_proj)
         projected_claims_cache[pres_children] = result
         return result
-
-    witness_idx = (
-        child_ids.index(residue_witness_child_id)
-        if residue_witness_child_id in child_ids
-        else 0
-    )
-    default_witness_ch = child_ids[witness_idx] if child_ids else ""
 
     # Lazily cached child conservatism ranking & outgoing branch-rule engine for outlier guard.
     cons_rank_by_child: dict[str, tuple[int, int, float, int]] | None = None
@@ -5378,7 +5704,14 @@ def _assemble_node_proto_candidates(
     median_len_by_concept: dict[str, float] = {}
     source_cluster_by_concept: dict[str, str] = {}
     source_kind_by_concept: dict[
-        str, Literal["aligned", "outgroup_single_child", "cross_subtree", "override"]
+        str,
+        Literal[
+            "aligned",
+            "outgroup_single_child",
+            "cross_subtree",
+            "binary_root_etymon_tie_candidate",
+            "override",
+        ],
     ] = {}
     fallback_witness_by_concept: dict[str, str] = {}
     unacc_reflexes_by_concept: dict[str, list[tuple[str | None, ...]]] = {}
@@ -5578,7 +5911,7 @@ def _assemble_node_proto_candidates(
             witness_idx=witness_idx,
             tie_break_policy=tie_break_policy,
             adaptive_policy=adaptive_policy,
-            allow_auto_stress=supports_stress,
+            allow_auto_stress=effective_auto_stress,
             outgroup_forms=og_forms_for_cid,
             conservatism_rank=cons_ranks_for_row,
             projected_claim_by_present_reflexes=proj_raw,
@@ -5665,12 +5998,68 @@ def _assemble_node_proto_candidates(
                 raw_sub_set = set(raw_sub)
                 raw_base_forms = [phon_by_ch[s] for s in raw_sub if phon_by_ch[s]]
 
-                # Protect any witness already explained by node -> child branch rules!
+                # Protect any witness already explained by node -> child branch rules OR
+                # sharing a clear cognate stem (bidirectional prefix/suffix containment or
+                # consonant-skeleton match against >= 50% of core peers, e.g. affix/syncope
+                # asymmetry such as ceb/cebij, ɲawik/ɲawiɟegub, ikuptʃe/ikup, tinkap/tinegap).
+                def _is_cognate_stem_or_skeleton_match(
+                    ex_raw_phon: tuple[str, ...],
+                    core_forms: Sequence[tuple[str, ...]],
+                ) -> bool:
+                    ex_clean = strip_stress_from_segments(ex_raw_phon)
+                    if len(ex_clean) < 2 or not core_forms:
+                        return False
+                    ex_c = tuple(t for t in ex_clean if is_consonant_segment(t))
+                    hits = 0
+                    for s_raw in core_forms:
+                        s_clean = strip_stress_from_segments(s_raw)
+                        if len(s_clean) < 2:
+                            continue
+                        matched = False
+                        # (i) Bidirectional prefix/suffix stem containment WITH consonant-skeleton verification
+                        shorter, longer = (
+                            (ex_clean, s_clean)
+                            if len(ex_clean) <= len(s_clean)
+                            else (s_clean, ex_clean)
+                        )
+                        if len(shorter) >= 3 and len(longer) > len(shorter):
+                            k_len = len(shorter)
+                            c_sh_toks = tuple(t for t in shorter if is_consonant_segment(t))
+                            for win in (longer[:k_len], longer[-k_len:]):
+                                if sequence_feature_ned(shorter, win) <= 0.15:
+                                    c_win_toks = tuple(t for t in win if is_consonant_segment(t))
+                                    if (
+                                        len(c_sh_toks) >= 2
+                                        and len(c_win_toks) >= 2
+                                        and sequence_feature_ned(c_sh_toks, c_win_toks) <= 0.10
+                                    ):
+                                        matched = True
+                                        break
+                        # (ii) Consonant-skeleton match (full or >=3-C prefix containment)
+                        if not matched and len(ex_c) >= 2:
+                            s_c = tuple(t for t in s_clean if is_consonant_segment(t))
+                            if len(s_c) >= 2:
+                                if sequence_feature_ned(ex_c, s_c) <= 0.25:
+                                    matched = True
+                                elif min(len(ex_c), len(s_c)) >= 3 and len(ex_c) != len(s_c):
+                                    c_sh, c_lg = (
+                                        (ex_c, s_c) if len(ex_c) < len(s_c) else (s_c, ex_c)
+                                    )
+                                    if sequence_feature_ned(c_sh, c_lg[: len(c_sh)]) <= 0.15:
+                                        matched = True
+                        if matched:
+                            hits += 1
+                    return hits * 2 >= len(core_forms)
+
                 kept_rule_explained: set[str] = set()
                 for ex_ch in present_children:
                     if ex_ch in raw_sub_set:
                         continue
                     if _is_rule_explained_witness(ex_ch, phon_by_ch[ex_ch], raw_base_forms, cid):
+                        kept_rule_explained.add(ex_ch)
+                    elif not severely_truncated and _is_cognate_stem_or_skeleton_match(
+                        phon_by_ch[ex_ch], raw_base_forms
+                    ):
                         kept_rule_explained.add(ex_ch)
 
                 sub_children = tuple(
@@ -5731,7 +6120,7 @@ def _assemble_node_proto_candidates(
                     witness_idx=sub_witness_idx,
                     tie_break_policy=tie_break_policy,
                     adaptive_policy=adaptive_policy,
-                    allow_auto_stress=supports_stress,
+                    allow_auto_stress=effective_auto_stress,
                     outgroup_forms=og_forms_for_cid,
                     conservatism_rank=cons_ranks,
                     out_diagnostics=sub_diag,
@@ -5756,7 +6145,7 @@ def _assemble_node_proto_candidates(
                         witness_idx=sub_witness_idx,
                         tie_break_policy=tie_break_policy,
                         adaptive_policy=adaptive_policy,
-                        allow_auto_stress=supports_stress,
+                        allow_auto_stress=effective_auto_stress,
                         outgroup_forms=og_forms_for_cid,
                         conservatism_rank=cons_ranks,
                         out_diagnostics=sub_diag,
@@ -5920,6 +6309,7 @@ def _assemble_node_proto_candidates(
             eff_resolved,
             already_present_concepts=already,
             residue_witness_child_id=residue_witness_child_id,
+            allow_auto_stress=effective_auto_stress,
         )
         for cid, (rec_proto, rec_beam, _chosen_ch, rec_cg_id) in sorted(og_recovered.items()):
             proto_by_concept[cid] = rec_proto
@@ -5929,23 +6319,41 @@ def _assemble_node_proto_candidates(
             if rec_cg_id is not None and rec_cg_id in snap_cur.cognate_clusters:
                 source_cluster_by_concept[cid] = rec_cg_id
 
-    # Cross-subtree >=2-branch descendant-cluster retention recovery (incl. Root) &
-    # single-lexeme family-wide Root recovery (Item 6.2).
+    # Cross-subtree >=2-branch descendant-cluster retention recovery (incl. Root),
+    # single-lexeme family-wide Root recovery (Item 6.2), and binary Root tie candidates.
     already_after_og = set(proto_by_concept.keys()) | set(concept_overrides.keys())
+    cross_source_kinds: dict[str, str] = {}
     cross_recovered = _recover_cross_subtree_and_singleton_root_concepts(
         workspace,
         node_id,
         child_ids,
         already_present_concepts=already_after_og,
         conservatism_rank=_get_conservatism_rank(),
+        allow_auto_stress=effective_auto_stress,
+        source_kind_out=cross_source_kinds,
     )
+    binary_root_tie_cids: list[str] = []
     for cid, (rec_proto, rec_beam, rec_cg_id) in sorted(cross_recovered.items()):
         proto_by_concept[cid] = rec_proto
         beam_by_concept[cid] = rec_beam
         unaccounted_by_concept[cid] = 0
-        source_kind_by_concept[cid] = "cross_subtree"
+        sk = cross_source_kinds.get(cid, "cross_subtree")
+        if sk == "binary_root_etymon_tie_candidate":
+            source_kind_by_concept[cid] = "binary_root_etymon_tie_candidate"
+            binary_root_tie_cids.append(cid)
+        else:
+            source_kind_by_concept[cid] = "cross_subtree"
         if rec_cg_id is not None and rec_cg_id in snap_cur.cognate_clusters:
             source_cluster_by_concept[cid] = rec_cg_id
+
+    if binary_root_tie_cids:
+        assembly_advisories.append(
+            f"binary_root_etymon_tie_candidates ({node_id}): {len(binary_root_tie_cids)} concept(s) "
+            f"{binary_root_tie_cids[:8]} had competing non-borrowed etymons across the 2 root "
+            "branches; top-1 was ranked by committed/multi-leaf support and conservatism with "
+            "both branch pre-images retained in beam_by_concept — inspect or record via "
+            "declare_ambiguity / concept_overrides if an alternative etymon is preferred."
+        )
 
     # Honor explicit concept_overrides even for concepts without a multi-witness alignment at node_id.
     for cid, raw_override in sorted(concept_overrides.items()):
@@ -6248,6 +6656,19 @@ def workspace_test_proto_assembly(
     child_ids, aln_map, resolved_by_child, _ = _build_node_units_v3_map(
         workspace, args.node_id, aligner_kind=effective_aligner_kind
     )
+    if base_record is not None:
+        base_children = tuple(base_record.get("child_ids") or ())
+        if base_children and base_children != tuple(child_ids):
+            raise ToolInputError(
+                f"base_hypothesis_id {args.base_hypothesis_id!r} for node {args.node_id!r} "
+                f"is stale after topology change: built for children {list(base_children)}, "
+                f"but current children are {list(child_ids)}.",
+                code="hypothesis-stale",
+                remediation=(
+                    f"Run a fresh test_proto_assembly(node_id={args.node_id!r}) without "
+                    "base_hypothesis_id against the updated topology."
+                ),
+            )
     inv_cur = build_correspondence_sets(aln_map, node_ids=child_ids)
     pat_sets_cur = inv_cur.recurrence_patterns if inv_cur.recurrence_patterns else inv_cur.sets
     pat_reflexes_by_id: dict[str, tuple[str | None, ...]] = {
@@ -6387,7 +6808,14 @@ def workspace_test_proto_assembly(
         assembly_meta=assembly_meta,
     )
     source_kind_by_concept: dict[
-        str, Literal["aligned", "outgroup_single_child", "cross_subtree", "override"]
+        str,
+        Literal[
+            "aligned",
+            "outgroup_single_child",
+            "cross_subtree",
+            "binary_root_etymon_tie_candidate",
+            "override",
+        ],
     ] = assembly_meta.get("source_kind_by_concept", {})
     fallback_witness_concept_counts: dict[str, int] = assembly_meta.get(
         "fallback_witness_concept_counts", {}
@@ -6635,14 +7063,22 @@ def commit_node_proto_lexicon(
         hyp.get("evidence_revision") != current_map.evidence_revision
         or tuple(hyp.get("child_ids", ())) != current_children
     ):
+        children_changed = tuple(hyp.get("child_ids", ())) != current_children
         raise ToolInputError(
             f"hypothesis_id {args.hypothesis_id!r} for node {args.node_id!r} is stale "
             f"(built at evidence_revision={hyp.get('evidence_revision')!r}, "
-            f"current={current_map.evidence_revision!r}).",
+            f"children={list(hyp.get('child_ids', ()))}; "
+            f"current evidence_revision={current_map.evidence_revision!r}, "
+            f"children={list(current_children)}).",
             code="hypothesis-stale",
             remediation=(
-                f"Re-run test_proto_assembly(node_id={args.node_id!r}, "
-                f"base_hypothesis_id={args.hypothesis_id!r}) against the updated evidence before committing."
+                f"Run a fresh test_proto_assembly(node_id={args.node_id!r}) without "
+                "base_hypothesis_id against the updated topology before committing."
+                if children_changed
+                else (
+                    f"Re-run test_proto_assembly(node_id={args.node_id!r}, "
+                    f"base_hypothesis_id={args.hypothesis_id!r}) against the updated evidence before committing."
+                )
             ),
         )
 

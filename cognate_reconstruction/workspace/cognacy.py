@@ -1397,20 +1397,84 @@ def inspect_cognate_candidates(
                 )
                 emitted_outlier_fids.update(co_fids)
 
-    # Cap unreplaced/systemic Tier-1a subclade hits at the first 5 entries per clade
-    # (demoting #6+ to Tier (1, 2, ...) after Tier 1b) so one clade with an unmodeled
-    # suffix/sound change cannot crowd out all Tier-1b single-leaf loans, while keeping
-    # genealogically proven superclade-replacing disjunct subclade loans (c_replaced=True)
-    # surfaced in Tier 1a.
-    for _clade_id, clade_items in tier1a_by_clade.items():
-        clade_items.sort(key=lambda item: (0 if item[0] else 1, item[1]))
-        unreplaced_rank = 0
-        for is_proven_replaced, sub_key, cand_obj in clade_items:
-            if is_proven_replaced:
-                tier_sub = 0
-            else:
-                tier_sub = 0 if unreplaced_rank < 5 else 2
-                unreplaced_rank += 1
+    # Round-robin global cap on unreplaced Tier-1a subclade hits (global_cap = max(3, limit // 4),
+    # per-clade cap <= 2 when >= 2 clades have unreplaced hits, or min(global_cap, 5) when 1 clade)
+    # plus a global cap on proven-replaced / EXT_SUBSTRATE Tier-1a hits (max(4, (limit * 3) // 5))
+    # so systemic clade drift or a mis-rooted tree cannot starve Tier-1b single-leaf loans.
+    global_unreplaced_cap = max(3, limit // 4)
+    global_proven_cap = max(4, (limit * 3) // 5)
+
+    proven_by_clade: dict[str, list[tuple[tuple[Any, ...], ClusterOutlierCandidate]]] = {}
+    unreplaced_by_clade: dict[str, list[tuple[tuple[Any, ...], ClusterOutlierCandidate]]] = {}
+    for clade_id, clade_items in tier1a_by_clade.items():
+        p_items = sorted(
+            (
+                (sub_key, cand_obj)
+                for is_rep, sub_key, cand_obj in clade_items
+                if is_rep or "EXT_SUBSTRATE" in cand_obj.reason
+            ),
+            key=lambda x: x[0],
+        )
+        u_items = sorted(
+            (
+                (sub_key, cand_obj)
+                for is_rep, sub_key, cand_obj in clade_items
+                if not is_rep and "EXT_SUBSTRATE" not in cand_obj.reason
+            ),
+            key=lambda x: x[0],
+        )
+        if p_items:
+            proven_by_clade[clade_id] = p_items
+        if u_items:
+            unreplaced_by_clade[clade_id] = u_items
+
+    # 1. Distribute proven-replaced Tier-1a round-robin up to global_proven_cap.
+    proven_clade_order = sorted(
+        proven_by_clade, key=lambda cid_k: (proven_by_clade[cid_k][0][0], cid_k)
+    )
+    proven_promoted_idx: dict[str, set[int]] = {cid_k: set() for cid_k in proven_clade_order}
+    proven_kept = 0
+    if proven_clade_order:
+        max_p_len = max(len(proven_by_clade[c]) for c in proven_clade_order)
+        for rnd in range(max_p_len):
+            if proven_kept >= global_proven_cap:
+                break
+            for cid_k in proven_clade_order:
+                if proven_kept >= global_proven_cap:
+                    break
+                if rnd < len(proven_by_clade[cid_k]):
+                    proven_promoted_idx[cid_k].add(rnd)
+                    proven_kept += 1
+    for cid_k, p_items in proven_by_clade.items():
+        kept_set = proven_promoted_idx[cid_k]
+        for idx_p, (sub_key, cand_obj) in enumerate(p_items):
+            tier_sub = 0 if idx_p in kept_set else 2
+            outliers_raw.append(((1, tier_sub, *sub_key), cand_obj))
+
+    # 2. Distribute unreplaced Tier-1a round-robin up to global_unreplaced_cap.
+    unrep_clade_order = sorted(
+        unreplaced_by_clade, key=lambda cid_k: (unreplaced_by_clade[cid_k][0][0], cid_k)
+    )
+    per_clade_unrep_cap = (
+        min(global_unreplaced_cap, 5)
+        if len(unrep_clade_order) == 1
+        else 2
+    )
+    unrep_promoted_idx: dict[str, set[int]] = {cid_k: set() for cid_k in unrep_clade_order}
+    unrep_kept = 0
+    for rnd in range(per_clade_unrep_cap):
+        if unrep_kept >= global_unreplaced_cap:
+            break
+        for cid_k in unrep_clade_order:
+            if unrep_kept >= global_unreplaced_cap:
+                break
+            if rnd < len(unreplaced_by_clade[cid_k]):
+                unrep_promoted_idx[cid_k].add(rnd)
+                unrep_kept += 1
+    for cid_k, u_items in unreplaced_by_clade.items():
+        kept_set = unrep_promoted_idx[cid_k]
+        for idx_u, (sub_key, cand_obj) in enumerate(u_items):
+            tier_sub = 0 if idx_u in kept_set else 2
             outliers_raw.append(((1, tier_sub, *sub_key), cand_obj))
 
     # (b.1) Tier 0 — Corpus-scaled per-taxon asymmetric donor-phoneme loan signal:
