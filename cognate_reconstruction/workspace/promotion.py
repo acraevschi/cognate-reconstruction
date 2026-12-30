@@ -1796,11 +1796,11 @@ def stitch_hierarchical_workspace(
                     )
                 )
                 eff_branch_rate = (
-                    b_rep.segmental_exact_match_rate
+                    b_rep.stress_adjusted_exact_match_rate
                     if (
                         not parent_has_stress
                         and b_rep.stress_only_residual_count > 0
-                        and b_rep.segmental_exact_match_rate is not None
+                        and b_rep.stress_adjusted_exact_match_rate is not None
                     )
                     else b_rep.exact_match_rate
                 )

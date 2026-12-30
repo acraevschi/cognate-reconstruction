@@ -1937,6 +1937,13 @@ def test_live_replay_synth_10lang_atonal_100_run9_atonal_parity() -> None:
     assert eff.tone_ext_by_branch_rule == {}
 
     rep = evaluate_synthphylo_reconstruction(truth=truth, submission=sub)
-    assert rep.rules_chronology.coalesced_matched_truth_count == 11
-    assert rep.rules_chronology.coalesced_inferred_unit_count == 33
-    assert rep.rules_chronology.coalesced_extensional_f1 == pytest.approx(0.20)
+    # E2.3a composed-chain bleeding eliminates false TP credit on Proto_L06_L07->L07 r39
+    # (`p > f / $VOWEL _ $VOWEL`), which is 100% e2e-bled to 0 applications by upstream
+    # Proto_East->Proto_L06_L07 r51 (`{t, k, p} > {d, g, b} / $VOWEL _ $VOWEL`):
+    # coalesced TP 11 -> 10, inferred units 33 -> 34, CoalF1 20/111 ~= 0.18018.
+    assert rep.rules_chronology.coalesced_matched_truth_count == 10
+    assert rep.rules_chronology.coalesced_inferred_unit_count == 34
+    assert rep.rules_chronology.coalesced_extensional_f1 == pytest.approx(20 / 111, abs=1e-6)
+    assert not any(
+        "r39" in cm.constituent_rule_ids for cm in rep.rules_chronology.coalesced_matches
+    )

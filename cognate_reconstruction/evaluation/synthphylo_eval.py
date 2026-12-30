@@ -1406,6 +1406,11 @@ def _evaluate_branch_rules_with_chains(
         k: (ir.parent_id, ir.child_id, ir.rule_id)
         for k, ir in synth_to_orig.items()
     }
+    composed_chain_branches = frozenset(
+        (u_sub, v_sub)
+        for (u_sub, v_sub), edge_chain in branch_chains.items()
+        if (u_sub, v_sub) in branch_to_true_path and len(edge_chain) > 1
+    )
     raw_eval = evaluate_branch_rules_axis(
         truth=truth,
         inferred_rules=tuple(composed_rules),
@@ -1415,6 +1420,7 @@ def _evaluate_branch_rules_with_chains(
         forward_leaf_predictions=forward_leaf_predictions,
         match_threshold=match_threshold,
         chain_orig_key_map=chain_orig_key_map,
+        composed_chain_branches=composed_chain_branches,
     )
 
     # Map synthetic composed matches back to original submission edges/IDs and deduplicate
@@ -1647,9 +1653,17 @@ def _evaluate_branch_rules_with_chains(
     best_c_qual_map: dict[str, tuple[float, str]] = {}
     best_c_bare_map: dict[str, tuple[float, str]] = {}
 
+    seen_orig_target: dict[tuple[str, str, str], tuple[str, str]] = {}
     for unit_keys, remapped_cm, mapped_constituents in kept_coalesced_entries:
-        remapped_coalesced_matches.append(remapped_cm)
         t_key = (remapped_cm.true_branch, remapped_cm.true_rule_id)
+        for o_key in unit_keys:
+            prev_t = seen_orig_target.get(o_key)
+            assert prev_t is None or prev_t == t_key, (
+                f"Cloned orig_key {o_key!r} mapped to two distinct truth rules: "
+                f"{prev_t!r} vs {t_key!r}"
+            )
+            seen_orig_target[o_key] = t_key
+        remapped_coalesced_matches.append(remapped_cm)
         coalesced_matched_true_keys.add(t_key)
         coalesced_matched_orig_inf_keys.update(unit_keys)
         coalesced_distinct_units.add(unit_keys)

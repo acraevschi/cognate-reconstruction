@@ -951,9 +951,9 @@ def evaluate_real_run_substance_v2(
                     )
 
         # High unexplained branch residual rate -> Check 4 (2D exact_match_rate x mean_feature_ned gate)
-        # When parent has no explicit stress and stress_only_residual_count > 0, gate on segmental-adjusted
-        # exact count & segmental feature NED, emitting at most an advisory note for unassigned leaf stress
-        # while STILL treating wrong-syllable stress or segmental mismatches as real residuals.
+        # When parent has no explicit stress and stress_only_residual_count > 0, gate strictly on
+        # stress-adjusted exact count & stress-adjusted feature NED (stripping ONLY unassigned stress,
+        # NEVER tone tokens, so tone-only residuals remain blocking).
         parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
         use_segmental_stress_gate = (
             not parent_has_stress and br_res.stress_only_residual_count > 0
@@ -962,8 +962,8 @@ def evaluate_real_run_substance_v2(
             eff_exact_n = br_res.exact_match_count + br_res.stress_only_residual_count
             eff_resid_n = max(0, br_res.evaluated_concept_count - eff_exact_n)
             eff_exact_rate = (
-                br_res.segmental_exact_match_rate
-                if br_res.segmental_exact_match_rate is not None
+                br_res.stress_adjusted_exact_match_rate
+                if br_res.stress_adjusted_exact_match_rate is not None
                 else (
                     round(eff_exact_n / float(br_res.evaluated_concept_count), 6)
                     if br_res.evaluated_concept_count
@@ -971,8 +971,8 @@ def evaluate_real_run_substance_v2(
                 )
             )
             eff_mean_ned = (
-                br_res.segmental_mean_feature_ned
-                if br_res.segmental_mean_feature_ned is not None
+                br_res.stress_adjusted_mean_feature_ned
+                if br_res.stress_adjusted_mean_feature_ned is not None
                 else br_res.mean_feature_ned
             )
         else:
@@ -1090,25 +1090,34 @@ def evaluate_real_run_substance_v2(
             )
 
         if use_segmental_stress_gate:
+            child_is_leaf = snap.nodes[child_id].is_leaf
+            stress_subj_prefix = (
+                "unassigned_leaf_stress" if child_is_leaf else "unassigned_child_stress"
+            )
+            stress_label = (
+                "Unassigned leaf stress" if child_is_leaf else "Unassigned child proto-node stress"
+            )
             findings.append(
                 SubstanceV2Finding(
                     check_kind="forward_cascade_residual_mismatch",
                     severity="advisory",
                     node_id=child_id,
                     edge_key=edge_key,
-                    subject_id=f"unassigned_leaf_stress:{edge_key}",
+                    subject_id=f"{stress_subj_prefix}:{edge_key}",
                     summary=(
-                        f"Unassigned leaf stress on {edge_key}: "
+                        f"{stress_label} on {edge_key}: "
                         f"{br_res.stress_only_residual_count}/{br_res.evaluated_concept_count} form(s) "
-                        f"match segmentally (segmental_exact_match_rate={eff_exact_rate:.3f}) and differ "
+                        f"match segmentally (stress_adjusted_exact_match_rate={eff_exact_rate:.3f}) and differ "
                         f"only because parent {parent_id!r} carries no stress and no stress-assignment rule ran."
                     ),
                     evidence={
                         "evaluated_concept_count": br_res.evaluated_concept_count,
                         "stress_only_residual_count": br_res.stress_only_residual_count,
                         "raw_exact_match_rate": br_res.exact_match_rate,
-                        "segmental_exact_match_rate": eff_exact_rate,
-                        "segmental_mean_feature_ned": eff_mean_ned,
+                        "stress_adjusted_exact_match_rate": eff_exact_rate,
+                        "stress_adjusted_mean_feature_ned": eff_mean_ned,
+                        "segmental_exact_match_rate": br_res.segmental_exact_match_rate,
+                        "segmental_mean_feature_ned": br_res.segmental_mean_feature_ned,
                     },
                     remediation=(
                         f"Add a positional STRESS > ... rule on {edge_key} if {child_id!r} has "
@@ -1118,24 +1127,36 @@ def evaluate_real_run_substance_v2(
             )
 
         # Unapplied beneficial counterbleeding/feeding swap -> Check 5
-        # Guard against swap-to-vacuous trap: if swapping only helps by bleeding r_i or r_j
-        # to 0 applications, emit a Check 4 remove/refine advisory instead of an action='reorder' blocker!
+        # Guard against swap-to-vacuous and inverse-undoing net-no-op traps: if swapping
+        # only helps by bleeding r_i/r_j to 0 applications OR turning r_i/r_j into a net
+        # no-op whose outputs are completely undone downstream, emit a Check 4 remove/refine
+        # advisory instead of an action='reorder' blocker!
         for diag in br_res.ordering_diagnostics:
             if diag.exact_match_delta > 0:
-                if diag.causes_vacuous_rule_ids:
+                if diag.causes_vacuous_rule_ids or diag.causes_net_noop_rule_ids:
                     vac_ids = list(diag.causes_vacuous_rule_ids)
+                    noop_ids = list(diag.causes_net_noop_rule_ids)
+                    offending_ids = list(dict.fromkeys(vac_ids + noop_ids))
+                    if vac_ids:
+                        reason_desc = (
+                            f"bleeding {vac_ids} to 0 applications (vacuous)"
+                        )
+                    else:
+                        reason_desc = (
+                            f"making {noop_ids} a net no-op whose outputs are completely undone downstream"
+                        )
                     findings.append(
                         SubstanceV2Finding(
                             check_kind="forward_cascade_residual_mismatch",
                             severity="advisory",
                             node_id=child_id,
                             edge_key=edge_key,
-                            subject_id=f"over_applying_rule:{','.join(vac_ids)}",
+                            subject_id=f"over_applying_rule:{','.join(offending_ids)}",
                             summary=(
-                                f"Over-applying rule(s) {vac_ids} on {edge_key}: moving "
+                                f"Over-applying rule(s) {offending_ids} on {edge_key}: moving "
                                 f"{diag.rule_b_id} before {diag.rule_a_id} gains +{diag.exact_match_delta} "
-                                f"exact match(es) only by bleeding {vac_ids} to 0 applications (vacuous); "
-                                f"remove or refine {vac_ids} rather than reordering."
+                                f"exact match(es) only by {reason_desc}; "
+                                f"remove or refine {offending_ids} rather than reordering."
                             ),
                             evidence={
                                 "interaction_kind": diag.interaction_kind,
@@ -1143,10 +1164,11 @@ def evaluate_real_run_substance_v2(
                                 "swapped_order": list(diag.swapped_order),
                                 "exact_match_delta": diag.exact_match_delta,
                                 "causes_vacuous_rule_ids": vac_ids,
+                                "causes_net_noop_rule_ids": noop_ids,
                                 "improved_concept_ids": list(diag.improved_concept_ids),
                             },
                             remediation=(
-                                f"Remove or refine {vac_ids} on {edge_key} via "
+                                f"Remove or refine {offending_ids} on {edge_key} via "
                                 f"edit_branch_rules(parent_id={parent_id!r}, child_id={child_id!r}, "
                                 "action='remove' or 'replace') instead of action='reorder'."
                             ),

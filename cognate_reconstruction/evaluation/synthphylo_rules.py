@@ -1158,6 +1158,29 @@ def _resolve_node_stress_policy(
     return _normalize_deterministic_stress_policy(raw)
 
 
+def _extract_prosody_stress_shift_target(
+    ev: SynthPhyloSimulationEvent,
+) -> str | None:
+    """Return canonical target stress policy if ``ev`` is an actual stress-shift event, else ``None``."""
+    details = ev.details or {}
+    reason = str(details.get("reason") or "").strip().lower()
+    if reason == "syllable_grammar_drift":
+        return None
+    raw_target = (
+        details.get("reanalyzed_stress_system")
+        or details.get("to_stress")
+        or details.get("stress_system")
+    )
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        return None
+    target_norm = raw_target.strip().lower()
+    raw_prev = details.get("previous_stress_system") or details.get("from_stress")
+    if isinstance(raw_prev, str) and raw_prev.strip():
+        if raw_prev.strip().lower() == target_norm:
+            return None
+    return target_norm
+
+
 def _apply_prosody_event_to_state(
     ev: SynthPhyloSimulationEvent,
     cur_grammar: SyllableGrammar,
@@ -1727,12 +1750,15 @@ def _effective_truth_rules_and_extensions(
     tone_drift_events = [
         ev for ev in truth.events.events if ev.event_kind == "tone_drift"
     ]
+    tone_loss_events = [
+        ev for ev in truth.events.events if ev.event_kind == "tone_loss"
+    ]
     dual_channel_rules = [
         tr
         for tr in base_rules
         if tr.operation in ("tonogenesis_coda", "registrogenesis_onset")
     ]
-    if not tone_drift_events and not dual_channel_rules:
+    if not tone_drift_events and not tone_loss_events and not dual_channel_rules:
         unobs_atonal = frozenset(
             (tr.branch_id, tr.rule_id)
             for tr in base_rules
@@ -1748,7 +1774,9 @@ def _effective_truth_rules_and_extensions(
         )
 
     tone_ext_by_branch_rule: dict[tuple[str, str], frozenset[tuple[str, str, str]]] = {}
-    branches_needing_replay: set[str] = {ev.branch_id for ev in tone_drift_events}
+    branches_needing_replay: set[str] = {
+        ev.branch_id for ev in tone_drift_events
+    } | {ev.branch_id for ev in tone_loss_events}
     for tr in dual_channel_rules:
         key = (tr.branch_id, tr.rule_id)
         ext_rec = rule_ext_by_branch_rule.get(key)
@@ -2027,6 +2055,53 @@ def _effective_truth_rules_and_extensions(
                         }
                     continue
                 if kind == "tone_loss":
+                    ev_tl: SynthPhyloSimulationEvent = obj
+                    del_triples_list: list[tuple[str, str, str]] = []
+                    deleted_tones: set[str] = set()
+                    for cid in sorted(cur_forms):
+                        for tok in cur_forms[cid]:
+                            if is_tone_token(tok):
+                                t_nfc = unicodedata.normalize("NFC", tok)
+                                del_triples_list.append((cid, t_nfc, "Ø"))
+                                deleted_tones.add(t_nfc)
+                    del_triples = tuple(dict.fromkeys(del_triples_list))
+                    del_cids_sorted = tuple(sorted({c for c, _, _ in del_triples}))
+                    target_tones_sorted = tuple(sorted(deleted_tones))
+                    if len(target_tones_sorted) == 1:
+                        tl_dsl = f"{target_tones_sorted[0]} > Ø"
+                    elif len(target_tones_sorted) >= 2:
+                        lhs_t = ", ".join(target_tones_sorted)
+                        tl_dsl = f"{{{lhs_t}}} > Ø"
+                    else:
+                        tl_dsl = "³³ > Ø"
+                    tl_key = (ev_tl.branch_id, ev_tl.event_id)
+                    if tl_key not in existing_rule_keys:
+                        existing_rule_keys.add(tl_key)
+                        effective_rules.append(
+                            SynthPhyloBranchRule(
+                                rule_id=ev_tl.event_id,
+                                branch_id=ev_tl.branch_id,
+                                step_order=ev_tl.step_order,
+                                time_from_root_ky=ev_tl.time_from_root_ky,
+                                rule_family="tone_loss",
+                                operation="delete",
+                                target_symbols=target_tones_sorted,
+                                explicit_mapping={t: "Ø" for t in target_tones_sorted},
+                                dsl_projection=tl_dsl,
+                                affected_form_count=len(del_cids_sorted),
+                                caused_merger=False,
+                            )
+                        )
+                        rule_ext_by_branch_rule[tl_key] = SynthPhyloRuleExtensionRecord(
+                            branch_id=ev_tl.branch_id,
+                            rule_id=ev_tl.event_id,
+                            step_order=ev_tl.step_order,
+                            operation="delete",
+                            affected_concept_ids=del_cids_sorted,
+                            extension_triples=del_triples,
+                            citation_affected_concept_ids=del_cids_sorted,
+                            citation_extension_triples=del_triples,
+                        )
                     cur_tmap = {}
                     cur_cfg_dict = None
                     cur_forms = {
@@ -3412,6 +3487,7 @@ def evaluate_branch_rules_axis(
     match_threshold: float = 0.50,
     node_tone_inventories: Mapping[str, Sequence[str] | Mapping[str, str]] | None = None,
     chain_orig_key_map: Mapping[tuple[str, str], tuple[str, str, str]] | None = None,
+    composed_chain_branches: frozenset[tuple[str, str]] | None = None,
 ) -> RuleChronologyEvaluation:
     """Evaluate Axis 2: Hungarian rule extension matching, relative chronology & forward derivation.
 
@@ -3623,6 +3699,9 @@ def evaluate_branch_rules_axis(
         # Determine starting forms at parent node for forward extension extraction
         base_true_forms: dict[str, tuple[str, ...]] = (
             dict(true_proto_by_node.get(true_parent, {})) if true_parent else {}
+        )
+        has_inferred_parent_forms = bool(
+            inferred_node_proto_forms.get(inf_parent)
         )
         base_inf_forms: dict[str, tuple[str, ...]] = {
             cid: tuple(segs)
@@ -3988,10 +4067,24 @@ def evaluate_branch_rules_axis(
         # threading branch `node_syllable_grammars` and `node_stress_systems[true_parent]`
         # as defaults and handling syllable-tier `STRESS > ...` and `SYLLABLE_GRAMMAR > ...`
         # directives without segmental FP penalties.
-        path_prosody_events: list[SynthPhyloSimulationEvent] = []
+        path_stress_shift_events: list[tuple[SynthPhyloSimulationEvent, str]] = []
         for tb_id in true_path:
-            path_prosody_events.extend(prosody_events_by_branch.get(tb_id, ()))
-        prosody_ev_cursor = 0
+            for pev_cand in prosody_events_by_branch.get(tb_id, ()):
+                pev_target = _extract_prosody_stress_shift_target(pev_cand)
+                if pev_target is not None:
+                    path_stress_shift_events.append((pev_cand, pev_target))
+        used_stress_shift_ev_indices: set[int] = set()
+        is_composed_chain = (
+            composed_chain_branches is not None
+            and inf_branch in composed_chain_branches
+        )
+        branch_key_str = f"{inf_parent}->{inf_child}"
+        first_composed_orig_edge: tuple[str, str] | None = None
+        cur_composed_orig_edge: tuple[str, str] | None = None
+        has_upstream_edge_rule = False
+        pending_edge_has_rule = False
+        upstream_removed_segs: set[tuple[str, str]] = set()
+        pending_edge_removed_segs: set[tuple[str, str]] = set()
 
         seg_inf_rules: list[InferredBranchRule] = []
         inf_exts: list[frozenset[tuple[str, str, str]]] = []
@@ -4050,7 +4143,8 @@ def evaluate_branch_rules_axis(
                             }
                     continue
                 # Replay stress shift onto cur_inf_forms so downstream @stressed/@unstressed rules see updated stress.
-                if cur_inf_forms and is_stress_shift_dsl(ir.dsl):
+                inferred_stress_target: str | None = None
+                if is_stress_shift_dsl(ir.dsl):
                     parsed_st, st_err = _parse_dsl_with_forward_engine(
                         fwd_engine, ir.dsl, ir.operation, rule_id=ir.rule_id
                     )
@@ -4060,49 +4154,165 @@ def evaluate_branch_rules_axis(
                                 f"{inf_parent}->{inf_child}:{ir.rule_id}"
                             ] = st_err
                     else:
+                        raw_lit = parsed_st.replacements[0].literal.strip().lower()
+                        inferred_stress_target = raw_lit or None
                         cur_inf_stress_policy = _normalize_deterministic_stress_policy(
-                            parsed_st.replacements[0].literal
+                            raw_lit
                         )
-                        next_inf_s: dict[str, tuple[str, ...]] = {}
-                        for cid, toks in cur_inf_forms.items():
-                            new_toks, _ = _apply_dsl_rule_to_tokens(
-                                toks,
-                                ir.dsl,
-                                ir.operation,
-                                catalog,
-                                engine=fwd_engine,
-                                parsed_rule=parsed_st,
-                                syllable_grammar=cur_inf_grammar,
-                                tone_inventory=branch_default_tone_inv,
-                                tone_constraint_config=branch_default_tone_cfg,
-                            )
-                            next_inf_s[cid] = new_toks
-                        cur_inf_forms = next_inf_s
-                if prosody_ev_cursor < len(path_prosody_events):
-                    pev = path_prosody_events[prosody_ev_cursor]
-                    prosody_ev_cursor += 1
-                    pev_key = f"{pev.branch_id}:{pev.event_id}"
-                    true_rule_time_map[pev_key] = pev.time_from_root_ky
-                    true_rule_time_map.setdefault(pev.event_id, pev.time_from_root_ky)
-                    inferred_to_true_rule_map[ir.rule_id] = pev_key
-                    inferred_to_true_rule_map[f"{inf_parent}->{inf_child}:{ir.rule_id}"] = pev_key
-                    coalesced_inferred_to_true_rule_map[ir.rule_id] = pev_key
-                    coalesced_inferred_to_true_rule_map[
-                        f"{inf_parent}->{inf_child}:{ir.rule_id}"
-                    ] = pev_key
+                        if cur_inf_forms:
+                            next_inf_s: dict[str, tuple[str, ...]] = {}
+                            for cid, toks in cur_inf_forms.items():
+                                new_toks, _ = _apply_dsl_rule_to_tokens(
+                                    toks,
+                                    ir.dsl,
+                                    ir.operation,
+                                    catalog,
+                                    engine=fwd_engine,
+                                    parsed_rule=parsed_st,
+                                    syllable_grammar=cur_inf_grammar,
+                                    tone_inventory=branch_default_tone_inv,
+                                    tone_constraint_config=branch_default_tone_cfg,
+                                )
+                                next_inf_s[cid] = new_toks
+                            cur_inf_forms = next_inf_s
+                if inferred_stress_target is not None:
+                    matched_pev_idx: int | None = None
+                    for pev_idx, (pev_cand, pev_target) in enumerate(
+                        path_stress_shift_events
+                    ):
+                        if pev_idx in used_stress_shift_ev_indices:
+                            continue
+                        if pev_target == inferred_stress_target:
+                            matched_pev_idx = pev_idx
+                            break
+                    if matched_pev_idx is not None:
+                        used_stress_shift_ev_indices.add(matched_pev_idx)
+                        pev = path_stress_shift_events[matched_pev_idx][0]
+                        pev_key = f"{pev.branch_id}:{pev.event_id}"
+                        true_rule_time_map[pev_key] = pev.time_from_root_ky
+                        true_rule_time_map.setdefault(
+                            pev.event_id, pev.time_from_root_ky
+                        )
+                        inferred_to_true_rule_map[ir.rule_id] = pev_key
+                        inferred_to_true_rule_map[
+                            f"{inf_parent}->{inf_child}:{ir.rule_id}"
+                        ] = pev_key
+                        coalesced_inferred_to_true_rule_map[ir.rule_id] = pev_key
+                        coalesced_inferred_to_true_rule_map[
+                            f"{inf_parent}->{inf_child}:{ir.rule_id}"
+                        ] = pev_key
                 continue
 
             seg_inf_rules.append(ir)
             ext = set()
             cids: set[str] = set()
-            if ir.affected_form_changes:
+
+            ir_orig_edge: tuple[str, str] | None = None
+            if is_composed_chain and chain_orig_key_map is not None:
+                o_info = chain_orig_key_map.get((branch_key_str, ir.rule_id))
+                if o_info is not None:
+                    ir_orig_edge = (o_info[0], o_info[1])
+            if is_composed_chain and ir_orig_edge is not None:
+                if first_composed_orig_edge is None:
+                    first_composed_orig_edge = ir_orig_edge
+                    cur_composed_orig_edge = ir_orig_edge
+                elif ir_orig_edge != cur_composed_orig_edge:
+                    if pending_edge_has_rule:
+                        has_upstream_edge_rule = True
+                    upstream_removed_segs.update(pending_edge_removed_segs)
+                    pending_edge_has_rule = False
+                    pending_edge_removed_segs.clear()
+                    cur_composed_orig_edge = ir_orig_edge
+
+            parsed_composed: ParsedForwardRule | None = None
+            composed_parse_err: str | None = None
+            replayed_ext: set[tuple[str, str, str]] = set()
+            replayed_cids: set[str] = set()
+            ran_composed_replay = False
+            if is_composed_chain and has_inferred_parent_forms and cur_inf_forms:
+                parsed_composed, composed_parse_err = _parse_dsl_with_forward_engine(
+                    fwd_engine, ir.dsl, ir.operation, rule_id=ir.rule_id
+                )
+                if parsed_composed is not None:
+                    ran_composed_replay = True
+                    next_inf_c: dict[str, tuple[str, ...]] = {}
+                    for cid, toks in cur_inf_forms.items():
+                        new_toks, changes = _apply_dsl_rule_to_tokens(
+                            toks,
+                            ir.dsl,
+                            ir.operation,
+                            catalog,
+                            engine=fwd_engine,
+                            parsed_rule=parsed_composed,
+                            syllable_grammar=cur_inf_grammar,
+                            tone_inventory=branch_default_tone_inv,
+                            tone_constraint_config=branch_default_tone_cfg,
+                            active_stress_policy=cur_inf_stress_policy,
+                        )
+                        next_inf_c[cid] = new_toks
+                        for bef, aft in changes:
+                            bef_c = strip_stress_marks(bef)
+                            aft_c = strip_stress_marks(aft)
+                            if bef_c != aft_c:
+                                replayed_ext.add((cid, bef_c, aft_c))
+                                replayed_cids.add(cid)
+                                if bef_c and bef_c != "Ø":
+                                    pending_edge_removed_segs.add((cid, bef_c))
+                    cur_inf_forms = next_inf_c
+                pending_edge_has_rule = True
+
+            is_downstream_after_upstream = (
+                is_composed_chain
+                and has_inferred_parent_forms
+                and ran_composed_replay
+                and has_upstream_edge_rule
+                and (
+                    ir_orig_edge is None
+                    or ir_orig_edge != first_composed_orig_edge
+                )
+            )
+
+            local_src_segs: set[str] = set()
+            if is_downstream_after_upstream and ir.affected_form_changes:
+                for ch_s in ir.affected_form_changes:
+                    if ch_s.source_segment:
+                        s_c = strip_stress_marks(ch_s.source_segment)
+                        if s_c and s_c != "Ø":
+                            local_src_segs.add(s_c)
+                    elif ch_s.before_tokens or ch_s.after_tokens:
+                        b_c = strip_stress_from_segments(ch_s.before_tokens)
+                        a_c = strip_stress_from_segments(ch_s.after_tokens)
+                        al_s, ar_s = levenshtein_align(b_c, a_c)
+                        for a_s, b_s in zip(al_s, ar_s, strict=True):
+                            if a_s != b_s and a_s and a_s != "Ø":
+                                local_src_segs.add(a_s)
+            upstream_removed_types = {seg for _c, seg in upstream_removed_segs}
+            bled_to_zero_by_upstream = (
+                is_downstream_after_upstream
+                and not replayed_ext
+                and bool(local_src_segs & upstream_removed_types)
+            )
+
+            if bled_to_zero_by_upstream:
+                # Downstream rule on a multi-edge composed chain was 100% bled to 0 e2e
+                # applications by upstream chain rules that eliminated its target segments
+                # (stale intermediate proto-lexicon).
+                pass
+            elif ir.affected_form_changes:
                 for ch in ir.affected_form_changes:
                     cid_clean = truth.strip_family_prefix(ch.concept_id)
                     if ch.source_segment or ch.target_segment:
                         src_c = strip_stress_marks(ch.source_segment)
                         tgt_c = strip_stress_marks(ch.target_segment)
                         if src_c != tgt_c:
-                            ext.add((cid_clean, src_c, tgt_c))
+                            triple = (cid_clean, src_c, tgt_c)
+                            if (
+                                is_downstream_after_upstream
+                                and (cid_clean, src_c) in upstream_removed_segs
+                                and triple not in replayed_ext
+                            ):
+                                continue
+                            ext.add(triple)
                             cids.add(cid_clean)
                     elif ch.before_tokens or ch.after_tokens:
                         b_clean = strip_stress_from_segments(ch.before_tokens)
@@ -4110,12 +4320,27 @@ def evaluate_branch_rules_axis(
                         al, ar = levenshtein_align(b_clean, a_clean)
                         for a, b in zip(al, ar, strict=True):
                             if a != b:
-                                ext.add((cid_clean, a or "Ø", b or "Ø"))
+                                src_c = a or "Ø"
+                                tgt_c = b or "Ø"
+                                triple = (cid_clean, src_c, tgt_c)
+                                if (
+                                    is_downstream_after_upstream
+                                    and (cid_clean, src_c) in upstream_removed_segs
+                                    and triple not in replayed_ext
+                                ):
+                                    continue
+                                ext.add(triple)
                                 cids.add(cid_clean)
+            elif ran_composed_replay:
+                ext.update(replayed_ext)
+                cids.update(replayed_cids)
             else:
-                parsed_ir, ir_err = _parse_dsl_with_forward_engine(
-                    fwd_engine, ir.dsl, ir.operation, rule_id=ir.rule_id
-                )
+                if is_composed_chain and has_inferred_parent_forms and cur_inf_forms:
+                    parsed_ir, ir_err = parsed_composed, composed_parse_err
+                else:
+                    parsed_ir, ir_err = _parse_dsl_with_forward_engine(
+                        fwd_engine, ir.dsl, ir.operation, rule_id=ir.rule_id
+                    )
                 if parsed_ir is None:
                     if ir_err:
                         unparseable_rule_errors[

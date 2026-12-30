@@ -146,6 +146,51 @@ def _best_target_match(
     return form, exact, used_ambig, round(ned, 6)
 
 
+def _best_segmental_target_match(
+    predicted: tuple[str, ...],
+    targets: Sequence[ResolvedNodeForm],
+) -> tuple[bool, float]:
+    """Compare predicted vs observed purely segmentally (stripping tone tokens and stress marks)."""
+    pred_seg = tuple(
+        strip_stress_marks(tok) for tok in predicted if not is_tone_token(tok)
+    )
+    best_ned: float | None = None
+    for form in targets:
+        tgt_seg_list: list[str] = []
+        tgt_ambig: dict[int, tuple[str, ...]] = {}
+        for idx, tok in enumerate(form.segments):
+            if is_tone_token(tok):
+                continue
+            new_idx = len(tgt_seg_list)
+            tgt_seg_list.append(strip_stress_marks(tok))
+            if idx in form.ambiguous_slots:
+                cleaned_opts = tuple(
+                    strip_stress_marks(opt)
+                    for opt in form.ambiguous_slots[idx]
+                    if not is_tone_token(opt)
+                )
+                if cleaned_opts:
+                    tgt_ambig[new_idx] = cleaned_opts
+        tgt_seg = tuple(tgt_seg_list)
+        seg_exact, _ = segments_match_target(
+            pred_seg,
+            tgt_seg,
+            ambiguous_slots=tgt_ambig,
+            target_stress_transcribed=False,
+        )
+        if seg_exact:
+            return True, 0.0
+        ned = stress_aware_feature_ned(
+            pred_seg,
+            tgt_seg,
+            target_stress_transcribed=False,
+            ambiguous_slots_b=tgt_ambig,
+        )
+        if best_ned is None or ned < best_ned:
+            best_ned = ned
+    return False, round(best_ned if best_ned is not None else 0.0, 6)
+
+
 def _evaluate_rule_sequence(
     engine: ForwardRuleEngine,
     parsed_rules: Sequence[ParsedForwardRule],
@@ -166,6 +211,8 @@ def _evaluate_rule_sequence(
     int,
     list[float],
     list[bool],
+    list[bool],
+    list[float],
 ]:
     """Run ``parsed_rules`` in order across ``paired_concepts`` and collect full metrics."""
     app_counts: dict[str, int] = {r.rule_id: 0 for r in parsed_rules}
@@ -176,8 +223,10 @@ def _evaluate_rule_sequence(
     masked_count = 0
     stress_only_residual_count = 0
     tone_only_residual_count = 0
-    segmental_neds: list[float] = []
+    stress_adj_neds: list[float] = []
     stress_only_flags: list[bool] = []
+    pure_seg_exacts: list[bool] = []
+    pure_seg_neds: list[float] = []
 
     for cid, parent_form, child_forms in paired_concepts:
         trace = engine.apply_cascade(
@@ -221,9 +270,11 @@ def _evaluate_rule_sequence(
             # Executable MORPHOLOGICAL_LEVELING mask: excluded from sound-law residual fit.
             exact = True
             ned = 0.0
-            seg_ned = 0.0
+            stress_adj_ned = 0.0
+            pure_seg_exact = True
+            pure_seg_ned = 0.0
         else:
-            seg_ned = ned
+            stress_adj_ned = ned
             pred_has_stress = any(
                 ch in tok for tok in trace.predicted_segments for ch in STRESS_MARKS
             )
@@ -240,9 +291,9 @@ def _evaluate_rule_sequence(
                 if seg_exact:
                     stress_only_residual_count += 1
                     is_stress_only = True
-                    seg_ned = 0.0
+                    stress_adj_ned = 0.0
                 else:
-                    seg_ned = seg_ned_val
+                    stress_adj_ned = seg_ned_val
             if not exact and not is_stress_only:
                 pred_no_tone = tuple(
                     tok for tok in trace.predicted_segments if not is_tone_token(tok)
@@ -265,8 +316,18 @@ def _evaluate_rule_sequence(
                     if t_exact:
                         tone_only_residual_count += 1
                         break
-        segmental_neds.append(seg_ned)
+            if exact or is_stress_only:
+                pure_seg_exact = True
+                pure_seg_ned = 0.0
+            else:
+                pure_seg_exact, pure_seg_ned = _best_segmental_target_match(
+                    trace.predicted_segments,
+                    child_forms,
+                )
+        stress_adj_neds.append(stress_adj_ned)
         stress_only_flags.append(is_stress_only)
+        pure_seg_exacts.append(pure_seg_exact)
+        pure_seg_neds.append(pure_seg_ned)
 
         items.append(
             BranchDerivationItem(
@@ -294,8 +355,10 @@ def _evaluate_rule_sequence(
         masked_count,
         stress_only_residual_count,
         tone_only_residual_count,
-        segmental_neds,
+        stress_adj_neds,
         stress_only_flags,
+        pure_seg_exacts,
+        pure_seg_neds,
     )
 
 
@@ -583,7 +646,7 @@ def _detect_ordering_swaps(
                 + list(parsed_rules[i:j])
                 + list(parsed_rules[j + 1 :])
             )
-            swap_all_items, swap_apps, _, _, _, _, _, _, _, _ = _evaluate_rule_sequence(
+            swap_all_items, swap_apps, _, _, _, _, _, _, _, _, _, _ = _evaluate_rule_sequence(
                 engine,
                 swapped,
                 paired_concepts,
@@ -658,12 +721,40 @@ def _detect_ordering_swaps(
                 trace_pairs = changed_outputs
 
             causes_vacuous: tuple[str, ...] = ()
+            causes_net_noop: tuple[str, ...] = ()
             if exact_delta > 0:
                 causes_vacuous = tuple(
                     r.rule_id
                     for r in (r_i, r_j)
                     if not is_syllable_grammar_rule(r) and swap_apps[r.rule_id] == 0
                 )
+                vac_set = set(causes_vacuous)
+                swap_preds = [sit.predicted_segments for sit in swap_items]
+                noop_ids: list[str] = []
+                for r_cand in (r_i, r_j):
+                    if is_syllable_grammar_rule(r_cand) or r_cand.rule_id in vac_set:
+                        continue
+                    swapped_without_r = [
+                        pr for pr in swapped if pr.rule_id != r_cand.rule_id
+                    ]
+                    abl_all_items, _, _, _, _, _, _, _, _, _, _, _ = _evaluate_rule_sequence(
+                        engine,
+                        swapped_without_r,
+                        paired_concepts,
+                        leveling_form_ids=leveling_form_ids,
+                        leveling_concept_ids=leveling_concept_ids,
+                        target_stress_transcribed=(
+                            False if use_seg_scoring else target_stress_transcribed
+                        ),
+                    )
+                    abl_preds = [
+                        ait.predicted_segments
+                        for ait in abl_all_items
+                        if not ait.leveling_masked
+                    ]
+                    if abl_preds == swap_preds:
+                        noop_ids.append(r_cand.rule_id)
+                causes_net_noop = tuple(noop_ids)
 
             examples: list[str] = []
             for bit, sit in trace_pairs[:4]:
@@ -683,6 +774,13 @@ def _detect_ordering_swaps(
                     f"improves fit by +{exact_delta} exact match(es) ({base_rate:.2f} -> {swap_rate:.2f}) "
                     f"only by bleeding {list(causes_vacuous)} to 0 applications (vacuous); "
                     f"remove or refine {list(causes_vacuous)} instead of reordering."
+                )
+            elif exact_delta > 0 and causes_net_noop:
+                summary = (
+                    f"OVER-APPLYING RULE ({interaction}): Moving {r_j.rule_id} before {r_i.rule_id} "
+                    f"improves fit by +{exact_delta} exact match(es) ({base_rate:.2f} -> {swap_rate:.2f}) "
+                    f"only because {list(causes_net_noop)} becomes a net no-op (its outputs are completely "
+                    f"undone downstream); remove or refine {list(causes_net_noop)} instead of reordering."
                 )
             elif exact_delta > 0:
                 summary = (
@@ -716,6 +814,7 @@ def _detect_ordering_swaps(
                 improved_concept_ids=improved,
                 regressed_concept_ids=regressed,
                 causes_vacuous_rule_ids=causes_vacuous,
+                causes_net_noop_rule_ids=causes_net_noop,
                 example_traces=tuple(examples),
                 summary=summary,
             )
@@ -1269,8 +1368,10 @@ def verify_branch_derivation(
         masked_count,
         stress_only_resid_n,
         tone_only_resid_n,
-        all_seg_neds,
+        all_stress_adj_neds,
         all_stress_only_flags,
+        all_pure_seg_exacts,
+        all_pure_seg_neds,
     ) = _evaluate_rule_sequence(
         engine,
         parsed_rules,
@@ -1282,29 +1383,41 @@ def verify_branch_derivation(
     )
 
     # Exclude MORPHOLOGICAL_LEVELING masked items from the sound-law fit denominator.
-    unmasked_triples = [
-        (it, sn, is_so)
-        for it, sn, is_so in zip(
-            all_items, all_seg_neds, all_stress_only_flags, strict=True
+    unmasked_rows = [
+        (it, s_ned, is_so, p_ex, p_ned)
+        for it, s_ned, is_so, p_ex, p_ned in zip(
+            all_items,
+            all_stress_adj_neds,
+            all_stress_only_flags,
+            all_pure_seg_exacts,
+            all_pure_seg_neds,
+            strict=True,
         )
         if not it.leveling_masked
     ]
-    unmasked_items = [it for it, _sn, _so in unmasked_triples]
-    unmasked_seg_neds = [sn for _it, sn, _so in unmasked_triples]
-    unmasked_stress_only_flags = [so for _it, _sn, so in unmasked_triples]
+    unmasked_items = [row[0] for row in unmasked_rows]
+    unmasked_stress_adj_neds = [row[1] for row in unmasked_rows]
+    unmasked_stress_only_flags = [row[2] for row in unmasked_rows]
+    unmasked_pure_seg_exacts = [row[3] for row in unmasked_rows]
+    unmasked_pure_seg_neds = [row[4] for row in unmasked_rows]
     total_n = len(unmasked_items)
     exact_n = sum(1 for it in unmasked_items if it.exact_match)
     resid_n = total_n - exact_n
     suspect_n = sum(1 for it in unmasked_items if it.suspect_loan)
     exact_rate = round(exact_n / float(total_n), 6) if total_n else 1.0
-    seg_exact_rate = (
+    stress_adj_exact_rate = (
         round((exact_n + stress_only_resid_n) / float(total_n), 6) if total_n else 1.0
     )
+    seg_exact_n = sum(1 for ok in unmasked_pure_seg_exacts if ok)
+    seg_exact_rate = round(seg_exact_n / float(total_n), 6) if total_n else 1.0
     mean_ned = round(
         sum(it.feature_ned for it in unmasked_items) / float(total_n), 6
     ) if total_n else 0.0
+    stress_adj_mean_ned = (
+        round(sum(unmasked_stress_adj_neds) / float(total_n), 6) if total_n else 0.0
+    )
     seg_mean_ned = (
-        round(sum(unmasked_seg_neds) / float(total_n), 6) if total_n else 0.0
+        round(sum(unmasked_pure_seg_neds) / float(total_n), 6) if total_n else 0.0
     )
 
     parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
@@ -1317,10 +1430,16 @@ def verify_branch_derivation(
     rule_stats: list[RuleApplicationStats] = []
     advisories: list[str] = []
     if not parent_has_stress and stress_only_resid_n > 0:
-        advisories.append(
-            f"unassigned_leaf_stress: {stress_only_resid_n}/{total_n} forms on {edge_key} "
-            "match segmentally and differ only by leaf stress transcription"
-        )
+        if snap.nodes[child_id].is_leaf:
+            advisories.append(
+                f"unassigned_leaf_stress: {stress_only_resid_n}/{total_n} forms on {edge_key} "
+                "match segmentally and differ only by leaf stress transcription"
+            )
+        else:
+            advisories.append(
+                f"unassigned_child_stress: {stress_only_resid_n}/{total_n} forms on {edge_key} "
+                "match segmentally and differ only by child proto-node stress transcription"
+            )
     if tone_only_resid_n > 0:
         advisories.append(
             f"tone_only_residuals: {tone_only_resid_n}/{total_n} forms on {edge_key} "
@@ -1400,11 +1519,13 @@ def verify_branch_derivation(
             if diag.exact_match_delta > 0:
                 if diag.causes_vacuous_rule_ids:
                     advisories.append(f"over_applying_bled_rule: {diag.summary}")
+                elif diag.causes_net_noop_rule_ids:
+                    advisories.append(f"over_applying_rule: {diag.summary}")
                 else:
                     advisories.append(f"chronology_ordering_inconsistency: {diag.summary}")
 
     use_seg_stress_adj = not parent_has_stress and stress_only_resid_n > 0
-    eff_exact_rate = seg_exact_rate if use_seg_stress_adj else exact_rate
+    eff_exact_rate = stress_adj_exact_rate if use_seg_stress_adj else exact_rate
     eff_resid_n = (
         max(0, total_n - (exact_n + stress_only_resid_n))
         if use_seg_stress_adj
@@ -1470,8 +1591,10 @@ def verify_branch_derivation(
         stress_only_residual_count=stress_only_resid_n,
         tone_only_residual_count=tone_only_resid_n,
         exact_match_rate=exact_rate,
+        stress_adjusted_exact_match_rate=stress_adj_exact_rate,
         segmental_exact_match_rate=seg_exact_rate,
         mean_feature_ned=mean_ned,
+        stress_adjusted_mean_feature_ned=stress_adj_mean_ned,
         segmental_mean_feature_ned=seg_mean_ned,
         failures_only=effective_failures_only,
         omitted_passing_count=omitted_passing,
@@ -1577,7 +1700,9 @@ def verify_family_derivation(
                 beneficial = sum(
                     1
                     for d in br_res.ordering_diagnostics
-                    if d.exact_match_delta > 0 and not d.causes_vacuous_rule_ids
+                    if d.exact_match_delta > 0
+                    and not d.causes_vacuous_rule_ids
+                    and not d.causes_net_noop_rule_ids
                 )
                 branch_rollups.append(
                     FamilyBranchRollup(
@@ -1587,8 +1712,10 @@ def verify_family_derivation(
                         rule_count=len(raw_rules),
                         evaluated_concept_count=br_res.evaluated_concept_count,
                         exact_match_rate=br_res.exact_match_rate,
+                        stress_adjusted_exact_match_rate=br_res.stress_adjusted_exact_match_rate,
                         segmental_exact_match_rate=br_res.segmental_exact_match_rate,
                         mean_feature_ned=br_res.mean_feature_ned,
+                        stress_adjusted_mean_feature_ned=br_res.stress_adjusted_mean_feature_ned,
                         segmental_mean_feature_ned=br_res.segmental_mean_feature_ned,
                         residual_count=br_res.residual_count,
                         stress_only_residual_count=br_res.stress_only_residual_count,
@@ -1634,6 +1761,7 @@ def verify_family_derivation(
 
     all_attributions: list[LeafResidualAttribution] = []
     all_attr_stress_only: list[bool] = []
+    all_attr_pure_seg_exact: list[bool] = []
     residual_concept_counts: Counter[str] = Counter()
     e2e_applied_cids: dict[tuple[str, str], set[str]] = defaultdict(set)
     e2e_traversed_edges: set[str] = set()
@@ -1656,6 +1784,7 @@ def verify_family_derivation(
                 bool,
                 bool,
                 str,
+                bool,
                 bool,
                 bool,
                 LeafResidualAttribution,
@@ -1817,6 +1946,14 @@ def verify_family_derivation(
                 if seg_exact:
                     is_stress_only = True
 
+            if exact or is_stress_only or is_lvl_masked:
+                is_pure_seg_exact = True
+            else:
+                is_pure_seg_exact, _ = _best_segmental_target_match(
+                    cur_segs,
+                    l_forms[cid],
+                )
+
             eff_first_diverging = first_diverging
             if not exact and eff_first_diverging is None and path:
                 eff_first_diverging = f"{path[-1][0]}->{path[-1][1]}"
@@ -1839,6 +1976,7 @@ def verify_family_derivation(
                     cid,
                     exact,
                     is_stress_only,
+                    is_pure_seg_exact,
                     attr,
                     applied_edge_rules_for_pair,
                     traversed_edges_for_pair,
@@ -1855,6 +1993,7 @@ def verify_family_derivation(
             cid,
             exact,
             is_stress_only,
+            is_pure_seg_exact,
             attr,
             applied_edge_rules_for_pair,
             traversed_edges_for_pair,
@@ -1870,6 +2009,7 @@ def verify_family_derivation(
                 residual_concept_counts[cid] += 1
             all_attributions.append(attr)
             all_attr_stress_only.append(is_stress_only)
+            all_attr_pure_seg_exact.append(is_pure_seg_exact)
 
     # Populate e2e_vacuous_rule_ids on each FamilyBranchRollup and emit advisories.
     updated_rollups: list[FamilyBranchRollup] = []
@@ -1899,9 +2039,10 @@ def verify_family_derivation(
     exact_pairs = sum(1 for a in all_attributions if a.exact_match)
     resid_pairs = total_pairs - exact_pairs
     e2e_stress_only_count = sum(1 for is_so in all_attr_stress_only if is_so)
+    e2e_pure_seg_exact_count = sum(1 for ok in all_attr_pure_seg_exact if ok)
     e2e_rate = round(exact_pairs / float(total_pairs), 6) if total_pairs else 1.0
     seg_e2e_rate = (
-        round((exact_pairs + e2e_stress_only_count) / float(total_pairs), 6)
+        round(e2e_pure_seg_exact_count / float(total_pairs), 6)
         if total_pairs
         else 1.0
     )

@@ -168,6 +168,7 @@ class OrderingSwapDiagnostic(WorkbenchModel):
     improved_concept_ids: tuple[NonEmptyStr, ...] = ()
     regressed_concept_ids: tuple[NonEmptyStr, ...] = ()
     causes_vacuous_rule_ids: tuple[NonEmptyStr, ...] = ()
+    causes_net_noop_rule_ids: tuple[NonEmptyStr, ...] = ()
     example_traces: tuple[str, ...] = ()
     summary: NonEmptyStr
 
@@ -217,8 +218,10 @@ class VerifyBranchDerivationResult(WorkbenchModel):
     stress_only_residual_count: int = Field(default=0, ge=0)
     tone_only_residual_count: int = Field(default=0, ge=0)
     exact_match_rate: float = Field(ge=0.0, le=1.0)
+    stress_adjusted_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     segmental_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     mean_feature_ned: float = Field(ge=0.0, le=1.0)
+    stress_adjusted_mean_feature_ned: float | None = Field(default=None, ge=0.0, le=1.0)
     segmental_mean_feature_ned: float | None = Field(default=None, ge=0.0, le=1.0)
     failures_only: bool = True
     omitted_passing_count: int = Field(default=0, ge=0)
@@ -239,8 +242,10 @@ class FamilyBranchRollup(WorkbenchModel):
     rule_count: int = Field(ge=0)
     evaluated_concept_count: int = Field(ge=0)
     exact_match_rate: float = Field(ge=0.0, le=1.0)
+    stress_adjusted_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     segmental_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     mean_feature_ned: float = Field(ge=0.0, le=1.0)
+    stress_adjusted_mean_feature_ned: float | None = Field(default=None, ge=0.0, le=1.0)
     segmental_mean_feature_ned: float | None = Field(default=None, ge=0.0, le=1.0)
     residual_count: int = Field(ge=0)
     stress_only_residual_count: int = Field(default=0, ge=0)

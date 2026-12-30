@@ -197,7 +197,7 @@ def test_fix1_and_fix2_explicit_tone_and_tone_conditioned_rules() -> None:
 
 
 def test_fix3_verifier_tone_only_residuals_and_stress_adjusted_rollup() -> None:
-    """tone_only_residual_count stays separate from segmental_exact_match_rate; rollups expose both."""
+    """segmental_exact_match_rate strips both tone and stress, while stress_adjusted and blocking critic keep tone blocking."""
     # Family with one tone-divergent leaf (L_TONE) and one stress-transcribed leaf (L_STRESS)
     concepts = {
         f"C{i:02d}": {
@@ -227,8 +227,11 @@ def test_fix3_verifier_tone_only_residuals_and_stress_adjusted_rollup() -> None:
     assert br_tone.exact_match_count == 0
     assert br_tone.tone_only_residual_count == 10
     assert br_tone.stress_only_residual_count == 0
-    # Tone residuals MUST NOT be folded into segmental_exact_match_rate!
-    assert br_tone.segmental_exact_match_rate == 0.0
+    # Genuinely segmental rate strips both tone and stress, while stress_adjusted_exact_match_rate
+    # NEVER waives tone residuals so forward_cascade_residual_mismatch & critic stay blocking!
+    assert br_tone.segmental_exact_match_rate == 1.0
+    assert br_tone.segmental_mean_feature_ned == 0.0
+    assert br_tone.stress_adjusted_exact_match_rate == 0.0
     assert any("tone_only_residuals" in a for a in br_tone.advisories)
     assert any("forward_cascade_residual_mismatch" in a for a in br_tone.advisories)
 
@@ -237,16 +240,38 @@ def test_fix3_verifier_tone_only_residuals_and_stress_adjusted_rollup() -> None:
     assert br_stress.stress_only_residual_count == 10
     assert br_stress.tone_only_residual_count == 0
     assert br_stress.segmental_exact_match_rate == 1.0
+    assert br_stress.stress_adjusted_exact_match_rate == 1.0
     # Stress-only residuals when parent lacks stress MUST NOT fire forward_cascade_residual_mismatch!
     assert not any("forward_cascade_residual_mismatch" in a for a in br_stress.advisories)
 
     fam = verify_family_derivation(ws)
     rollups = {r.child_id: r for r in fam.branch_rollups}
     assert rollups["L_STRESS"].segmental_exact_match_rate == 1.0
+    assert rollups["L_STRESS"].stress_adjusted_exact_match_rate == 1.0
     assert rollups["L_STRESS"].stress_only_residual_count == 10
     assert rollups["L_STRESS"].tone_only_residual_count == 0
-    assert rollups["L_TONE"].segmental_exact_match_rate == 0.0
+    assert rollups["L_TONE"].segmental_exact_match_rate == 1.0
+    assert rollups["L_TONE"].stress_adjusted_exact_match_rate == 0.0
     assert rollups["L_TONE"].tone_only_residual_count == 10
+
+    # Substance critic MUST still block on L_TONE (tone residuals are NOT waived) while NOT blocking on L_STRESS!
+    rep = evaluate_real_run_substance_v2(ws)
+    tone_blocks = [
+        f
+        for f in rep.findings
+        if f.check_kind == "forward_cascade_residual_mismatch"
+        and f.severity == "blocking"
+        and f.edge_key == "Root->L_TONE"
+    ]
+    stress_blocks = [
+        f
+        for f in rep.findings
+        if f.check_kind == "forward_cascade_residual_mismatch"
+        and f.severity == "blocking"
+        and f.edge_key == "Root->L_STRESS"
+    ]
+    assert len(tone_blocks) == 1
+    assert stress_blocks == []
 
 
 # =============================================================================
