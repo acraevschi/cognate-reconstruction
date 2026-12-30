@@ -15,6 +15,7 @@ import type { OrderedSoundRule, TreeNodeState, WorkspaceSnapshot } from "@/types
 
 export interface LayoutNode {
   nodeId: string;
+  displayLabel: string;
   node: TreeNodeState;
   depth: number;
   maxSubtreeDepth: number;
@@ -134,6 +135,45 @@ export function getBranchRulesForEdge(
 }
 
 /**
+ * Strip a shared `<dataset>:` prefix across all leaf taxon IDs for cleaner SVG canvas labels
+ * (e.g. `DavletshinAztecan:ClassicalNahuatl` -> `ClassicalNahuatl`), preserving natural casing.
+ * Canonical full IDs remain untouched on `nodeId` for tooltips, inspectors, and API calls.
+ */
+export function computeDisplayLeafLabels(
+  nodes: Record<string, TreeNodeState>,
+): Record<string, string> {
+  const leafIds = Object.values(nodes)
+    .filter((n) => n.is_leaf)
+    .map((n) => n.node_id);
+
+  const out: Record<string, string> = {};
+  if (leafIds.length === 0) return out;
+
+  let sharedPrefix: string | null = null;
+  let allSharePrefix = true;
+
+  for (const id of leafIds) {
+    const colonIdx = id.indexOf(":");
+    if (colonIdx <= 0 || colonIdx >= id.length - 1) {
+      allSharePrefix = false;
+      break;
+    }
+    const prefix = id.slice(0, colonIdx);
+    if (sharedPrefix === null) {
+      sharedPrefix = prefix;
+    } else if (sharedPrefix !== prefix) {
+      allSharePrefix = false;
+      break;
+    }
+  }
+
+  for (const id of leafIds) {
+    out[id] = allSharePrefix && sharedPrefix ? id.slice(sharedPrefix.length + 1) : id;
+  }
+  return out;
+}
+
+/**
  * Compute fixed cladistic-depth cladogram layout from WorkspaceSnapshot.
  */
 export function computeCladogramLayout(
@@ -143,6 +183,7 @@ export function computeCladogramLayout(
   const nodesMap = snapshot.nodes;
   const collapsedSet = options.collapsedNodeIds ?? new Set<string>();
   const totalLeafCount = Object.values(nodesMap).filter((n) => n.is_leaf).length;
+  const displayLeafLabels = computeDisplayLeafLabels(nodesMap);
 
   function buildDatum(nodeId: string, visited: Set<string>): TreeDatum {
     const node = nodesMap[nodeId];
@@ -202,7 +243,11 @@ export function computeCladogramLayout(
   const topPad = options.showExternalRail ? 82 : 42;
   const bottomPad = 48;
   const leftPad = 68;
-  const rightPad = 176; // Clearance for leaf taxon labels + badges + gutter
+  const maxLeafLabelLen = Math.max(
+    6,
+    ...visibleLeaves.map((l) => (displayLeafLabels[l.data.nodeId] ?? l.data.nodeId).length),
+  );
+  const rightPad = Math.max(148, Math.min(240, Math.round(maxLeafLabelLen * 7.2 + 44))); // Clearance for leaf taxon labels + gutter
 
   const availH = Math.max(240, options.viewportHeight - topPad - bottomPad);
   const rawRowH = availH / Math.max(visibleLeafCount, 6);
@@ -253,6 +298,9 @@ export function computeCladogramLayout(
 
     const ln: LayoutNode = {
       nodeId: hNode.data.nodeId,
+      displayLabel: hNode.data.node.is_leaf
+        ? displayLeafLabels[hNode.data.nodeId] ?? hNode.data.nodeId
+        : hNode.data.nodeId,
       node: hNode.data.node,
       depth: hNode.depth,
       maxSubtreeDepth: hNode.height,

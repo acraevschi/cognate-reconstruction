@@ -1,4 +1,8 @@
-export { NewRunDialog, type NewRunDialogProps } from "./NewRunDialog";
+export {
+  NewRunDialog,
+  type NewRunDialogProps,
+  type NewRunInitialConfig,
+} from "./NewRunDialog";
 export {
   LocalDatasetPicker,
   type LocalDatasetPickerProps,

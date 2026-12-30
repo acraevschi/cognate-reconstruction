@@ -2,14 +2,18 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { shouldAcceptPopoutMessage } from "@/lib/broadcastSync";
 import { buildAll40ToolFixtureItems, FIXTURE_SNAPSHOT_REV0 } from "@/lib/fixtures";
 import { parseSseFrames } from "@/lib/sseClient";
-import { buildStreamTimeline } from "@/lib/streamTimeline";
+import { buildStreamTimeline, hasHitlTimelineItems } from "@/lib/streamTimeline";
 import {
   formatToolOneLineSummary,
   isMilestoneTool,
   TOOL_REGISTRY,
 } from "@/lib/toolTemplates";
-import { useWorkbenchStore } from "@/store/workbenchStore";
-import type { UIStreamItem } from "@/types/api";
+import {
+  isLivenessEffectivelyEqual,
+  useWorkbenchStore,
+} from "@/store/workbenchStore";
+import type { RunLivenessInfo, UIStreamItem } from "@/types/api";
+import type { WorkingBoard } from "@/types/workspace";
 
 function makeToolItem(overrides: Partial<UIStreamItem>): UIStreamItem {
   return {
@@ -92,17 +96,91 @@ describe("Cross-turn Exploration Episode folding & Stream Filtering (§4.1, §4.
       makeToolItem({ item_id: "mut4", turn: 4, rev: 1, tool_name: "propose_clade", arguments: { proposed_node_id: "N02", children: ["L01", "L02"] } }),
     ];
 
-    const all = buildStreamTimeline(items, { filter: "all" });
-    expect(all).toHaveLength(2);
-    expect(all[0].kind).toBe("episode");
-    if (all[0].kind === "episode") {
-      expect(all[0].items).toHaveLength(3);
+    const detailed = buildStreamTimeline(items, { filter: "detailed" });
+    expect(detailed).toHaveLength(2);
+    expect(detailed[0].kind).toBe("episode");
+    if (detailed[0].kind === "episode") {
+      expect(detailed[0].items).toHaveLength(3);
     }
-    expect(all[1].kind).toBe("tool");
+    expect(detailed[1].kind).toBe("tool");
 
-    const milestonesOnly = buildStreamTimeline(items, { filter: "milestones" });
-    expect(milestonesOnly).toHaveLength(1);
-    expect(milestonesOnly[0].kind).toBe("tool");
+    const clean = buildStreamTimeline(items, { filter: "clean" });
+    expect(clean).toHaveLength(2);
+    expect(clean[0].kind).toBe("activity_group");
+    if (clean[0].kind === "activity_group") {
+      expect(clean[0].steps).toHaveLength(3);
+    }
+    expect(clean[1].kind).toBe("tool");
+  });
+
+  it("folds consecutive visible + opaque thinking and read-only tools into ONE activity_group in Clean mode", () => {
+    const items: UIStreamItem[] = [
+      makeToolItem({ item_id: "start", kind: "session_started", tool_name: null, summary: "Started run" }),
+      makeToolItem({
+        item_id: "m1",
+        turn: 1,
+        kind: "model_turn",
+        tool_name: null,
+        thinking_state: "opaque",
+        thinking_tokens: 53,
+        assistant_text: "Starting flat polytomy survey.",
+      }),
+      makeToolItem({ item_id: "t1", turn: 1, tool_name: "survey_node_dossier", arguments: { node_id: "Proto_ASP" } }),
+      makeToolItem({
+        item_id: "m2",
+        turn: 2,
+        kind: "model_turn",
+        tool_name: null,
+        thinking_state: "opaque",
+        thinking_tokens: 472,
+        assistant_text: null,
+      }),
+      makeToolItem({ item_id: "t2", turn: 2, tool_name: "polarize", arguments: { node_id: "Proto_ASP" } }),
+      makeToolItem({
+        item_id: "m3",
+        turn: 3,
+        kind: "model_turn",
+        tool_name: null,
+        thinking_state: "visible",
+        thinking_text: "Proto_ASP shows clean shared innovations.",
+        assistant_text: "Proposing Proto_ASP now.",
+      }),
+      makeToolItem({
+        item_id: "mut1",
+        turn: 3,
+        rev: 1,
+        tool_name: "propose_clade",
+        arguments: { proposed_node_id: "Proto_ASP", children: ["L04", "L05"] },
+      }),
+    ];
+
+    expect(hasHitlTimelineItems(items)).toBe(false);
+
+    const clean = buildStreamTimeline(items, { filter: "clean" });
+    // session_started omitted; m1 prose -> 1 unified activity_group (t1 + m2 opaque + t2 + m3 visible) -> m3 prose -> propose_clade
+    expect(clean.map((e) => e.kind)).toEqual([
+      "model_turn",
+      "activity_group",
+      "model_turn",
+      "tool",
+    ]);
+    if (clean[1].kind === "activity_group") {
+      expect(clean[1].steps).toHaveLength(4);
+      expect(clean[1].steps.map((s) => s.kind)).toEqual(["tool", "thought", "tool", "thought"]);
+    }
+    if (clean[0].kind === "model_turn") {
+      expect(clean[0].suppressThinking).toBe(true);
+    }
+
+    // Adding an ask_linguist item enables HITL pill & filter
+    const withHitl = [
+      ...items,
+      makeToolItem({ item_id: "ask1", kind: "ask_linguist_waiting", tool_name: "ask_linguist" }),
+    ];
+    expect(hasHitlTimelineItems(withHitl)).toBe(true);
+    const hitlOnly = buildStreamTimeline(withHitl, { filter: "hitl" });
+    expect(hitlOnly).toHaveLength(1);
+    expect(hitlOnly[0].kind).toBe("ask_linguist");
   });
 
   it("coalesces workspace_mutated + tool_detail + session_finalized into one Finalize card and keeps rejected finalize as tool", () => {
@@ -143,7 +221,7 @@ describe("Cross-turn Exploration Episode folding & Stream Filtering (§4.1, §4.
       }),
     ];
 
-    const timeline = buildStreamTimeline(items, { filter: "all" });
+    const timeline = buildStreamTimeline(items, { filter: "detailed" });
     const finalizeCards = timeline.filter((e) => e.kind === "finalize");
     const toolCards = timeline.filter((e) => e.kind === "tool");
     expect(finalizeCards).toHaveLength(1);
@@ -216,5 +294,108 @@ describe("Idempotent Store Reducer, SSE framing & BroadcastChannel Echo Immunity
         "win_A",
       ),
     ).toBe(true);
+  });
+
+  it("guards applyLivenessUpdate against unchanged frames (0 re-renders) and hydrates WorkingBoard cleanly", () => {
+    const baseLiveness: RunLivenessInfo = {
+      status: "finalized",
+      pid: null,
+      pid_alive: false,
+      last_activity_utc: "2026-12-30T10:00:00Z",
+      seconds_since_activity: 12.1,
+      has_ui_trace: true,
+      has_checkpoint: true,
+      has_workspace_events: true,
+      has_request_journal: true,
+      is_legacy_fixed_tree: false,
+      inbox_path: null,
+      inbox_size_bytes: 0,
+      checkpoint_inbox_offset: 0,
+      inbox_unacknowledged: false,
+      active_turn_started_utc: null,
+      active_model_id: "claude-sonnet-4-5",
+      last_error: null,
+      stderr_tail: null,
+      exit_code: 0,
+    };
+
+    useWorkbenchStore.getState().applyLivenessUpdate(baseLiveness);
+
+    let notifications = 0;
+    const unsub = useWorkbenchStore.subscribe(() => {
+      notifications += 1;
+    });
+
+    // Volatile seconds_since_activity ticking must cause ZERO store notifications
+    useWorkbenchStore.getState().applyLivenessUpdate({
+      ...baseLiveness,
+      seconds_since_activity: 15.8,
+    });
+    expect(isLivenessEffectivelyEqual(baseLiveness, { ...baseLiveness, seconds_since_activity: 99 })).toBe(true);
+    expect(notifications).toBe(0);
+
+    // Meaningful change (crash + last_error) notifies immediately
+    useWorkbenchStore.getState().applyLivenessUpdate({
+      ...baseLiveness,
+      status: "crashed",
+      last_error: "provider request failed: authentication_configuration",
+      exit_code: 1,
+    });
+    expect(notifications).toBe(1);
+    expect(useWorkbenchStore.getState().liveness?.status).toBe("crashed");
+    expect(useWorkbenchStore.getState().liveness?.last_error).toContain("authentication_configuration");
+
+    // Defaults: Bottom inspector closed & WorkingBoard drawer hidden
+    expect(useWorkbenchStore.getState().selectedEntity).toBeNull();
+    expect(useWorkbenchStore.getState().boardDrawerOpen).toBe(false);
+
+    // WorkingBoard updates cleanly and skips duplicate no-ops
+    const sampleBoard: WorkingBoard = {
+      rev: 3,
+      dataset_id: "SYNTH_TEST",
+      topology_ascii: "Root(Proto_ASP(L04,L05),L01)",
+      polytomy_nodes: [],
+      node_rollups: [],
+      total_archived_clades: 0,
+      total_unresolved_donors: 0,
+      active_focus_node_ids: ["Proto_ASP"],
+      focused_branch_rules: { "Root->Proto_ASP": ["R1: p > f / #_"] },
+      focused_open_borrowings_and_shifts: [],
+      focused_repairs_summary: [],
+      focused_open_diagnostics: [],
+      focused_archived_clade_tombstones: [],
+      reverted_history_notes: [],
+      overflow_hints: [],
+      board_token_estimate: 1420,
+      context_tokens_used: 48000,
+      context_ceiling_tokens: 300000,
+      soft_compaction_watermark_tokens: 210000,
+      hard_reserve_watermark_tokens: 270000,
+      compaction_count: 0,
+    };
+
+    const prevNotif = notifications;
+    useWorkbenchStore.getState().applyBoardResponse({
+      run_id: "test-run",
+      stage: "single",
+      subsession_id: null,
+      rev: 3,
+      source: "workspace_event",
+      board: sampleBoard,
+    });
+    expect(notifications).toBe(prevNotif + 1);
+    expect(useWorkbenchStore.getState().latestBoard?.rev).toBe(3);
+
+    // Identical board update causes 0 additional notifications
+    useWorkbenchStore.getState().applyBoardResponse({
+      run_id: "test-run",
+      stage: "single",
+      subsession_id: null,
+      rev: 3,
+      source: "workspace_event",
+      board: { ...sampleBoard },
+    });
+    expect(notifications).toBe(prevNotif + 1);
+    unsub();
   });
 });

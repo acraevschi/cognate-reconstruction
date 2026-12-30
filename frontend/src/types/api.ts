@@ -21,6 +21,7 @@ export type RunStatus =
   | "unknown";
 
 export type RunKind = "ui_launched" | "external" | "historical" | "legacy";
+export type ProviderPreset = "unsloth-studio" | "lm-studio" | "openai" | "anthropic" | "gemini";
 export type ThinkingState = "visible" | "opaque" | "none";
 export type HierarchicalStage = "single" | "stage1" | "stage2" | "stage3" | "stitched";
 export type InterventionSource = "cli_live" | "web_ui" | "file_drop" | "ask_linguist";
@@ -92,6 +93,9 @@ export interface RunLivenessInfo {
   inbox_unacknowledged: boolean;
   active_turn_started_utc: string | null;
   active_model_id: string | null;
+  last_error?: string | null;
+  stderr_tail?: string | null;
+  exit_code?: number | null;
 }
 
 export interface PendingAskLinguistDTO {
@@ -245,6 +249,24 @@ export interface CheckpointHydratedEventDTO {
   rev_meta: RevisionMetaDTO | null;
   fallback_items_count: number;
   liveness: RunLivenessInfo;
+  latest_board?: WorkingBoard | null;
+}
+
+export interface WorkingBoardResponse {
+  run_id: string;
+  stage: HierarchicalStage;
+  subsession_id: string | null;
+  rev: number;
+  source: "workspace_event" | "synthesized_checkpoint" | "none";
+  board: WorkingBoard | null;
+}
+
+export interface LocalModelsResponse {
+  ok: boolean;
+  api_base: string;
+  models: string[];
+  loaded_models: string[];
+  error: string | null;
 }
 
 export interface UsageUpdateEventDTO {
@@ -291,6 +313,7 @@ export interface RunDetailResponse {
   available_revs: number[];
   rev_metadata: RevisionMetaDTO[];
   substance_v2_audit: Record<string, unknown> | null;
+  latest_board?: WorkingBoard | null;
 }
 
 /* Revision Diff DTOs */
@@ -350,6 +373,8 @@ export interface CreateRunRequest {
   dataset_path: string;
   run_name?: string | null;
   model: string;
+  preset?: ProviderPreset | null;
+  api_base?: string | null;
   provider_config_path?: string | null;
   provider_options?: Record<string, unknown>;
   reasoning_effort?: string | null;
@@ -422,6 +447,7 @@ export interface FocusShiftRequest {
 
 export interface LifecycleControlRequest {
   subsession_id?: string | null;
+  force?: boolean;
 }
 
 export interface LifecycleControlResponse {
@@ -430,6 +456,8 @@ export interface LifecycleControlResponse {
   run_id: string;
   inbox_size_bytes: number;
   warning: string | null;
+  status?: RunStatus | null;
+  pid_terminated?: boolean;
 }
 
 /* Dataset Picker, Upload, Paradigms & Custom Format Converter v1 */
@@ -495,6 +523,9 @@ export interface DatasetInspectResponse {
   hierarchical_recommended: boolean;
   large_taxa_warning: boolean;
   needs_concept_subsetting: boolean;
+  needs_taxon_selection?: boolean;
+  total_forms_estimate?: number | null;
+  info_message?: string | null;
   total_available_taxa: number;
   total_available_concepts: number;
   varieties: DatasetVarietyStatDTO[];

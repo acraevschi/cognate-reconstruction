@@ -143,6 +143,8 @@ export function PopoutTreeRoute() {
               }
             },
             onLiveness: (live) => useWorkbenchStore.getState().applyLivenessUpdate(live),
+            onBoardUpdate: (boardResp) =>
+              useWorkbenchStore.getState().applyBoardResponse(boardResp),
           },
         });
       } catch (err) {

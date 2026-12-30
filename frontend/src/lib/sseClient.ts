@@ -14,6 +14,7 @@ import type {
   RunLivenessInfo,
   UIStreamItem,
   UsageUpdateEventDTO,
+  WorkingBoardResponse,
 } from "@/types/api";
 
 export type SseConnectionState = "connecting" | "connected" | "reconnecting" | "closed";
@@ -24,6 +25,7 @@ export interface RunSseCallbacks {
   onCheckpointHydrated?: (evt: CheckpointHydratedEventDTO, cursor: string) => void;
   onUsageUpdate?: (evt: UsageUpdateEventDTO, cursor: string) => void;
   onLiveness?: (evt: RunLivenessInfo, cursor: string) => void;
+  onBoardUpdate?: (evt: WorkingBoardResponse, cursor: string) => void;
   onHeartbeat?: (evt: HeartbeatEventDTO, cursor: string) => void;
   onConnectionChange?: (state: SseConnectionState, attempt?: number) => void;
 }
@@ -117,6 +119,9 @@ export function connectRunStream(options: RunSseOptions): RunSseController {
         break;
       case "liveness":
         cb.onLiveness?.(parsed as RunLivenessInfo, cursor);
+        break;
+      case "board":
+        cb.onBoardUpdate?.(parsed as WorkingBoardResponse, cursor);
         break;
       case "heartbeat":
         cb.onHeartbeat?.(parsed as HeartbeatEventDTO, cursor);

@@ -20,6 +20,8 @@ import type {
   InterventionActionResponse,
   LifecycleControlResponse,
   LocalDatasetsResponse,
+  LocalModelsResponse,
+  ProviderPreset,
   RevisionDiffResponse,
   RunDetailResponse,
   RunHistoryResponse,
@@ -28,6 +30,7 @@ import type {
   SnapshotResponse,
   UnlockSteeringResponse,
   WordlistResponse,
+  WorkingBoardResponse,
 } from "@/types/api";
 
 export class ApiError extends Error {
@@ -153,6 +156,19 @@ export const apiClient = {
   getRunWordlist(runId: string): Promise<WordlistResponse> {
     return requestJson<WordlistResponse>(
       `/api/runs/${encodeURIComponent(runId)}/wordlist`,
+    );
+  },
+
+  getRunBoard(
+    runId: string,
+    opts?: { stage?: HierarchicalStage; subsessionId?: string | null; signal?: AbortSignal },
+  ): Promise<WorkingBoardResponse> {
+    return requestJson<WorkingBoardResponse>(
+      withQuery(`/api/runs/${encodeURIComponent(runId)}/board`, {
+        stage: opts?.stage,
+        subsession: opts?.subsessionId ?? undefined,
+      }),
+      { signal: opts?.signal },
     );
   },
 
@@ -284,13 +300,31 @@ export const apiClient = {
     );
   },
 
-  stopRun(runId: string, subsessionId?: string | null): Promise<LifecycleControlResponse> {
+  stopRun(
+    runId: string,
+    subsessionId?: string | null,
+    force = false,
+  ): Promise<LifecycleControlResponse> {
     return requestJson<LifecycleControlResponse>(
       `/api/runs/${encodeURIComponent(runId)}/stop`,
       {
         method: "POST",
-        body: JSON.stringify({ subsession_id: subsessionId ?? null }),
+        body: JSON.stringify({ subsession_id: subsessionId ?? null, force }),
       },
+    );
+  },
+
+  getLocalModels(opts?: {
+    preset?: ProviderPreset | null;
+    apiBase?: string | null;
+    signal?: AbortSignal;
+  }): Promise<LocalModelsResponse> {
+    return requestJson<LocalModelsResponse>(
+      withQuery("/api/providers/local-models", {
+        preset: opts?.preset ?? undefined,
+        api_base: opts?.apiBase ?? undefined,
+      }),
+      { signal: opts?.signal },
     );
   },
 
@@ -298,10 +332,14 @@ export const apiClient = {
     return requestJson<LocalDatasetsResponse>("/api/datasets/local");
   },
 
-  inspectDataset(payload: DatasetInspectRequest): Promise<DatasetInspectResponse> {
+  inspectDataset(
+    payload: DatasetInspectRequest,
+    opts?: { signal?: AbortSignal },
+  ): Promise<DatasetInspectResponse> {
     return requestJson<DatasetInspectResponse>("/api/datasets/inspect", {
       method: "POST",
       body: JSON.stringify(payload),
+      signal: opts?.signal,
     });
   },
 

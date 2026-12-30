@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   GitFork,
+  Info,
   Layers,
   ShieldCheck,
   Table2,
@@ -92,6 +93,7 @@ export function DatasetPreviewPanel({
 
   const showZeroLeakageBadge =
     Boolean(inspect.is_synthphylo_blind_bundle) && Boolean(inspect.zero_leakage_verified);
+  const needsTaxonSelection = Boolean(inspect.needs_taxon_selection);
 
   const previewTaxa = inspect.preview_taxa.slice(0, 4);
   const previewRows = inspect.preview_rows.slice(0, 5);
@@ -103,7 +105,13 @@ export function DatasetPreviewPanel({
       {/* Header row: dataset id + validation badge + SynthPhylo-only zero-leakage badge */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          {inspect.valid ? (
+          {needsTaxonSelection ? (
+            <Info
+              className="h-4 w-4 shrink-0 text-[var(--accent-focus)]"
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+          ) : inspect.valid ? (
             <CheckCircle2
               className="h-4 w-4 shrink-0 text-[var(--accent-focus)]"
               strokeWidth={1.75}
@@ -133,28 +141,42 @@ export function DatasetPreviewPanel({
         )}
       </div>
 
+      {needsTaxonSelection && (
+        <div className="rounded border border-[var(--accent-focus)]/35 bg-[var(--accent-focus-soft)]/70 px-2.5 py-2 text-[12px] text-[var(--fg)]">
+          {inspect.info_message ||
+            `Large family (${inspect.total_available_taxa.toLocaleString()} taxa) — select 2–40 varieties above to preview and validate forms.`}
+        </div>
+      )}
+
       {/* Counts grid */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <StatCell
-          label="Taxa"
-          value={inspect.taxon_count}
+          label={needsTaxonSelection ? "Available Taxa" : "Taxa"}
+          value={needsTaxonSelection ? inspect.total_available_taxa : inspect.taxon_count}
           sub={
-            inspect.total_available_taxa > inspect.taxon_count
+            !needsTaxonSelection && inspect.total_available_taxa > inspect.taxon_count
               ? `of ${inspect.total_available_taxa}`
               : undefined
           }
         />
         <StatCell
-          label="Concepts"
-          value={inspect.concept_count}
+          label={needsTaxonSelection ? "Available Concepts" : "Concepts"}
+          value={needsTaxonSelection ? inspect.total_available_concepts : inspect.concept_count}
           sub={
-            inspect.total_available_concepts > inspect.concept_count
+            !needsTaxonSelection && inspect.total_available_concepts > inspect.concept_count
               ? `of ${inspect.total_available_concepts}`
               : undefined
           }
-          warn={inspect.needs_concept_subsetting}
+          warn={!needsTaxonSelection && inspect.needs_concept_subsetting}
         />
-        <StatCell label="Forms" value={inspect.form_count} />
+        <StatCell
+          label={needsTaxonSelection && inspect.total_forms_estimate ? "Est. Forms" : "Forms"}
+          value={
+            needsTaxonSelection && inspect.total_forms_estimate
+              ? inspect.total_forms_estimate
+              : inspect.form_count
+          }
+        />
         <StatCell
           label="Paradigms"
           value={inspect.include_paradigms ? inspect.paradigm_count : 0}

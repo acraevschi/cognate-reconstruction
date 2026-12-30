@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef } from "react";
-import { AlertCircle, ArrowDown, Bell, RefreshCw, WifiOff } from "lucide-react";
+import { AlertCircle, ArrowDown, Bell, Lock, RefreshCw, WifiOff } from "lucide-react";
 import { useStickToBottom } from "use-stick-to-bottom";
 import type { EntityLinkerContext, EntityLinkMatch } from "@/lib/entityLinks";
 import type { SseConnectionState } from "@/lib/sseClient";
-import { buildStreamTimeline } from "@/lib/streamTimeline";
+import { buildStreamTimeline, hasHitlTimelineItems } from "@/lib/streamTimeline";
 import type { StreamFilterMode } from "@/store/workbenchStore";
 import type {
   HierarchicalSummaryDTO,
@@ -20,6 +20,7 @@ import {
   FinalizeAuditCard,
   HumanSteeringBubble,
   RevertWorkspaceCard,
+  RunErrorCard,
   ThinkingAccordion,
   ToolCallCard,
 } from "./cards";
@@ -65,18 +66,18 @@ export interface AgentStreamPaneProps {
   onClickProseEntity: (entity: EntityLinkMatch) => void;
   onOpenDiff: (fromRev: number, toRev: number) => void;
   onExportArtifact?: (name: string) => void;
+  onCloneAndFixConfig?: () => void;
 }
 
 /**
- * Left Pane — Coding-Agent Control Stream (§4).
+ * Left Pane — Antigravity-Clean Coding-Agent Control Stream (§4).
  *
- * Features:
- * - [All | Milestones & Prose | HITL] + sub-session scope dropdown in Hierarchical mode
- * - Sticky "Action Needed" jump banner when ask_linguist is waiting and user scrolled up
- * - `use-stick-to-bottom` calm auto-scroll with manual jump-to-bottom pill
- * - Cross-turn Exploration Episode folding + left-margin rev N Milestone Spine
- * - 3-state ThinkingAccordion, Guarded ProseBlock, all 40 tool templates, lifecycle cards
- * - Live 200ms elapsed turn timer, QueuedSteeringBar, IME-safe StreamComposer
+ * - Default mode = `Clean`: borderless collapsible thought + exploration summaries,
+ *   clean prose with generous breathing room, calm borderless milestone rows with hover ↗,
+ *   and zero turn-by-turn opaque reasoning boxes.
+ * - `Detailed` mode: full `T1`/`T2` markers, `ThinkingAccordion`s, boxed `rev N` Milestone Spine.
+ * - Conditional `HITL` filter pill shown only when HITL items exist.
+ * - Prominent `RunErrorCard` on crashed runs / provider errors + live 1000ms zero-idle-CPU timer.
  */
 export function AgentStreamPane({
   runDetail,
@@ -110,17 +111,32 @@ export function AgentStreamPane({
   onClickProseEntity,
   onOpenDiff,
   onExportArtifact,
+  onCloneAndFixConfig,
 }: AgentStreamPaneProps) {
   const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom();
   const askAnchorRef = useRef<HTMLDivElement | null>(null);
 
+  const hasHitlItems = useMemo(
+    () =>
+      Boolean(pendingAskLinguist) ||
+      queuedInterventions.length > 0 ||
+      hasHitlTimelineItems(items),
+    [pendingAskLinguist, queuedInterventions.length, items],
+  );
+
+  // Fall back gracefully if HITL filter was active when switching to a run without HITL items
+  const effectiveFilter: StreamFilterMode =
+    filter === "hitl" && !hasHitlItems ? "clean" : filter;
+
+  const isCleanMode = effectiveFilter === "clean";
+
   const timeline = useMemo(
     () =>
       buildStreamTimeline(items, {
-        filter,
+        filter: effectiveFilter,
         subsessionId: subsessionFilter,
       }),
-    [items, filter, subsessionFilter],
+    [items, effectiveFilter, subsessionFilter],
   );
 
   // Scroll highlighted stream event into view when jumping from tree/inspector
@@ -139,9 +155,14 @@ export function AgentStreamPane({
   const run = runDetail?.run;
   const liveness = runDetail?.liveness;
   const status = liveness?.status ?? run?.status ?? "unknown";
+  const isLive = status === "live";
   const isPaused = status === "paused";
+  const isCrashedOrErrored = status === "crashed" || Boolean(liveness?.last_error);
   const isHistorical =
-    run?.kind === "historical" || status === "finalized" || status === "stopped";
+    run?.kind === "historical" ||
+    status === "finalized" ||
+    status === "stopped" ||
+    status === "crashed";
   const isExternal = Boolean(run?.is_external);
   const steeringUnlocked = Boolean(run?.steering_unlocked);
 
@@ -149,54 +170,89 @@ export function AgentStreamPane({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg)] text-[var(--fg)]">
-      {/* Top Stream Filter Bar (§4.1) */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs">
-        <div className="flex items-center gap-1" role="tablist" aria-label="Stream filter">
-          {(
-            [
-              { id: "all", label: "All" },
-              { id: "milestones", label: "Milestones & Prose" },
-              { id: "hitl", label: "HITL" },
-            ] as const
-          ).map((tab) => (
+      {/* Slim 40px Stream Header: quiet [Clean | Detailed] toggle + conditional HITL + quiet Read-only pill */}
+      <div className="flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 text-xs">
+        <div className="flex items-center gap-1.5">
+          <div
+            className="inline-flex items-center rounded-md bg-[var(--surface-subtle)] p-0.5"
+            role="tablist"
+            aria-label="Stream display mode"
+          >
+            {(
+              [
+                { id: "clean", label: "Clean" },
+                { id: "detailed", label: "Detailed" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={effectiveFilter === tab.id}
+                onClick={() => onFilterChange(tab.id)}
+                className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  effectiveFilter === tab.id
+                    ? "bg-[var(--surface)] text-[var(--fg)] shadow-xs"
+                    : "text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {hasHitlItems && (
             <button
-              key={tab.id}
               type="button"
               role="tab"
-              aria-selected={filter === tab.id}
-              onClick={() => onFilterChange(tab.id)}
-              className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                filter === tab.id
-                  ? "bg-[var(--surface-subtle)] text-[var(--fg)] border border-[var(--border-strong)]"
-                  : "text-[var(--fg-muted)] hover:text-[var(--fg)] border border-transparent"
+              aria-selected={effectiveFilter === "hitl"}
+              onClick={() =>
+                onFilterChange(effectiveFilter === "hitl" ? "clean" : "hitl")
+              }
+              className={`rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                effectiveFilter === "hitl"
+                  ? "bg-[var(--accent-human-soft)] text-[var(--accent-human)]"
+                  : "text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
               }`}
             >
-              {tab.label}
+              HITL
             </button>
-          ))}
+          )}
         </div>
 
-        {/* Sub-session filter dropdown in Hierarchical mode */}
-        {hierarchical?.is_hierarchical && subsessions.length > 0 && (
-          <select
-            aria-label="Filter stream by subsession"
-            value={subsessionFilter ?? ""}
-            onChange={(e) => onSubsessionFilterChange(e.target.value || null)}
-            className="rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[11px] text-[var(--fg)]"
-          >
-            <option value="">All sessions</option>
-            <option value="stage1">Stage 1 · Macro-Triage</option>
-            {subsessions.map((s) => (
-              <option key={s.subsession_id ?? s.label} value={s.subsession_id ?? ""}>
-                Stage 2 · {s.clade_id ?? s.label}
-              </option>
-            ))}
-            <option value="stage3">Stage 3 · Root Session</option>
-          </select>
-        )}
+        <div className="flex items-center gap-2">
+          {isHistorical && (
+            <span
+              className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-subtle)] px-2 py-0.5 text-[10.5px] text-[var(--fg-subtle)]"
+              title="Historical completed run · Read-only replay & artifact inspection"
+            >
+              <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+              <span>Read-only</span>
+            </span>
+          )}
+
+          {/* Sub-session filter dropdown in Hierarchical mode */}
+          {hierarchical?.is_hierarchical && subsessions.length > 0 && (
+            <select
+              aria-label="Filter stream by subsession"
+              value={subsessionFilter ?? ""}
+              onChange={(e) => onSubsessionFilterChange(e.target.value || null)}
+              className="rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[11px] text-[var(--fg)]"
+            >
+              <option value="">All sessions</option>
+              <option value="stage1">Stage 1 · Macro-Triage</option>
+              {subsessions.map((s) => (
+                <option key={s.subsession_id ?? s.label} value={s.subsession_id ?? ""}>
+                  Stage 2 · {s.clade_id ?? s.label}
+                </option>
+              ))}
+              <option value="stage3">Stage 3 · Root Session</option>
+            </select>
+          )}
+        </div>
       </div>
 
-      {/* External Run Read-Only Banner & Inbox Ack Warning (§7.1, §7.4) */}
+      {/* External CLI Run Read-Only Banner & Inbox Ack Warning (only for live external CLI runs) */}
       <ExternalRunBanner
         isExternal={isExternal}
         steeringUnlocked={steeringUnlocked}
@@ -248,25 +304,48 @@ export function AgentStreamPane({
       <div className="relative min-h-0 flex-1 overflow-hidden">
         <div
           ref={scrollRef}
-          className="h-full overflow-y-auto px-3 py-3"
+          className={`h-full overflow-y-auto ${isCleanMode ? "px-5 py-4" : "px-3 py-3"}`}
         >
           <div
             ref={contentRef}
-            className={`space-y-2.5 ${expandedWidth ? "mx-auto max-w-[820px]" : ""}`}
+            className={`${isCleanMode ? "space-y-3" : "space-y-2.5"} ${
+              expandedWidth ? "mx-auto max-w-[820px]" : ""
+            }`}
           >
-            {timeline.length === 0 && !pendingAskLinguist && !activeTurnStartedUtc ? (
+            {timeline.length === 0 &&
+            !pendingAskLinguist &&
+            !(isLive && activeTurnStartedUtc) &&
+            !isCrashedOrErrored ? (
               <div className="py-10 text-center text-xs text-[var(--fg-muted)]">
                 {items.length === 0
-                  ? "No stream events yet for this run."
+                  ? isLive
+                    ? "Starting reconstruction session…"
+                    : "No stream events yet for this run."
                   : "No items match the current stream filter."}
               </div>
             ) : (
               timeline.map((entry) => {
+                if (entry.kind === "activity_group") {
+                  return (
+                    <ExplorationEpisodeCard
+                      key={entry.id}
+                      items={entry.steps
+                        .filter((s) => s.kind === "tool")
+                        .map((s) => s.item)}
+                      steps={entry.steps}
+                      variant="clean"
+                      onViewOnTree={onViewOnTree}
+                      onOpenDiff={onOpenDiff}
+                    />
+                  );
+                }
+
                 if (entry.kind === "episode") {
                   return (
                     <ExplorationEpisodeCard
                       key={entry.id}
                       items={entry.items}
+                      variant="detailed"
                       onViewOnTree={onViewOnTree}
                       onOpenDiff={onOpenDiff}
                     />
@@ -277,25 +356,52 @@ export function AgentStreamPane({
                   const item = entry.item;
                   const isHighlighted =
                     highlightedEventId !== null && item.event_id === highlightedEventId;
+
+                  if (isCleanMode) {
+                    return (
+                      <div
+                        key={entry.id}
+                        data-event-id={item.event_id ?? undefined}
+                        className={`deferred-stream-item rounded-md transition-colors ${
+                          isHighlighted
+                            ? "ring-1 ring-[var(--accent-focus)] bg-[var(--accent-focus-soft)]/30 px-2"
+                            : ""
+                        }`}
+                      >
+                        {item.assistant_text && (
+                          <ProseBlock
+                            text={item.assistant_text}
+                            entityContext={entityContext}
+                            onClickEntity={onClickProseEntity}
+                          />
+                        )}
+                      </div>
+                    );
+                  }
+
                   return (
                     <div
                       key={entry.id}
                       data-event-id={item.event_id ?? undefined}
                       className={`deferred-stream-item flex items-stretch gap-2 rounded-md transition-colors ${
-                        isHighlighted ? "ring-1 ring-[var(--accent-focus)] bg-[var(--accent-focus-soft)]/30" : ""
+                        isHighlighted
+                          ? "ring-1 ring-[var(--accent-focus)] bg-[var(--accent-focus-soft)]/30"
+                          : ""
                       }`}
                     >
                       <div className="w-[54px] shrink-0 pt-1 text-right font-mono text-[10px] tabular-nums text-[var(--fg-subtle)]">
                         {item.turn !== null ? `T${item.turn}` : ""}
                       </div>
                       <div className="min-w-0 flex-1 space-y-1.5">
-                        <ThinkingAccordion
-                          thinkingState={item.thinking_state}
-                          thinkingText={item.thinking_text}
-                          thinkingPreview={item.thinking_preview}
-                          thinkingTokens={item.thinking_tokens}
-                          durationSeconds={item.duration_seconds}
-                        />
+                        {!entry.suppressThinking && (
+                          <ThinkingAccordion
+                            thinkingState={item.thinking_state}
+                            thinkingText={item.thinking_text}
+                            thinkingPreview={item.thinking_preview}
+                            thinkingTokens={item.thinking_tokens}
+                            durationSeconds={item.duration_seconds}
+                          />
+                        )}
                         {item.assistant_text && (
                           <ProseBlock
                             text={item.assistant_text}
@@ -326,6 +432,7 @@ export function AgentStreamPane({
                     >
                       <RevertWorkspaceCard
                         item={entry.item}
+                        cleanMode={isCleanMode}
                         onOpenDiff={onOpenDiff}
                       />
                     </div>
@@ -338,7 +445,10 @@ export function AgentStreamPane({
                       key={entry.id}
                       data-event-id={entry.item.event_id ?? undefined}
                     >
-                      <HumanSteeringBubble item={entry.item} />
+                      <HumanSteeringBubble
+                        item={entry.item}
+                        cleanMode={isCleanMode}
+                      />
                     </div>
                   );
                 }
@@ -353,6 +463,7 @@ export function AgentStreamPane({
                         item={entry.item}
                         substanceAudit={substanceAudit}
                         availableArtifacts={availableArtifacts}
+                        cleanMode={isCleanMode}
                         onExportArtifact={onExportArtifact}
                       />
                     </div>
@@ -366,8 +477,6 @@ export function AgentStreamPane({
                       ? (it.result as Record<string, unknown>)
                       : null;
                   const argsObj = it.arguments ?? it.payload_excerpt ?? {};
-                  // If resolved tool_detail exists, render collapsed resolved AskLinguistCard;
-                  // live waiting prompt is rendered explicitly at tail via pendingAskLinguist.
                   if (it.kind === "ask_linguist_waiting" && pendingAskLinguist) {
                     return null;
                   }
@@ -412,6 +521,18 @@ export function AgentStreamPane({
 
                 if (entry.kind === "system_notice") {
                   const it = entry.item;
+                  if (isCleanMode) {
+                    return (
+                      <div
+                        key={entry.id}
+                        data-event-id={it.event_id ?? undefined}
+                        className="flex items-center gap-1.5 py-0.5 text-[11.5px] text-[var(--fg-subtle)]"
+                      >
+                        <AlertCircle className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{it.summary || it.kind}</span>
+                      </div>
+                    );
+                  }
                   return (
                     <div
                       key={entry.id}
@@ -427,7 +548,7 @@ export function AgentStreamPane({
                   );
                 }
 
-                // Default: single ToolCallCard
+                // Default: single ToolCallCard (borderless in Clean mode, bordered Milestone Spine in Detailed)
                 return (
                   <div
                     key={entry.id}
@@ -435,12 +556,25 @@ export function AgentStreamPane({
                   >
                     <ToolCallCard
                       item={entry.item}
+                      variant={isCleanMode ? "clean" : "detailed"}
                       onViewOnTree={onViewOnTree}
                       onOpenDiff={onOpenDiff}
                     />
                   </div>
                 );
               })
+            )}
+
+            {/* Prominent Subprocess Crashed / Provider Error Card */}
+            {isCrashedOrErrored && (
+              <RunErrorCard
+                status={status}
+                lastError={liveness?.last_error}
+                stderrTail={liveness?.stderr_tail}
+                exitCode={liveness?.exit_code}
+                modelId={activeModelId ?? run?.model_id}
+                onCloneAndFixConfig={onCloneAndFixConfig}
+              />
             )}
 
             {/* Interactive Pending ask_linguist Card (§4.4) */}
@@ -454,10 +588,11 @@ export function AgentStreamPane({
               </div>
             )}
 
-            {/* Live Elapsed Turn Timer (§4.1) */}
+            {/* Zero-Idle-CPU 1000ms Elapsed Turn Timer (immediately active on turn_started at rev 0) */}
             <ElapsedTimerRow
               startedAtUtc={activeTurnStartedUtc}
               modelId={activeModelId ?? run?.model_id}
+              isLive={isLive}
             />
           </div>
         </div>
@@ -488,11 +623,13 @@ export function AgentStreamPane({
         value={composerDraft}
         disabled={!canControlAgent || isHistorical}
         disabledReason={
-          isHistorical
-            ? "Run finished — clone config or start a new run to continue"
-            : isExternal && !steeringUnlocked
-              ? "External CLI run is Read-Only — click 'Unlock steering' above to steer"
-              : "Steering unavailable"
+          status === "crashed"
+            ? "Run crashed — click 'Clone & Fix Config' above to adjust settings and relaunch"
+            : isHistorical
+              ? "Run finished — clone config or start a new run to continue"
+              : isExternal && !steeringUnlocked
+                ? "External CLI run is Read-Only — click 'Unlock steering' above to steer"
+                : "Steering unavailable"
         }
         isPaused={isPaused}
         pausedRev={run?.latest_rev}

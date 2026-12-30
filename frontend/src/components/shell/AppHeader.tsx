@@ -3,6 +3,7 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import {
   ExternalLink,
+  LayoutList,
   Menu,
   Monitor,
   Moon,
@@ -23,14 +24,17 @@ export interface AppHeaderProps {
   latestRev: number;
   theme: ThemePreference;
   isPoppedOut: boolean;
+  boardDrawerOpen: boolean;
+  hasBoard?: boolean;
   canControlAgent: boolean;
   onToggleSidebar: () => void;
+  onToggleBoardDrawer: () => void;
   onOpenNewRun: () => void;
   onOpenCommandJump: () => void;
   onChangeTheme: (pref: ThemePreference) => void;
   onPause: () => void;
   onResume: () => void;
-  onStop: () => void;
+  onStop: (force?: boolean) => void;
   onPopout: () => void;
 }
 
@@ -100,8 +104,11 @@ export function AppHeader({
   latestRev,
   theme,
   isPoppedOut,
+  boardDrawerOpen,
+  hasBoard = false,
   canControlAgent,
   onToggleSidebar,
+  onToggleBoardDrawer,
   onOpenNewRun,
   onOpenCommandJump,
   onChangeTheme,
@@ -113,6 +120,7 @@ export function AppHeader({
   const run = runDetail?.run;
   const status = runDetail?.liveness.status ?? run?.status ?? "unknown";
   const pill = statusPillStyle(status);
+  const canForceStop = Boolean(run && !run.is_external);
 
   return (
     <header className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs">
@@ -186,13 +194,40 @@ export function AppHeader({
               onClick={onOpenCommandJump}
               title="Jump to node, rule, concept, or borrowing (Cmd/Ctrl+K)"
               aria-label="Quick jump"
-              className="hidden items-center gap-1 rounded border border-[var(--border)] px-1.5 py-1 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)] lg:inline-flex"
+              className="hidden items-center gap-1 rounded px-1.5 py-1 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)] lg:inline-flex"
             >
               <Search className="h-3 w-3" />
               <kbd className="font-mono text-[10px]">⌘K</kbd>
             </button>
 
-            {/* Pause / Resume & Stop (with confirmation popover §7.1) */}
+            {/* Quiet Live WorkingBoard Drawer Toggle (Shortcut: B) */}
+            <button
+              type="button"
+              onClick={onToggleBoardDrawer}
+              aria-pressed={boardDrawerOpen}
+              title="Toggle live Working Board drawer (B)"
+              className={`relative inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                boardDrawerOpen
+                  ? "bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
+                  : "text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
+              }`}
+            >
+              <LayoutList className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Board</span>
+              {(boardDrawerOpen || hasBoard) && (
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{
+                    background: boardDrawerOpen
+                      ? "var(--accent-focus)"
+                      : "var(--fg-subtle)",
+                    opacity: boardDrawerOpen ? 1 : 0.55,
+                  }}
+                />
+              )}
+            </button>
+
+            {/* Pause / Resume & Stop (Graceful + Force Stop for UI-launched runs) */}
             {canControlAgent && (status === "live" || status === "paused" || status === "waiting") && (
               <div className="flex items-center gap-1 border-l border-[var(--border)] pl-1.5">
                 {status === "paused" ? (
@@ -230,28 +265,42 @@ export function AppHeader({
                       side="bottom"
                       align="end"
                       sideOffset={6}
-                      className="z-50 w-64 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-xl"
+                      className="z-50 w-72 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-xl"
                     >
-                      <p className="font-semibold text-[var(--fg)]">Stop reconstruction cleanly?</p>
-                      <p className="mt-1 text-[11px] text-[var(--fg-muted)]">
-                        Writes a clean checkpoint at the next turn boundary and exits the subprocess.
+                      <p className="font-semibold text-[var(--fg)]">Stop reconstruction?</p>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+                        Graceful stop saves a clean checkpoint at the next turn boundary.
+                        {canForceStop
+                          ? " Use Force Stop Now if a local provider request is hung."
+                          : ""}
                       </p>
-                      <div className="mt-2.5 flex justify-end gap-1.5">
+                      <div className="mt-3 flex flex-col gap-1.5">
                         <Popover.Close asChild>
                           <button
                             type="button"
-                            className="rounded border border-[var(--border)] px-2 py-1 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)]"
+                            onClick={() => onStop(false)}
+                            className="w-full rounded border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-left text-[11.5px] font-medium text-[var(--fg)] hover:bg-[var(--border)]/50"
                           >
-                            Cancel
+                            Stop after current turn
                           </button>
                         </Popover.Close>
+                        {canForceStop && (
+                          <Popover.Close asChild>
+                            <button
+                              type="button"
+                              onClick={() => onStop(true)}
+                              className="w-full rounded bg-[var(--error)] px-2.5 py-1.5 text-left text-[11.5px] font-medium text-white hover:opacity-90"
+                            >
+                              Force Stop Now
+                            </button>
+                          </Popover.Close>
+                        )}
                         <Popover.Close asChild>
                           <button
                             type="button"
-                            onClick={onStop}
-                            className="rounded bg-[var(--error)] px-2.5 py-1 text-[11px] font-medium text-white"
+                            className="self-end rounded px-2 py-0.5 text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg)]"
                           >
-                            Confirm Stop
+                            Cancel
                           </button>
                         </Popover.Close>
                       </div>
@@ -310,19 +359,15 @@ export function AppHeader({
           </DropdownMenu.Portal>
         </DropdownMenu.Root>
 
-        {/* Pop out ↗ */}
-        {run && (
+        {/* Focus Tree button ONLY when popped out (inline Pop out lives solely in the right pane toolbar!) */}
+        {run && isPoppedOut && (
           <button
             type="button"
             onClick={onPopout}
-            title={isPoppedOut ? "Focus popped-out tree window" : "Pop out tree workbench"}
-            className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium ${
-              isPoppedOut
-                ? "border-[var(--accent-focus)] bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
-                : "border-[var(--border)] bg-[var(--surface)] text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
-            }`}
+            title="Focus popped-out tree window"
+            className="inline-flex items-center gap-1 rounded border border-[var(--accent-focus)] bg-[var(--accent-focus-soft)] px-2 py-1 text-[11px] font-medium text-[var(--accent-focus)]"
           >
-            <span className="hidden sm:inline">{isPoppedOut ? "Focus Tree" : "Pop out"}</span>
+            <span className="hidden sm:inline">Focus Tree</span>
             <ExternalLink className="h-3 w-3" />
           </button>
         )}

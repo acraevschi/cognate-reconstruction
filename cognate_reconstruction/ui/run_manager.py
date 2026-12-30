@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -25,6 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from cognate_reconstruction.schemas.workspace import TreeNodeState, WorkspaceSnapshot
 from cognate_reconstruction.ui.dataset_api import (
@@ -36,8 +38,10 @@ from cognate_reconstruction.ui.replay import (
     RunReplayCache,
     _enrich_rev_metadata_with_events,
     _extract_event_scope,
+    build_working_board_from_checkpoint,
     get_live_board_rev,
     load_checkpoint_atomic,
+    load_latest_working_board,
     read_complete_jsonl_lines,
     resolve_stage_checkpoint_path,
     stat_checkpoint_file,
@@ -55,6 +59,7 @@ from cognate_reconstruction.ui.schemas import (
     InterventionActionResponse,
     LifecycleControlResponse,
     PendingAskLinguistDTO,
+    ProviderPreset,
     QueuedInterventionDTO,
     RevisionMetaDTO,
     RunDetailResponse,
@@ -67,6 +72,7 @@ from cognate_reconstruction.ui.schemas import (
     UnlockSteeringResponse,
     UsageUpdateEventDTO,
     WordlistResponse,
+    WorkingBoardResponse,
 )
 
 ALLOWLISTED_ARTIFACT_FILES: frozenset[str] = frozenset(
@@ -120,18 +126,145 @@ def _mtime_to_iso(mtime: float | None) -> str | None:
 
 
 def _is_pid_alive(pid: int | None) -> bool:
+    """Zombie-proof POSIX PID liveness check (never reports ``Z <defunct>`` as alive)."""
     if pid is None or pid <= 0:
         return False
+    if pid == os.getpid():
+        return True
+    # Attempt non-blocking reap if this PID is a direct child of the server.
+    try:
+        waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if waited_pid == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass
+
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        # Process exists, owned by another user.
-        return True
+        # Process exists, owned by another user; verify it is not a zombie.
+        pass
     except OSError:
         return False
+
+    # Linux /proc/<pid>/stat fast path
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            raw = proc_stat.read_text(encoding="utf-8", errors="ignore")
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 1 :].strip().split()
+                if fields and fields[0].upper() in ("Z", "X"):
+                    return False
+        except OSError:
+            pass
+        return True
+
+    # macOS / BSD POSIX ps state check (zombies report state starting with 'Z')
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        state = res.stdout.strip().upper()
+        if not state or state.startswith(("Z", "X")):
+            return False
+    except Exception:
+        # Fall back to os.kill(pid, 0) result if ps is unavailable.
+        pass
+    return True
+
+
+def _parse_loopback_api_base(raw_url: str | None) -> tuple[bool, str | None, int | None]:
+    """Return ``(is_loopback, normalized_url, port)`` for an API base URL."""
+    if not raw_url or not isinstance(raw_url, str):
+        return False, None, None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return False, None, None
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return False, None, None
+    if parsed.scheme not in ("http", "https"):
+        return False, None, None
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return False, None, None
+    return True, cleaned.rstrip("/"), parsed.port
+
+
+_STDERR_ERROR_LINE_RE = re.compile(
+    r"(?:^error\s*:|provider request failed|authentication_configuration|"
+    r"traceback\s*\(|(?:value|runtime|key|type|os|connection|timeout|cldfingestion|validation)error\s*:|"
+    r"exception\s*:|not reported by|not loaded in|could not query)",
+    re.IGNORECASE,
+)
+
+
+def _read_stderr_tail(run_dir: Path, *, max_bytes: int = 2048) -> str | None:
+    """Read the last ``max_bytes`` of ``subprocess.stderr.log`` safely."""
+    stderr_path = run_dir / "subprocess.stderr.log"
+    if not stderr_path.is_file():
+        return None
+    try:
+        size = stderr_path.stat().st_size
+        if size <= 0:
+            return None
+        with stderr_path.open("rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            raw = handle.read(max_bytes)
+        text = raw.decode("utf-8", errors="replace").strip()
+        return text or None
+    except OSError:
+        return None
+
+
+def _extract_last_error(
+    stderr_tail: str | None,
+    rq_rows: Sequence[Mapping[str, Any]],
+    exit_code: int | None,
+    *,
+    forced_stop: bool = False,
+) -> str | None:
+    """Extract a crisp 1-line error summary from stderr tail, request journal, or exit code."""
+    if stderr_tail:
+        lines = [ln.strip() for ln in stderr_tail.splitlines() if ln.strip()]
+        for ln in reversed(lines):
+            if _STDERR_ERROR_LINE_RE.search(ln):
+                return ln[:300]
+
+    # Inspect the latest request_end event (only treat as active error if no later response succeeded)
+    last_req_end: Mapping[str, Any] | None = None
+    for rec in reversed(rq_rows):
+        if rec.get("event") == "request_end":
+            last_req_end = rec
+            break
+    if last_req_end is not None and last_req_end.get("outcome") == "error":
+        for key in ("error", "error_message", "detail", "reason", "message"):
+            val = last_req_end.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:300]
+        rstate = str(last_req_end.get("response_state") or "rejected")
+        retryable = last_req_end.get("retryable")
+        return f"Provider request failed (outcome=error, response_state={rstate}, retryable={retryable})"
+
+    if exit_code is not None and exit_code != 0 and not forced_stop:
+        if stderr_tail:
+            lines = [ln.strip() for ln in stderr_tail.splitlines() if ln.strip()]
+            if lines:
+                return lines[-1][:300]
+        return f"Subprocess exited with code {exit_code}"
+    return None
 
 
 def _sanitize_run_slug(name: str) -> str:
@@ -199,6 +332,8 @@ def _latest_activity_mtime(run_dir: Path) -> float | None:
         "checkpoint.json",
         "run.pid",
         "run_summary.json",
+        "subprocess.stderr.log",
+        ".exit_status.json",
     ):
         fp = run_dir / name
         if fp.is_file():
@@ -262,6 +397,9 @@ class RunManager:
         self._lock = threading.RLock()
         # Session-only in-memory set of external run_ids unlocked for file-drop steering.
         self._unlocked_external_runs: set[str] = set()
+        # Tracked UI-launched child processes for immediate zombie-free reaping & polling.
+        self._active_procs: dict[int, Any] = {}
+        self._reaped_exit_codes: dict[int, int] = {}
         self._default_run_id: str | None = None
         if self.explicit_runs:
             mapping = self._discover_run_map()
@@ -438,12 +576,14 @@ class RunManager:
 
         # Supplement live metrics from checkpoint.requests.jsonl
         rq_path = run_dir / "checkpoint.requests.jsonl"
+        rq_dicts: list[dict[str, Any]] = []
         if rq_path.is_file():
             rq_rows, _ = read_complete_jsonl_lines(rq_path, 0)
+            rq_dicts = [rec for _, rec in rq_rows]
             open_req_ts: str | None = None
             req_in = req_cached = req_out = req_reas = req_tot = req_turns = 0
             req_cost = req_elapsed = 0.0
-            for _, rec in rq_rows:
+            for rec in rq_dicts:
                 ev_name = str(rec.get("event") or "")
                 last_req_event = ev_name or last_req_event
                 if ev_name == "request_start":
@@ -502,6 +642,7 @@ class RunManager:
             active_turn_started_utc,
             active_model_id,
             last_req_event,
+            rq_dicts,
         )
 
     def _inspect_events_and_interventions(
@@ -640,10 +781,14 @@ class RunManager:
         inbox_path = run_dir / "interventions_inbox.jsonl"
         queued_map: dict[str, QueuedInterventionDTO] = {}
         queued_order: list[str] = []
+        has_stop_action = False
         if inbox_path.is_file():
             inbox_rows, _ = read_complete_jsonl_lines(inbox_path, 0)
             for idx, (_, rec) in enumerate(inbox_rows, start=1):
                 action = rec.get("action")
+                if action == "stop":
+                    has_stop_action = True
+                    continue
                 if action == "edit_pending":
                     tid = str(rec.get("intervention_id") or "").strip()
                     new_text = str(rec.get("text") or "").strip()
@@ -707,6 +852,7 @@ class RunManager:
             queued_list,
             delivered_list,
             last_turn_epoch,
+            has_stop_action,
         )
 
     def _build_hierarchical_summary(self, run_dir: Path) -> HierarchicalSummaryDTO:
@@ -864,6 +1010,52 @@ class RunManager:
             subsessions=subsessions,
         )
 
+    def _check_pid_alive(self, pid: int | None) -> tuple[bool, int | None]:
+        """Check whether ``pid`` is alive (zombie-proof), returning ``(alive, exit_code)``."""
+        if pid is None or pid <= 0:
+            return False, None
+        with self._lock:
+            proc = self._active_procs.get(pid)
+            reaped_rc = self._reaped_exit_codes.get(pid)
+        if proc is not None:
+            poll_fn = getattr(proc, "poll", None)
+            if callable(poll_fn):
+                try:
+                    rc = poll_fn()
+                except Exception:
+                    rc = None
+                if rc is not None:
+                    rc_int = int(rc)
+                    with self._lock:
+                        self._active_procs.pop(pid, None)
+                        self._reaped_exit_codes[pid] = rc_int
+                    return False, rc_int
+                return True, None
+        if reaped_rc is not None:
+            return False, reaped_rc
+        return _is_pid_alive(pid), None
+
+    def _write_exit_status(
+        self,
+        run_dir: Path,
+        *,
+        pid: int,
+        exit_code: int | None,
+        forced_stop: bool = False,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "pid": pid,
+            "exit_code": exit_code,
+            "exited_utc": _utc_now_iso(),
+            "forced_stop": bool(forced_stop),
+        }
+        try:
+            tmp = run_dir / f".exit_status.{uuid.uuid4().hex}.tmp"
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, run_dir / ".exit_status.json")
+        except OSError:
+            pass
+
     def _inspect_run_state(
         self,
         run_id: str,
@@ -878,6 +1070,7 @@ class RunManager:
         has_cp = cp_path.is_file()
         ui_meta = _read_json_if_exists(run_dir / ".ui_launched.json")
         run_summary = _read_json_if_exists(run_dir / "run_summary.json")
+        exit_status = _read_json_if_exists(run_dir / ".exit_status.json")
 
         cached = self.replay_cache.get_or_load(cp_path) if has_cp else None
         cp_session = (
@@ -907,6 +1100,7 @@ class RunManager:
             queued_list,
             delivered_list,
             last_turn_epoch,
+            has_stop_action,
         ) = self._inspect_events_and_interventions(run_dir, cp_session)
 
         (
@@ -916,12 +1110,32 @@ class RunManager:
             active_turn_started_utc,
             active_model_id,
             _,
+            rq_dicts,
         ) = self._compute_usage_and_active_turn(
             run_dir, cp_session, run_summary, latest_board
         )
 
         pid = _read_pid_from_run_dir(run_dir)
-        pid_alive = _is_pid_alive(pid)
+        pid_alive, tracked_exit_code = self._check_pid_alive(pid)
+
+        exit_code: int | None = tracked_exit_code
+        forced_stop = False
+        if exit_status is not None:
+            es_pid = exit_status.get("pid")
+            if pid is None or es_pid is None or es_pid == pid:
+                raw_ec = exit_status.get("exit_code")
+                if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
+                    exit_code = raw_ec
+                forced_stop = bool(exit_status.get("forced_stop", False))
+
+        stderr_tail = _read_stderr_tail(run_dir)
+        last_error = _extract_last_error(
+            stderr_tail,
+            rq_dicts,
+            exit_code,
+            forced_stop=forced_stop,
+        )
+
         last_mtime = _latest_activity_mtime(run_dir)
         now = time.time()
         secs_since = round(max(0.0, now - last_mtime), 2) if last_mtime is not None else None
@@ -932,32 +1146,47 @@ class RunManager:
             or (run_summary is not None and bool(run_summary.get("finalized")))
         )
 
-        # Determine RunStatus cleanly
+        # Determine RunStatus cleanly: dead/zombie PID MUST NEVER fall back to "live"
         status: RunStatus
         if is_legacy:
             status = "legacy"
         elif is_finalized:
             status = "finalized"
-        elif pending_asks and (pid_alive or (secs_since is not None and secs_since < 180.0)):
+        elif pid is not None and not pid_alive:
+            if forced_stop:
+                status = "stopped"
+            elif (exit_code is not None and exit_code != 0) or (
+                last_error is not None and run_summary is None
+            ):
+                status = "crashed"
+            elif has_stop_action or run_summary is not None or exit_code == 0:
+                status = "stopped"
+            else:
+                status = "crashed"
+        elif pending_asks and (
+            pid_alive or (pid is None and secs_since is not None and secs_since < 180.0)
+        ):
             status = "waiting"
         elif last_lifecycle == "paused" and (
-            pid_alive or (secs_since is not None and secs_since < 180.0)
+            pid_alive or (pid is None and secs_since is not None and secs_since < 180.0)
         ):
             status = "paused"
         elif pid_alive or (pid is None and secs_since is not None and secs_since < 60.0):
             status = "live"
-        elif run_summary is not None:
+        elif forced_stop or run_summary is not None or (has_stop_action and not last_error):
             status = "stopped"
-        elif has_we or has_cp or has_ut:
-            # Check if a stop action was written cleanly to inbox
-            inbox_path = run_dir / "interventions_inbox.jsonl"
-            had_stop = False
-            if inbox_path.is_file():
-                rows, _ = read_complete_jsonl_lines(inbox_path, 0)
-                had_stop = any(rec.get("action") == "stop" for _, rec in rows)
-            status = "stopped" if had_stop else "crashed"
+        elif has_we or has_cp or has_ut or has_rq or is_ui_launched:
+            status = "crashed"
         else:
             status = "unknown"
+
+        if status == "crashed" and last_error is None and stderr_tail:
+            non_empty = [ln.strip() for ln in stderr_tail.splitlines() if ln.strip()]
+            if non_empty:
+                last_error = non_empty[-1][:300]
+
+        if status != "live":
+            active_turn_started_utc = None
 
         kind: RunKind
         if is_legacy:
@@ -1079,6 +1308,9 @@ class RunManager:
             inbox_unacknowledged=inbox_unacked,
             active_turn_started_utc=active_turn_started_utc,
             active_model_id=active_model_id,
+            last_error=last_error,
+            stderr_tail=stderr_tail,
+            exit_code=exit_code,
         )
 
         if not include_detail_extras:
@@ -1105,6 +1337,23 @@ class RunManager:
         )
         substance_audit = _read_json_if_exists(run_dir / "substance_v2_audit.json")
 
+        effective_latest_board: dict[str, Any] | None = latest_board
+        cp_rev = cp_session.latest_snapshot.rev if cp_session is not None else None
+        ev_board_rev = (
+            int(latest_board.get("rev", 0))
+            if isinstance(latest_board, Mapping)
+            and isinstance(latest_board.get("rev"), int)
+            else -1
+        )
+        if cp_session is not None and (
+            effective_latest_board is None
+            or (cp_rev is not None and cp_rev > ev_board_rev)
+        ):
+            try:
+                effective_latest_board = build_working_board_from_checkpoint(cp_session)
+            except Exception:
+                pass
+
         detail = RunDetailResponse(
             run=summary_dto,
             liveness=liveness_dto,
@@ -1117,6 +1366,7 @@ class RunManager:
             available_revs=available_revs,
             rev_metadata=rev_meta,
             substance_v2_audit=substance_audit,
+            latest_board=effective_latest_board,
         )
         return summary_dto, liveness_dto, detail
 
@@ -1189,7 +1439,7 @@ class RunManager:
             else None
         )
         run_summary = _read_json_if_exists(run_dir / "run_summary.json")
-        _, _, _, latest_board, ev_turns, ev_calls, _, _, _, _ = (
+        _, _, _, latest_board, ev_turns, ev_calls, _, _, _, _, _ = (
             self._inspect_events_and_interventions(run_dir, cp_session)
         )
         (
@@ -1199,6 +1449,7 @@ class RunManager:
             active_turn_started_utc,
             active_model_id,
             last_req_event,
+            _,
         ) = self._compute_usage_and_active_turn(
             run_dir, cp_session, run_summary, latest_board
         )
@@ -1209,6 +1460,24 @@ class RunManager:
             active_turn_started_utc=active_turn_started_utc,
             active_model_id=active_model_id,
             last_request_event=last_req_event,
+        )
+
+    def get_working_board(
+        self,
+        run_id: str,
+        *,
+        stage: HierarchicalStage = "single",
+        subsession_id: str | None = None,
+        rev: int | None = None,
+    ) -> WorkingBoardResponse:
+        run_dir = self.resolve_run_dir(run_id)
+        return load_latest_working_board(
+            run_dir,
+            self.replay_cache,
+            run_id=run_id,
+            stage=stage,
+            subsession_id=subsession_id,
+            rev=rev,
         )
 
     def get_wordlist(
@@ -1318,15 +1587,44 @@ class RunManager:
             initial_prior_text=req.initial_prior_text,
         )
 
-        effective_provider_cfg = provider_cfg_path
+        merged_opts: dict[str, Any] = {}
+        if provider_cfg_path is not None and provider_cfg_path.is_file():
+            merged_opts = json.loads(provider_cfg_path.read_text(encoding="utf-8"))
         if req.provider_options:
-            merged_opts: dict[str, Any] = {}
-            if provider_cfg_path is not None and provider_cfg_path.is_file():
-                merged_opts = json.loads(provider_cfg_path.read_text(encoding="utf-8"))
             merged_opts.update(req.provider_options)
+
+        raw_api_base = (
+            req.api_base.strip()
+            if isinstance(req.api_base, str) and req.api_base.strip()
+            else (
+                str(merged_opts.get("api_base")).strip()
+                if isinstance(merged_opts.get("api_base"), str)
+                and str(merged_opts.get("api_base")).strip()
+                else None
+            )
+        )
+        effective_api_base = raw_api_base.rstrip("/") if raw_api_base else None
+        effective_preset: ProviderPreset | None = req.preset
+
+        # Defensively auto-detect local preset for loopback URLs so LiteLLM
+        # applies openai/ normalization, dummy local api_key, 900s timeout, and
+        # never fails with authentication_configuration.
+        if effective_preset is None and effective_api_base is not None:
+            is_loopback, _, port = _parse_loopback_api_base(effective_api_base)
+            if is_loopback:
+                effective_preset = "lm-studio" if port == 1234 else "unsloth-studio"
+
+        # Pass api_base via CLI --api-base rather than duplicating in provider_config.json.
+        if effective_api_base is not None:
+            merged_opts.pop("api_base", None)
+
+        effective_provider_cfg: Path | None = None
+        if merged_opts:
             cfg_out = run_dir / "provider_config.json"
             cfg_out.write_text(json.dumps(merged_opts, indent=2) + "\n", encoding="utf-8")
             effective_provider_cfg = cfg_out
+        elif provider_cfg_path is not None and not req.provider_options and effective_api_base is None:
+            effective_provider_cfg = provider_cfg_path
 
         cmd: list[str] = [
             sys.executable,
@@ -1347,6 +1645,10 @@ class RunManager:
             "--hierarchical-threshold",
             str(req.hierarchical_threshold),
         ]
+        if effective_preset is not None:
+            cmd.extend(["--preset", effective_preset])
+        if effective_api_base is not None:
+            cmd.extend(["--api-base", effective_api_base])
         if req.include_paradigms:
             cmd.append("--include-paradigms")
         else:
@@ -1390,11 +1692,42 @@ class RunManager:
 
         pid = int(proc.pid)
         (run_dir / "run.pid").write_text(f"{pid}\n", encoding="utf-8")
+        with self._lock:
+            self._active_procs[pid] = proc
+            self._reaped_exit_codes.pop(pid, None)
+
+        # Spawn a lightweight daemon reaper thread so exited children NEVER turn
+        # into POSIX zombies (Z <defunct>) and .exit_status.json lands immediately!
+        if callable(getattr(proc, "wait", None)):
+            def _reap_child(p: Any, child_pid: int, rdir: Path) -> None:
+                try:
+                    rc = int(p.wait())
+                except Exception:
+                    return
+                with self._lock:
+                    self._active_procs.pop(child_pid, None)
+                    self._reaped_exit_codes[child_pid] = rc
+                # Preserve forced_stop=True if Force Stop already wrote .exit_status.json
+                existing = _read_json_if_exists(rdir / ".exit_status.json")
+                was_forced = bool(existing and existing.get("forced_stop"))
+                self._write_exit_status(
+                    rdir, pid=child_pid, exit_code=rc, forced_stop=was_forced
+                )
+
+            threading.Thread(
+                target=_reap_child,
+                args=(proc, pid, run_dir),
+                name=f"reap-run-{pid}",
+                daemon=True,
+            ).start()
+
         launch_meta = {
             "launched_by": "cognate_ui",
             "created_utc": _utc_now_iso(),
             "pid": pid,
             "model": req.model,
+            "preset": effective_preset,
+            "api_base": effective_api_base,
             "dataset_path": str(effective_input),
             "include_paradigms": req.include_paradigms,
             "enable_ask_linguist": req.enable_ask_linguist,
@@ -1641,12 +1974,88 @@ class RunManager:
         action: str,
         *,
         subsession_id: str | None = None,
+        force: bool = False,
     ) -> LifecycleControlResponse:
         if action not in ("pause", "resume", "stop"):
             raise ValueError(f"Unsupported lifecycle action: {action!r}")
-        run_dir, _, liveness = self._assert_writable(run_id)
+        run_dir, summary, liveness = self._assert_writable(run_id)
         inbox_path = run_dir / "interventions_inbox.jsonl"
-        record: dict[str, Any] = {"action": action}
+
+        if action == "stop":
+            pid = liveness.pid
+            alive, rc = self._check_pid_alive(pid)
+            if not alive:
+                if pid is not None and rc is not None:
+                    self._write_exit_status(
+                        run_dir, pid=pid, exit_code=rc, forced_stop=False
+                    )
+                _, fresh_liveness, _ = self._inspect_run_state(run_id, run_dir)
+                return LifecycleControlResponse(
+                    ok=True,
+                    action="stop",
+                    run_id=run_id,
+                    inbox_size_bytes=fresh_liveness.inbox_size_bytes,
+                    status=fresh_liveness.status,
+                    pid_terminated=False,
+                    warning=(
+                        f"Process (PID {pid}) had already exited ({fresh_liveness.status})."
+                        if pid is not None
+                        else "No active subprocess running."
+                    ),
+                )
+
+            if force:
+                if pid is None or pid == os.getpid():
+                    raise ValueError(
+                        "Cannot force-stop: invalid or current server PID."
+                    )
+                record: dict[str, Any] = {"action": "stop", "force": True}
+                if subsession_id:
+                    record["subsession_id"] = subsession_id
+                inbox_size = _append_jsonl_atomic(inbox_path, record)
+
+                terminated = False
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                    terminated = True
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        terminated = True
+                    except (ProcessLookupError, OSError):
+                        terminated = False
+
+                # Wait briefly (up to 1.0s) for clean termination & reap
+                deadline = time.monotonic() + 1.0
+                final_rc: int | None = None
+                while time.monotonic() < deadline:
+                    still_alive, polled_rc = self._check_pid_alive(pid)
+                    if not still_alive:
+                        final_rc = polled_rc
+                        break
+                    time.sleep(0.05)
+                self._write_exit_status(
+                    run_dir,
+                    pid=pid,
+                    exit_code=(final_rc if final_rc is not None else -int(signal.SIGTERM)),
+                    forced_stop=True,
+                )
+                _, fresh_liveness, _ = self._inspect_run_state(run_id, run_dir)
+                return LifecycleControlResponse(
+                    ok=True,
+                    action="stop",
+                    run_id=run_id,
+                    inbox_size_bytes=inbox_size,
+                    status=fresh_liveness.status,
+                    pid_terminated=terminated,
+                    warning=(
+                        "Force-stopped subprocess via SIGTERM."
+                        if terminated
+                        else None
+                    ),
+                )
+
+        record = {"action": action}
         if subsession_id:
             record["subsession_id"] = subsession_id
         inbox_size = _append_jsonl_atomic(inbox_path, record)
@@ -1655,6 +2064,8 @@ class RunManager:
             action=action,  # type: ignore[arg-type]
             run_id=run_id,
             inbox_size_bytes=inbox_size,
+            status=liveness.status,
+            pid_terminated=False,
             warning=(
                 "Inbox not acknowledged — external CLI process may not be polling interventions_inbox.jsonl"
                 if liveness.inbox_unacknowledged

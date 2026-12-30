@@ -18,17 +18,20 @@ import csv
 import io
 import json
 import re
+import threading
 import unicodedata
 import uuid
 import zipfile
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import lingpy
 
 from cognate_reconstruction.ingestion.cldf import (
+    _phoneme_side,
     load_cldf_dataset,
 )
 from cognate_reconstruction.ingestion.synthphylo import (
@@ -70,6 +73,42 @@ REQUIRED_PARADIGM_COLUMNS: frozenset[str] = frozenset(
 )
 _MORPHEME_SPLIT_RE = re.compile(r"([-+])")
 _LINGPY_AFFRICATE_SEMI_DIACRITICS = "shzʃʒɕʑʂʐ"
+
+LARGE_CLDF_FORMS_BYTES = 1_500_000  # 1.5 MB
+LARGE_CLDF_TAXA_THRESHOLD = 25
+_CLDF_HEADER_CACHE_MAX_ENTRIES = 32
+
+_CLDF_PROP_ID = "http://cldf.clld.org/v1.0/terms.rdf#id"
+_CLDF_PROP_NAME = "http://cldf.clld.org/v1.0/terms.rdf#name"
+_CLDF_PROP_LANG_REF = "http://cldf.clld.org/v1.0/terms.rdf#languageReference"
+_CLDF_PROP_PARAM_REF = "http://cldf.clld.org/v1.0/terms.rdf#parameterReference"
+_CLDF_PROP_SEGMENTS = "http://cldf.clld.org/v1.0/terms.rdf#segments"
+_CLDF_PROP_CONCEPTICON = "http://cldf.clld.org/v1.0/terms.rdf#concepticonReference"
+_CLDF_TABLE_LANG = "http://cldf.clld.org/v1.0/terms.rdf#LanguageTable"
+_CLDF_TABLE_PARAM = "http://cldf.clld.org/v1.0/terms.rdf#ParameterTable"
+_CLDF_TABLE_FORM = "http://cldf.clld.org/v1.0/terms.rdf#FormTable"
+
+
+@dataclass(frozen=True)
+class _CLDFHeaderInfo:
+    dataset_id: str
+    metadata_path: Path
+    cldf_dir: Path
+    forms_path: Path | None
+    forms_size_bytes: int
+    total_forms_estimate: int | None
+    total_taxa: int
+    total_concepts: int
+    has_paradigms: bool
+    language_names: Mapping[str, str]
+    parameters: Mapping[str, tuple[str, str, str | None]]  # param_id -> (concept_id, gloss, pos)
+    varieties: tuple[DatasetVarietyStatDTO, ...]
+    top_shared_concepts: tuple[DatasetConceptStatDTO, ...]
+    form_col_hints: Mapping[str, str]
+
+
+_CLDF_HEADER_CACHE_LOCK = threading.RLock()
+_CLDF_HEADER_CACHE: OrderedDict[tuple[Any, ...], _CLDFHeaderInfo] = OrderedDict()
 
 
 class PathNotAllowedError(PermissionError):
@@ -155,6 +194,430 @@ def _has_paradigms_file_quick(path: Path) -> bool:
         if candidate.is_file():
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Fast Stage-A CLDF Header Reader & Stage-B Streaming Forms Filter
+# ---------------------------------------------------------------------------
+
+
+def _stat_mtime_size(path: Path | None) -> tuple[int, int]:
+    if path is None:
+        return (0, 0)
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _estimate_csv_row_count(path: Path, size_bytes: int) -> int | None:
+    if size_bytes <= 0 or not path.is_file():
+        return 0
+    try:
+        with path.open("rb") as handle:
+            sample = handle.read(8192)
+    except OSError:
+        return None
+    if not sample:
+        return 0
+    newlines = sample.count(b"\n")
+    if newlines <= 1:
+        return 1
+    avg_line_bytes = len(sample) / newlines
+    if avg_line_bytes <= 1.0:
+        return None
+    return max(1, int(size_bytes / avg_line_bytes) - 1)
+
+
+def _extract_table_col_hints(table_spec: Mapping[str, Any]) -> dict[str, str]:
+    hints: dict[str, str] = {}
+    schema = table_spec.get("tableSchema")
+    if not isinstance(schema, Mapping):
+        return hints
+    columns = schema.get("columns")
+    if not isinstance(columns, list):
+        return hints
+    for col in columns:
+        if not isinstance(col, Mapping):
+            continue
+        prop = str(col.get("propertyUrl") or "").strip()
+        name = str(col.get("name") or "").strip()
+        if prop and name:
+            hints[prop] = name
+    return hints
+
+
+def _read_cldf_header_fast(dataset_path: Path) -> _CLDFHeaderInfo | None:
+    """Read ONLY ``cldf-metadata.json``, ``languages.csv``, and ``parameters.csv`` (<50ms).
+
+    Cached by ``(metadata_path, mtimes, forms_size)`` in a bounded LRU dict so
+    repeated inspections on large Lexibank families (e.g. ABVD, ASJP) never
+    re-parse headers or touch ``forms.csv``.
+    """
+    metadata_path = _find_cldf_metadata_quick(dataset_path)
+    if metadata_path is None:
+        return None
+    cldf_dir = metadata_path.parent
+    dataset_root = cldf_dir.parent if cldf_dir.name == "cldf" else cldf_dir
+    dataset_id = dataset_root.name
+
+    try:
+        meta_obj = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(meta_obj, Mapping):
+        return None
+
+    lang_file: Path | None = None
+    param_file: Path | None = None
+    forms_file: Path | None = None
+    forms_extent: int | None = None
+    form_col_hints: dict[str, str] = {}
+    lang_col_hints: dict[str, str] = {}
+    param_col_hints: dict[str, str] = {}
+
+    tables = meta_obj.get("tables")
+    if isinstance(tables, list):
+        for tbl in tables:
+            if not isinstance(tbl, Mapping):
+                continue
+            conforms = str(tbl.get("dc:conformsTo") or "")
+            raw_url = str(tbl.get("url") or "").strip()
+            resolved_tbl = (cldf_dir / raw_url) if raw_url else None
+            if conforms == _CLDF_TABLE_LANG or raw_url.lower() == "languages.csv":
+                if resolved_tbl is not None:
+                    lang_file = resolved_tbl
+                lang_col_hints = _extract_table_col_hints(tbl)
+            elif conforms == _CLDF_TABLE_PARAM or raw_url.lower() == "parameters.csv":
+                if resolved_tbl is not None:
+                    param_file = resolved_tbl
+                param_col_hints = _extract_table_col_hints(tbl)
+            elif conforms == _CLDF_TABLE_FORM or raw_url.lower() == "forms.csv":
+                if resolved_tbl is not None:
+                    forms_file = resolved_tbl
+                form_col_hints = _extract_table_col_hints(tbl)
+                raw_ext = tbl.get("dc:extent")
+                if isinstance(raw_ext, int) and not isinstance(raw_ext, bool) and raw_ext >= 0:
+                    forms_extent = raw_ext
+
+    if lang_file is None and (cldf_dir / "languages.csv").is_file():
+        lang_file = cldf_dir / "languages.csv"
+    if param_file is None and (cldf_dir / "parameters.csv").is_file():
+        param_file = cldf_dir / "parameters.csv"
+    if forms_file is None and (cldf_dir / "forms.csv").is_file():
+        forms_file = cldf_dir / "forms.csv"
+
+    meta_mtime, _ = _stat_mtime_size(metadata_path)
+    lang_mtime, _ = _stat_mtime_size(lang_file)
+    param_mtime, _ = _stat_mtime_size(param_file)
+    forms_mtime, forms_size = _stat_mtime_size(forms_file)
+    cache_key = (
+        str(metadata_path.resolve()),
+        meta_mtime,
+        lang_mtime,
+        param_mtime,
+        forms_mtime,
+        forms_size,
+    )
+
+    with _CLDF_HEADER_CACHE_LOCK:
+        cached = _CLDF_HEADER_CACHE.get(cache_key)
+        if cached is not None:
+            _CLDF_HEADER_CACHE.move_to_end(cache_key)
+            return cached
+
+    language_names: dict[str, str] = {}
+    varieties: list[DatasetVarietyStatDTO] = []
+    if lang_file is not None and lang_file.is_file():
+        id_col = lang_col_hints.get(_CLDF_PROP_ID, "ID")
+        name_col = lang_col_hints.get(_CLDF_PROP_NAME, "Name")
+        try:
+            with lang_file.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                for row in reader:
+                    sid = str(row.get(id_col) or row.get("ID") or "").strip()
+                    if not sid or sid in language_names:
+                        continue
+                    lname = str(row.get(name_col) or row.get("Name") or sid).strip() or sid
+                    language_names[sid] = lname
+                    varieties.append(
+                        DatasetVarietyStatDTO(
+                            taxon_id=sid,
+                            name=lname,
+                            form_count=0,
+                            concept_count=0,
+                        )
+                    )
+        except OSError:
+            return None
+
+    parameters: dict[str, tuple[str, str, str | None]] = {}
+    top_concepts: list[DatasetConceptStatDTO] = []
+    seen_concept_ids: set[str] = set()
+    if param_file is not None and param_file.is_file():
+        pid_col = param_col_hints.get(_CLDF_PROP_ID, "ID")
+        pname_col = param_col_hints.get(_CLDF_PROP_NAME, "Name")
+        cc_col = param_col_hints.get(_CLDF_PROP_CONCEPTICON, "Concepticon_ID")
+        try:
+            with param_file.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                for row in reader:
+                    pid = str(row.get(pid_col) or row.get("ID") or "").strip()
+                    if not pid:
+                        continue
+                    cc_id = str(row.get(cc_col) or row.get("Concepticon_ID") or "").strip()
+                    cc_gloss = str(row.get("Concepticon_Gloss") or "").strip()
+                    gloss = (
+                        cc_gloss
+                        or str(row.get(pname_col) or row.get("Name") or pid).strip()
+                        or pid
+                    )
+                    pos = str(row.get("POS") or row.get("Part_Of_Speech") or "").strip() or None
+                    cid = cc_id or pid
+                    parameters[pid] = (cid, gloss, pos)
+                    if cid not in seen_concept_ids:
+                        seen_concept_ids.add(cid)
+                        if len(top_concepts) < 300:
+                            top_concepts.append(
+                                DatasetConceptStatDTO(
+                                    concept_id=cid,
+                                    gloss=gloss,
+                                    taxon_coverage=0,
+                                    form_count=0,
+                                )
+                            )
+        except OSError:
+            pass
+
+    forms_est = (
+        forms_extent
+        if forms_extent is not None
+        else (_estimate_csv_row_count(forms_file, forms_size) if forms_file is not None else 0)
+    )
+
+    info = _CLDFHeaderInfo(
+        dataset_id=dataset_id,
+        metadata_path=metadata_path,
+        cldf_dir=cldf_dir,
+        forms_path=forms_file,
+        forms_size_bytes=forms_size,
+        total_forms_estimate=forms_est,
+        total_taxa=len(language_names),
+        total_concepts=len(seen_concept_ids),
+        has_paradigms=_has_paradigms_file_quick(dataset_path),
+        language_names=language_names,
+        parameters=parameters,
+        varieties=tuple(varieties),
+        top_shared_concepts=tuple(top_concepts),
+        form_col_hints=form_col_hints,
+    )
+    with _CLDF_HEADER_CACHE_LOCK:
+        _CLDF_HEADER_CACHE[cache_key] = info
+        _CLDF_HEADER_CACHE.move_to_end(cache_key)
+        while len(_CLDF_HEADER_CACHE) > _CLDF_HEADER_CACHE_MAX_ENTRIES:
+            _CLDF_HEADER_CACHE.popitem(last=False)
+    return info
+
+
+def _is_large_cldf_header(header: _CLDFHeaderInfo) -> bool:
+    return (
+        header.forms_size_bytes > LARGE_CLDF_FORMS_BYTES
+        or header.total_taxa > LARGE_CLDF_TAXA_THRESHOLD
+    )
+
+
+def _stream_filter_cldf_forms(
+    header: _CLDFHeaderInfo,
+    selected_taxa: Sequence[str],
+    *,
+    include_paradigms: bool = False,
+) -> tuple[
+    list[TaxonSpec],
+    list[InputForm],
+    list[LexemeParadigm],
+    list[str],
+    list[str],
+]:
+    """Fast streaming ``forms.csv`` pass keeping ONLY rows for ``selected_taxa``."""
+    warnings: list[str] = []
+    errors: list[str] = []
+    if header.forms_path is None or not header.forms_path.is_file():
+        return [], [], [], warnings, [f"{header.dataset_id!r} has no CLDF forms.csv file."]
+
+    prefix = f"{header.dataset_id}:"
+    selected_set: set[str] = set()
+    for raw_t in selected_taxa:
+        cleaned = str(raw_t).strip()
+        if not cleaned:
+            continue
+        bare = cleaned[len(prefix) :] if cleaned.startswith(prefix) else cleaned
+        if bare in header.language_names:
+            selected_set.add(bare)
+        elif cleaned in header.language_names:
+            selected_set.add(cleaned)
+
+    if not selected_set:
+        return (
+            [],
+            [],
+            [],
+            warnings,
+            [f"None of the selected taxa matched languages in {header.dataset_id!r}."],
+        )
+
+    forms_out: list[InputForm] = []
+    taxa_with_forms: set[str] = set()
+    seen_form_ids: set[str] = set()
+
+    try:
+        with header.forms_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle)
+            header_row = next(reader, None)
+            if not header_row:
+                return [], [], [], warnings, [f"{header.dataset_id!r} forms.csv is empty."]
+            col_idx = {col.strip(): idx for idx, col in enumerate(header_row)}
+
+            def _find_col(prop_url: str, *fallbacks: str) -> int | None:
+                hinted = header.form_col_hints.get(prop_url)
+                if hinted and hinted in col_idx:
+                    return col_idx[hinted]
+                for fb in fallbacks:
+                    if fb in col_idx:
+                        return col_idx[fb]
+                return None
+
+            id_idx = _find_col(_CLDF_PROP_ID, "ID")
+            lang_idx = _find_col(_CLDF_PROP_LANG_REF, "Language_ID")
+            param_idx = _find_col(_CLDF_PROP_PARAM_REF, "Parameter_ID", "Concept_ID")
+            seg_idx = _find_col(_CLDF_PROP_SEGMENTS, "Segments")
+            pseg_idx = col_idx.get("Phonemic_Segments")
+            pos_idx = col_idx.get("POS")
+            if pos_idx is None:
+                pos_idx = col_idx.get("Part_Of_Speech")
+
+            if lang_idx is None or param_idx is None or id_idx is None:
+                return (
+                    [],
+                    [],
+                    [],
+                    warnings,
+                    [
+                        f"{header.dataset_id!r} forms.csv is missing required CLDF columns "
+                        "(ID, Language_ID, Parameter_ID)."
+                    ],
+                )
+            if seg_idx is None and pseg_idx is None:
+                return (
+                    [],
+                    [],
+                    [],
+                    warnings,
+                    [
+                        f"{header.dataset_id!r} exposes neither CLDF Segments nor "
+                        "Phonemic_Segments. Raw Form orthography is not split automatically; "
+                        "supply profile-tokenized segments first."
+                    ],
+                )
+
+            req_max_idx = max(id_idx, lang_idx, param_idx)
+            params = header.parameters
+
+            for row_num, row in enumerate(reader, start=2):
+                row_len = len(row)
+                if row_len <= req_max_idx:
+                    continue
+                lang_id = row[lang_idx].strip()
+                if lang_id not in selected_set:
+                    continue
+
+                raw_form_id = row[id_idx].strip()
+                param_id = row[param_idx].strip()
+                if not raw_form_id or not param_id:
+                    continue
+
+                raw_seg_text = ""
+                if seg_idx is not None and row_len > seg_idx:
+                    raw_seg_text = row[seg_idx].strip()
+                if not raw_seg_text and pseg_idx is not None and row_len > pseg_idx:
+                    raw_seg_text = row[pseg_idx].strip()
+                if not raw_seg_text:
+                    continue
+
+                raw_tokens = tuple(
+                    unicodedata.normalize("NFC", tok)
+                    for tok in raw_seg_text.split()
+                    if tok
+                )
+                if not raw_tokens:
+                    continue
+                try:
+                    segments = tuple(
+                        _phoneme_side(tok, raw_form_id=raw_form_id)
+                        for tok in raw_tokens
+                    )
+                except Exception as exc:
+                    return [], [], [], warnings, [f"Dataset validation failed: {exc}"]
+
+                param_entry = params.get(param_id)
+                concept_id = param_entry[0] if param_entry is not None else param_id
+                form_pos: str | None = None
+                if pos_idx is not None and row_len > pos_idx:
+                    form_pos = row[pos_idx].strip() or None
+                if form_pos is None and param_entry is not None:
+                    form_pos = param_entry[2]
+
+                fid = raw_form_id
+                if fid in seen_form_ids:
+                    fid = f"{raw_form_id}_{row_num}"
+                seen_form_ids.add(fid)
+                taxa_with_forms.add(lang_id)
+
+                forms_out.append(
+                    InputForm(
+                        form_id=fid,
+                        taxon_id=lang_id,
+                        concept_id=concept_id,
+                        segments=segments,
+                        pos=form_pos,
+                        origin="attested",
+                    )
+                )
+    except OSError as exc:
+        return [], [], [], warnings, [f"Failed to read forms.csv: {exc}"]
+
+    if not forms_out:
+        return (
+            [],
+            [],
+            [],
+            warnings,
+            [
+                f"{header.dataset_id!r} has no usable tokenized forms for the selected "
+                "varieties. The harness uses Segments (or Phonemic_Segments) and never "
+                "splits raw Form orthography automatically."
+            ],
+        )
+
+    taxa_specs = [
+        TaxonSpec(taxon_id=tid, origin="attested")
+        for tid in header.language_names
+        if tid in taxa_with_forms
+    ]
+
+    paradigms_out: list[LexemeParadigm] = []
+    if include_paradigms:
+        par_file = header.cldf_dir / "paradigms.csv"
+        if par_file.is_file():
+            p_parsed, p_warn, p_err = load_and_validate_paradigms_csv(
+                par_file, allowed_taxa=taxa_with_forms
+            )
+            warnings.extend(p_warn)
+            errors.extend(p_err)
+            if not p_err:
+                paradigms_out = list(p_parsed)
+
+    return taxa_specs, forms_out, paradigms_out, warnings, errors
 
 
 # ---------------------------------------------------------------------------
@@ -618,6 +1081,7 @@ def load_wordlist_with_options(
     leaf_phoneme_classes = None
     existing_partial_priors = None
     existing_prompt_priors = None
+    fast_cldf_header: _CLDFHeaderInfo | None = None
 
     try:
         if _is_synthphylo_solver_dir(dataset_path):
@@ -673,91 +1137,128 @@ def load_wordlist_with_options(
             existing_prompt_priors = raw_wl.prompt_priors
         elif _find_cldf_metadata_quick(dataset_path) is not None:
             kind = "cldf"
-            loaded = load_cldf_dataset(
-                dataset_path,
-                require_cognates=False,
-                include_paradigms=include_paradigms,
-                read_loan_metadata=False,
-                read_tree_table=False,
-            )
-            dataset_id = loaded.dataset_id
-            prefix = f"{loaded.dataset_id}:"
-            taxa_list = [
-                TaxonSpec(
-                    taxon_id=lex.variety_id[len(prefix) :]
-                    if lex.variety_id.startswith(prefix)
-                    else lex.variety_id,
-                    origin="attested",
+            header = _read_cldf_header_fast(dataset_path)
+            if (
+                header is not None
+                and selected_taxa
+                and _is_large_cldf_header(header)
+            ):
+                fast_cldf_header = header
+                dataset_id = header.dataset_id
+                (
+                    taxa_list,
+                    all_forms,
+                    all_paradigms,
+                    stream_warn,
+                    stream_err,
+                ) = _stream_filter_cldf_forms(
+                    header,
+                    selected_taxa,
+                    include_paradigms=include_paradigms,
                 )
-                for lex in loaded.lexicons
-            ]
-            for lex in loaded.lexicons:
-                for form in lex.forms:
-                    tid = (
-                        form.variety_id[len(prefix) :]
-                        if form.variety_id.startswith(prefix)
-                        else form.variety_id
+                warnings.extend(stream_warn)
+                if stream_err:
+                    errors.extend(stream_err)
+                    return (
+                        None,
+                        kind,
+                        is_synthphylo,
+                        False,
+                        has_paradigms_avail,
+                        list(header.varieties),
+                        list(header.top_shared_concepts),
+                        header.total_taxa,
+                        header.total_concepts,
+                        header.total_concepts > 300,
+                        warnings,
+                        errors,
                     )
-                    cid = (
-                        form.concept_id[len(prefix) :]
-                        if form.concept_id.startswith(prefix)
-                        else form.concept_id
+            else:
+                loaded = load_cldf_dataset(
+                    dataset_path,
+                    require_cognates=False,
+                    include_paradigms=include_paradigms,
+                    read_loan_metadata=False,
+                    read_tree_table=False,
+                )
+                dataset_id = loaded.dataset_id
+                prefix = f"{loaded.dataset_id}:"
+                taxa_list = [
+                    TaxonSpec(
+                        taxon_id=lex.variety_id[len(prefix) :]
+                        if lex.variety_id.startswith(prefix)
+                        else lex.variety_id,
+                        origin="attested",
                     )
-                    fid = (
-                        form.form_id[len(prefix) :]
-                        if form.form_id.startswith(prefix)
-                        else form.form_id
-                    )
-                    all_forms.append(
-                        InputForm(
-                            form_id=fid,
-                            taxon_id=tid,
-                            concept_id=cid,
-                            segments=form.segments,
-                            pos=form.pos,
-                            morphological_boundary_tokens=form.morphological_boundary_tokens,
-                            origin="attested",
+                    for lex in loaded.lexicons
+                ]
+                for lex in loaded.lexicons:
+                    for form in lex.forms:
+                        tid = (
+                            form.variety_id[len(prefix) :]
+                            if form.variety_id.startswith(prefix)
+                            else form.variety_id
                         )
-                    )
-            if include_paradigms and loaded.paradigms:
-                has_paradigms_avail = True
-                for p in loaded.paradigms:
-                    vid = (
-                        p.variety_id[len(prefix) :]
-                        if p.variety_id.startswith(prefix)
-                        else p.variety_id
-                    )
-                    cid = (
-                        p.concept_id[len(prefix) :]
-                        if p.concept_id.startswith(prefix)
-                        else p.concept_id
-                    )
-                    cit = (
-                        p.citation_form_id[len(prefix) :]
-                        if (p.citation_form_id and p.citation_form_id.startswith(prefix))
-                        else p.citation_form_id
-                    )
-                    all_paradigms.append(
-                        LexemeParadigm(
-                            variety_id=vid,
-                            concept_id=cid,
-                            citation_form_id=cit,
-                            cells=tuple(
-                                ParadigmCellForm(
-                                    cell_form_id=(
-                                        c.cell_form_id[len(prefix) :]
-                                        if c.cell_form_id.startswith(prefix)
-                                        else c.cell_form_id
-                                    ),
-                                    cell_id=c.cell_id,
-                                    is_citation=c.is_citation,
-                                    segments=c.segments,
-                                    morphological_boundary_tokens=c.morphological_boundary_tokens,
-                                )
-                                for c in p.cells
-                            ),
+                        cid = (
+                            form.concept_id[len(prefix) :]
+                            if form.concept_id.startswith(prefix)
+                            else form.concept_id
                         )
-                    )
+                        fid = (
+                            form.form_id[len(prefix) :]
+                            if form.form_id.startswith(prefix)
+                            else form.form_id
+                        )
+                        all_forms.append(
+                            InputForm(
+                                form_id=fid,
+                                taxon_id=tid,
+                                concept_id=cid,
+                                segments=form.segments,
+                                pos=form.pos,
+                                morphological_boundary_tokens=form.morphological_boundary_tokens,
+                                origin="attested",
+                            )
+                        )
+                if include_paradigms and loaded.paradigms:
+                    has_paradigms_avail = True
+                    for p in loaded.paradigms:
+                        vid = (
+                            p.variety_id[len(prefix) :]
+                            if p.variety_id.startswith(prefix)
+                            else p.variety_id
+                        )
+                        cid = (
+                            p.concept_id[len(prefix) :]
+                            if p.concept_id.startswith(prefix)
+                            else p.concept_id
+                        )
+                        cit = (
+                            p.citation_form_id[len(prefix) :]
+                            if (p.citation_form_id and p.citation_form_id.startswith(prefix))
+                            else p.citation_form_id
+                        )
+                        all_paradigms.append(
+                            LexemeParadigm(
+                                variety_id=vid,
+                                concept_id=cid,
+                                citation_form_id=cit,
+                                cells=tuple(
+                                    ParadigmCellForm(
+                                        cell_form_id=(
+                                            c.cell_form_id[len(prefix) :]
+                                            if c.cell_form_id.startswith(prefix)
+                                            else c.cell_form_id
+                                        ),
+                                        cell_id=c.cell_id,
+                                        is_citation=c.is_citation,
+                                        segments=c.segments,
+                                        morphological_boundary_tokens=c.morphological_boundary_tokens,
+                                    )
+                                    for c in p.cells
+                                ),
+                            )
+                        )
         else:
             errors.append(
                 f"Unsupported dataset format at {dataset_path.name}; expected SynthPhylo solver_input/, CLDF metadata, or WordlistInput JSON."
@@ -793,8 +1294,16 @@ def load_wordlist_with_options(
             errors,
         )
 
-    total_taxa = len(taxa_list)
-    total_concepts = len({f.concept_id for f in all_forms})
+    total_taxa = (
+        fast_cldf_header.total_taxa
+        if fast_cldf_header is not None
+        else len(taxa_list)
+    )
+    total_concepts = (
+        max(fast_cldf_header.total_concepts, len({f.concept_id for f in all_forms}))
+        if fast_cldf_header is not None
+        else len({f.concept_id for f in all_forms})
+    )
 
     (
         filtered_taxa,
@@ -812,6 +1321,36 @@ def load_wordlist_with_options(
         selected_concepts=selected_concepts,
         top_k_concepts=top_k_concepts,
     )
+
+    if fast_cldf_header is not None:
+        # Preserve full searchable variety list from Stage-A header while updating
+        # actual form/concept counts for the selected varieties!
+        stats_by_id = {v.taxon_id: v for v in varieties}
+        varieties = [
+            (
+                v.model_copy(
+                    update={
+                        "form_count": stats_by_id[v.taxon_id].form_count,
+                        "concept_count": stats_by_id[v.taxon_id].concept_count,
+                    }
+                )
+                if v.taxon_id in stats_by_id
+                else v
+            )
+            for v in fast_cldf_header.varieties
+        ]
+        # Attach readable concept glosses from parameters.csv when available.
+        gloss_by_cid = {
+            cid: gloss for cid, gloss, _ in fast_cldf_header.parameters.values()
+        }
+        top_shared = [
+            (
+                c.model_copy(update={"gloss": gloss_by_cid[c.concept_id]})
+                if c.concept_id in gloss_by_cid
+                else c
+            )
+            for c in top_shared
+        ]
 
     if needs_subsetting and not selected_concepts:
         warnings.append(
@@ -934,6 +1473,47 @@ def inspect_dataset(
         if req.paradigms_path
         else None
     )
+
+    # Stage-A ultra-fast header path (< 50ms) for large CLDF families whenever
+    # selected_taxa is empty/None: read ONLY languages.csv + parameters.csv
+    # without scanning forms.csv at all!
+    if (
+        not req.selected_taxa
+        and not _is_synthphylo_solver_dir(resolved_dataset)
+        and _find_cldf_metadata_quick(resolved_dataset) is not None
+    ):
+        header = _read_cldf_header_fast(resolved_dataset)
+        if header is not None and _is_large_cldf_header(header):
+            return DatasetInspectResponse(
+                valid=False,
+                dataset_id=header.dataset_id,
+                dataset_path=str(resolved_dataset),
+                kind="cldf",
+                taxon_count=0,
+                concept_count=0,
+                form_count=0,
+                paradigm_count=0,
+                has_paradigms_available=header.has_paradigms
+                or (resolved_paradigms is not None),
+                include_paradigms=req.include_paradigms,
+                is_synthphylo_blind_bundle=False,
+                zero_leakage_verified=False,
+                hierarchical_recommended=header.total_taxa > req.hierarchical_threshold,
+                large_taxa_warning=header.total_taxa > 60,
+                needs_concept_subsetting=header.total_concepts > 300,
+                needs_taxon_selection=True,
+                total_forms_estimate=header.total_forms_estimate,
+                info_message=(
+                    f"Large family ({header.total_taxa:,} taxa) — "
+                    "select 2–40 varieties below to load and validate forms."
+                ),
+                total_available_taxa=header.total_taxa,
+                total_available_concepts=header.total_concepts,
+                varieties=list(header.varieties),
+                top_shared_concepts=list(header.top_shared_concepts),
+                warnings=[],
+                errors=[],
+            )
 
     (
         wl,

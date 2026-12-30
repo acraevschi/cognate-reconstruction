@@ -52,7 +52,9 @@ from cognate_reconstruction.ui.schemas import (
     ThinkingState,
     UIStreamItem,
     UITraceRecord,
+    WorkingBoardResponse,
 )
+from cognate_reconstruction.workspace.board import WorkingBoardRenderer
 from cognate_reconstruction.workspace.snapshots import (
     reconstruct_snapshots_from_journal,
 )
@@ -341,12 +343,20 @@ class CachedCheckpointReplay:
 class RunReplayCache:
     """Thread-safe bounded LRU cache of reconstructed ``rev=0..R`` snapshot tables."""
 
-    def __init__(self, *, max_entries: int = 16) -> None:
+    def __init__(self, *, max_entries: int = 4) -> None:
         self._lock = threading.RLock()
         self._max_entries = max(1, int(max_entries))
         self._entries: OrderedDict[tuple[str, CheckpointFileStamp], CachedCheckpointReplay] = (
             OrderedDict()
         )
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
 
     def get_or_load(
         self,
@@ -1288,18 +1298,166 @@ def _interleave_stream_items(
     return [tup[3] for tup in indexed]
 
 
+def find_latest_event_board(
+    run_dir: Path,
+    *,
+    stage: HierarchicalStage = "single",
+    subsession_id: str | None = None,
+    rev: int | None = None,
+) -> tuple[dict[str, Any] | None, int]:
+    """Return the latest non-null ``WorkingBoard`` dict from ``workspace_events.jsonl`` and its rev."""
+    events_path = run_dir / "workspace_events.jsonl"
+    if not events_path.exists():
+        return None, 0
+    records, _ = read_complete_jsonl_lines(events_path, 0)
+    latest_board: dict[str, Any] | None = None
+    latest_rev = 0
+    for _, raw in records:
+        ev_stage, ev_sub = _extract_event_scope(raw.get("payload_excerpt"))
+        if not _matches_scope(
+            ev_stage, ev_sub, target_stage=stage, target_subsession=subsession_id
+        ):
+            continue
+        raw_board = raw.get("board")
+        if not isinstance(raw_board, Mapping):
+            continue
+        ev_rev = raw.get("rev")
+        board_rev = (
+            int(ev_rev)
+            if isinstance(ev_rev, int) and not isinstance(ev_rev, bool)
+            else int(raw_board.get("rev") or 0)
+        )
+        if rev is not None and board_rev != rev:
+            continue
+        latest_board = dict(raw_board)
+        latest_rev = board_rev
+    return latest_board, latest_rev
+
+
+def build_working_board_from_checkpoint(
+    ws_cp: WorkspaceSessionCheckpoint,
+    *,
+    rev: int | None = None,
+    snapshots_by_rev: Mapping[int, WorkspaceSnapshot] | None = None,
+) -> dict[str, Any]:
+    """Synthesize a deterministic Two-Tier ``WorkingBoard`` dict from a checkpoint snapshot."""
+    if rev is not None and snapshots_by_rev is not None and rev in snapshots_by_rev:
+        snap = snapshots_by_rev[rev]
+    else:
+        snap = ws_cp.latest_snapshot
+    wl = ws_cp.wordlist_input
+    taxa_by_id = {t.taxon_id: t for t in wl.taxa}
+    forms_by_id = {f.form_id: f for f in wl.forms}
+    renderer = WorkingBoardRenderer()
+    board = renderer.render(
+        snap,
+        dataset_id=ws_cp.dataset_id,
+        taxa_by_id=taxa_by_id,
+        total_concepts=len(wl.concept_ids),
+        forms_by_id=forms_by_id,
+        compaction_count=int(ws_cp.compaction_telemetry.total_compactions),
+    )
+    return board.model_dump(mode="json")
+
+
+def load_latest_working_board(
+    run_dir: Path,
+    cache: RunReplayCache,
+    *,
+    run_id: str,
+    stage: HierarchicalStage = "single",
+    subsession_id: str | None = None,
+    rev: int | None = None,
+) -> WorkingBoardResponse:
+    """Return the latest non-null ``WorkingBoard`` from events, or synthesize from checkpoint."""
+    cp_path = resolve_stage_checkpoint_path(
+        run_dir, stage=stage, subsession_id=subsession_id
+    )
+    cached = cache.get_or_load(cp_path) if cp_path.is_file() else None
+    ws_cp = (
+        cached.checkpoint.workspace_session
+        if (cached is not None and cached.checkpoint.workspace_session is not None)
+        else None
+    )
+
+    if rev is not None:
+        if cached is not None and ws_cp is not None and rev in cached.snapshots_by_rev:
+            board_dict = build_working_board_from_checkpoint(
+                ws_cp, rev=rev, snapshots_by_rev=cached.snapshots_by_rev
+            )
+            return WorkingBoardResponse(
+                run_id=run_id,
+                stage=stage,
+                subsession_id=subsession_id,
+                rev=rev,
+                source="synthesized_checkpoint",
+                board=board_dict,
+            )
+        ev_board, ev_rev = find_latest_event_board(
+            run_dir, stage=stage, subsession_id=subsession_id, rev=rev
+        )
+        if ev_board is not None:
+            return WorkingBoardResponse(
+                run_id=run_id,
+                stage=stage,
+                subsession_id=subsession_id,
+                rev=ev_rev,
+                source="workspace_event",
+                board=ev_board,
+            )
+        raise KeyError(f"WorkingBoard for rev={rev} not available.")
+
+    ev_board, ev_rev = find_latest_event_board(
+        run_dir, stage=stage, subsession_id=subsession_id
+    )
+    cp_rev = ws_cp.latest_snapshot.rev if ws_cp is not None else None
+
+    if ev_board is not None and (cp_rev is None or ev_rev >= cp_rev):
+        return WorkingBoardResponse(
+            run_id=run_id,
+            stage=stage,
+            subsession_id=subsession_id,
+            rev=ev_rev,
+            source="workspace_event",
+            board=ev_board,
+        )
+
+    if ws_cp is not None:
+        board_dict = build_working_board_from_checkpoint(ws_cp)
+        return WorkingBoardResponse(
+            run_id=run_id,
+            stage=stage,
+            subsession_id=subsession_id,
+            rev=ws_cp.latest_snapshot.rev,
+            source="synthesized_checkpoint",
+            board=board_dict,
+        )
+
+    return WorkingBoardResponse(
+        run_id=run_id,
+        stage=stage,
+        subsession_id=subsession_id,
+        rev=0,
+        source="none",
+        board=None,
+    )
+
+
 __all__ = [
     "CachedCheckpointReplay",
     "CheckpointFileStamp",
     "CompositeCursor",
     "RunReplayCache",
+    "build_working_board_from_checkpoint",
     "compute_revision_diff",
     "current_run_cursor",
+    "find_latest_event_board",
     "find_session_started_board",
     "get_live_board_rev",
     "hydrate_fallback_stream_from_checkpoint",
     "hydrate_run_stream",
     "load_checkpoint_atomic",
+    "load_latest_working_board",
     "load_snapshot_response",
     "read_complete_jsonl_lines",
     "resolve_stage_checkpoint_path",

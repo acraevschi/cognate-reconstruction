@@ -43,6 +43,8 @@ export interface ToolCallCardProps {
   onOpenDiff?: (fromRev: number, toRev: number) => void;
   defaultExpanded?: boolean;
   compact?: boolean;
+  variant?: "clean" | "detailed";
+  nested?: boolean;
 }
 
 function getToolIcon(toolName: string, primitive: ToolPrimitive | undefined) {
@@ -120,6 +122,8 @@ export function ToolCallCard({
   onOpenDiff,
   defaultExpanded = false,
   compact = false,
+  variant = "detailed",
+  nested = false,
 }: ToolCallCardProps) {
   const toolName = item.tool_name ?? "tool";
   const spec = getToolSpec(toolName);
@@ -141,6 +145,120 @@ export function ToolCallCard({
 
   const isBorrowing = toolName === "mark_borrowing";
   const isAsk = toolName === "ask_linguist";
+
+  // Antigravity-Clean borderless rendering (zero outer card box, quiet inline rev, hover-revealed ↗)
+  if (variant === "clean") {
+    return (
+      <div
+        className={`${nested || compact ? "" : "deferred-stream-item"} ${
+          isError && !nested ? "border-l-2 border-[var(--error)] pl-2.5" : ""
+        }`}
+        data-tool-name={toolName}
+        data-milestone={milestone ? "true" : "false"}
+      >
+        <Accordion.Root
+          type="single"
+          collapsible
+          defaultValue={defaultExpanded ? "detail" : undefined}
+          className="border-0 bg-transparent"
+        >
+          <Accordion.Item value="detail" className="border-0">
+            <div className="group/row flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[var(--surface-subtle)]/50">
+              <Accordion.Header className="m-0 min-w-0 flex-1">
+                <Accordion.Trigger className="group flex w-full min-w-0 items-center gap-2 py-0.5 text-left">
+                  {!nested && (
+                    <Icon
+                      className={`h-3.5 w-3.5 shrink-0 stroke-[1.7] ${
+                        isError
+                          ? "text-[var(--error)]"
+                          : isAsk
+                            ? "text-[var(--accent-human)]"
+                            : isBorrowing
+                              ? "text-[var(--accent-contact)]"
+                              : milestone
+                                ? "text-[var(--accent-focus)]"
+                                : "text-[var(--fg-subtle)]"
+                      }`}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span
+                    className={`min-w-0 truncate ${
+                      nested
+                        ? "text-[12px] text-[var(--fg-muted)] group-hover:text-[var(--fg)]"
+                        : isError
+                          ? "text-[12.5px] font-medium text-[var(--error)]"
+                          : milestone
+                            ? "text-[12.5px] font-medium text-[var(--fg)]"
+                            : "text-[12px] text-[var(--fg-muted)] group-hover:text-[var(--fg)]"
+                    }`}
+                    title={summary}
+                  >
+                    {summary}
+                  </span>
+                  {milestone && !nested && (
+                    <span
+                      className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--fg-subtle)]"
+                      title={`Workspace revision ${item.rev}`}
+                    >
+                      rev {item.rev}
+                    </span>
+                  )}
+                  {durationLabel && nested && (
+                    <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--fg-subtle)]">
+                      {durationLabel}
+                    </span>
+                  )}
+                  <ChevronRight
+                    className="h-3 w-3 shrink-0 stroke-[1.75] text-[var(--fg-subtle)] opacity-60 transition-transform duration-150 group-hover:opacity-100 group-data-[state=open]:rotate-90"
+                    aria-hidden="true"
+                  />
+                </Accordion.Trigger>
+              </Accordion.Header>
+
+              {isRevert && prevRev !== null && onOpenDiff && (
+                <button
+                  type="button"
+                  onClick={() => onOpenDiff(prevRev, item.rev)}
+                  title={`Diff rev ${prevRev} → ${item.rev}`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--fg-muted)] opacity-0 transition-opacity hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)] group-hover/row:opacity-100 focus-visible:opacity-100"
+                >
+                  <GitCompare className="h-3 w-3" />
+                  <span>
+                    {prevRev}→{item.rev}
+                  </span>
+                </button>
+              )}
+
+              {milestone && deepLink && onViewOnTree && (
+                <button
+                  type="button"
+                  onClick={() => onViewOnTree(deepLink)}
+                  title="View on tree"
+                  aria-label="View on tree"
+                  className="inline-flex shrink-0 items-center justify-center rounded p-1 text-[var(--accent-focus)] opacity-0 transition-opacity hover:bg-[var(--accent-focus-soft)] group-hover/row:opacity-100 focus-visible:opacity-100"
+                >
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <Accordion.Content className="mt-1 mb-1.5 ml-4 overflow-hidden rounded-md border border-[var(--border)]/75 bg-[var(--surface)]">
+              <ToolDetailView
+                toolName={toolName}
+                args={item.arguments}
+                result={item.result}
+                error={item.error}
+                ok={item.ok}
+                truncated={item.truncated}
+                originalBytes={item.original_bytes}
+              />
+            </Accordion.Content>
+          </Accordion.Item>
+        </Accordion.Root>
+      </div>
+    );
+  }
 
   const accentBorder = isError
     ? "border-[var(--error)]/45"

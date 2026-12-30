@@ -19,8 +19,10 @@ export {
   FinalizeAuditCard,
   HumanSteeringBubble,
   RevertWorkspaceCard,
+  RunErrorCard,
   type CompactionDividerCardProps,
   type FinalizeAuditCardProps,
   type HumanSteeringBubbleProps,
   type RevertWorkspaceCardProps,
+  type RunErrorCardProps,
 } from "./LifecycleCards";

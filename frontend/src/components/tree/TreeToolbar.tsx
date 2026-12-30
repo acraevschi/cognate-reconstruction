@@ -1,11 +1,13 @@
 import React from "react";
-import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import * as Popover from "@radix-ui/react-popover";
 import {
+  Check,
   ChevronDown,
   Download,
   ExternalLink,
   Maximize2,
   RotateCcw,
+  SlidersHorizontal,
 } from "lucide-react";
 import type {
   ContactDisplayMode,
@@ -26,19 +28,21 @@ export interface TreeToolbarProps {
   onPopout?: () => void;
 }
 
-const RULE_MODE_LABELS: Record<RuleDisplayMode, string> = {
-  ticks: "Ticks + Summary",
-  focus: "Focus Lens",
-  chips: "Compact Chips",
-};
+const RULE_MODE_OPTIONS: { id: RuleDisplayMode; label: string }[] = [
+  { id: "ticks", label: "Ticks + Summary" },
+  { id: "focus", label: "Focus Lens" },
+  { id: "chips", label: "Compact Chips" },
+];
 
-const CONTACT_MODE_LABELS: Record<ContactDisplayMode, string> = {
-  markers: "Markers",
-  arcs: "All Contact Arcs",
-};
+const CONTACT_MODE_OPTIONS: { id: ContactDisplayMode; label: string }[] = [
+  { id: "markers", label: "Markers" },
+  { id: "arcs", label: "All Contact Arcs" },
+];
 
 /**
- * Quiet archival toolbar for cladogram controls, rule/contact modes, and Publication Light SVG/PNG export (§5.2–§5.4).
+ * Compact single-bar right-pane controls cluster:
+ * `Fit`, `View ▾` Radix Popover (Zoom 100%, Rules mode, Contacts mode, Export SVG/PNG),
+ * and a single `Pop out ↗` button (no duplicate header button, no second stacked bar!).
  */
 export function TreeToolbar({
   preferences,
@@ -53,183 +57,177 @@ export function TreeToolbar({
   onPopout,
 }: TreeToolbarProps) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px]">
-      <div className="flex flex-wrap items-center gap-1.5">
+    <div className="flex shrink-0 items-center gap-1 text-[11px]">
+      {hasCollapsedClades && (
         <button
           type="button"
-          onClick={onFit}
-          className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-2 py-0.5 text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
-          title="Fit tree to canvas"
+          onClick={onExpandAllClades}
+          className="rounded px-2 py-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
         >
-          <Maximize2 className="h-3 w-3" />
-          <span>Fit</span>
+          Expand clades
         </button>
+      )}
 
-        <button
-          type="button"
-          onClick={onResetZoom}
-          className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-2 py-0.5 text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
-          title="Reset zoom (R)"
-        >
-          <RotateCcw className="h-3 w-3" />
-          <span>100%</span>
-        </button>
+      <button
+        type="button"
+        onClick={onFit}
+        className="inline-flex items-center gap-1 rounded px-2 py-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
+        title="Fit tree to canvas"
+      >
+        <Maximize2 className="h-3 w-3" />
+        <span>Fit</span>
+      </button>
 
-        {hasCollapsedClades && (
+      {/* Compact View ▾ Radix Popover consolidating Rules, Contacts, Zoom 100%, and Export */}
+      <Popover.Root>
+        <Popover.Trigger asChild>
           <button
             type="button"
-            onClick={onExpandAllClades}
-            className="rounded border border-[var(--border)] px-2 py-0.5 text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
+            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
+            aria-label="Tree view and export options"
           >
-            Expand clades
+            <SlidersHorizontal className="h-3 w-3" />
+            <span>View</span>
+            <ChevronDown className="h-3 w-3 opacity-70" />
           </button>
-        )}
+        </Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content
+            side="bottom"
+            align="end"
+            sideOffset={6}
+            className="z-50 w-[240px] space-y-3 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-3 text-xs shadow-xl"
+          >
+            {/* Rules mode */}
+            <div className="space-y-1">
+              <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--fg-subtle)]">
+                Branch Rules
+              </div>
+              <div className="space-y-0.5">
+                {RULE_MODE_OPTIONS.map((opt) => {
+                  const active = preferences.ruleDisplayMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onPreferencesChange({ ruleDisplayMode: opt.id })}
+                      className={`flex w-full items-center justify-between rounded px-2 py-1 text-left transition-colors ${
+                        active
+                          ? "bg-[var(--accent-focus-soft)] font-medium text-[var(--accent-focus)]"
+                          : "text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {active && <Check className="h-3 w-3" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
-        {/* Rules display mode dropdown */}
-        <DropdownMenu.Root>
-          <DropdownMenu.Trigger asChild>
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
-            >
-              <span className="text-[var(--fg-subtle)]">Rules:</span>
-              <span className="font-medium">
-                {RULE_MODE_LABELS[preferences.ruleDisplayMode]}
-              </span>
-              <ChevronDown className="h-3 w-3 text-[var(--fg-subtle)]" />
-            </button>
-          </DropdownMenu.Trigger>
-          <DropdownMenu.Portal>
-            <DropdownMenu.Content
-              sideOffset={4}
-              align="start"
-              className="z-50 min-w-[180px] rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-1 text-xs shadow-lg"
-            >
-              {(["ticks", "focus", "chips"] as RuleDisplayMode[]).map((mode) => (
-                <DropdownMenu.Item
-                  key={mode}
-                  onSelect={() => onPreferencesChange({ ruleDisplayMode: mode })}
-                  className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-[var(--fg)] outline-none hover:bg-[var(--surface-subtle)] data-[highlighted]:bg-[var(--surface-subtle)]"
-                >
-                  <span>{RULE_MODE_LABELS[mode]}</span>
-                  {preferences.ruleDisplayMode === mode && (
-                    <span className="text-[var(--accent-focus)]">✓</span>
-                  )}
-                </DropdownMenu.Item>
-              ))}
-            </DropdownMenu.Content>
-          </DropdownMenu.Portal>
-        </DropdownMenu.Root>
-
-        {/* Borrowings / Contacts display mode dropdown */}
-        <DropdownMenu.Root>
-          <DropdownMenu.Trigger asChild>
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
-            >
-              <span className="text-[var(--fg-subtle)]">Contacts:</span>
-              <span className="font-medium text-[var(--accent-contact)]">
-                {CONTACT_MODE_LABELS[preferences.contactDisplayMode]}
-              </span>
-              <ChevronDown className="h-3 w-3 text-[var(--fg-subtle)]" />
-            </button>
-          </DropdownMenu.Trigger>
-          <DropdownMenu.Portal>
-            <DropdownMenu.Content
-              sideOffset={4}
-              align="start"
-              className="z-50 min-w-[210px] rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-1 text-xs shadow-lg"
-            >
-              {(["markers", "arcs"] as ContactDisplayMode[]).map((mode) => (
-                <DropdownMenu.Item
-                  key={mode}
-                  onSelect={() => onPreferencesChange({ contactDisplayMode: mode })}
-                  className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-[var(--fg)] outline-none hover:bg-[var(--surface-subtle)] data-[highlighted]:bg-[var(--surface-subtle)]"
-                >
-                  <span>{CONTACT_MODE_LABELS[mode]}</span>
-                  {preferences.contactDisplayMode === mode && (
-                    <span className="text-[var(--accent-contact)]">✓</span>
-                  )}
-                </DropdownMenu.Item>
-              ))}
-              <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
-              <DropdownMenu.CheckboxItem
-                checked={preferences.showClearedInherited}
-                onCheckedChange={(checked) =>
-                  onPreferencesChange({ showClearedInherited: Boolean(checked) })
-                }
-                className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-[var(--fg-muted)] outline-none hover:bg-[var(--surface-subtle)] data-[highlighted]:bg-[var(--surface-subtle)]"
-              >
+            {/* Contacts mode */}
+            <div className="space-y-1 border-t border-[var(--border)] pt-2.5">
+              <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--fg-subtle)]">
+                Contacts &amp; Loans
+              </div>
+              <div className="space-y-0.5">
+                {CONTACT_MODE_OPTIONS.map((opt) => {
+                  const active = preferences.contactDisplayMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onPreferencesChange({ contactDisplayMode: opt.id })}
+                      className={`flex w-full items-center justify-between rounded px-2 py-1 text-left transition-colors ${
+                        active
+                          ? "bg-[var(--accent-contact-soft)] font-medium text-[var(--accent-contact)]"
+                          : "text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {active && <Check className="h-3 w-3" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <label className="mt-1 flex cursor-pointer items-center gap-2 rounded px-2 py-1 text-[11.5px] text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)]">
+                <input
+                  type="checkbox"
+                  checked={preferences.showClearedInherited}
+                  onChange={(e) =>
+                    onPreferencesChange({ showClearedInherited: e.target.checked })
+                  }
+                  className="h-3 w-3 accent-[var(--accent-focus)]"
+                />
                 <span>Show cleared inherited loans</span>
-                {preferences.showClearedInherited && (
-                  <span className="text-[var(--accent-focus)]">✓</span>
-                )}
-              </DropdownMenu.CheckboxItem>
-            </DropdownMenu.Content>
-          </DropdownMenu.Portal>
-        </DropdownMenu.Root>
-      </div>
+              </label>
+            </div>
 
-      <div className="flex items-center gap-1.5">
-        {/* Export SVG / PNG (Publication Light default §2.2) */}
-        <DropdownMenu.Root>
-          <DropdownMenu.Trigger asChild>
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-2 py-0.5 text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
-            >
-              <Download className="h-3 w-3" />
-              <span>Export</span>
-            </button>
-          </DropdownMenu.Trigger>
-          <DropdownMenu.Portal>
-            <DropdownMenu.Content
-              sideOffset={4}
-              align="end"
-              className="z-50 min-w-[225px] rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-1 text-xs shadow-lg"
-            >
-              <DropdownMenu.CheckboxItem
-                checked={preferences.publicationLightExport}
-                onCheckedChange={(checked) =>
-                  onPreferencesChange({ publicationLightExport: Boolean(checked) })
-                }
-                className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-[var(--fg-muted)] outline-none hover:bg-[var(--surface-subtle)]"
-              >
+            {/* Zoom & Export */}
+            <div className="space-y-1.5 border-t border-[var(--border)] pt-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--fg-subtle)]">
+                  Export &amp; Zoom
+                </span>
+                <button
+                  type="button"
+                  onClick={onResetZoom}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
+                  title="Reset zoom to 100% (R)"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>100%</span>
+                </button>
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 rounded px-2 py-1 text-[11.5px] text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)]">
+                <input
+                  type="checkbox"
+                  checked={preferences.publicationLightExport}
+                  onChange={(e) =>
+                    onPreferencesChange({ publicationLightExport: e.target.checked })
+                  }
+                  className="h-3 w-3 accent-[var(--accent-focus)]"
+                />
                 <span>Publication Light tokens</span>
-                {preferences.publicationLightExport && (
-                  <span className="text-[var(--accent-focus)]">✓</span>
-                )}
-              </DropdownMenu.CheckboxItem>
-              <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
-              <DropdownMenu.Item
-                onSelect={() => onExportSvg(preferences.publicationLightExport)}
-                className="cursor-pointer rounded px-2 py-1.5 text-[var(--fg)] outline-none hover:bg-[var(--surface-subtle)]"
-              >
-                Export Cladogram SVG
-              </DropdownMenu.Item>
-              <DropdownMenu.Item
-                onSelect={() => onExportPng(preferences.publicationLightExport)}
-                className="cursor-pointer rounded px-2 py-1.5 text-[var(--fg)] outline-none hover:bg-[var(--surface-subtle)]"
-              >
-                Export Cladogram PNG (2×)
-              </DropdownMenu.Item>
-            </DropdownMenu.Content>
-          </DropdownMenu.Portal>
-        </DropdownMenu.Root>
+              </label>
+              <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                <Popover.Close asChild>
+                  <button
+                    type="button"
+                    onClick={() => onExportSvg(preferences.publicationLightExport)}
+                    className="inline-flex items-center justify-center gap-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+                  >
+                    <Download className="h-3 w-3 text-[var(--fg-muted)]" />
+                    <span>SVG</span>
+                  </button>
+                </Popover.Close>
+                <Popover.Close asChild>
+                  <button
+                    type="button"
+                    onClick={() => onExportPng(preferences.publicationLightExport)}
+                    className="inline-flex items-center justify-center gap-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+                  >
+                    <Download className="h-3 w-3 text-[var(--fg-muted)]" />
+                    <span>PNG 2×</span>
+                  </button>
+                </Popover.Close>
+              </div>
+            </div>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
 
-        {layoutMode === "inline" && onPopout && (
-          <button
-            type="button"
-            onClick={onPopout}
-            className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-2 py-0.5 text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
-            title="Pop out interactive tree workbench into synced window"
-          >
-            <span>Pop out</span>
-            <ExternalLink className="h-3 w-3" />
-          </button>
-        )}
-      </div>
+      {layoutMode === "inline" && onPopout && (
+        <button
+          type="button"
+          onClick={onPopout}
+          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--fg)]"
+          title="Pop out interactive tree workbench into synced window"
+        >
+          <span className="hidden sm:inline">Pop out</span>
+          <ExternalLink className="h-3 w-3" />
+        </button>
+      )}
     </div>
   );
 }

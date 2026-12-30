@@ -8,6 +8,7 @@
 
 import * as Accordion from "@radix-ui/react-accordion";
 import {
+  AlertOctagon,
   AlertTriangle,
   CheckCircle2,
   Download,
@@ -18,6 +19,7 @@ import {
   Play,
   RotateCcw,
   UserCheck,
+  Wrench,
 } from "lucide-react";
 import type { UIStreamItem } from "@/types/api";
 
@@ -151,10 +153,15 @@ export function CompactionDividerCard({ item, onResume }: CompactionDividerCardP
 
 export interface RevertWorkspaceCardProps {
   item: UIStreamItem;
+  cleanMode?: boolean;
   onOpenDiff?: (fromRev: number, toRev: number) => void;
 }
 
-export function RevertWorkspaceCard({ item, onOpenDiff }: RevertWorkspaceCardProps) {
+export function RevertWorkspaceCard({
+  item,
+  cleanMode = false,
+  onOpenDiff,
+}: RevertWorkspaceCardProps) {
   const res = asObj(item.result);
   const args = item.arguments ?? {};
   const excerpt = item.payload_excerpt ?? {};
@@ -171,11 +178,13 @@ export function RevertWorkspaceCard({ item, onOpenDiff }: RevertWorkspaceCardPro
 
   return (
     <div className="flex items-stretch gap-2" data-lifecycle="revert_workspace">
-      <div className="flex w-[54px] shrink-0 justify-end pt-1.5">
-        <span className="inline-flex h-5 items-center rounded border border-[var(--accent-attention)]/45 bg-[var(--accent-attention-soft)] px-1.5 font-mono text-[10.5px] font-semibold tabular-nums text-[var(--accent-attention)]">
-          rev {newRev}
-        </span>
-      </div>
+      {!cleanMode && (
+        <div className="flex w-[54px] shrink-0 justify-end pt-1.5">
+          <span className="inline-flex h-5 items-center rounded border border-[var(--accent-attention)]/45 bg-[var(--accent-attention-soft)] px-1.5 font-mono text-[10.5px] font-semibold tabular-nums text-[var(--accent-attention)]">
+            rev {newRev}
+          </span>
+        </div>
+      )}
 
       <div className="min-w-0 flex-1 rounded-md border border-[var(--accent-attention)]/45 bg-[var(--accent-attention-soft)] px-3 py-2 text-[12px]">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -220,9 +229,10 @@ export function RevertWorkspaceCard({ item, onOpenDiff }: RevertWorkspaceCardPro
 
 export interface HumanSteeringBubbleProps {
   item: UIStreamItem;
+  cleanMode?: boolean;
 }
 
-export function HumanSteeringBubble({ item }: HumanSteeringBubbleProps) {
+export function HumanSteeringBubble({ item, cleanMode = false }: HumanSteeringBubbleProps) {
   const excerpt = item.payload_excerpt ?? {};
   const text = asStr(excerpt.text) ?? asStr(excerpt.human_reply) ?? item.summary;
   const turn = item.turn ?? asNum(excerpt.delivered_at_turn);
@@ -233,7 +243,7 @@ export function HumanSteeringBubble({ item }: HumanSteeringBubbleProps) {
       className="flex items-stretch gap-2"
       data-lifecycle="human_steering"
     >
-      <div className="w-[54px] shrink-0" aria-hidden="true" />
+      {!cleanMode && <div className="w-[54px] shrink-0" aria-hidden="true" />}
       <div className="min-w-0 flex-1 rounded-lg border border-[var(--accent-human)]/50 bg-[var(--accent-human-soft)] px-3 py-2 text-[12.5px]">
         <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
           <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--accent-human)]">
@@ -260,6 +270,7 @@ export interface FinalizeAuditCardProps {
   item: UIStreamItem;
   substanceAudit?: Record<string, unknown> | null;
   availableArtifacts?: string[];
+  cleanMode?: boolean;
   onExportArtifact?: (name: string) => void;
   onExportSvg?: () => void;
 }
@@ -268,6 +279,7 @@ export function FinalizeAuditCard({
   item,
   substanceAudit = null,
   availableArtifacts = [],
+  cleanMode = false,
   onExportArtifact,
   onExportSvg,
 }: FinalizeAuditCardProps) {
@@ -344,11 +356,13 @@ export function FinalizeAuditCard({
 
   return (
     <div className="flex items-stretch gap-2" data-lifecycle="finalize_audit">
-      <div className="flex w-[54px] shrink-0 justify-end pt-1.5">
-        <span className="inline-flex h-5 items-center rounded border border-[var(--accent-focus)]/50 bg-[var(--accent-focus-soft)] px-1.5 font-mono text-[10.5px] font-semibold tabular-nums text-[var(--accent-focus)]">
-          rev {item.rev}
-        </span>
-      </div>
+      {!cleanMode && (
+        <div className="flex w-[54px] shrink-0 justify-end pt-1.5">
+          <span className="inline-flex h-5 items-center rounded border border-[var(--accent-focus)]/50 bg-[var(--accent-focus-soft)] px-1.5 font-mono text-[10.5px] font-semibold tabular-nums text-[var(--accent-focus)]">
+            rev {item.rev}
+          </span>
+        </div>
+      )}
 
       <div className="min-w-0 flex-1 space-y-3 overflow-hidden rounded-lg border-2 border-[var(--accent-focus)]/50 bg-[var(--surface)] p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -635,6 +649,88 @@ export function FinalizeAuditCard({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 5. Subprocess Crashed / Provider Error Card                                */
+/* -------------------------------------------------------------------------- */
+
+export interface RunErrorCardProps {
+  status: string;
+  lastError?: string | null;
+  stderrTail?: string | null;
+  exitCode?: number | null;
+  modelId?: string | null;
+  onCloneAndFixConfig?: () => void;
+}
+
+export function RunErrorCard({
+  status,
+  lastError,
+  stderrTail,
+  exitCode,
+  modelId,
+  onCloneAndFixConfig,
+}: RunErrorCardProps) {
+  const isCrashed = status === "crashed";
+  const headline = isCrashed ? "Subprocess Crashed" : "Provider / Run Error";
+  const message =
+    lastError?.trim() ||
+    (isCrashed
+      ? "The reconstruction subprocess exited unexpectedly before completing."
+      : "An error occurred while running the model.");
+
+  return (
+    <div
+      role="alert"
+      data-lifecycle="run_error"
+      className="my-2 space-y-2.5 rounded-lg border border-[var(--error)]/55 bg-[var(--error-soft)] p-3.5 text-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 font-semibold text-[var(--error)]">
+          <AlertOctagon className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{headline}</span>
+          {exitCode !== null && exitCode !== undefined && (
+            <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--error)]">
+              exit {exitCode}
+            </span>
+          )}
+        </div>
+
+        {onCloneAndFixConfig && (
+          <button
+            type="button"
+            onClick={onCloneAndFixConfig}
+            className="inline-flex items-center gap-1.5 rounded border border-[var(--error)]/50 bg-[var(--surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg)] hover:bg-[var(--surface-subtle)]"
+          >
+            <Wrench className="h-3.5 w-3.5 text-[var(--error)]" aria-hidden="true" />
+            <span>Clone &amp; Fix Config</span>
+          </button>
+        )}
+      </div>
+
+      <p className="select-text break-words font-mono text-[12px] leading-relaxed text-[var(--fg)]">
+        {message}
+      </p>
+
+      {modelId && (
+        <div className="text-[11px] text-[var(--fg-muted)]">
+          Model: <code className="ipa-dsl text-[var(--fg)]">{modelId}</code>
+        </div>
+      )}
+
+      {stderrTail?.trim() && (
+        <details className="rounded border border-[var(--error)]/30 bg-[var(--surface)]/80 px-2.5 py-1.5">
+          <summary className="cursor-pointer select-none text-[11px] font-medium text-[var(--fg-muted)] hover:text-[var(--fg)]">
+            Inspect subprocess stderr log
+          </summary>
+          <pre className="ipa-msa mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded border border-[var(--border)] bg-[var(--bg)] p-2 text-[11px] text-[var(--fg-muted)]">
+            {stderrTail.trim()}
+          </pre>
+        </details>
+      )}
     </div>
   );
 }

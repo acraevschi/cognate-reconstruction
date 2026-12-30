@@ -11,6 +11,7 @@ import {
 import {
   computeAutoCollapsedClades,
   computeCladogramLayout,
+  computeDisplayLeafLabels,
   ruleOrdinalPosition,
 } from "@/lib/treeLayout";
 
@@ -83,6 +84,84 @@ describe("Fixed cladistic-depth cladogram layout (§5.2)", () => {
     expect(ruleOrdinalPosition(0, 3)).toBeCloseTo(0.25);
     expect(ruleOrdinalPosition(1, 3)).toBeCloseTo(0.5);
     expect(ruleOrdinalPosition(2, 3)).toBeCloseTo(0.75);
+  });
+
+  it("strips shared <dataset>: prefix from SVG leaf display labels while preserving casing and full nodeId", () => {
+    const prefixedSnap = structuredClone(FIXTURE_SNAPSHOT_REV0);
+    prefixedSnap.nodes = {
+      Root: {
+        node_id: "Root",
+        rationale: "",
+        parent_id: null,
+        children: [
+          "DavletshinAztecan:ClassicalNahuatl",
+          "DavletshinAztecan:Pipil",
+          "DavletshinAztecan:Pochutec",
+        ],
+        is_leaf: false,
+        defining_rule_ids: [],
+        created_at_rev: 0,
+        origin: "initial_polytomy",
+      },
+      "DavletshinAztecan:ClassicalNahuatl": {
+        node_id: "DavletshinAztecan:ClassicalNahuatl",
+        rationale: "",
+        parent_id: "Root",
+        children: [],
+        is_leaf: true,
+        defining_rule_ids: [],
+        created_at_rev: 0,
+        origin: "initial_polytomy",
+      },
+      "DavletshinAztecan:Pipil": {
+        node_id: "DavletshinAztecan:Pipil",
+        rationale: "",
+        parent_id: "Root",
+        children: [],
+        is_leaf: true,
+        defining_rule_ids: [],
+        created_at_rev: 0,
+        origin: "initial_polytomy",
+      },
+      "DavletshinAztecan:Pochutec": {
+        node_id: "DavletshinAztecan:Pochutec",
+        rationale: "",
+        parent_id: "Root",
+        children: [],
+        is_leaf: true,
+        defining_rule_ids: [],
+        created_at_rev: 0,
+        origin: "initial_polytomy",
+      },
+    };
+
+    const labels = computeDisplayLeafLabels(prefixedSnap.nodes);
+    expect(labels["DavletshinAztecan:ClassicalNahuatl"]).toBe("ClassicalNahuatl");
+    expect(labels["DavletshinAztecan:Pipil"]).toBe("Pipil");
+    expect(labels["DavletshinAztecan:Pochutec"]).toBe("Pochutec");
+
+    const layout = computeCladogramLayout(prefixedSnap, {
+      viewportWidth: 800,
+      viewportHeight: 400,
+    });
+    expect(layout.nodesById["DavletshinAztecan:ClassicalNahuatl"].displayLabel).toBe(
+      "ClassicalNahuatl",
+    );
+    expect(layout.nodesById["DavletshinAztecan:ClassicalNahuatl"].nodeId).toBe(
+      "DavletshinAztecan:ClassicalNahuatl",
+    );
+
+    // Mixed prefixes must NOT be stripped
+    const mixedLabels = computeDisplayLeafLabels({
+      ...prefixedSnap.nodes,
+      "OtherFamily:Pochutec": {
+        ...prefixedSnap.nodes["DavletshinAztecan:Pochutec"],
+        node_id: "OtherFamily:Pochutec",
+      },
+    });
+    expect(mixedLabels["DavletshinAztecan:ClassicalNahuatl"]).toBe(
+      "DavletshinAztecan:ClassicalNahuatl",
+    );
   });
 });
 

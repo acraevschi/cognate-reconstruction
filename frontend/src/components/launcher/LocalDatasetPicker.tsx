@@ -83,9 +83,18 @@ export function LocalDatasetPicker({
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
   const [varietyFilter, setVarietyFilter] = useState("");
   const [localTopK, setLocalTopK] = useState<number>(topKConcepts ?? 150);
+  const [draftTaxa, setDraftTaxa] = useState<string[]>([]);
 
   const hasLoadedRef = useRef(false);
   const inspectSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Abort any in-flight inspect request on unmount
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   const loadList = useCallback(async () => {
     setLoadingList(true);
@@ -115,6 +124,15 @@ export function LocalDatasetPicker({
     }
   }, [topKConcepts]);
 
+  // Sync local draft taxa when switching dataset or receiving validated selection
+  useEffect(() => {
+    if (selectedTaxa !== null) {
+      setDraftTaxa(selectedTaxa);
+    } else if (inspect?.needs_taxon_selection) {
+      setDraftTaxa([]);
+    }
+  }, [selectedPath, selectedTaxa, inspect?.needs_taxon_selection]);
+
   const runInspect = useCallback(
     async (
       entry: LocalDatasetEntryDTO | null,
@@ -125,19 +143,27 @@ export function LocalDatasetPicker({
         topK: number | null;
       },
     ) => {
+      // Immediately cancel any previous in-flight inspection (e.g., ABVD) on dataset switch
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
       const reqId = ++inspectSeqRef.current;
       onInspectStart();
       try {
-        const res = await apiClient.inspectDataset({
-          dataset_path: path,
-          include_paradigms: includeParadigms,
-          paradigms_path: paradigmsPath,
-          selected_taxa: opts.taxa && opts.taxa.length > 0 ? opts.taxa : null,
-          selected_concepts: opts.concepts && opts.concepts.length > 0 ? opts.concepts : null,
-          top_k_concepts: opts.topK,
-          hierarchical_threshold: hierarchicalThreshold,
-        });
-        if (reqId !== inspectSeqRef.current) return;
+        const res = await apiClient.inspectDataset(
+          {
+            dataset_path: path,
+            include_paradigms: includeParadigms,
+            paradigms_path: paradigmsPath,
+            selected_taxa: opts.taxa && opts.taxa.length > 0 ? opts.taxa : null,
+            selected_concepts: opts.concepts && opts.concepts.length > 0 ? opts.concepts : null,
+            top_k_concepts: opts.topK,
+            hierarchical_threshold: hierarchicalThreshold,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || reqId !== inspectSeqRef.current) return;
         onSelectionChange({
           datasetPath: path,
           entry,
@@ -147,7 +173,13 @@ export function LocalDatasetPicker({
           topKConcepts: opts.topK,
         });
       } catch (err) {
-        if (reqId !== inspectSeqRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== inspectSeqRef.current ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
         onInspectError(err instanceof ApiError ? err.detail : String(err));
       }
     },
@@ -179,16 +211,21 @@ export function LocalDatasetPicker({
     [datasets, selectedPath],
   );
 
+  const needsTaxonSelection = Boolean(inspect?.needs_taxon_selection);
+
   const showSubsetter =
     Boolean(inspect) &&
     inspect!.dataset_path === selectedPath &&
-    (inspect!.total_available_taxa > 15 || inspect!.total_available_concepts > 300);
+    (needsTaxonSelection ||
+      inspect!.total_available_taxa > 15 ||
+      inspect!.total_available_concepts > 300);
 
   const activeTaxaSet = useMemo(() => {
     if (!inspect) return new Set<string>();
+    if (needsTaxonSelection) return new Set(draftTaxa);
     if (selectedTaxa !== null) return new Set(selectedTaxa);
     return new Set(inspect.varieties.map((v) => v.taxon_id));
-  }, [inspect, selectedTaxa]);
+  }, [inspect, needsTaxonSelection, draftTaxa, selectedTaxa]);
 
   const filteredVarieties = useMemo(() => {
     if (!inspect) return [];
@@ -200,6 +237,12 @@ export function LocalDatasetPicker({
         (v.name && v.name.toLowerCase().includes(q)),
     );
   }, [inspect, varietyFilter]);
+
+  const MAX_RENDERED_VARIETIES = 200;
+  const visibleVarieties = useMemo(
+    () => filteredVarieties.slice(0, MAX_RENDERED_VARIETIES),
+    [filteredVarieties],
+  );
 
   const maxTopK = inspect
     ? Math.max(10, Math.min(300, inspect.total_available_concepts || 300))
@@ -213,12 +256,25 @@ export function LocalDatasetPicker({
     if (!inspect || !selectedPath) return;
     const next = new Set(activeTaxaSet);
     if (next.has(taxonId)) {
-      if (next.size <= 2) return; // WordlistInput requires >= 2 taxa
+      if (!needsTaxonSelection && next.size <= 2) return; // WordlistInput requires >= 2 taxa
       next.delete(taxonId);
     } else {
       next.add(taxonId);
     }
     const nextList = Array.from(next);
+
+    if (needsTaxonSelection) {
+      setDraftTaxa(nextList);
+      if (nextList.length >= 2) {
+        void runInspect(activeEntry, selectedPath, {
+          taxa: nextList,
+          concepts: selectedConcepts,
+          topK: inspect.total_available_concepts > 300 ? clampedTopK : topKConcepts,
+        });
+      }
+      return;
+    }
+
     const isAll = nextList.length === inspect.varieties.length;
     void runInspect(activeEntry, selectedPath, {
       taxa: isAll ? null : nextList,
@@ -227,12 +283,15 @@ export function LocalDatasetPicker({
     });
   };
 
-  const handlePresetTaxa = (mode: "all" | "first15") => {
+  const handlePresetTaxa = (mode: "all" | "first8" | "first15") => {
     if (!inspect || !selectedPath) return;
     const taxa =
       mode === "all"
         ? null
-        : inspect.varieties.slice(0, 15).map((v) => v.taxon_id);
+        : inspect.varieties
+            .slice(0, mode === "first8" ? 8 : 15)
+            .map((v) => v.taxon_id);
+    if (taxa) setDraftTaxa(taxa);
     void runInspect(activeEntry, selectedPath, {
       taxa,
       concepts: selectedConcepts,
@@ -441,14 +500,41 @@ export function LocalDatasetPicker({
             </div>
           )}
 
+          {/* Fast Stage-A Large Family Taxon Selection Banner (e.g., ABVD 1,400+ taxa) */}
+          {needsTaxonSelection && (
+            <div
+              data-testid="needs-taxon-selection-banner"
+              className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--accent-focus)]/40 bg-[var(--accent-focus-soft)] px-2.5 py-2 text-[11.5px] text-[var(--fg)]"
+            >
+              <span>
+                {inspect.info_message ||
+                  `Large family (${inspect.total_available_taxa.toLocaleString()} taxa) — select 2–40 varieties to preview & validate forms.`}
+              </span>
+              <button
+                type="button"
+                onClick={() => handlePresetTaxa("first8")}
+                className="shrink-0 rounded border border-[var(--accent-focus)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-focus)] hover:bg-[var(--accent-focus)] hover:text-white transition-colors"
+              >
+                Pick first 8
+              </button>
+            </div>
+          )}
+
           {/* Variety checklist */}
-          {inspect.total_available_taxa > 15 && inspect.varieties.length > 0 && (
+          {(needsTaxonSelection || inspect.total_available_taxa > 15) && inspect.varieties.length > 0 && (
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11.5px] font-medium text-[var(--fg)]">
-                  Varieties ({selectedTaxaCount} of {inspect.varieties.length} selected)
+                  Varieties ({selectedTaxaCount} of {inspect.varieties.length.toLocaleString()} selected)
                 </span>
                 <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handlePresetTaxa("first8")}
+                    className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--fg-muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
+                  >
+                    Pick first 8
+                  </button>
                   <button
                     type="button"
                     onClick={() => handlePresetTaxa("first15")}
@@ -456,13 +542,15 @@ export function LocalDatasetPicker({
                   >
                     First 15
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handlePresetTaxa("all")}
-                    className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--fg-muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
-                  >
-                    Select All
-                  </button>
+                  {!needsTaxonSelection && inspect.varieties.length <= 80 && (
+                    <button
+                      type="button"
+                      onClick={() => handlePresetTaxa("all")}
+                      className="rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--fg-muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
+                    >
+                      Select All
+                    </button>
+                  )}
                 </div>
               </div>
               <input
@@ -473,8 +561,13 @@ export function LocalDatasetPicker({
                 aria-label="Filter varieties"
                 className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[12px] text-[var(--fg)] placeholder:text-[var(--fg-subtle)]"
               />
-              <div className="grid max-h-36 grid-cols-1 gap-1 overflow-y-auto rounded border border-[var(--border)] bg-[var(--bg)] p-2 sm:grid-cols-2">
-                {filteredVarieties.map((v) => {
+              {needsTaxonSelection && selectedTaxaCount === 1 && (
+                <div className="text-[11px] text-[var(--fg-muted)]">
+                  Select at least 1 more variety (minimum 2) to load and validate forms.
+                </div>
+              )}
+              <div className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto rounded border border-[var(--border)] bg-[var(--bg)] p-2 sm:grid-cols-2">
+                {visibleVarieties.map((v) => {
                   const checked = activeTaxaSet.has(v.taxon_id);
                   return (
                     <label
@@ -495,13 +588,21 @@ export function LocalDatasetPicker({
                           <span className="truncate text-[var(--fg-muted)]">{v.name}</span>
                         )}
                       </span>
-                      <span className="shrink-0 tabular-nums text-[10.5px] text-[var(--fg-subtle)]">
-                        {v.concept_count}c
-                      </span>
+                      {v.concept_count > 0 && (
+                        <span className="shrink-0 tabular-nums text-[10.5px] text-[var(--fg-subtle)]">
+                          {v.concept_count}c
+                        </span>
+                      )}
                     </label>
                   );
                 })}
               </div>
+              {filteredVarieties.length > MAX_RENDERED_VARIETIES && (
+                <div className="text-[10.5px] text-[var(--fg-subtle)]">
+                  Showing first {MAX_RENDERED_VARIETIES} of{" "}
+                  {filteredVarieties.length.toLocaleString()} matching varieties — type above to narrow.
+                </div>
+              )}
             </div>
           )}
 

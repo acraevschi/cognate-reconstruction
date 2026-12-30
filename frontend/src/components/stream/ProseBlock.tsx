@@ -33,11 +33,9 @@ function renderLinkedChildren(
             key={idx}
             type="button"
             onClick={() => onClickEntity?.(ent)}
-            className="mx-0.5 inline-flex items-baseline rounded border px-1 py-0 text-[0.92em] font-medium transition-colors hover:opacity-90"
+            className="inline cursor-pointer rounded-xs px-0.5 text-[0.93em] font-medium underline-offset-2 transition-colors hover:underline"
             style={{
               fontFamily: "var(--font-ipa-mono)",
-              borderColor: isContact ? "var(--accent-contact)" : "var(--border-strong)",
-              background: isContact ? "var(--accent-contact-soft)" : "var(--surface-subtle)",
               color: isContact ? "var(--accent-contact)" : "var(--accent-focus)",
             }}
             title={`Inspect ${ent.kind} ${ent.id} on tree`}
@@ -74,7 +72,7 @@ export function ProseBlock({ text, entityContext, onClickEntity }: ProseBlockPro
   if (!text.trim()) return null;
 
   return (
-    <div className="prose-scholarly text-[13px] leading-relaxed text-[var(--fg)] [&_p]:my-1.5 [&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:my-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_code]:rounded [&_code]:bg-[var(--surface-subtle)] [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px]">
+    <div className="prose-scholarly py-1 text-[13.5px] leading-[1.62] text-[var(--fg)] [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_code]:rounded [&_code]:bg-[var(--surface-subtle)]/80 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px]">
       <Streamdown
         components={{
           p: ({ children }) => <p>{renderLinkedChildren(children, entityContext, onClickEntity)}</p>,
@@ -89,11 +87,16 @@ export function ProseBlock({ text, entityContext, onClickEntity }: ProseBlockPro
               const tokens = tokenizeGuardedEntities(`\`${raw}\``, entityContext);
               if (tokens.length === 1 && tokens[0].type === "entity" && tokens[0].entity) {
                 const ent = tokens[0].entity;
+                const isContact = ent.kind === "borrowing";
                 return (
                   <button
                     type="button"
                     onClick={() => onClickEntity?.(ent)}
-                    className="ipa-dsl inline-flex items-baseline rounded border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-1 py-0 text-[12px] font-medium text-[var(--accent-focus)] hover:border-[var(--accent-focus)]"
+                    className="ipa-dsl inline cursor-pointer rounded-xs px-0.5 text-[12.5px] font-medium underline-offset-2 transition-colors hover:underline"
+                    style={{
+                      color: isContact ? "var(--accent-contact)" : "var(--accent-focus)",
+                    }}
+                    title={`Inspect ${ent.kind} ${ent.id} on tree`}
                   >
                     {ent.id}
                   </button>

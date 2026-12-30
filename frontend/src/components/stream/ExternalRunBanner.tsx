@@ -21,18 +21,8 @@ export function ExternalRunBanner({
   inboxUnacknowledged = false,
   onRequestUnlock,
 }: ExternalRunBannerProps) {
-  if (isHistorical) {
-    return (
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-1.5 text-xs text-[var(--fg-muted)]">
-        <span className="flex items-center gap-1.5">
-          <Lock className="h-3.5 w-3.5" />
-          <span>Historical completed run · Read-only replay &amp; artifact inspection</span>
-        </span>
-      </div>
-    );
-  }
-
-  if (!isExternal) return null;
+  // Historical completed runs display a quiet pill in the stream header instead of a full-width strip
+  if (isHistorical || !isExternal) return null;
 
   return (
     <div className="flex flex-col border-b border-[var(--border)]">

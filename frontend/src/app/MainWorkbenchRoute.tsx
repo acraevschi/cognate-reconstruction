@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, FolderOpen, Plus, Terminal } from "lucide-react";
 import { Group, Panel, Separator } from "react-resizable-panels";
-import { NewRunDialog } from "@/components/launcher";
+import { NewRunDialog, type NewRunInitialConfig } from "@/components/launcher";
 import {
   AppHeader,
   CommandJumpPalette,
@@ -10,6 +10,7 @@ import {
 } from "@/components/shell";
 import { AgentStreamPane } from "@/components/stream";
 import { TreeWorkbench } from "@/components/tree";
+import { WorkingBoardDrawer } from "@/components/workbench/WorkingBoardDrawer";
 import { apiClient, getWorkbenchAuthToken } from "@/lib/apiClient";
 import {
   createPopoutSyncBridge,
@@ -50,6 +51,8 @@ export function MainWorkbenchRoute() {
 
   const [theme, setTheme] = useState<ThemePreference>(() => readStoredTheme());
   const [newRunOpen, setNewRunOpen] = useState(false);
+  const [cloneConfig, setCloneConfig] = useState<NewRunInitialConfig | null>(null);
+  const [boardLoading, setBoardLoading] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [unlockBusy, setUnlockBusy] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
@@ -201,6 +204,9 @@ export function MainWorkbenchRoute() {
             onLiveness: (live) => {
               useWorkbenchStore.getState().applyLivenessUpdate(live);
             },
+            onBoardUpdate: (boardResp) => {
+              useWorkbenchStore.getState().applyBoardResponse(boardResp);
+            },
           },
         });
       } catch (err) {
@@ -271,7 +277,15 @@ export function MainWorkbenchRoute() {
     // Reload handshake: ping any already-open pop-out window for this tab
     bridge.send({ type: "PING_POPOUT", ts: Date.now() });
 
-    // Auto-redock watchdog (3s missed heartbeat + popoutRef.closed fallback)
+    return () => {
+      bridge.close();
+      bridgeRef.current = null;
+    };
+  }, [store.activeRunId, fetchSnapshot]);
+
+  // Auto-redock watchdog runs ONLY while actually popped out (zero idle timers!)
+  useEffect(() => {
+    if (!store.isPoppedOut) return;
     const watchdog = window.setInterval(() => {
       const st = useWorkbenchStore.getState();
       if (!st.isPoppedOut) return;
@@ -284,13 +298,42 @@ export function MainWorkbenchRoute() {
         popoutRef.current = null;
       }
     }, 1000);
+    return () => window.clearInterval(watchdog);
+  }, [store.isPoppedOut]);
 
-    return () => {
-      window.clearInterval(watchdog);
-      bridge.close();
-      bridgeRef.current = null;
-    };
-  }, [store.activeRunId, fetchSnapshot]);
+  // Fetch latest WorkingBoard lazily when drawer opens if not yet populated
+  const fetchWorkingBoard = useCallback(
+    async (runId: string, stage: HierarchicalStage, subsessionId: string | null) => {
+      setBoardLoading(true);
+      try {
+        const resp = await apiClient.getRunBoard(runId, { stage, subsessionId });
+        useWorkbenchStore.getState().applyBoardResponse(resp);
+      } catch {
+        // ignore transient errors
+      } finally {
+        setBoardLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!store.boardDrawerOpen || !store.activeRunId) return;
+    if (!store.latestBoard) {
+      void fetchWorkingBoard(
+        store.activeRunId,
+        store.activeStage,
+        store.activeSubsessionId,
+      );
+    }
+  }, [
+    store.boardDrawerOpen,
+    store.activeRunId,
+    store.activeStage,
+    store.activeSubsessionId,
+    store.latestBoard,
+    fetchWorkingBoard,
+  ]);
 
   // Global keyboard shortcuts (§2.4): Cmd/Ctrl+K jump, Cmd/Ctrl+B sidebar, '/' composer, ←/→ scrubber
   useEffect(() => {
@@ -313,6 +356,13 @@ export function MainWorkbenchRoute() {
         useWorkbenchStore
           .getState()
           .setSidebarOpen(!useWorkbenchStore.getState().sidebarOpen);
+        return;
+      }
+      if (!inEditable && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "b") {
+        if (useWorkbenchStore.getState().activeRunId) {
+          e.preventDefault();
+          useWorkbenchStore.getState().toggleBoardDrawer();
+        }
         return;
       }
       if (!inEditable && e.key === "/") {
@@ -598,6 +648,15 @@ export function MainWorkbenchRoute() {
     }
   };
 
+  const handleCloneAndFixConfig = useCallback(() => {
+    const r = useWorkbenchStore.getState().runDetail?.run;
+    setCloneConfig({
+      runName: r?.display_name ? `${r.display_name}_retry` : "",
+      model: r?.model_id ?? "",
+    });
+    setNewRunOpen(true);
+  }, []);
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
       <AppHeader
@@ -606,9 +665,15 @@ export function MainWorkbenchRoute() {
         latestRev={store.latestRev}
         theme={theme}
         isPoppedOut={store.isPoppedOut}
+        boardDrawerOpen={store.boardDrawerOpen}
+        hasBoard={Boolean(store.latestBoard)}
         canControlAgent={canControlAgent}
         onToggleSidebar={() => store.setSidebarOpen(!store.sidebarOpen)}
-        onOpenNewRun={() => setNewRunOpen(true)}
+        onToggleBoardDrawer={store.toggleBoardDrawer}
+        onOpenNewRun={() => {
+          setCloneConfig(null);
+          setNewRunOpen(true);
+        }}
         onOpenCommandJump={() => setJumpOpen(true)}
         onChangeTheme={handleChangeTheme}
         onPause={() => {
@@ -625,10 +690,10 @@ export function MainWorkbenchRoute() {
               .then(() => refreshRunControls(store.activeRunId!));
           }
         }}
-        onStop={() => {
+        onStop={(force = false) => {
           if (store.activeRunId) {
             void apiClient
-              .stopRun(store.activeRunId, store.activeSubsessionId)
+              .stopRun(store.activeRunId, store.activeSubsessionId, force)
               .then(() => refreshRunControls(store.activeRunId!));
           }
         }}
@@ -784,6 +849,7 @@ export function MainWorkbenchRoute() {
                   window.open(apiClient.artifactUrl(store.activeRunId, name), "_blank");
                 }
               }}
+              onCloneAndFixConfig={handleCloneAndFixConfig}
             />
           ) : (
             /* Desktop Split-Pane: 42% Agent Stream / 58% Tree Workbench (§2.4) */
@@ -829,6 +895,7 @@ export function MainWorkbenchRoute() {
                       window.open(apiClient.artifactUrl(store.activeRunId, name), "_blank");
                     }
                   }}
+                  onCloneAndFixConfig={handleCloneAndFixConfig}
                 />
               </Panel>
               <Separator className="w-1.5 cursor-col-resize border-x border-[var(--border)] bg-[var(--surface-subtle)] hover:bg-[var(--border-strong)]" />
@@ -911,14 +978,38 @@ export function MainWorkbenchRoute() {
             </Group>
           )}
         </main>
+
+        {/* Live Toggleable WorkingBoard Drawer (Hidden by default; shortcut B) */}
+        {store.boardDrawerOpen && store.activeRunId && !isLegacy && (
+          <WorkingBoardDrawer
+            board={store.latestBoard}
+            loading={boardLoading}
+            onClose={() => store.setBoardDrawerOpen(false)}
+            onRefresh={() => {
+              if (store.activeRunId) {
+                void fetchWorkingBoard(
+                  store.activeRunId,
+                  store.activeStage,
+                  store.activeSubsessionId,
+                );
+              }
+            }}
+            onSelectEntity={(ent) => handleViewOnTree({ entity: ent, tab: "tree" })}
+          />
+        )}
       </div>
 
       {/* Modals */}
       <NewRunDialog
         open={newRunOpen}
-        onClose={() => setNewRunOpen(false)}
+        initialConfig={cloneConfig}
+        onClose={() => {
+          setNewRunOpen(false);
+          setCloneConfig(null);
+        }}
         onRunCreated={(created) => {
           setNewRunOpen(false);
+          setCloneConfig(null);
           void refreshRuns().then(() => {
             useWorkbenchStore.getState().selectRun(created.run_id);
           });

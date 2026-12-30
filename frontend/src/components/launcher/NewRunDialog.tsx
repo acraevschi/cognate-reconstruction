@@ -6,6 +6,7 @@ import {
   FileCode2,
   Loader2,
   Play,
+  Radar,
   Upload,
   X,
   XCircle,
@@ -15,14 +16,24 @@ import type {
   CreateRunResponse,
   DatasetInspectResponse,
   DatasetUploadResponse,
+  ProviderPreset,
 } from "@/types/api";
 import { CustomFormatConverterDrawer } from "./CustomFormatConverterDrawer";
 import { DatasetPreviewPanel } from "./DatasetPreviewPanel";
 import { LocalDatasetPicker, type LocalDatasetSelection } from "./LocalDatasetPicker";
 import { UploadDropzone } from "./UploadDropzone";
 
+export interface NewRunInitialConfig {
+  runName?: string;
+  model?: string;
+  preset?: ProviderPreset | null;
+  apiBase?: string;
+  datasetPath?: string | null;
+}
+
 export interface NewRunDialogProps {
   open: boolean;
+  initialConfig?: NewRunInitialConfig | null;
   onClose: () => void;
   onRunCreated: (run: CreateRunResponse) => void;
 }
@@ -34,8 +45,11 @@ interface ModelPreset {
   id: string;
   label: string;
   provider: string;
+  backendPreset: ProviderPreset | null;
   model: string;
+  subtitle: string;
   apiBase?: string;
+  isLocal?: boolean;
 }
 
 const MODEL_PRESETS: ModelPreset[] = [
@@ -43,39 +57,53 @@ const MODEL_PRESETS: ModelPreset[] = [
     id: "anthropic-sonnet-4-5",
     label: "Claude Sonnet 4.5",
     provider: "Anthropic",
+    backendPreset: "anthropic",
     model: "claude-sonnet-4-5",
+    subtitle: "claude-sonnet-4-5",
   },
   {
     id: "openai-gpt-5",
     label: "GPT-5",
     provider: "OpenAI",
+    backendPreset: "openai",
     model: "gpt-5",
+    subtitle: "gpt-5",
   },
   {
     id: "gemini-2-5-pro",
     label: "Gemini 2.5 Pro",
     provider: "Gemini",
+    backendPreset: "gemini",
     model: "gemini-2.5-pro",
+    subtitle: "gemini-2.5-pro",
   },
   {
     id: "lm-studio-local",
     label: "LM Studio (local)",
     provider: "Local",
-    model: "openai/local-model",
+    backendPreset: "lm-studio",
+    model: "",
+    subtitle: "127.0.0.1:1234/v1",
     apiBase: "http://127.0.0.1:1234/v1",
+    isLocal: true,
   },
   {
     id: "unsloth-studio-local",
     label: "Unsloth Studio (local)",
     provider: "Local",
-    model: "openai/unsloth-model",
+    backendPreset: "unsloth-studio",
+    model: "",
+    subtitle: "127.0.0.1:8000/v1",
     apiBase: "http://127.0.0.1:8000/v1",
+    isLocal: true,
   },
   {
     id: "custom",
     label: "Custom Model",
     provider: "Custom",
+    backendPreset: null,
     model: "",
+    subtitle: "specify below",
   },
 ];
 
@@ -83,7 +111,7 @@ const MODEL_PRESETS: ModelPreset[] = [
  * Unified "New Run" modal using native `<dialog closedby="any">` with Safari
  * bounding-box light-dismiss fallback (§6.1 & Modern Web Guidance).
  */
-export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps) {
+export function NewRunDialog({ open, initialConfig = null, onClose, onRunCreated }: NewRunDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const statusId = useId();
@@ -106,8 +134,12 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
   // Run configuration state
   const [runName, setRunName] = useState("");
   const [presetId, setPresetId] = useState<string>(MODEL_PRESETS[0].id);
-  const [customModel, setCustomModel] = useState("");
+  const [modelInput, setModelInput] = useState<string>(MODEL_PRESETS[0].model);
   const [apiBase, setApiBase] = useState("");
+  const [detectedModels, setDetectedModels] = useState<string[]>([]);
+  const [loadedLocalModels, setLoadedLocalModels] = useState<Set<string>>(() => new Set());
+  const [detectingModels, setDetectingModels] = useState(false);
+  const [detectModelsError, setDetectModelsError] = useState<string | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffortChoice>("auto");
   const [includeParadigms, setIncludeParadigms] = useState(false);
   const [enableAskLinguist, setEnableAskLinguist] = useState(true);
@@ -129,10 +161,41 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
   const activePreset = MODEL_PRESETS.find((p) => p.id === presetId) ?? MODEL_PRESETS[0];
-  const resolvedModel =
-    presetId === "custom" ? customModel.trim() : activePreset.model || customModel.trim();
+  const resolvedModel = modelInput.trim();
+  const isLocalPreset = Boolean(activePreset.isLocal);
   const effectiveParadigmsPath =
     paradigmsUpload?.paradigms_path ?? paradigmsUpload?.staged_path ?? datasetUpload?.paradigms_path ?? null;
+
+  // Apply initialConfig whenever opening from `[Clone & Fix Config]`
+  useEffect(() => {
+    if (!open || !initialConfig) return;
+    if (initialConfig.runName !== undefined) setRunName(initialConfig.runName);
+    if (initialConfig.preset) {
+      const match = MODEL_PRESETS.find((p) => p.backendPreset === initialConfig.preset);
+      if (match) {
+        setPresetId(match.id);
+        setApiBase(initialConfig.apiBase ?? match.apiBase ?? "");
+      }
+    } else if (initialConfig.model) {
+      const lower = initialConfig.model.toLowerCase();
+      if (lower.includes("claude")) setPresetId("anthropic-sonnet-4-5");
+      else if (lower.includes("gemini")) setPresetId("gemini-2-5-pro");
+      else if (lower.startsWith("gpt-")) setPresetId("openai-gpt-5");
+      else if (lower.includes("mlx") || lower.includes("unsloth") || lower.startsWith("openai/")) {
+        setPresetId("unsloth-studio-local");
+        setApiBase(initialConfig.apiBase ?? "http://127.0.0.1:8000/v1");
+      } else {
+        setPresetId("custom");
+      }
+    }
+    if (initialConfig.model !== undefined) {
+      setModelInput(initialConfig.model.replace(/^openai\//, ""));
+    }
+    if (initialConfig.apiBase !== undefined) setApiBase(initialConfig.apiBase);
+    if (initialConfig.datasetPath) setDatasetPath(initialConfig.datasetPath);
+    setSubmitError(null);
+    setFieldErrors({});
+  }, [open, initialConfig]);
 
   // Keep native `<dialog>` open/close state in sync and attach `closedby="any"`.
   useEffect(() => {
@@ -174,21 +237,24 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
     prevParadigmsKeyRef.current = nextKey;
 
     if (!open || !datasetPath) return;
-    let cancelled = false;
+    const controller = new AbortController();
     setInspectLoading(true);
     setInspectError(null);
     apiClient
-      .inspectDataset({
-        dataset_path: datasetPath,
-        include_paradigms: includeParadigms,
-        paradigms_path: effectiveParadigmsPath,
-        selected_taxa: selectedTaxa,
-        selected_concepts: selectedConcepts,
-        top_k_concepts: topKConcepts,
-        hierarchical_threshold: hierarchicalThreshold,
-      })
+      .inspectDataset(
+        {
+          dataset_path: datasetPath,
+          include_paradigms: includeParadigms,
+          paradigms_path: effectiveParadigmsPath,
+          selected_taxa: selectedTaxa,
+          selected_concepts: selectedConcepts,
+          top_k_concepts: topKConcepts,
+          hierarchical_threshold: hierarchicalThreshold,
+        },
+        { signal: controller.signal },
+      )
       .then((res) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setInspect(res);
           setLiveAnnouncement(
             res.valid
@@ -198,16 +264,16 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted && !(err instanceof Error && err.name === "AbortError")) {
           setInspectError(err instanceof ApiError ? err.detail : String(err));
         }
       })
       .finally(() => {
-        if (!cancelled) setInspectLoading(false);
+        if (!controller.signal.aborted) setInspectLoading(false);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [
     datasetPath,
@@ -222,15 +288,59 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
 
   const handleSelectPreset = (preset: ModelPreset) => {
     setPresetId(preset.id);
-    if (preset.id !== "custom") {
-      setCustomModel(preset.model);
+    setDetectedModels([]);
+    setLoadedLocalModels(new Set());
+    setDetectModelsError(null);
+    if (preset.isLocal) {
       setApiBase(preset.apiBase ?? "");
+      // Clear default cloud model strings when switching into a local preset so user can pick/detect cleanly
+      if (MODEL_PRESETS.some((p) => !p.isLocal && p.model && p.model === modelInput.trim())) {
+        setModelInput("");
+      }
+    } else if (preset.id !== "custom") {
+      setModelInput(preset.model);
+      setApiBase("");
     }
     setFieldErrors((prev) => {
       const next = { ...prev };
       delete next.model;
       return next;
     });
+  };
+
+  const handleDetectLocalModels = async () => {
+    setDetectingModels(true);
+    setDetectModelsError(null);
+    try {
+      const res = await apiClient.getLocalModels({
+        preset: activePreset.backendPreset,
+        apiBase: apiBase.trim() || activePreset.apiBase || null,
+      });
+      if (!res.ok) {
+        setDetectedModels([]);
+        setLoadedLocalModels(new Set());
+        setDetectModelsError(
+          res.error || `Could not reach ${res.api_base} — ensure local server is running.`,
+        );
+        return;
+      }
+      setDetectedModels(res.models);
+      setLoadedLocalModels(new Set(res.loaded_models ?? []));
+      if (res.api_base && !apiBase.trim()) {
+        setApiBase(res.api_base);
+      }
+      if (res.models.length === 0) {
+        setDetectModelsError(`Server at ${res.api_base} reported 0 models.`);
+      } else if (!modelInput.trim()) {
+        setModelInput(res.models[0]);
+      }
+    } catch (err) {
+      setDetectedModels([]);
+      setLoadedLocalModels(new Set());
+      setDetectModelsError(err instanceof ApiError ? err.detail : String(err));
+    } finally {
+      setDetectingModels(false);
+    }
   };
 
   const handleLocalSelection = (sel: LocalDatasetSelection) => {
@@ -357,6 +467,8 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
     const errors: Record<string, string> = {};
     if (!datasetPath) {
       errors.dataset = "Select, upload, or convert a dataset before launching.";
+    } else if (inspect?.needs_taxon_selection) {
+      errors.dataset = "Select 2–40 varieties above to validate forms before launching.";
     } else if (inspect && !inspect.valid) {
       errors.dataset = "Resolve dataset validation errors before launching.";
     }
@@ -395,10 +507,7 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
     setFieldErrors({});
     setSubmitting(true);
     try {
-      const providerOptions: Record<string, unknown> = {};
-      if (apiBase.trim()) {
-        providerOptions.api_base = apiBase.trim();
-      }
+      const trimmedBase = apiBase.trim() || null;
 
       const effortWire =
         reasoningEffort === "auto"
@@ -411,7 +520,9 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
         dataset_path: datasetPath!,
         run_name: runName.trim() || null,
         model: resolvedModel,
-        provider_options: providerOptions,
+        preset: activePreset.backendPreset,
+        api_base: trimmedBase,
+        provider_options: trimmedBase ? { api_base: trimmedBase } : {},
         reasoning_effort: effortWire,
         include_paradigms: includeParadigms,
         paradigms_path: effectiveParadigmsPath,
@@ -657,7 +768,7 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
                         {preset.label}
                       </div>
                       <div className="truncate font-mono text-[10px] text-[var(--fg-subtle)]">
-                        {preset.model || "specify below"}
+                        {preset.subtitle}
                       </div>
                     </button>
                   );
@@ -676,10 +787,14 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
                     id="new-run-model"
                     type="text"
                     required
-                    value={presetId === "custom" ? customModel : activePreset.model}
+                    value={modelInput}
                     onChange={(e) => {
-                      setPresetId("custom");
-                      setCustomModel(e.target.value);
+                      const nextVal = e.target.value;
+                      setModelInput(nextVal);
+                      // Preserve local preset selection when typing a local model ID!
+                      if (!isLocalPreset && presetId !== "custom" && nextVal !== activePreset.model) {
+                        setPresetId("custom");
+                      }
                       if (fieldErrors.model) {
                         setFieldErrors((prev) => {
                           const next = { ...prev };
@@ -688,10 +803,20 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
                         });
                       }
                     }}
-                    placeholder="e.g. claude-sonnet-4-5, gpt-5, openai/qwen3"
+                    placeholder={
+                      isLocalPreset
+                        ? "e.g. mlx-community/Qwen3-30B or click Detect Models below"
+                        : "e.g. claude-sonnet-4-5, gpt-5, gemini-2.5-pro"
+                    }
                     aria-invalid={Boolean(fieldErrors.model)}
                     className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--fg)]"
                   />
+                  {isLocalPreset && (
+                    <p className="mt-1 text-[10.5px] text-[var(--fg-subtle)]">
+                      Enter the exact model ID served by {activePreset.label} — no{" "}
+                      <code className="ipa-dsl">openai/</code> prefix needed (applied automatically).
+                    </p>
+                  )}
                   {fieldErrors.model && (
                     <p className="mt-0.5 text-[11px] text-[var(--error)]" role="alert">
                       {fieldErrors.model}
@@ -724,21 +849,89 @@ export function NewRunDialog({ open, onClose, onRunCreated }: NewRunDialogProps)
               {(presetId === "lm-studio-local" ||
                 presetId === "unsloth-studio-local" ||
                 presetId === "custom") && (
-                <div>
-                  <label
-                    htmlFor="new-run-api-base"
-                    className="mb-1 block text-[11.5px] text-[var(--fg-muted)]"
-                  >
-                    OpenAI-Compatible API Base (optional)
-                  </label>
-                  <input
-                    id="new-run-api-base"
-                    type="url"
-                    value={apiBase}
-                    onChange={(e) => setApiBase(e.target.value)}
-                    placeholder="http://127.0.0.1:1234/v1"
-                    className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--fg)]"
-                  />
+                <div className="space-y-2">
+                  <div>
+                    <label
+                      htmlFor="new-run-api-base"
+                      className="mb-1 block text-[11.5px] text-[var(--fg-muted)]"
+                    >
+                      OpenAI-Compatible API Base {isLocalPreset ? "" : "(optional)"}
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="new-run-api-base"
+                        type="url"
+                        value={apiBase}
+                        onChange={(e) => setApiBase(e.target.value)}
+                        placeholder={
+                          presetId === "unsloth-studio-local"
+                            ? "http://127.0.0.1:8000/v1"
+                            : "http://127.0.0.1:1234/v1"
+                        }
+                        className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--fg)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleDetectLocalModels()}
+                        disabled={detectingModels}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--fg)] hover:border-[var(--accent-focus)] hover:text-[var(--accent-focus)] disabled:opacity-50"
+                      >
+                        {detectingModels ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Radar className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>Detect Models</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {detectModelsError && (
+                    <p className="text-[11px] text-[var(--error)]" role="alert">
+                      {detectModelsError}
+                    </p>
+                  )}
+
+                  {detectedModels.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10.5px] text-[var(--fg-muted)]">
+                        Detected local models (click to select):
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {detectedModels.map((mid) => {
+                          const isLoaded = loadedLocalModels.has(mid);
+                          const active = modelInput.trim() === mid;
+                          return (
+                            <button
+                              key={mid}
+                              type="button"
+                              onClick={() => {
+                                setModelInput(mid);
+                                setFieldErrors((prev) => {
+                                  const next = { ...prev };
+                                  delete next.model;
+                                  return next;
+                                });
+                              }}
+                              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
+                                active
+                                  ? "border-[var(--accent-focus)] bg-[var(--accent-focus-soft)] text-[var(--accent-focus)]"
+                                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] hover:border-[var(--border-strong)]"
+                              }`}
+                            >
+                              {isLoaded && (
+                                <span
+                                  className="h-1.5 w-1.5 rounded-full bg-[var(--accent-focus)]"
+                                  title="Currently loaded in memory"
+                                />
+                              )}
+                              <span>{mid}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </section>

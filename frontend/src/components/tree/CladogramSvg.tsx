@@ -423,6 +423,9 @@ export const CladogramSvg = React.forwardRef<CladogramSvgHandle, CladogramSvgPro
                       );
                     }}
                   >
+                    {/* Full canonical ID tooltip (especially useful when shared dataset prefix is stripped) */}
+                    {ln.isLeaf && <title>{ln.nodeId}</title>}
+
                     {/* Wide r=15 invisible hit target (§1.3) */}
                     <circle r={15} fill="transparent" />
 
@@ -523,7 +526,7 @@ export const CladogramSvg = React.forwardRef<CladogramSvgHandle, CladogramSvgPro
                             fill={isSelected ? "var(--accent-focus)" : "var(--fg)"}
                             className={`svg-halo select-none ${ln.isLeaf ? "taxon-label" : ""}`}
                           >
-                            {ln.nodeId}
+                            {ln.displayLabel}
                           </text>
 
                           {hasCaption && (

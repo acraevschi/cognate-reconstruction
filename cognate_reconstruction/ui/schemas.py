@@ -54,6 +54,9 @@ DatasetKind = Literal[
 ]
 DatasetSourceRoot = Literal["datasets_dir", "examples", "synthphylo", "uploaded"]
 TokenizationMode = Literal["pre_segmented", "lingpy_ipa"]
+ProviderPreset = Literal[
+    "unsloth-studio", "lm-studio", "openai", "anthropic", "gemini"
+]
 
 
 # ---------------------------------------------------------------------------
@@ -113,6 +116,9 @@ class RunLivenessInfo(UIModel):
     inbox_unacknowledged: bool = False
     active_turn_started_utc: str | None = None
     active_model_id: str | None = None
+    last_error: str | None = None
+    stderr_tail: str | None = None
+    exit_code: int | None = None
 
 
 class PendingAskLinguistDTO(UIModel):
@@ -309,6 +315,16 @@ class CheckpointHydratedEventDTO(UIModel):
     rev_meta: RevisionMetaDTO | None = None
     fallback_items_count: int = 0
     liveness: RunLivenessInfo
+    latest_board: dict[str, Any] | None = None
+
+
+class WorkingBoardResponse(UIModel):
+    run_id: str
+    stage: HierarchicalStage = "single"
+    subsession_id: str | None = None
+    rev: int = 0
+    source: Literal["workspace_event", "synthesized_checkpoint", "none"] = "none"
+    board: dict[str, Any] | None = None
 
 
 class UsageUpdateEventDTO(UIModel):
@@ -317,6 +333,9 @@ class UsageUpdateEventDTO(UIModel):
     tool_call_count: int = 0
     active_turn_started_utc: str | None = None
     active_model_id: str | None = None
+    last_error: str | None = None
+    stderr_tail: str | None = None
+    exit_code: int | None = None
     last_request_event: str | None = None
 
 
@@ -357,6 +376,7 @@ class RunDetailResponse(UIModel):
     available_revs: list[int] = Field(default_factory=list)
     rev_metadata: list[RevisionMetaDTO] = Field(default_factory=list)
     substance_v2_audit: dict[str, Any] | None = None
+    latest_board: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +444,8 @@ class CreateRunRequest(UIModel):
     dataset_path: str = Field(min_length=1)
     run_name: str | None = None
     model: str = Field(min_length=1)
+    preset: ProviderPreset | None = None
+    api_base: str | None = None
     provider_config_path: str | None = None
     provider_options: dict[str, Any] = Field(default_factory=dict)
     reasoning_effort: str | None = None
@@ -441,6 +463,14 @@ class CreateRunRequest(UIModel):
     selected_concepts: list[str] | None = None
     partial_priors: dict[str, Any] | None = None
     initial_prior_text: str | None = None
+
+
+class LocalModelsResponse(UIModel):
+    ok: bool
+    api_base: str
+    models: list[str] = Field(default_factory=list)
+    loaded_models: list[str] = Field(default_factory=list)
+    error: str | None = None
 
 
 class CreateRunResponse(UIModel):
@@ -496,6 +526,7 @@ class FocusShiftRequest(UIModel):
 
 class LifecycleControlRequest(UIModel):
     subsession_id: str | None = None
+    force: bool = False
 
 
 class LifecycleControlResponse(UIModel):
@@ -506,6 +537,8 @@ class LifecycleControlResponse(UIModel):
     run_id: str
     inbox_size_bytes: int = 0
     warning: str | None = None
+    status: RunStatus | None = None
+    pid_terminated: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +608,9 @@ class DatasetInspectResponse(UIModel):
     hierarchical_recommended: bool = False
     large_taxa_warning: bool = False
     needs_concept_subsetting: bool = False
+    needs_taxon_selection: bool = False
+    total_forms_estimate: int | None = None
+    info_message: str | None = None
     total_available_taxa: int = 0
     total_available_concepts: int = 0
     varieties: list[DatasetVarietyStatDTO] = Field(default_factory=list)
@@ -675,8 +711,10 @@ __all__ = [
     "LifecycleControlResponse",
     "LocalDatasetEntryDTO",
     "LocalDatasetsResponse",
+    "LocalModelsResponse",
     "PendingAskLinguistDTO",
     "ProtoLexiconDiffItem",
+    "ProviderPreset",
     "QueuedInterventionDTO",
     "RevisionDiffResponse",
     "RevisionMetaDTO",
@@ -700,4 +738,5 @@ __all__ = [
     "UnlockSteeringResponse",
     "UsageUpdateEventDTO",
     "WordlistResponse",
+    "WorkingBoardResponse",
 ]

@@ -271,28 +271,29 @@ export function TreeWorkbench({
         onValueChange={(v) => onTabChange?.(v as WorkbenchTab)}
         className="flex h-full min-h-0 flex-col"
       >
-        <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--surface)] px-2.5">
-          <Tabs.List className="flex items-center gap-1" aria-label="Workbench views">
+        {/* Merged slim 40px single bar: Tabs on left, Fit / View ▾ / Pop out ↗ on right */}
+        <div className="flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-2.5">
+          <Tabs.List className="flex h-full items-center gap-1" aria-label="Workbench views">
             <Tabs.Trigger
               value="tree"
-              className="inline-flex items-center gap-1.5 border-b-2 border-transparent px-2.5 py-2 text-xs font-medium text-[var(--fg-muted)] transition-colors hover:text-[var(--fg)] data-[state=active]:border-[var(--accent-focus)] data-[state=active]:text-[var(--fg)]"
+              className="inline-flex h-full items-center gap-1.5 border-b-2 border-transparent px-2 text-xs font-medium text-[var(--fg-muted)] transition-colors hover:text-[var(--fg)] data-[state=active]:border-[var(--accent-focus)] data-[state=active]:text-[var(--fg)]"
             >
               <Network className="h-3.5 w-3.5" />
               <span>Tree</span>
             </Tabs.Trigger>
             <Tabs.Trigger
               value="lexicon"
-              className="inline-flex items-center gap-1.5 border-b-2 border-transparent px-2.5 py-2 text-xs font-medium text-[var(--fg-muted)] transition-colors hover:text-[var(--fg)] data-[state=active]:border-[var(--accent-focus)] data-[state=active]:text-[var(--fg)]"
+              className="inline-flex h-full items-center gap-1.5 border-b-2 border-transparent px-2 text-xs font-medium text-[var(--fg-muted)] transition-colors hover:text-[var(--fg)] data-[state=active]:border-[var(--accent-focus)] data-[state=active]:text-[var(--fg)]"
             >
               <BookOpen className="h-3.5 w-3.5" />
-              <span>Lexicon &amp; Cognates</span>
+              <span>Lexicon</span>
             </Tabs.Trigger>
             <Tabs.Trigger
               value="diagnostics"
-              className="inline-flex items-center gap-1.5 border-b-2 border-transparent px-2.5 py-2 text-xs font-medium text-[var(--fg-muted)] transition-colors hover:text-[var(--fg)] data-[state=active]:border-[var(--accent-focus)] data-[state=active]:text-[var(--fg)]"
+              className="inline-flex h-full items-center gap-1.5 border-b-2 border-transparent px-2 text-xs font-medium text-[var(--fg-muted)] transition-colors hover:text-[var(--fg)] data-[state=active]:border-[var(--accent-focus)] data-[state=active]:text-[var(--fg)]"
             >
               <ShieldAlert className="h-3.5 w-3.5" />
-              <span>Diagnostics &amp; Ledger</span>
+              <span>Diagnostics</span>
               {diagnosticAlertCount > 0 && (
                 <span className="rounded-full bg-[var(--accent-attention-soft)] px-1.5 py-0 text-[10px] font-semibold tabular-nums text-[var(--accent-attention)]">
                   {diagnosticAlertCount}
@@ -301,19 +302,36 @@ export function TreeWorkbench({
             </Tabs.Trigger>
           </Tabs.List>
 
-          {diffOpen && (
-            <button
-              type="button"
-              onClick={handleCloseDiff}
-              className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg)]"
-            >
-              <GitCompare className="h-3 w-3 text-[var(--accent-focus)]" />
-              <span>
-                Diff rev {diffRange.from} → {diffRange.to}
-              </span>
-              <X className="h-3 w-3" />
-            </button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {diffOpen && (
+              <button
+                type="button"
+                onClick={handleCloseDiff}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg)]"
+              >
+                <GitCompare className="h-3 w-3 text-[var(--accent-focus)]" />
+                <span>
+                  Diff rev {diffRange.from} → {diffRange.to}
+                </span>
+                <X className="h-3 w-3" />
+              </button>
+            )}
+
+            {activeTab === "tree" && (
+              <TreeToolbar
+                preferences={prefs}
+                layoutMode={layoutMode}
+                hasCollapsedClades={collapsedNodeIds.size > 0}
+                onFit={() => svgHandleRef.current?.fitToView()}
+                onResetZoom={() => svgHandleRef.current?.resetZoom()}
+                onExpandAllClades={expandAllClades}
+                onPreferencesChange={handlePrefsChange}
+                onExportSvg={handleExportSvg}
+                onExportPng={handleExportPng}
+                onPopout={onPopout}
+              />
+            )}
+          </div>
         </div>
 
         {/* Hierarchical 4-View Stage Selector (> 15 Taxa §5.1) */}
@@ -369,19 +387,6 @@ export function TreeWorkbench({
           value="tree"
           className="flex min-h-0 flex-1 flex-col overflow-hidden data-[state=inactive]:hidden"
         >
-          <TreeToolbar
-            preferences={prefs}
-            layoutMode={layoutMode}
-            hasCollapsedClades={collapsedNodeIds.size > 0}
-            onFit={() => svgHandleRef.current?.fitToView()}
-            onResetZoom={() => svgHandleRef.current?.resetZoom()}
-            onExpandAllClades={expandAllClades}
-            onPreferencesChange={handlePrefsChange}
-            onExportSvg={handleExportSvg}
-            onExportPng={handleExportPng}
-            onPopout={onPopout}
-          />
-
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
             {diffOpen ? (
               <div className="h-full w-full overflow-y-auto bg-[var(--surface)]">

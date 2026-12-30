@@ -1,17 +1,28 @@
 /**
- * Pure Cross-Turn Exploration Episode Folding & Stream Filter Engine (§4.1, §4.3).
+ * Pure Cross-Turn Exploration Episode & Antigravity-Clean Activity Folding Engine (§4.1, §4.3).
  *
- * Folds consecutive read-only investigation tool calls — BOTH within one turn AND
- * across consecutive single-tool read-only turns (whenever no workspace mutation,
- * error, HITL event, compaction, or multi-sentence prose synthesis intervenes) —
- * into a single collapsible Exploration Episode.
+ * - In `clean` mode (default): folds ALL consecutive intermediate thinking (`visible` AND `opaque`)
+ *   and read-only tool steps between prose paragraphs and milestones into ONE quiet, borderless
+ *   collapsible summary line (`activity_group`). Standalone opaque reasoning never renders as noisy
+ *   turn-by-turn boxes.
+ * - In `detailed` mode: preserves full turn-by-turn `T1`/`T2` markers, `ThinkingAccordion`s,
+ *   cross-turn read-only `episode` folding, and boxed `rev N` milestone spine.
  */
 
 import { isMilestoneTool, isToolFoldable } from "@/lib/toolTemplates";
 import type { StreamFilterMode } from "@/store/workbenchStore";
 import type { UIStreamItem } from "@/types/api";
 
+export type ActivityStep =
+  | { kind: "thought"; item: UIStreamItem }
+  | { kind: "tool"; item: UIStreamItem };
+
 export type TimelineEntry =
+  | {
+      kind: "activity_group";
+      id: string;
+      steps: ActivityStep[];
+    }
   | {
       kind: "episode";
       id: string;
@@ -21,6 +32,8 @@ export type TimelineEntry =
       kind: "model_turn";
       id: string;
       item: UIStreamItem;
+      suppressThinking?: boolean;
+      inlineOpaqueTokens?: number | null;
     }
   | {
       kind: "tool";
@@ -153,8 +166,22 @@ export function coalesceStreamItems(items: readonly UIStreamItem[]): UIStreamIte
 }
 
 /**
- * Group stream items into renderable timeline entries with cross-turn Exploration Episode folding
- * and optional `[All | Milestones & Prose | HITL]` + subsession filtering (§4.1, §4.3).
+ * Returns true if the stream contains any human-in-the-loop items (ask_linguist or steering).
+ */
+export function hasHitlTimelineItems(rawItems: readonly UIStreamItem[]): boolean {
+  return rawItems.some(
+    (item) =>
+      item.kind === "human_intervention_injected" ||
+      item.kind === "ask_linguist_waiting" ||
+      item.tool_name === "ask_linguist",
+  );
+}
+
+/**
+ * Group stream items into renderable timeline entries supporting:
+ * - `clean`: Antigravity-style unified folding of consecutive thoughts + read-only tool steps
+ * - `detailed`: full turn-by-turn transcript with cross-turn exploration episodes
+ * - `hitl`: human steering, ask_linguist, compaction & pause notices
  */
 export function buildStreamTimeline(
   rawItems: readonly UIStreamItem[],
@@ -173,6 +200,11 @@ export function buildStreamTimeline(
     : rawItems;
 
   const items = coalesceStreamItems(scoped);
+
+  if (options.filter === "clean") {
+    return buildCleanTimeline(items);
+  }
+
   const rawEntries: TimelineEntry[] = [];
   let episodeBuffer: UIStreamItem[] = [];
 
@@ -286,27 +318,7 @@ export function buildStreamTimeline(
 
   flushEpisode();
 
-  // Apply top stream filter bar: [All | Milestones & Prose | HITL]
-  if (options.filter === "all") return rawEntries;
-
-  if (options.filter === "milestones") {
-    return rawEntries.filter((entry) => {
-      if (entry.kind === "episode") return false;
-      if (entry.kind === "model_turn") {
-        return Boolean(entry.item.assistant_text?.trim());
-      }
-      if (entry.kind === "tool") {
-        return Boolean(entry.item.tool_name && isMilestoneTool(entry.item.tool_name));
-      }
-      return (
-        entry.kind === "revert" ||
-        entry.kind === "finalize" ||
-        entry.kind === "compaction" ||
-        entry.kind === "ask_linguist" ||
-        entry.kind === "human_steering"
-      );
-    });
-  }
+  if (options.filter === "detailed") return rawEntries;
 
   // HITL filter
   return rawEntries.filter(
@@ -314,6 +326,143 @@ export function buildStreamTimeline(
       entry.kind === "human_steering" ||
       entry.kind === "ask_linguist" ||
       entry.kind === "compaction" ||
-      entry.kind === "system_notice",
+      (entry.kind === "system_notice" && entry.item.kind !== "session_started"),
   );
+}
+
+/**
+ * Antigravity-Clean Timeline Builder:
+ * Folds ALL consecutive intermediate thinking (both visible & opaque) and read-only tool steps
+ * between prose paragraphs and milestones into ONE quiet borderless `activity_group`.
+ */
+function buildCleanTimeline(items: readonly UIStreamItem[]): TimelineEntry[] {
+  const entries: TimelineEntry[] = [];
+  let activityBuffer: ActivityStep[] = [];
+
+  const flushActivity = () => {
+    if (activityBuffer.length === 0) return;
+    const firstId = activityBuffer[0].item.item_id;
+    const lastId = activityBuffer[activityBuffer.length - 1].item.item_id;
+    entries.push({
+      kind: "activity_group",
+      id: `act:${firstId}:${lastId}`,
+      steps: [...activityBuffer],
+    });
+    activityBuffer = [];
+  };
+
+  for (const item of items) {
+    // Skip noisy `session_started` boilerplate row in Clean mode (shown in Detailed mode)
+    if (item.kind === "session_started") {
+      continue;
+    }
+
+    // Special lifecycle items always flush active activity groups
+    if (
+      item.kind === "compaction_triggered" ||
+      item.kind === "compaction_completed" ||
+      item.kind === "compaction_prespill_paused" ||
+      item.tool_name === "compact_context"
+    ) {
+      flushActivity();
+      entries.push({ kind: "compaction", id: item.item_id, item });
+      continue;
+    }
+
+    if (item.tool_name === "revert_workspace") {
+      flushActivity();
+      entries.push({ kind: "revert", id: item.item_id, item });
+      continue;
+    }
+
+    if (item.kind === "human_intervention_injected") {
+      flushActivity();
+      entries.push({ kind: "human_steering", id: item.item_id, item });
+      continue;
+    }
+
+    if (item.kind === "ask_linguist_waiting" || item.tool_name === "ask_linguist") {
+      flushActivity();
+      entries.push({ kind: "ask_linguist", id: item.item_id, item });
+      continue;
+    }
+
+    if (
+      item.kind === "session_finalized" ||
+      (item.tool_name === "finalize_reconstruction" && !isRejectedFinalize(item))
+    ) {
+      flushActivity();
+      entries.push({ kind: "finalize", id: item.item_id, item });
+      continue;
+    }
+
+    if (
+      item.kind === "session_paused" ||
+      item.kind === "session_resumed" ||
+      item.kind === "provider_retry"
+    ) {
+      flushActivity();
+      entries.push({ kind: "system_notice", id: item.item_id, item });
+      continue;
+    }
+
+    // Foldable read-only tool call: accumulate into unified activity group
+    if (isFoldableReadOnlyTool(item)) {
+      activityBuffer.push({ kind: "tool", item });
+      continue;
+    }
+
+    // Model turn: fold intermediate thinking seamlessly; emit prose cleanly
+    if (item.kind === "model_turn") {
+      const hasText = Boolean(item.assistant_text?.trim());
+      const hasThinking = item.thinking_state !== "none";
+
+      if (!hasText) {
+        if (hasThinking) {
+          activityBuffer.push({ kind: "thought", item });
+        }
+        continue;
+      }
+
+      // Has prose text:
+      if (hasThinking) {
+        if (activityBuffer.length > 0 || item.thinking_state === "visible") {
+          activityBuffer.push({ kind: "thought", item });
+          flushActivity();
+          entries.push({
+            kind: "model_turn",
+            id: item.item_id,
+            item,
+            suppressThinking: true,
+          });
+        } else {
+          // Standalone opaque thought immediately before prose with no preceding steps:
+          // never render a noisy box — attach quietly inline or omit noise
+          entries.push({
+            kind: "model_turn",
+            id: item.item_id,
+            item,
+            suppressThinking: true,
+            inlineOpaqueTokens: item.thinking_tokens,
+          });
+        }
+      } else {
+        flushActivity();
+        entries.push({
+          kind: "model_turn",
+          id: item.item_id,
+          item,
+          suppressThinking: true,
+        });
+      }
+      continue;
+    }
+
+    // Milestone, error, or mutating tool breaks the activity group
+    flushActivity();
+    entries.push({ kind: "tool", id: item.item_id, item });
+  }
+
+  flushActivity();
+  return entries;
 }

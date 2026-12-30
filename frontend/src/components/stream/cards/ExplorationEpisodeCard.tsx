@@ -1,12 +1,17 @@
 /**
- * Cross-Turn Exploration Episode Folding Card (§4.3).
+ * Cross-Turn Exploration Episode & Antigravity-Clean Activity Group (§4.3).
  *
- * Folds consecutive read-only investigation calls (both within one turn AND
- * across consecutive single-tool read-only turns) into a single calm Radix accordion.
+ * - `variant="clean"` (default in Clean stream mode):
+ *   Renders ONE quiet, borderless collapsible summary line modeled directly on Antigravity's UI
+ *   (e.g. `Thought & explored Proto_ASP · 6 steps ⌄`), ZERO outer box border!
+ *   Expanding reveals clean borderless indented rows with subtle `>` chevrons.
+ * - `variant="detailed"`:
+ *   Bordered episode card aligned to the `54px` Milestone Spine for Detailed inspection mode.
  */
 
 import * as Accordion from "@radix-ui/react-accordion";
-import { ChevronRight, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Search } from "lucide-react";
+import type { ActivityStep } from "@/lib/streamTimeline";
 import { getToolSpec } from "@/lib/toolTemplates";
 import type { UIStreamItem } from "@/types/api";
 import type { TreeFocusTarget, WorkbenchTab } from "@/types/workbench";
@@ -14,6 +19,8 @@ import { ToolCallCard } from "./ToolCallCard";
 
 export interface ExplorationEpisodeCardProps {
   items: UIStreamItem[];
+  steps?: ActivityStep[];
+  variant?: "clean" | "detailed";
   onViewOnTree?: (target: TreeFocusTarget | { tab: WorkbenchTab; rev?: number }) => void;
   onOpenDiff?: (fromRev: number, toRev: number) => void;
   defaultOpen?: boolean;
@@ -23,18 +30,53 @@ export interface EpisodeSummary {
   targetNode: string | null;
   turnCount: number;
   checkCount: number;
+  thoughtCount: number;
+  visibleThoughtCount: number;
+  opaqueTokensTotal: number;
   breakdown: string;
   totalDurationSeconds: number | null;
 }
 
-export function summarizeEpisode(items: UIStreamItem[]): EpisodeSummary {
+function formatDurationShort(seconds: number | null): string | null {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return null;
+  if (seconds < 60) {
+    return seconds < 10 ? `${seconds.toFixed(1)}s` : `${Math.round(seconds)}s`;
+  }
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function firstLinePreview(text: string | null | undefined, maxLen = 88): string {
+  if (!text) return "";
+  const line =
+    text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? "";
+  if (line.length <= maxLen) return line;
+  return `${line.slice(0, maxLen - 1)}…`;
+}
+
+export function summarizeEpisode(
+  items: UIStreamItem[],
+  steps?: ActivityStep[],
+): EpisodeSummary {
+  const effectiveSteps: ActivityStep[] =
+    steps ?? items.map((item) => ({ kind: "tool" as const, item }));
+
   const nodeCounts = new Map<string, number>();
   const toolCounts = new Map<string, number>();
   const turns = new Set<number>();
   let durationSum = 0;
   let hasDuration = false;
+  let checkCount = 0;
+  let thoughtCount = 0;
+  let visibleThoughtCount = 0;
+  let opaqueTokensTotal = 0;
 
-  for (const item of items) {
+  for (const step of effectiveSteps) {
+    const item = step.item;
     if (item.turn !== null && item.turn !== undefined) {
       turns.add(item.turn);
     }
@@ -43,6 +85,17 @@ export function summarizeEpisode(items: UIStreamItem[]): EpisodeSummary {
       hasDuration = true;
     }
 
+    if (step.kind === "thought") {
+      thoughtCount += 1;
+      if (item.thinking_state === "visible") {
+        visibleThoughtCount += 1;
+      } else if (item.thinking_tokens && item.thinking_tokens > 0) {
+        opaqueTokensTotal += item.thinking_tokens;
+      }
+      continue;
+    }
+
+    checkCount += 1;
     const args = item.arguments ?? {};
     const node =
       (typeof args.node_id === "string" && args.node_id) ||
@@ -80,7 +133,10 @@ export function summarizeEpisode(items: UIStreamItem[]): EpisodeSummary {
   return {
     targetNode,
     turnCount: turns.size,
-    checkCount: items.length,
+    checkCount,
+    thoughtCount,
+    visibleThoughtCount,
+    opaqueTokensTotal,
     breakdown: breakdownParts.join(", "),
     totalDurationSeconds: hasDuration ? durationSum : null,
   };
@@ -88,13 +144,159 @@ export function summarizeEpisode(items: UIStreamItem[]): EpisodeSummary {
 
 export function ExplorationEpisodeCard({
   items,
+  steps,
+  variant = "detailed",
   onViewOnTree,
   onOpenDiff,
   defaultOpen = false,
 }: ExplorationEpisodeCardProps) {
-  if (items.length === 0) return null;
+  const effectiveSteps: ActivityStep[] =
+    steps ?? items.map((item) => ({ kind: "tool" as const, item }));
 
-  const summary = summarizeEpisode(items);
+  if (effectiveSteps.length === 0) return null;
+
+  const summary = summarizeEpisode(items, effectiveSteps);
+  const durationText = formatDurationShort(summary.totalDurationSeconds);
+
+  // Antigravity-Clean borderless collapsible summary line (Screenshot 2 benchmark!)
+  if (variant === "clean") {
+    const hasExpandableContent = summary.checkCount > 0 || summary.visibleThoughtCount > 0;
+
+    // Pure opaque-reasoning group with zero tools and zero visible thoughts:
+    // render a whisper-quiet borderless muted text line (no button, no chevron, no box).
+    if (!hasExpandableContent) {
+      const tokLabel =
+        summary.opaqueTokensTotal > 0
+          ? `Reasoned · ${summary.opaqueTokensTotal.toLocaleString()} tok`
+          : "Reasoned";
+      return (
+        <div
+          className="deferred-stream-item py-0.5 text-[12px] text-[var(--fg-subtle)]"
+          data-activity-group="opaque-only"
+        >
+          <span className="tabular-nums">{tokLabel}</span>
+          {durationText && <span className="ml-1.5 tabular-nums opacity-75">· {durationText}</span>}
+        </div>
+      );
+    }
+
+    const totalSteps = effectiveSteps.length;
+    const stepWord = totalSteps === 1 ? "step" : "steps";
+    let cleanTitle: string;
+    if (summary.checkCount > 0 && summary.thoughtCount > 0) {
+      cleanTitle = `Thought & explored ${summary.targetNode ?? "workspace"} · ${totalSteps} ${stepWord}`;
+    } else if (summary.checkCount > 0) {
+      cleanTitle = `Explored ${summary.targetNode ?? "workspace"} · ${summary.checkCount} ${
+        summary.checkCount === 1 ? "step" : "steps"
+      }`;
+    } else {
+      const thoughtLabel =
+        summary.visibleThoughtCount > 1
+          ? `Thought (${summary.visibleThoughtCount} turns)`
+          : "Thought";
+      cleanTitle = durationText ? `${thoughtLabel} · ${durationText}` : thoughtLabel;
+    }
+
+    return (
+      <div className="deferred-stream-item" data-activity-group="clean">
+        <Accordion.Root
+          type="single"
+          collapsible
+          defaultValue={defaultOpen ? "activity" : undefined}
+          className="border-0 bg-transparent"
+        >
+          <Accordion.Item value="activity" className="border-0">
+            <Accordion.Header className="m-0">
+              <Accordion.Trigger className="group inline-flex max-w-full items-center gap-1.5 py-0.5 text-left text-[12.5px] text-[var(--fg-muted)] transition-colors hover:text-[var(--fg)]">
+                <span className="truncate">{cleanTitle}</span>
+                {summary.checkCount > 0 && durationText && (
+                  <span className="shrink-0 tabular-nums text-[11.5px] text-[var(--fg-subtle)]">
+                    · {durationText}
+                  </span>
+                )}
+                <ChevronDown
+                  className="h-3.5 w-3.5 shrink-0 stroke-[1.7] text-[var(--fg-subtle)] -rotate-90 transition-transform duration-150 group-data-[state=open]:rotate-0"
+                  aria-hidden="true"
+                />
+              </Accordion.Trigger>
+            </Accordion.Header>
+
+            <Accordion.Content className="mt-1 ml-1.5 space-y-0.5 border-l border-[var(--border)]/60 pl-3">
+              {effectiveSteps.map((step, idx) => {
+                if (step.kind === "thought") {
+                  const it = step.item;
+                  if (it.thinking_state === "opaque") {
+                    const tokLabel =
+                      it.thinking_tokens && it.thinking_tokens > 0
+                        ? `Reasoned · ${it.thinking_tokens.toLocaleString()} tok`
+                        : "Reasoned (signature)";
+                    return (
+                      <div
+                        key={`th:${it.item_id}:${idx}`}
+                        className="px-1 py-0.5 text-[11.5px] tabular-nums text-[var(--fg-subtle)]"
+                        data-thinking-state="opaque"
+                      >
+                        {tokLabel}
+                      </div>
+                    );
+                  }
+
+                  const preview = (
+                    it.thinking_preview?.trim() || firstLinePreview(it.thinking_text)
+                  ).replace(/\s+/g, " ");
+                  const dur = formatDurationShort(it.duration_seconds);
+                  const meta = ["Thought", dur].filter(Boolean).join(" · ");
+
+                  return (
+                    <Accordion.Root
+                      key={`th:${it.item_id}:${idx}`}
+                      type="single"
+                      collapsible
+                      className="border-0 bg-transparent"
+                    >
+                      <Accordion.Item value="t" className="border-0">
+                        <Accordion.Header className="m-0">
+                          <Accordion.Trigger className="group flex w-full min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-left text-[12px] text-[var(--fg-muted)] hover:bg-[var(--surface-subtle)]/50 hover:text-[var(--fg)]">
+                            <span className="shrink-0">{meta}</span>
+                            {preview && (
+                              <span className="min-w-0 truncate italic text-[var(--fg-subtle)]">
+                                — {preview}
+                              </span>
+                            )}
+                            <ChevronRight
+                              className="h-3 w-3 shrink-0 text-[var(--fg-subtle)] transition-transform duration-150 group-data-[state=open]:rotate-90"
+                              aria-hidden="true"
+                            />
+                          </Accordion.Trigger>
+                        </Accordion.Header>
+                        <Accordion.Content className="my-1 ml-2 max-h-72 overflow-y-auto whitespace-pre-wrap break-words rounded border border-[var(--border)]/60 bg-[var(--surface)] px-2.5 py-2 text-[12px] leading-relaxed text-[var(--fg-muted)]">
+                          {it.thinking_text?.trim() || preview || "No additional reasoning recorded."}
+                        </Accordion.Content>
+                      </Accordion.Item>
+                    </Accordion.Root>
+                  );
+                }
+
+                return (
+                  <ToolCallCard
+                    key={`tl:${step.item.item_id}:${idx}`}
+                    item={step.item}
+                    variant="clean"
+                    compact
+                    nested
+                    onViewOnTree={onViewOnTree}
+                    onOpenDiff={onOpenDiff}
+                  />
+                );
+              })}
+            </Accordion.Content>
+          </Accordion.Item>
+        </Accordion.Root>
+      </div>
+    );
+  }
+
+  // Detailed Mode: classic bordered episode accordion aligned to Milestone Spine
   const titleParts: string[] = [
     summary.targetNode ? `Explored ${summary.targetNode}` : "Explored workspace",
   ];
@@ -104,11 +306,6 @@ export function ExplorationEpisodeCard({
   titleParts.push(
     `${summary.checkCount} ${summary.checkCount === 1 ? "check" : "checks"}`,
   );
-
-  const durationText =
-    summary.totalDurationSeconds !== null
-      ? `${summary.totalDurationSeconds < 10 ? summary.totalDurationSeconds.toFixed(1) : Math.round(summary.totalDurationSeconds)}s`
-      : null;
 
   return (
     <div className="deferred-stream-item flex items-stretch gap-2">
