@@ -1095,7 +1095,7 @@ def compute_child_conservatism_reports(
         dst_prof: dict[str, Counter[str]], src_prof: Mapping[str, Counter[str]]
     ) -> None:
         for vn, cnt in src_prof.items():
-            dst_prof[vn].update(cnt)
+            dst_prof.setdefault(vn, Counter()).update(cnt)
 
     for tid in ordered_taxa:
         raw_counts = seg_counts_by_taxon[tid]
