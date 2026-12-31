@@ -253,7 +253,7 @@ export function computeCladogramLayout(
   const rawRowH = availH / Math.max(visibleLeafCount, 6);
   const rowHeight = options.denseMacroMode
     ? Math.max(34, Math.min(48, rawRowH))
-    : Math.max(46, Math.min(56, rawRowH));
+    : Math.max(56, Math.min(64, rawRowH));
 
   // §5.2 Fixed cladistic-depth column step (scaled cleanly to viewport width; never by rule count)
   const availW = Math.max(360, options.viewportWidth - leftPad - rightPad);

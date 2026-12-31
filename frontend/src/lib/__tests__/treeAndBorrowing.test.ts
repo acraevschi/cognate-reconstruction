@@ -252,6 +252,24 @@ describe("Borrowing bundling & ALL 6 relative-chronology edge cases (§5.4)", ()
     expect(formatBorrowingBranchPill(arabicBundle!)).toBe("← Arabic (1)");
     expect(computeBorrowingArcPath(arabicBundle!, layout)).toBeNull();
 
+    // EXT_SUBSTRATE renders cleanly as single shared stratum_label or "external"
+    expect(
+      formatBorrowingBranchPill({
+        ...arabicBundle!,
+        donor: "EXT_SUBSTRATE",
+        count: 3,
+        items: [{ ...arabicBundle!.items[0]!, stratum_label: "Spanish" }],
+      }),
+    ).toBe("← Spanish (3)");
+    expect(
+      formatBorrowingBranchPill({
+        ...arabicBundle!,
+        donor: "EXT_SUBSTRATE",
+        count: 2,
+        items: [{ ...arabicBundle!.items[0]!, stratum_label: null }],
+      }),
+    ).toBe("← external (2)");
+
     expect(internalBundle).toBeDefined();
     expect(formatBorrowingBranchPill(internalBundle!)).toBe("← L05 (2)");
     const arc = computeBorrowingArcPath(internalBundle!, layout);

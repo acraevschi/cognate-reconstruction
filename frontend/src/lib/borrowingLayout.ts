@@ -65,6 +65,18 @@ export function formatBorrowingBranchPill(bundle: BundledBorrowing): string {
   if (bundle.isUnknownDonor) {
     return `← external / unknown (${bundle.count})`;
   }
+  if (bundle.donor.toUpperCase() === "EXT_SUBSTRATE") {
+    const strata = Array.from(
+      new Set(
+        bundle.items
+          .map((item) => item.stratum_label?.trim())
+          .filter((s): s is string => Boolean(s)),
+      ),
+    );
+    const label = strata.length === 1 ? strata[0] : "external";
+    const shortLabel = label.length > 14 ? `${label.slice(0, 13)}…` : label;
+    return `← ${shortLabel} (${bundle.count})`;
+  }
   const donorShort = bundle.donor.length > 14 ? `${bundle.donor.slice(0, 13)}…` : bundle.donor;
   return `← ${donorShort} (${bundle.count})`;
 }

@@ -111,6 +111,7 @@ export const CladogramSvg = React.forwardRef<CladogramSvgHandle, CladogramSvgPro
 
     const [viewport, setViewport] = useState({ width: 760, height: 480 });
     const [transform, setTransform] = useState<ZoomTransform>(zoomIdentity);
+    const userAdjustedZoomRef = useRef(false);
     const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
     const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
     const [hoveredBundleKey, setHoveredBundleKey] = useState<string | null>(null);
@@ -171,6 +172,9 @@ export const CladogramSvg = React.forwardRef<CladogramSvgHandle, CladogramSvgPro
       const behavior = zoom<SVGSVGElement, unknown>()
         .scaleExtent([0.25, 4.0])
         .on("zoom", (event) => {
+          if (event.sourceEvent) {
+            userAdjustedZoomRef.current = true;
+          }
           setTransform(event.transform);
         });
       zoomBehaviorRef.current = behavior;
@@ -184,7 +188,8 @@ export const CladogramSvg = React.forwardRef<CladogramSvgHandle, CladogramSvgPro
       const svg = svgRef.current;
       const behavior = zoomBehaviorRef.current;
       if (!svg || !behavior) return;
-      const pad = 20;
+      userAdjustedZoomRef.current = false;
+      const pad = 16;
       const scaleX = (viewport.width - pad * 2) / Math.max(layout.width, 1);
       const scaleY = (viewport.height - pad * 2) / Math.max(layout.height, 1);
       const k = Math.max(0.25, Math.min(1.15, Math.min(scaleX, scaleY)));
@@ -197,8 +202,16 @@ export const CladogramSvg = React.forwardRef<CladogramSvgHandle, CladogramSvgPro
       const svg = svgRef.current;
       const behavior = zoomBehaviorRef.current;
       if (!svg || !behavior) return;
+      userAdjustedZoomRef.current = false;
       select(svg).call(behavior.transform, zoomIdentity);
     };
+
+    // Auto-fit cladogram cleanly into container until the user manually pans/zooms
+    useEffect(() => {
+      if (userAdjustedZoomRef.current) return;
+      fitToView();
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [viewport.width, viewport.height, layout.width, layout.height, layout.maxDepth]);
 
     useImperativeHandle(ref, () => ({
       fitToView,

@@ -305,6 +305,18 @@ def test_ui_resource_serving_and_env_override(
     assert len(re.findall(r"<script[^>]+src=", html_text, re.I)) == 0
     assert len(re.findall(r"<link[^>]+rel=[\"']stylesheet", html_text, re.I)) == 0
     assert len(html_text.encode("utf-8")) <= 10 * 1024 * 1024
+    # Regression guard: Tailwind v4 @source must compile component utilities outside src/mcp-app
+    style_blocks = "".join(re.findall(r"<style[^>]*>(.*?)</style>", html_text, re.I | re.S))
+    for expected_css in (
+        r".text-\[10px\]",
+        r".h-3\.5",
+        r".w-3\.5",
+        r".px-1\.5",
+        r"data-\[state\=active\]",
+    ):
+        assert expected_css in style_blocks, (
+            f"Missing Tailwind utility {expected_css} in single-file MCP App tree.html CSS"
+        )
 
     # COGNATE_MCP_APP_HTML override works live without restarting server
     custom_html = tmp_path / "custom_tree.html"
