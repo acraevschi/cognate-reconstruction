@@ -8,6 +8,15 @@ and correspondence evidence, verify forward sound-change derivations, assemble
 proto-forms, checkpoint/revert workspace state, and emit replayable JSONL audit
 trails.
 
+## Demo
+
+65-second replay of a blind Aztecan reconstruction run in the standalone web
+workbench (`cognate-reconstruct ui`) — 8 taxa, 100 concepts, 63 revisions,
+22 ordered sound-change rules, and 20 borrowing annotations, verified with zero
+ground-truth leakage:
+
+https://github.com/user-attachments/assets/55ce9599-3461-40a5-bd0a-0acde0c69bfc
+
 ## Key Capabilities
 
 - **Blind Joint Phylogeny & Comparative Reconstruction (`FamilyWorkspace`)**
