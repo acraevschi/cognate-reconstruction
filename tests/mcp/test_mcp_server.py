@@ -23,12 +23,14 @@ from cognate_reconstruction.mcp_server import (
     AUX_PANE_TOOL_META,
     ENV_MCP_APP_HTML,
     MAX_MCP_INITIAL_MESSAGE_BYTES,
+    MAX_MCP_INLINE_RESPONSE_BYTES,
     MCP_APP_MIME_TYPE,
     UI_RESOURCE_META,
     UI_RESOURCE_URI,
     WORKSPACE_MUTATING_UI_TOOLS,
     WorkspaceSessionManager,
     _render_mcp_initial_user_message,
+    compact_mcp_tool_response,
     create_mcp_server,
 )
 from cognate_reconstruction.schemas.wordlist_input import (
@@ -203,8 +205,12 @@ def test_dynamic_tool_registration_preserves_schemas_and_meta(tmp_path: Path) ->
     )
     expected_defs = {d.name: d for d in expected_registry.definitions()}
 
-    # Every single FamilyWorkspace tool must be registered with exact parameter keys/order/required
-    # and compact wire schema sizing so all 40 tools fit Antigravity's eager MCP tool budget.
+    # Dead-letter compact_context must NOT be registered in MCP mode (Antigravity manages compaction natively).
+    assert "compact_context" not in by_name
+    expected_defs.pop("compact_context", None)
+
+    # Every active FamilyWorkspace tool must be registered with exact parameter keys/order/required
+    # and compact wire schema sizing so all 39 model-visible tools fit Antigravity's eager MCP budget.
     total_wire_bytes = 0
     for tool_name, expected_def in expected_defs.items():
         assert tool_name in by_name, f"Missing workspace tool {tool_name}"
@@ -214,6 +220,11 @@ def test_dynamic_tool_registration_preserves_schemas_and_meta(tmp_path: Path) ->
         )
         assert mcp_tool.input_schema.get("required") == expected_def.parameters.get("required")
         assert mcp_tool.description
+
+    # Curated hints preserved on error-prone fields despite compact wire schemas
+    assert "EXT_SUBSTRATE" in by_name["mark_borrowing"].input_schema["properties"]["donor"].get("description", "")
+    assert "STRESS" in by_name["edit_branch_rules"].input_schema["properties"]["rules"].get("description", "")
+    assert "direct children" in by_name["propose_clade"].input_schema["properties"]["children"].get("description", "")
 
     for visible_name in mgr.model_visible_tool_names():
         mcp_tool = by_name[visible_name]
@@ -231,7 +242,7 @@ def test_dynamic_tool_registration_preserves_schemas_and_meta(tmp_path: Path) ->
         )
         total_wire_bytes += wire_bytes
     assert total_wire_bytes <= 23_000, (
-        f"Total compact wire schema bytes for 40 tools is {total_wire_bytes} B (> 23 KB budget)"
+        f"Total compact wire schema bytes for 39 tools is {total_wire_bytes} B (> 23 KB budget)"
     )
 
     # Rationale-first property order preserved on mutating tools
@@ -1033,14 +1044,16 @@ def test_real_davletshinaztecan_mcp_parity_readonly(tmp_path: Path) -> None:
     assert mgr.session is not None
     ws = mgr.session.workspace
     assert {"ALL", "ASH", "GOOD"}.issubset(set(ws.wordlist_input.concept_ids))
-    assert initial_msg == build_initial_family_user_message(ws)
+    # Full Turn-1 prompt has ZERO inline [form_id] tags
+    full_msg = build_initial_family_user_message(ws)
+    full_grid_section = full_msg.split("[FORMS_GRID]", 1)[1]
+    assert not re.search(r"\[[^\]]+\]\s*=", full_grid_section)
+    # Inline MCP response stays strictly <= MAX_MCP_INLINE_RESPONSE_BYTES so Antigravity
+    # NEVER offloads load_wordlist_workspace to a zero-preview output.txt!
+    assert "[LEXICON_PROFILE]" in initial_msg
     assert "[FORMS_GRID]" in initial_msg
-    # Zero inline [form_id] tags
-    grid_section = initial_msg.split("[FORMS_GRID]", 1)[1]
-    assert not re.search(r"\[[^\]]+\]\s*=", grid_section)
-    # Comfortably under Antigravity's 1 MiB CallToolResult cap
     total_bytes = sum(len(c.text.encode("utf-8")) for c in res.content)
-    assert total_bytes < 250_000
+    assert total_bytes <= MAX_MCP_INLINE_RESPONSE_BYTES
     assert Path(payload["cldf_id_map_path"]).is_file()
 
     # Overriding exclude_proto_taxa=False restores all 9 taxa including ProtoAztecan
@@ -1057,3 +1070,75 @@ def test_real_davletshinaztecan_mcp_parity_readonly(tmp_path: Path) -> None:
     assert payload_9["auto_excluded_proto_taxa"] == []
     assert len(payload_9["taxon_ids"]) == 9
     assert "ProtoAztecan" in payload_9["taxon_ids"]
+
+
+def test_compact_mcp_tool_response_prevents_output_truncation() -> None:
+    """Oversized diagnostic and finalize payloads compact to valid JSON <= 8.8 KB preserving critical data."""
+    # 1. finalize_reconstruction rejection: preserves ALL blocking_defects while dropping bloated advisories
+    fin_rejection = {
+        "accepted": False,
+        "status": "rejected",
+        "rev": 72,
+        "blocking_defects": [
+            {"edge_key": "Root->Pochutec", "summary": "Low fit 0.473", "remediation": "Fix rules"},
+            {"edge_key": "Proto_East->Jalupa", "summary": "Low fit 0.338", "remediation": "Fix rules"},
+        ],
+        "advisory_warnings": [f"Advisory #{i}: " + ("x" * 600) for i in range(20)],
+        "substance_v2_report": {
+            "passed": False,
+            "rev": 72,
+            "blocking_count": 2,
+            "advisory_count": 20,
+            "counts_by_check": {"forward_cascade_residual_mismatch": 22},
+            "findings": [
+                {"severity": "blocking", "check_kind": "forward_cascade_residual_mismatch", "edge_key": "Root->Pochutec", "summary": "Low fit 0.473"},
+                {"severity": "blocking", "check_kind": "forward_cascade_residual_mismatch", "edge_key": "Proto_East->Jalupa", "summary": "Low fit 0.338"},
+                *[
+                    {"severity": "advisory", "check_kind": "forward_cascade_residual_mismatch", "edge_key": f"E{i}", "summary": f"Adv {i}", "evidence": {"blob": "y" * 500}}
+                    for i in range(20)
+                ],
+            ],
+        },
+        "audit_report_path": "/tmp/substance_v2_audit.json",
+        "summary": "Finalization rejected with 2 blocking defects.",
+    }
+    comp_fin = compact_mcp_tool_response("finalize_reconstruction", fin_rejection)
+    assert len(comp_fin.encode("utf-8")) <= MAX_MCP_INLINE_RESPONSE_BYTES
+    parsed_fin = json.loads(comp_fin)
+    assert parsed_fin["accepted"] is False
+    assert len(parsed_fin["blocking_defects"]) == 2
+    assert len(parsed_fin["substance_v2_report"]["blocking_findings"]) == 2
+    assert "advisory_warnings" not in parsed_fin
+
+    # 2. query_workspace_ledger pagination recalculates returned_count & next_offset cleanly
+    big_ledger = {
+        "kind": "cognate_clusters",
+        "offset": 10,
+        "total_count": 100,
+        "returned_count": 50,
+        "items": [{"cluster_id": f"cg{i}", "members": [f"F_L01_C{i:03d}_01"] * 12, "note": "z" * 400} for i in range(50)],
+    }
+    comp_led = compact_mcp_tool_response("query_workspace_ledger", big_ledger)
+    assert len(comp_led.encode("utf-8")) <= MAX_MCP_INLINE_RESPONSE_BYTES
+    parsed_led = json.loads(comp_led)
+    shown = len(parsed_led["items"])
+    assert 1 <= shown < 50
+    assert parsed_led["returned_count"] == shown
+    assert parsed_led["next_offset"] == 10 + shown
+
+    # 3. inspect_cognate_candidates keeps cluster_outliers intact while trimming giant pairs/shifts
+    big_cand = {
+        "summary": "Found 100 shifts and 80 borderline pairs.",
+        "cluster_outliers": [{"form_id": "F_L01_DOG_01", "score": 0.99}],
+        "borderline_pairs": [{"pair": [f"F_A_{i}", f"F_B_{i}"], "detail": "a" * 350} for i in range(80)],
+        "cross_concept_shift_candidates": [{"concepts": [f"C{i}", f"D{i}"], "detail": "b" * 450} for i in range(100)],
+    }
+    comp_cand = compact_mcp_tool_response("inspect_cognate_candidates", big_cand)
+    assert len(comp_cand.encode("utf-8")) <= MAX_MCP_INLINE_RESPONSE_BYTES
+    parsed_cand = json.loads(comp_cand)
+    assert parsed_cand["cluster_outliers"] == big_cand["cluster_outliers"]
+    assert "mcp_truncated" in parsed_cand
+
+    # 4. Small payloads pass through untouched (except compact JSON whitespace)
+    small = {"ok": True, "rev": 3, "summary": "Short response."}
+    assert json.loads(compact_mcp_tool_response("read_working_board", small)) == small

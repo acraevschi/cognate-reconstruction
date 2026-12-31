@@ -181,9 +181,10 @@ def test_mcp_config_json_compliance() -> None:
         full_name = f"mcp_cognate-reconstructor_ws_{name}"
         assert len(full_name) <= 64, f"MCP tool name exceeds 64-char limit: {full_name} ({len(full_name)})"
 
-    # App-only helpers must NOT be marked eager
+    # App-only helpers and dead-letter compact_context must NOT be marked eager
     assert "get_workspace_snapshot" not in tools_cfg
     assert "get_workspace_diff" not in tools_cfg
+    assert "compact_context" not in tools_cfg
 
 
 def test_hooks_json_structure_and_script() -> None:

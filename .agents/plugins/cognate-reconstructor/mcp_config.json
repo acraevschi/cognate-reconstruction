@@ -14,7 +14,6 @@
         "apply_morpheme_pattern": { "eager": true },
         "check_loan_stratum": { "eager": true },
         "commit_node_proto_lexicon": { "eager": true },
-        "compact_context": { "eager": true },
         "diagnose_root_asymmetries": { "eager": true },
         "dissolve_clade": { "eager": true },
         "edit_branch_rules": { "eager": true },

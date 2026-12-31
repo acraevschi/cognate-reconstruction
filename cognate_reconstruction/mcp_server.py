@@ -89,13 +89,32 @@ DEFAULT_MCP_APP_HTML_PATH = (
 ENV_MCP_APP_HTML = "COGNATE_MCP_APP_HTML"
 ENV_STATUS_FILE = "COGNATE_MCP_STATUS_FILE"
 ENV_RUNS_DIR = "COGNATE_RUNS_DIR"
-# Keep the Turn-1 [FORMS_GRID] block comfortably inside Antigravity's 1 MiB
-# trajectory CallToolResult limit alongside JSON metadata and working_board.
-MAX_MCP_INITIAL_MESSAGE_BYTES = 600_000
+# Antigravity offloads tool results above ~10 KB to output.txt (and saves AUX_PANE
+# tool results >10 KB with zero inline preview). Keep every MCP tool result strictly
+# <= 8,800 bytes of valid compact JSON so blind agents (with no read_file tool) never
+# hit zero-preview or mid-JSON truncation black holes.
+MAX_MCP_INLINE_RESPONSE_BYTES = 8_800
+MAX_MCP_INITIAL_MESSAGE_BYTES = MAX_MCP_INLINE_RESPONSE_BYTES
 # Antigravity enforces an eager MCP declaration budget (~28–30 KB total / ~1.5 KB per tool).
-# Compact wire schemas keep all 40 workspace tools strictly within budget while
-# full Pydantic validation still executes on every call inside ToolRegistry / args models.
+# Compact wire schemas keep all 39 model-visible workspace tools strictly within budget
+# while preserving critical hints on error-prone parameters and full Pydantic validation
+# on every call inside ToolRegistry / args models.
 MAX_MCP_WIRE_DESCRIPTION_CHARS = 80
+_MCP_EXCLUDED_WORKSPACE_TOOLS: frozenset[str] = frozenset(
+    {
+        # Antigravity manages context compaction natively; mcp_server has no compaction loop.
+        "compact_context",
+    }
+)
+_PRESERVED_FIELD_HINTS: Mapping[tuple[str, str], str] = {
+    ("mark_borrowing", "donor"): "Use '?', 'EXT_SUBSTRATE', or a workspace node_id.",
+    ("mark_borrowing", "stratum_label"): "External donor/stratum label (e.g. Spanish).",
+    ("edit_branch_rules", "rules"): "Ordered [{rationale, dsl, ...}]; stress uses STRESS > ...",
+    ("propose_clade", "children"): "2..(len(parent.children)-1) direct children of parent_id.",
+    ("read_lexicon_slice", "limit"): "Concepts per page (use <=35 to stay inline).",
+    ("query_workspace_ledger", "limit"): "Entries per page (use <=15 for large ledgers).",
+    ("test_proto_assembly", "detail"): "Prefer 'summary'.",
+}
 _COMPACT_SCHEMA_STRIP_KEYS: frozenset[str] = frozenset(
     {
         "title",
@@ -122,14 +141,18 @@ def _trim_wire_description(text: str, max_len: int = MAX_MCP_WIRE_DESCRIPTION_CH
     return (cut or cleaned[: max_len - 1]).rstrip(".,;:") + "…"
 
 
-def compact_mcp_tool_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+def compact_mcp_tool_schema(
+    schema: Mapping[str, Any],
+    *,
+    tool_name: str | None = None,
+) -> dict[str, Any]:
     """Strip verbose Pydantic JSON-schema boilerplate for compact MCP eager wire declarations.
 
     Preserves 100% of property names, exact key ordering (``rationale`` strictly #1),
-    types, enums, ``const``, ``required``, and ``$defs``/``$ref`` while removing
-    redundant ``title``/``description``/facet metadata and simplifying ``Optional[T]``
-    ``anyOf: [T, {"type": "null"}]`` unions into ``T``. Full Pydantic validation still
-    runs on every invocation inside ``call_tool``.
+    types, enums, ``const``, ``required``, ``$defs``/``$ref``, and curated hints on
+    error-prone parameters while removing redundant ``title``/``description``/facet
+    metadata and simplifying ``Optional[T]`` ``anyOf: [T, {"type": "null"}]`` unions
+    into ``T``. Full Pydantic validation still runs on every invocation inside ``call_tool``.
     """
 
     def _walk(node: Any) -> Any:
@@ -158,7 +181,327 @@ def compact_mcp_tool_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
         return out
 
     result = _walk(schema)
-    return result if isinstance(result, dict) else {}
+    if not isinstance(result, dict):
+        return {}
+    if tool_name and isinstance(result.get("properties"), dict):
+        props = result["properties"]
+        for (hint_tool, hint_prop), hint_text in _PRESERVED_FIELD_HINTS.items():
+            if hint_tool == tool_name and isinstance(props.get(hint_prop), dict):
+                props[hint_prop]["description"] = hint_text
+    return result
+
+
+def _compact_json_str(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _compact_json_bytes(obj: Any) -> int:
+    return len(_compact_json_str(obj).encode("utf-8"))
+
+
+_PROTECTED_RESPONSE_KEYS: frozenset[str] = frozenset(
+    {
+        "ok",
+        "accepted",
+        "status",
+        "rev",
+        "node_id",
+        "parent_id",
+        "child_id",
+        "edge_key",
+        "hypothesis_id",
+        "summary",
+        "blocking_defects",
+        "missing_proto_node_ids",
+        "submission_path",
+        "audit_report_path",
+        "net_weighted_score",
+        "consistency_verdict",
+        "is_root_ambiguous",
+        "exact_match_rate",
+        "mean_feature_ned",
+        "end_to_end_exact_match_rate",
+        "end_to_end_mean_feature_ned",
+        "mcp_truncated",
+        "mcp_hint",
+        "next_offset",
+        "returned_count",
+        "total_count",
+    }
+)
+
+
+def _shrink_list_to_fit(
+    data: dict[str, Any],
+    key: str,
+    target_bytes: int,
+    *,
+    min_keep: int = 0,
+    truncated_meta: dict[str, Any],
+) -> None:
+    items = data.get(key)
+    if not isinstance(items, list) or len(items) <= min_keep:
+        return
+    if _compact_json_bytes(data) <= target_bytes:
+        return
+    orig_len = len(items)
+    lo, hi = min_keep, orig_len
+    best = min_keep
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        data[key] = items[:mid]
+        if _compact_json_bytes(data) <= target_bytes:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    data[key] = items[:best]
+    if best < orig_len:
+        truncated_meta[key] = {"shown": best, "total": orig_len}
+
+
+def compact_mcp_tool_response(
+    tool_name: str,
+    payload: Any,
+    *,
+    max_bytes: int = MAX_MCP_INLINE_RESPONSE_BYTES,
+) -> str:
+    """Serialize an MCP tool response as compact valid JSON strictly ``<= max_bytes``.
+
+    Payloads already ``<= max_bytes`` pass through untouched (compact whitespace only).
+    Oversized responses are trimmed semantically per tool so verdicts, scalar metrics,
+    IDs, and blocking defects are never lost and the model never hits Antigravity's
+    ~10 KB ``output.txt`` truncation cliff.
+    """
+    raw = _compact_json_str(payload)
+    if len(raw.encode("utf-8")) <= max_bytes or not isinstance(payload, Mapping):
+        return raw
+
+    data: dict[str, Any] = json.loads(raw)
+    truncated: dict[str, Any] = {}
+    hint: str | None = None
+
+    if tool_name == "finalize_reconstruction":
+        # Remove duplicated advisory_warnings (full audit is on disk at audit_report_path).
+        if "advisory_warnings" in data:
+            adv_w = data.pop("advisory_warnings")
+            if isinstance(adv_w, list):
+                truncated["advisory_warnings"] = {"shown": 0, "total": len(adv_w)}
+        report = data.get("substance_v2_report")
+        if isinstance(report, dict):
+            findings = report.get("findings")
+            if isinstance(findings, list):
+                blocking = [f for f in findings if isinstance(f, dict) and f.get("severity") == "blocking"]
+                advisories = [f for f in findings if isinstance(f, dict) and f.get("severity") != "blocking"]
+                compact_adv = [
+                    {
+                        k: f.get(k)
+                        for k in ("check_kind", "edge_key", "node_id", "summary")
+                        if f.get(k) is not None
+                    }
+                    for f in advisories[:10]
+                ]
+                data["substance_v2_report"] = {
+                    "passed": report.get("passed"),
+                    "rev": report.get("rev"),
+                    "blocking_count": report.get("blocking_count"),
+                    "advisory_count": report.get("advisory_count"),
+                    "counts_by_check": report.get("counts_by_check"),
+                    "downgraded_post_repair_count": report.get("downgraded_post_repair_count"),
+                    "blocking_findings": blocking,
+                    "advisory_summaries": compact_adv,
+                    "advisories_omitted": max(0, len(advisories) - len(compact_adv)),
+                }
+        hint = "Full audit persisted in audit_report_path (substance_v2_audit.json)."
+
+    elif tool_name == "survey_node_dossier":
+        if isinstance(data.get("unanimous_identities"), list) and len(data["unanimous_identities"]) > 12:
+            unans = data["unanimous_identities"]
+            compact_u: list[str] = []
+            for item in unans:
+                if isinstance(item, dict):
+                    seg = item.get("segment") or item.get("proto_segment") or item.get("reflex") or "?"
+                    sup = item.get("support") or item.get("support_count") or item.get("count")
+                    compact_u.append(f"{seg}:{sup}" if sup is not None else str(seg))
+                else:
+                    compact_u.append(str(item))
+            data["unanimous_identities"] = compact_u
+        if isinstance(data.get("marginal_segment_profiles"), dict):
+            profiles = data["marginal_segment_profiles"]
+            slim_profiles: dict[str, Any] = {}
+            for child_id, prof in profiles.items():
+                if isinstance(prof, dict):
+                    top_items = sorted(
+                        prof.items(),
+                        key=lambda kv: (-(kv[1] if isinstance(kv[1], (int, float)) else 0), str(kv[0])),
+                    )[:12]
+                    slim_profiles[child_id] = dict(top_items)
+                elif isinstance(prof, list):
+                    slim_profiles[child_id] = prof[:12]
+                else:
+                    slim_profiles[child_id] = prof
+            data["marginal_segment_profiles"] = slim_profiles
+            truncated["marginal_segment_profiles"] = "top_12_per_child"
+        if _compact_json_bytes(data) > max_bytes and isinstance(data.get("conservatism_reports"), list):
+            for rep in data["conservatism_reports"]:
+                if isinstance(rep, dict):
+                    rep.pop("environment_profiles", None)
+                    rep.pop("segment_profiles", None)
+        if _compact_json_bytes(data) > max_bytes:
+            _shrink_list_to_fit(data, "disagreeing_patterns", max_bytes - 220, min_keep=8, truncated_meta=truncated)
+        if _compact_json_bytes(data) > max_bytes:
+            data.pop("marginal_segment_profiles", None)
+            truncated["marginal_segment_profiles"] = "omitted_for_inline_budget"
+        hint = "Call summarize_correspondences(node_id=..., offset=..., limit=25) to paginate remaining P* patterns."
+
+    elif tool_name == "inspect_cognate_candidates":
+        # Preserve cluster_outliers first; share remaining budget across borderline_pairs & cross_concept_shift_candidates.
+        for field_name in ("cross_concept_shift_candidates", "borderline_pairs"):
+            if isinstance(data.get(field_name), list) and len(data[field_name]) > 20:
+                orig = len(data[field_name])
+                data[field_name] = data[field_name][:20]
+                truncated[field_name] = {"shown": 20, "total": orig}
+        if _compact_json_bytes(data) > max_bytes:
+            _shrink_list_to_fit(data, "cross_concept_shift_candidates", max_bytes - 220, min_keep=5, truncated_meta=truncated)
+        if _compact_json_bytes(data) > max_bytes:
+            _shrink_list_to_fit(data, "borderline_pairs", max_bytes - 220, min_keep=5, truncated_meta=truncated)
+        hint = "Pass concept_ids=[...] or smaller limit to inspect additional candidates."
+
+    elif tool_name == "test_clade_consistency":
+        for field_name in ("cross_branch_conflicts", "consistent_synapomorphies"):
+            if isinstance(data.get(field_name), list) and len(data[field_name]) > 15:
+                orig = len(data[field_name])
+                data[field_name] = data[field_name][:15]
+                truncated[field_name] = {"shown": 15, "total": orig}
+        if _compact_json_bytes(data) > max_bytes:
+            _shrink_list_to_fit(data, "cross_branch_conflicts", max_bytes - 220, min_keep=5, truncated_meta=truncated)
+        if _compact_json_bytes(data) > max_bytes:
+            _shrink_list_to_fit(data, "consistent_synapomorphies", max_bytes - 220, min_keep=5, truncated_meta=truncated)
+        hint = "Scalar net_weighted_score, verdict, and alternative_clade_suggestions are complete; item lists trimmed to stay inline."
+
+    elif tool_name == "diagnose_root_asymmetries":
+        if isinstance(data.get("ranked_candidates"), list):
+            for cand in data["ranked_candidates"]:
+                if isinstance(cand, dict):
+                    for ev_k in ("evidence", "supporting_mergers", "asymmetry_witnesses", "witnesses"):
+                        if isinstance(cand.get(ev_k), list) and len(cand[ev_k]) > 4:
+                            cand[ev_k] = cand[ev_k][:4]
+        if _compact_json_bytes(data) > max_bytes:
+            _shrink_list_to_fit(data, "detected_merger_pairs", max_bytes - 220, min_keep=6, truncated_meta=truncated)
+        if _compact_json_bytes(data) > max_bytes:
+            _shrink_list_to_fit(data, "ranked_candidates", max_bytes - 220, min_keep=5, truncated_meta=truncated)
+        hint = "Top ranked root placements and merger asymmetries preserved inline."
+
+    elif tool_name == "test_proto_assembly":
+        _shrink_list_to_fit(data, "concepts", max_bytes - 220, min_keep=8, truncated_meta=truncated)
+        hint = "Use detail='summary' or 'delta_and_residuals' for compact assembly previews."
+
+    elif tool_name == "verify_branch_derivation":
+        _shrink_list_to_fit(data, "entries", max_bytes - 220, min_keep=6, truncated_meta=truncated)
+        if _compact_json_bytes(data) > max_bytes:
+            _shrink_list_to_fit(data, "ordering_diagnostics", max_bytes - 220, min_keep=3, truncated_meta=truncated)
+        hint = "Pass concept_ids=[...] to inspect specific residual concepts."
+
+    elif tool_name == "verify_family_derivation":
+        if isinstance(data.get("branch_rollups"), list):
+            data["branch_rollups"] = [
+                {
+                    k: br.get(k)
+                    for k in (
+                        "edge_key",
+                        "rule_count",
+                        "evaluated_concept_count",
+                        "exact_match_rate",
+                        "segmental_exact_match_rate",
+                        "mean_feature_ned",
+                        "residual_count",
+                        "vacuous_rule_ids",
+                        "beneficial_swap_count",
+                    )
+                    if k in br
+                }
+                for br in data["branch_rollups"]
+                if isinstance(br, dict)
+            ]
+        _shrink_list_to_fit(data, "leaf_attributions", max_bytes - 220, min_keep=4, truncated_meta=truncated)
+        if _compact_json_bytes(data) > max_bytes:
+            _shrink_list_to_fit(data, "advisories", max_bytes - 220, min_keep=4, truncated_meta=truncated)
+        hint = "Call verify_branch_derivation(parent_id=..., child_id=...) to drill into a specific branch."
+
+    elif tool_name == "query_workspace_ledger":
+        orig_items = data.get("items")
+        orig_len = len(orig_items) if isinstance(orig_items, list) else 0
+        _shrink_list_to_fit(data, "items", max_bytes - 220, min_keep=1, truncated_meta=truncated)
+        if isinstance(data.get("items"), list) and len(data["items"]) < orig_len:
+            offset_val = int(data.get("offset") or 0)
+            total_val = int(data.get("total_count") or orig_len)
+            shown = len(data["items"])
+            data["returned_count"] = shown
+            if offset_val + shown < total_val:
+                data["next_offset"] = offset_val + shown
+            hint = f"Page trimmed to fit inline budget; call query_workspace_ledger with offset={offset_val + shown}, limit={max(5, shown)}."
+
+    elif tool_name == "get_alignments":
+        _shrink_list_to_fit(data, "alignments", max_bytes - 220, min_keep=2, truncated_meta=truncated)
+        hint = "Pass concept_ids=[...] (<=10 concepts) to inspect specific alignments."
+
+    # Generic fallback guard for any remaining oversized list/dict fields
+    reserve = 220
+    for _ in range(12):
+        if _compact_json_bytes(data) <= max_bytes - reserve:
+            break
+        candidates: list[tuple[int, str]] = []
+        for k, v in data.items():
+            if k in _PROTECTED_RESPONSE_KEYS:
+                continue
+            if isinstance(v, list) and len(v) > 1:
+                candidates.append((_compact_json_bytes(v), k))
+            elif isinstance(v, dict) and len(v) > 2:
+                candidates.append((_compact_json_bytes(v), k))
+            elif isinstance(v, str) and len(v) > 800:
+                candidates.append((len(v.encode("utf-8")), k))
+        if not candidates:
+            break
+        candidates.sort(reverse=True)
+        _, biggest_key = candidates[0]
+        val = data[biggest_key]
+        if isinstance(val, list):
+            _shrink_list_to_fit(data, biggest_key, max_bytes - reserve, min_keep=1, truncated_meta=truncated)
+            if len(data[biggest_key]) == len(val):
+                data[biggest_key] = val[: max(1, len(val) // 2)]
+                truncated[biggest_key] = {"shown": len(data[biggest_key]), "total": len(val)}
+        elif isinstance(val, dict):
+            orig_n = len(val)
+            keep_n = max(1, orig_n // 2)
+            data[biggest_key] = dict(list(val.items())[:keep_n])
+            truncated[biggest_key] = {"shown": keep_n, "total": orig_n}
+        elif isinstance(val, str):
+            orig_n = len(val)
+            cut = max(200, len(val) // 2)
+            data[biggest_key] = val[:cut] + "… [truncated]"
+            truncated[biggest_key] = {"shown_chars": cut, "total_chars": orig_n}
+
+    if truncated:
+        data["mcp_truncated"] = truncated
+    if hint:
+        data["mcp_hint"] = hint
+
+    out_str = _compact_json_str(data)
+    # Final hard safety trim if metadata itself nudged slightly past max_bytes
+    if len(out_str.encode("utf-8")) > max_bytes:
+        data.pop("mcp_hint", None)
+        out_str = _compact_json_str(data)
+    if len(out_str.encode("utf-8")) > max_bytes:
+        for k in sorted(
+            [k for k in data if k not in _PROTECTED_RESPONSE_KEYS and isinstance(data[k], list)],
+            key=lambda k: -_compact_json_bytes(data[k]),
+        ):
+            _shrink_list_to_fit(data, k, max_bytes, min_keep=0, truncated_meta=truncated)
+            data["mcp_truncated"] = truncated
+            out_str = _compact_json_str(data)
+            if len(out_str.encode("utf-8")) <= max_bytes:
+                break
+    return out_str
 
 AUX_PANE_TOOL_META: dict[str, Any] = {
     "ui": {
@@ -311,19 +654,59 @@ def _render_mcp_initial_user_message(
     *,
     max_bytes: int = MAX_MCP_INITIAL_MESSAGE_BYTES,
 ) -> str:
-    """Render the exact FamilySessionOrchestrator Turn-1 prompt block with a byte-cap safety guard."""
-    token_budget = DEFAULT_MAX_INLINE_LEXICON_TOKENS
-    text = build_initial_family_user_message(
+    """Render the FamilySessionOrchestrator Turn-1 prompt block fitted strictly within ``max_bytes``.
+
+    Small datasets fit 100% verbatim. Larger wordlists pack as many inline ``[FORMS_GRID]``
+    concepts as fit within ``max_bytes`` and spill the remainder cleanly to
+    ``[FORMS_GRID_OVERFLOW: ... -> inspect via read_lexicon_slice(limit=35, offset=...)]``
+    so Antigravity never offloads ``load_wordlist_workspace`` to a zero-preview ``output.txt``.
+    """
+    full = build_initial_family_user_message(
         workspace,
-        max_inline_lexicon_tokens=token_budget,
+        max_inline_lexicon_tokens=DEFAULT_MAX_INLINE_LEXICON_TOKENS,
     )
-    while len(text.encode("utf-8")) > max_bytes and token_budget > 128:
-        token_budget = max(128, token_budget // 2)
-        text = build_initial_family_user_message(
-            workspace,
-            max_inline_lexicon_tokens=token_budget,
+    if len(full.encode("utf-8")) <= max_bytes:
+        return full
+
+    zero_grid = build_initial_family_user_message(
+        workspace,
+        max_inline_lexicon_tokens=0,
+    )
+    if len(zero_grid.encode("utf-8")) <= max_bytes:
+        # Binary-search the largest inline token budget that stays <= max_bytes.
+        lo = 0
+        hi = min(DEFAULT_MAX_INLINE_LEXICON_TOKENS, max(256, max_bytes // 2))
+        best = zero_grid
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = build_initial_family_user_message(
+                workspace,
+                max_inline_lexicon_tokens=mid,
+            )
+            if len(cand.encode("utf-8")) <= max_bytes:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best.replace(
+            "-> inspect via read_lexicon_slice]",
+            "-> inspect via read_lexicon_slice(limit=35, offset=...)]",
         )
-    return text
+
+    # Even zero inline grid rows exceeded max_bytes (e.g. giant 100+ concept ID list):
+    # shorten the overflow ID list cleanly while preserving [LEXICON_PROFILE] and priors.
+    compacted = re.sub(
+        r"\[FORMS_GRID_OVERFLOW: showed (\d+)/(\d+) concepts; remaining concept_ids=\[.*?\] -> inspect via read_lexicon_slice\]",
+        r"[FORMS_GRID_OVERFLOW: showed \1/\2 concepts -> paginate via read_lexicon_slice(limit=35, offset=0)]",
+        zero_grid,
+        flags=re.S,
+    )
+    if len(compacted.encode("utf-8")) <= max_bytes:
+        return compacted
+    encoded = compacted.encode("utf-8")
+    suffix = "\n... [truncated for inline MCP budget; paginate via read_lexicon_slice(limit=35, offset=0)]"
+    keep = max(256, max_bytes - len(suffix.encode("utf-8")))
+    return encoded[:keep].decode("utf-8", errors="ignore") + suffix
 
 
 def _load_wordlist_for_mcp(
@@ -826,9 +1209,10 @@ class WorkspaceSessionManager:
             if default_runs_dir is not None
             else os.environ.get(ENV_RUNS_DIR, "runs")
         )
-        # Register the full FamilyWorkspace tool suite statically (including paradigms
-        # & promotion tools, which self-gate cleanly via ToolInputError when inactive;
-        # ask_linguist is omitted because Antigravity chat handles user Q&A natively).
+        # Register the FamilyWorkspace tool suite statically (including paradigms &
+        # promotion tools, which self-gate cleanly via ToolInputError when inactive).
+        # ask_linguist (chat handles user Q&A) and compact_context (Antigravity manages
+        # compaction natively; mcp_server has no compaction loop) are intentionally omitted.
         self.registry: ToolRegistry = default_workspace_tool_registry(
             include_paradigms=True,
             enable_ask_linguist=False,
@@ -836,7 +1220,9 @@ class WorkspaceSessionManager:
         )
         self.session: ActiveWorkspaceSession | None = None
         self._tool_specs_by_name: dict[str, ToolSpec] = {
-            name: self.registry._tools[name] for name in sorted(self.registry._tools)
+            name: self.registry._tools[name]
+            for name in sorted(self.registry._tools)
+            if name not in _MCP_EXCLUDED_WORKSPACE_TOOLS
         }
 
     def workspace_tool_names(self) -> tuple[str, ...]:
@@ -956,7 +1342,7 @@ class WorkspaceSessionManager:
                 types.Tool(
                     name=defn.name,
                     description=_trim_wire_description(defn.description),
-                    input_schema=compact_mcp_tool_schema(defn.parameters),
+                    input_schema=compact_mcp_tool_schema(defn.parameters, tool_name=defn.name),
                     _meta=meta,
                 )
             )
@@ -964,16 +1350,16 @@ class WorkspaceSessionManager:
 
     def get_tool_input_schema(self, name: str) -> Mapping[str, Any] | None:
         if name == "load_wordlist_workspace":
-            return compact_mcp_tool_schema(LoadWordlistWorkspaceArgs.model_json_schema())
+            return compact_mcp_tool_schema(LoadWordlistWorkspaceArgs.model_json_schema(), tool_name=name)
         if name == "export_submission":
-            return compact_mcp_tool_schema(ExportSubmissionArgs.model_json_schema())
+            return compact_mcp_tool_schema(ExportSubmissionArgs.model_json_schema(), tool_name=name)
         if name == "get_workspace_snapshot":
-            return compact_mcp_tool_schema(GetWorkspaceSnapshotArgs.model_json_schema())
+            return compact_mcp_tool_schema(GetWorkspaceSnapshotArgs.model_json_schema(), tool_name=name)
         if name == "get_workspace_diff":
-            return compact_mcp_tool_schema(GetWorkspaceDiffArgs.model_json_schema())
+            return compact_mcp_tool_schema(GetWorkspaceDiffArgs.model_json_schema(), tool_name=name)
         spec = self._tool_specs_by_name.get(name)
         if spec is not None:
-            return compact_mcp_tool_schema(spec.definition().parameters)
+            return compact_mcp_tool_schema(spec.definition().parameters, tool_name=name)
         return None
 
     def _build_checkpoint(self, session: ActiveWorkspaceSession) -> FamilyCheckpoint:
@@ -1420,7 +1806,6 @@ class WorkspaceSessionManager:
         ws = self.session.workspace
         wl = ws.wordlist_input
         board = ws.render_working_board()
-        initial_user_message = _render_mcp_initial_user_message(ws)
         excluded_note = (
             f", auto_excluded_proto_taxa={auto_excluded_proto_taxa}"
             if auto_excluded_proto_taxa
@@ -1459,11 +1844,29 @@ class WorkspaceSessionManager:
         if load_warnings:
             result_payload["warnings"] = load_warnings
 
+        # Keep combined content[0] + content[1] strictly <= MAX_MCP_INLINE_RESPONSE_BYTES
+        # so Antigravity NEVER offloads load_wordlist_workspace to a zero-preview output.txt.
+        meta_json = _compact_json_str(result_payload)
+        meta_bytes = len(meta_json.encode("utf-8"))
+        if meta_bytes > MAX_MCP_INLINE_RESPONSE_BYTES - 2_800:
+            # Compact working_board if it dominates the inline budget (e.g. rich resumed rev)
+            result_payload["working_board"] = {
+                "rev": board.rev,
+                "topology_ascii": board.topology_ascii,
+                "active_focus_node_ids": list(board.active_focus_node_ids),
+                "note": "Call read_working_board() for full Tier A/B tables.",
+            }
+            meta_json = _compact_json_str(result_payload)
+            meta_bytes = len(meta_json.encode("utf-8"))
+
+        grid_budget = max(1_200, MAX_MCP_INLINE_RESPONSE_BYTES - meta_bytes)
+        initial_user_message = _render_mcp_initial_user_message(ws, max_bytes=grid_budget)
+
         return types.CallToolResult(
             content=[
                 types.TextContent(
                     type="text",
-                    text=json.dumps(result_payload, ensure_ascii=False),
+                    text=meta_json,
                 ),
                 types.TextContent(
                     type="text",
@@ -1843,7 +2246,7 @@ class WorkspaceSessionManager:
             content=[
                 types.TextContent(
                     type="text",
-                    text=json.dumps(payload, ensure_ascii=False),
+                    text=compact_mcp_tool_response(name, payload),
                 )
             ],
             structured_content=structured,
@@ -1935,6 +2338,7 @@ __all__ = [
     "GetWorkspaceSnapshotArgs",
     "LoadWordlistWorkspaceArgs",
     "MAX_MCP_INITIAL_MESSAGE_BYTES",
+    "MAX_MCP_INLINE_RESPONSE_BYTES",
     "MCP_APP_MIME_TYPE",
     "SERVER_NAME",
     "SERVER_VERSION",
@@ -1942,6 +2346,7 @@ __all__ = [
     "UI_RESOURCE_URI",
     "WORKSPACE_MUTATING_UI_TOOLS",
     "WorkspaceSessionManager",
+    "compact_mcp_tool_response",
     "compact_mcp_tool_schema",
     "compute_snapshot_diff",
     "create_mcp_server",
