@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "cognate-workspace": {
+    "ws": {
       "command": "/opt/anaconda3/envs/llm_reconstruction/bin/python",
       "args": [
         "-m",
@@ -9,6 +9,48 @@
       "cwd": "${PLUGIN_ROOT}/../../..",
       "env": {
         "PYTHONPATH": "${PLUGIN_ROOT}/../../.."
+      },
+      "tools": {
+        "apply_morpheme_pattern": { "eager": true },
+        "check_loan_stratum": { "eager": true },
+        "commit_node_proto_lexicon": { "eager": true },
+        "compact_context": { "eager": true },
+        "diagnose_root_asymmetries": { "eager": true },
+        "dissolve_clade": { "eager": true },
+        "edit_branch_rules": { "eager": true },
+        "edit_cognate_clusters": { "eager": true },
+        "emend_form_orthography": { "eager": true },
+        "export_submission": { "eager": true },
+        "finalize_reconstruction": { "eager": true },
+        "get_alignments": { "eager": true },
+        "inspect_clade_witnesses": { "eager": true },
+        "inspect_cognate_candidates": { "eager": true },
+        "inspect_paradigms": { "eager": true },
+        "link_semantic_shift": { "eager": true },
+        "load_wordlist_workspace": { "eager": true },
+        "mark_borrowing": { "eager": true },
+        "move_subclade": { "eager": true },
+        "polarize": { "eager": true },
+        "propose_clade": { "eager": true },
+        "query_workspace_ledger": { "eager": true },
+        "read_lexicon_slice": { "eager": true },
+        "read_working_board": { "eager": true },
+        "realign": { "eager": true },
+        "remove_morpheme_pattern": { "eager": true },
+        "reroot_tree": { "eager": true },
+        "revert_orthography_emendation": { "eager": true },
+        "revert_workspace": { "eager": true },
+        "revise_promoted_proto_form": { "eager": true },
+        "segment_morphemes": { "eager": true },
+        "set_board_focus": { "eager": true },
+        "summarize_correspondences": { "eager": true },
+        "survey_node_dossier": { "eager": true },
+        "test_clade_consistency": { "eager": true },
+        "test_proto_assembly": { "eager": true },
+        "test_rule_cascade": { "eager": true },
+        "test_sound_law": { "eager": true },
+        "verify_branch_derivation": { "eager": true },
+        "verify_family_derivation": { "eager": true }
       }
     }
   }

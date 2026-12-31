@@ -4,7 +4,7 @@ Companion Antigravity plugin wrapping the deterministic `FamilyWorkspace` compar
 
 ## Included Components
 
-- **MCP Server (`mcp_config.json` -> `cognate-workspace`)**
+- **MCP Server (`mcp_config.json` -> `ws`)**
   - Spawns `/opt/anaconda3/envs/llm_reconstruction/bin/python -m cognate_reconstruction.mcp_server`.
   - Dynamically registers all `FamilyWorkspace` tools from `default_workspace_tool_registry` preserving exact Pydantic schemas and handler semantics (zero rewritten tool logic).
   - Adds `load_wordlist_workspace` (CLDF, SynthPhylo `solver_input/`, `WordlistInput` JSON, or v4.0 `checkpoint.json` resume), `export_submission` (`synthphylo_submission.json` + `substance_v2_audit.json`), and app-only (`visibility: ["app"]`) `get_workspace_snapshot` + `get_workspace_diff`.

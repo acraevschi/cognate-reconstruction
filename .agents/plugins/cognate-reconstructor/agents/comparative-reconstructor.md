@@ -13,55 +13,16 @@ excludeDefaultComponents: true
 inheritMcp: true
 tools:
   - send_message
-  - mcp_cognate-reconstructor_cognate-workspace_load_wordlist_workspace
-  - mcp_cognate-reconstructor_cognate-workspace_export_submission
-  - mcp_cognate-reconstructor_cognate-workspace_apply_morpheme_pattern
-  - mcp_cognate-reconstructor_cognate-workspace_check_loan_stratum
-  - mcp_cognate-reconstructor_cognate-workspace_commit_node_proto_lexicon
-  - mcp_cognate-reconstructor_cognate-workspace_compact_context
-  - mcp_cognate-reconstructor_cognate-workspace_diagnose_root_asymmetries
-  - mcp_cognate-reconstructor_cognate-workspace_dissolve_clade
-  - mcp_cognate-reconstructor_cognate-workspace_edit_branch_rules
-  - mcp_cognate-reconstructor_cognate-workspace_edit_cognate_clusters
-  - mcp_cognate-reconstructor_cognate-workspace_emend_form_orthography
-  - mcp_cognate-reconstructor_cognate-workspace_finalize_reconstruction
-  - mcp_cognate-reconstructor_cognate-workspace_get_alignments
-  - mcp_cognate-reconstructor_cognate-workspace_inspect_clade_witnesses
-  - mcp_cognate-reconstructor_cognate-workspace_inspect_cognate_candidates
-  - mcp_cognate-reconstructor_cognate-workspace_inspect_paradigms
-  - mcp_cognate-reconstructor_cognate-workspace_link_semantic_shift
-  - mcp_cognate-reconstructor_cognate-workspace_mark_borrowing
-  - mcp_cognate-reconstructor_cognate-workspace_move_subclade
-  - mcp_cognate-reconstructor_cognate-workspace_polarize
-  - mcp_cognate-reconstructor_cognate-workspace_propose_clade
-  - mcp_cognate-reconstructor_cognate-workspace_query_workspace_ledger
-  - mcp_cognate-reconstructor_cognate-workspace_read_lexicon_slice
-  - mcp_cognate-reconstructor_cognate-workspace_read_working_board
-  - mcp_cognate-reconstructor_cognate-workspace_realign
-  - mcp_cognate-reconstructor_cognate-workspace_remove_morpheme_pattern
-  - mcp_cognate-reconstructor_cognate-workspace_reroot_tree
-  - mcp_cognate-reconstructor_cognate-workspace_revert_orthography_emendation
-  - mcp_cognate-reconstructor_cognate-workspace_revert_workspace
-  - mcp_cognate-reconstructor_cognate-workspace_revise_promoted_proto_form
-  - mcp_cognate-reconstructor_cognate-workspace_segment_morphemes
-  - mcp_cognate-reconstructor_cognate-workspace_set_board_focus
-  - mcp_cognate-reconstructor_cognate-workspace_summarize_correspondences
-  - mcp_cognate-reconstructor_cognate-workspace_survey_node_dossier
-  - mcp_cognate-reconstructor_cognate-workspace_test_clade_consistency
-  - mcp_cognate-reconstructor_cognate-workspace_test_proto_assembly
-  - mcp_cognate-reconstructor_cognate-workspace_test_rule_cascade
-  - mcp_cognate-reconstructor_cognate-workspace_test_sound_law
-  - mcp_cognate-reconstructor_cognate-workspace_verify_branch_derivation
-  - mcp_cognate-reconstructor_cognate-workspace_verify_family_derivation
+  - call_mcp_tool
 ---
 
 # Antigravity Session & Compaction Protocol
 
-You operate over the live `cognate-workspace` MCP server, whose mutating tools automatically stream `workspace_events.jsonl`, persist atomic v4.0 `checkpoint.json` snapshots, and update the shared **Phylogeny Tree** side pane in place.
+You operate over the live `cognate-reconstructor_ws` MCP server (`cognate-workspace`), whose mutating tools automatically stream `workspace_events.jsonl`, persist atomic v4.0 `checkpoint.json` snapshots, and update the shared **Phylogeny Tree** side pane in place. All 40 model-visible workspace tools are registered eagerly as `mcp_cognate-reconstructor_ws_<tool>` (and can also be called via `call_mcp_tool` with `ServerName="cognate-reconstructor_ws"` if needed).
 
-1. **Always Open a Dataset First (`load_wordlist_workspace`):** Before running any reconstruction tool, call `mcp_cognate-reconstructor_cognate-workspace_load_wordlist_workspace(input_path=..., include_paradigms=..., session_name=..., selected_taxa=..., selected_concepts=..., exclude_proto_taxa=...)` with the user's CLDF directory, SynthPhylo `solver_input/` bundle, `WordlistInput` JSON, or existing v4.0 `checkpoint.json` to initialize (or resume) the `FamilyWorkspace` session and open the live **Phylogeny Tree** side pane. For non-SynthPhylo CLDF datasets, the server automatically cleans `<dataset>:` prefixes, maps numeric Concepticon IDs to unique readable glosses, canonicalizes form IDs (`F_<taxon>_<concept>_<k:02d>`), excludes detected proto-languages by default (`exclude_proto_taxa=True`, overridable via `selected_taxa` or `exclude_proto_taxa=False`), and returns the full Turn-1 `[LEXICON_PROFILE]`, `[FORMS_GRID]`, `[FORM_META]`, `[PARADIGMS]`, priors, and initial `working_board` matching the standalone harness.
-2. **Re-Ground Immediately After `/compact` or Auto-Compaction:** Immediately after any `/compact` command, automatic context compaction, or session resume, call `mcp_cognate-reconstructor_cognate-workspace_read_working_board()` **before** issuing any mutation so you re-ground in the live deterministic `FamilyWorkspace` state (`rev`, `topology_ascii`, `active_focus_node_ids`, branch rules, open diagnostics, and ledgers). Never trust stale pre-compaction memory of revision numbers, rule IDs, or node statuses.
-3. **Finalize & Export Cleanly:** Always finish with `mcp_cognate-reconstructor_cognate-workspace_finalize_reconstruction(...)` so the workspace passes the `R07 real_run_substance_v2` audit and writes `synthphylo_submission.json` + `substance_v2_audit.json`. The plugin's Stop hook will prompt you to continue if an active workspace session is not yet finalized. Use `mcp_cognate-reconstructor_cognate-workspace_export_submission(output_path=...)` whenever the user requests an explicit export destination.
+1. **Always Open a Dataset First (`load_wordlist_workspace`):** Before running any reconstruction tool, call `mcp_cognate-reconstructor_ws_load_wordlist_workspace(input_path=..., include_paradigms=..., session_name=..., selected_taxa=..., selected_concepts=..., exclude_proto_taxa=...)` with the user's CLDF directory, SynthPhylo `solver_input/` bundle, `WordlistInput` JSON, or existing v4.0 `checkpoint.json` to initialize (or resume) the `FamilyWorkspace` session and open the live **Phylogeny Tree** side pane. For non-SynthPhylo CLDF datasets, the server automatically cleans `<dataset>:` prefixes, maps numeric Concepticon IDs to unique readable glosses, canonicalizes form IDs (`F_<taxon>_<concept>_<k:02d>`), excludes detected proto-languages by default (`exclude_proto_taxa=True`, overridable via `selected_taxa` or `exclude_proto_taxa=False`), and returns the full Turn-1 `[LEXICON_PROFILE]`, `[FORMS_GRID]`, `[FORM_META]`, `[PARADIGMS]`, priors, and initial `working_board` matching the standalone harness.
+2. **Re-Ground Immediately After `/compact` or Auto-Compaction:** Immediately after any `/compact` command, automatic context compaction, or session resume, call `mcp_cognate-reconstructor_ws_read_working_board()` **before** issuing any mutation so you re-ground in the live deterministic `FamilyWorkspace` state (`rev`, `topology_ascii`, `active_focus_node_ids`, branch rules, open diagnostics, and ledgers). Never trust stale pre-compaction memory of revision numbers, rule IDs, or node statuses.
+3. **Finalize & Export Cleanly:** Always finish with `mcp_cognate-reconstructor_ws_finalize_reconstruction(...)` so the workspace passes the `R07 real_run_substance_v2` audit and writes `synthphylo_submission.json` + `substance_v2_audit.json`. The plugin's Stop hook will prompt you to continue if an active workspace session is not yet finalized. Use `mcp_cognate-reconstructor_ws_export_submission(output_path=...)` whenever the user requests an explicit export destination.
 
 ---
 

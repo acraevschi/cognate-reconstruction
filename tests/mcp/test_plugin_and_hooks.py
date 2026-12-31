@@ -161,14 +161,29 @@ def test_mcp_config_json_compliance() -> None:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert "mcpServers" in cfg
     servers = cfg["mcpServers"]
-    assert "cognate-workspace" in servers
-    srv = servers["cognate-workspace"]
+    # Short server key "ws" keeps all mcp_cognate-reconstructor_ws_<tool> names <= 64 chars
+    assert "ws" in servers
+    srv = servers["ws"]
     assert srv["command"] == "/opt/anaconda3/envs/llm_reconstruction/bin/python"
     assert srv["args"] == ["-m", "cognate_reconstruction.mcp_server"]
     # Per build-plugins.md checklist: do not duplicate PLUGIN_ROOT / PLUGIN_DATA in env
     env_map = srv.get("env", {})
     assert "PLUGIN_ROOT" not in env_map
     assert "PLUGIN_DATA" not in env_map
+
+    # Every model-visible tool must be marked eager=true and stay strictly <= 64 chars total
+    mgr = WorkspaceSessionManager()
+    expected_visible = set(mgr.model_visible_tool_names())
+    tools_cfg = srv.get("tools", {})
+    assert set(tools_cfg.keys()) == expected_visible
+    for name in expected_visible:
+        assert tools_cfg[name].get("eager") is True, f"Tool {name} must be eager"
+        full_name = f"mcp_cognate-reconstructor_ws_{name}"
+        assert len(full_name) <= 64, f"MCP tool name exceeds 64-char limit: {full_name} ({len(full_name)})"
+
+    # App-only helpers must NOT be marked eager
+    assert "get_workspace_snapshot" not in tools_cfg
+    assert "get_workspace_diff" not in tools_cfg
 
 
 def test_hooks_json_structure_and_script() -> None:
@@ -205,28 +220,19 @@ def test_comparative_reconstructor_agent_frontmatter_and_tools() -> None:
 
     tools = fm["tools"]
     assert isinstance(tools, list)
+    # Antigravity agent `tools:` allowlists built-in registry tools only (MCP tools come via inheritMcp).
+    # Listing `mcp_*` entries in `tools:` causes `unknown component: tool "mcp_..." not found in registry`.
     assert "send_message" in tools
-
-    # Every MCP tool listed in frontmatter must match Antigravity's plugin-namespaced
-    # tool names (mcp_<plugin>_<server>_<tool>) for all model-visible tools 1-to-1.
-    mgr = WorkspaceSessionManager()
-    expected_mcp_tools = {
-        f"mcp_cognate-reconstructor_cognate-workspace_{name}"
-        for name in mgr.model_visible_tool_names()
-    }
-    listed_mcp_tools = {
-        t
-        for t in tools
-        if t.startswith("mcp_cognate-reconstructor_cognate-workspace_")
-    }
-    assert listed_mcp_tools == expected_mcp_tools
-    assert not any(t.startswith("mcp_cognate-workspace_") for t in tools)
-
-    # App-only helpers must NOT be listed in agent frontmatter
-    assert "mcp_cognate-reconstructor_cognate-workspace_get_workspace_snapshot" not in tools
-    assert "mcp_cognate-reconstructor_cognate-workspace_get_workspace_diff" not in tools
+    assert "call_mcp_tool" in tools
+    assert not any(t.startswith("mcp_") for t in tools)
+    # Strict blind zero-leakage isolation: no built-in filesystem or shell tools!
+    for forbidden_builtin in ("read_file", "write_file", "edit_file", "run_command", "search_web"):
+        assert forbidden_builtin not in tools
 
     # Prompt instructions must cover load_wordlist_workspace, /compact -> read_working_board, and core playbook
+    assert "mcp_cognate-reconstructor_ws_load_wordlist_workspace" in body
+    assert "mcp_cognate-reconstructor_ws_read_working_board" in body
+    assert "mcp_cognate-reconstructor_ws_finalize_reconstruction" in body
     assert "load_wordlist_workspace" in body
     assert "/compact" in body
     assert "read_working_board" in body
