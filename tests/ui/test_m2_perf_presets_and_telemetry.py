@@ -54,10 +54,9 @@ from cognate_reconstruction.workspace.topology import propose_clade
 BASE_URL = "http://127.0.0.1:8765"
 TOKEN = "test-m2-backend-fix-token-0123456789abcdef"
 HEADERS = {"X-Workbench-Token": TOKEN}
-REAL_ABVD_DIR = Path("/Users/acraev/Work/cognate-reconstruction/data/lexibank/abvd")
-REAL_NELEX_DIR = Path(
-    "/Users/acraev/Work/cognate-reconstruction/data/lexibank/northeuralex"
-)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+REAL_ABVD_DIR = _REPO_ROOT / "data" / "lexibank" / "abvd"
+REAL_NELEX_DIR = _REPO_ROOT / "data" / "lexibank" / "northeuralex"
 
 
 def _make_wordlist(dataset_id: str = "m2_fam", n_taxa: int = 4, n_concepts: int = 10) -> WordlistInput:

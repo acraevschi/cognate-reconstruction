@@ -1017,7 +1017,7 @@ def test_real_davletshinaztecan_mcp_parity_readonly(tmp_path: Path) -> None:
     """Read-only integration test against real Lexibank davletshinaztecan (when present)."""
     import re
 
-    real_ds = Path("/Users/acraev/Work/cognate-reconstruction/data/lexibank/davletshinaztecan")
+    real_ds = Path(__file__).resolve().parents[2] / "data" / "lexibank" / "davletshinaztecan"
     if not real_ds.is_dir():
         pytest.skip("Real Lexibank davletshinaztecan dataset not present on disk")
 

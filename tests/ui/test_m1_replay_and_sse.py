@@ -44,8 +44,11 @@ from cognate_reconstruction.workspace.contact import mark_borrowing
 from cognate_reconstruction.workspace.state import FamilyWorkspace
 from cognate_reconstruction.workspace.topology import propose_clade, revert_workspace
 
-REAL_ENGLISH_RUN = Path(
-    "/Users/acraev/Work/cognate-reconstruction/runs/bench_muse_real_proto_300k/run1_real_proto_english_8l"
+REAL_ENGLISH_RUN = (
+    Path(__file__).resolve().parents[2]
+    / "runs"
+    / "bench_muse_real_proto_300k"
+    / "run1_real_proto_english_8l"
 )
 BASE_URL = "http://127.0.0.1:8765"
 TOKEN = "test-replay-token-0123456789abcdef"

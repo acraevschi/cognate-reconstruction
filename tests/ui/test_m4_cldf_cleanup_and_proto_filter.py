@@ -39,8 +39,8 @@ from cognate_reconstruction.workspace.state import FamilyWorkspace
 BASE_URL = "http://127.0.0.1:8765"
 TOKEN = "test-m4-cldf-cleanup-token-0123456789abcdef"
 HEADERS = {"X-Workbench-Token": TOKEN}
-REAL_AZTECAN_DIR = Path(
-    "/Users/acraev/Work/cognate-reconstruction/data/lexibank/davletshinaztecan"
+REAL_AZTECAN_DIR = (
+    Path(__file__).resolve().parents[2] / "data" / "lexibank" / "davletshinaztecan"
 )
 
 

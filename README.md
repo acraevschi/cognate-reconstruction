@@ -1,21 +1,98 @@
 # Cognate Reconstruction Harness
 
-An experimental workbench for LLM-assisted historical language reconstruction.
-The model proposes linguistic hypotheses; deterministic tools expose evidence,
-validate commitments, assemble candidate proto-forms, and preserve an audit trail.
+A deterministic historical-linguistics workbench and agent harness for
+LLM-assisted phylogenetic tree, sound-change chronology, borrowing, and
+proto-lexicon reconstruction. The model proposes linguistic hypotheses through
+strict Pydantic-validated tools; deterministic Python engines expose alignment
+and correspondence evidence, verify forward sound-change derivations, assemble
+proto-forms, checkpoint/revert workspace state, and emit replayable JSONL audit
+trails.
 
-**Status, 2026-12-04:** post-review diagnostics (`R01`–`R07`), Part 1 Audit
-Stabilization (Stages 1 & 2), and post-Part-1 live real-family validation
-(`B10b` on `gemini/gemini-3.8-flash`: `10/10` nodes committed without fallback,
-`0/1,803` positive `log_score`s, `0` invalid proto-symbol defects — Polynesian
-`7/7` at `30/46` top / `34/46` beam exact and `R06` `0.7828`, Burmish `3/3`
-with `2/54` full-symbol beam exact, `11/54` top / `17/54` beam
-`suprasegmental-stripped-v1`, and `R06` `0.5841` / 2-pass `0.5987`) are
-complete. See [current state](docs/current_state.md) for current metrics,
-digests, and active limitations.
+## Key Capabilities
+
+- **Blind Joint Phylogeny & Comparative Reconstruction (`FamilyWorkspace`)**
+  ([workspace/](cognate_reconstruction/workspace/),
+  [family_orchestrator.py](cognate_reconstruction/agent/family_orchestrator.py),
+  [forward_engine.py](cognate_reconstruction/rules/forward_engine.py)):
+  Starts from an ungrouped flat polytomy (`Root`) over attested wordlists
+  (CLDF, SynthPhylo `solver_input/`, or `WordlistInput` JSON, with optional
+  inflectional paradigms) and jointly infers subgroups, merger-asymmetry
+  rooting, ordered 10-operation segmental/prosodic/tonal sound-change cascades,
+  borrowing strata, semantic shifts, morphological patterns, and ancestral
+  proto-lexicons — gated by deterministic forward verification and the `R07`
+  substance critic ([substance_critic.py](cognate_reconstruction/evaluation/substance_critic.py)).
+- **Context Compaction, Reversible Checkpoints & Replayable Audit Logs**
+  ([compaction.py](cognate_reconstruction/agent/compaction.py),
+  [checkpoint.py](cognate_reconstruction/traversal/checkpoint.py),
+  [events.py](cognate_reconstruction/hitl/events.py)):
+  Every mutating tool call advances a monotonic workspace revision (`rev`),
+  supports clean rollback (`revert_workspace` / `dissolve_clade`), atomically
+  persists v4.0 `checkpoint.json` snapshots for in-place resume, and streams
+  replayable `workspace_events.jsonl` logs. Long multi-turn sessions compact
+  older conversation history into a structured `CompactionNotebook` while
+  preserving 100% of active `FamilyWorkspace` state and the live `WorkingBoard`.
+- **Stdio MCP Server (`cognate_reconstruction.mcp_server`)**
+  ([mcp_server.py](cognate_reconstruction/mcp_server.py)):
+  Thin stdio MCP server dynamically wrapping `default_workspace_tool_registry`
+  with zero duplicated tool logic — exposing **39 model-visible
+  Pydantic-validated typed tools** (plus 2 app-only UI snapshot/diff helpers =
+  41 total), deterministic inline response compaction (`<= 8.8 KB`), atomic
+  v4.0 checkpointing, and full `workspace_events.jsonl` replay parity with the
+  standalone CLI and web workbench.
+- **Installable Custom Agent Plugin & Live Side-Pane Phylogeny UI**
+  ([.agents/plugins/cognate-reconstructor/](.agents/plugins/cognate-reconstructor/README.md)):
+  Packages the stdio MCP server (`mcp_config.json`), a strictly isolated blind
+  custom agent (`agents/comparative-reconstructor.md` with
+  `excludeDefaultComponents: true` so held-out files on disk are never
+  reachable), a finalization `Stop` hook (`scripts/stop_hook.py`), and a live
+  interactive **MCP App side-pane UI** (`ui://cognate-workspace/tree.html`,
+  bundled in [tree.html](cognate_reconstruction/mcp_app_static/tree.html) from
+  [frontend/](frontend/)). As the model builds clades, sound laws,
+  proto-lexicons, and borrowing arcs, the tree updates live and clicking any
+  node, branch, rule, or borrowing injects structured linguistic context back
+  into the model via `updateModelContext`.
+- **Standalone Web Workbench UI (`cognate-reconstruct ui`)**
+  ([ui/](cognate_reconstruction/ui/), [frontend/](frontend/),
+  [hitl/](cognate_reconstruction/hitl/)):
+  Local FastAPI + SSE server and React/TypeScript workbench featuring CLDF +
+  `paradigms.csv` upload/inspection, live provider discovery (OpenAI,
+  Anthropic, Gemini, LM Studio, Unsloth Studio), live cladogram & rule-tick
+  visualization, timeline revision scrubbing, human-in-the-loop mid-run steering,
+  and one-click resume from crashed or paused checkpoints.
+
+## Quickstart
+
+Python 3.11+ is required (existing local conda environment: `llm_reconstruction`).
+
+```bash
+# Core harness (blind-workspace & post-order CLI)
+pip install -e ".[agent]"
+python -m cognate_reconstruction.cli --help
+
+# Standalone web workbench UI (FastAPI + SSE + bundled React frontend)
+pip install -e ".[agent,ui]"
+python -m cognate_reconstruction.cli ui --runs-dir runs --datasets-dir data
+
+# Stdio MCP server (used directly or via .agents/plugins/cognate-reconstructor/)
+pip install -e ".[mcp]"
+python -m cognate_reconstruction.mcp_server
+```
+
+To use the installable Antigravity plugin and live side-pane Phylogeny Tree MCP
+App (`ui://cognate-workspace/tree.html`), see
+[.agents/plugins/cognate-reconstructor/README.md](.agents/plugins/cognate-reconstructor/README.md).
+To rebuild the frontend bundles from TypeScript/React sources:
+
+```bash
+pnpm --dir frontend install
+pnpm --dir frontend run build                                         # Standalone UI -> cognate_reconstruction/ui/static/
+pnpm --dir frontend exec vite build --config vite.mcp-app.config.ts   # MCP App -> cognate_reconstruction/mcp_app_static/tree.html
+```
 
 ## Start here
 
+- [Plugin & MCP App guide](.agents/plugins/cognate-reconstructor/README.md):
+  stdio MCP server, isolated custom agent, `Stop` hook, and side-pane tree UI.
 - [Current state](docs/current_state.md): implemented architecture, latest
   benchmark and audit results, known limitations, and superseded decisions.
 - [Research plan](docs/research_plan.md): completed phases, next priorities, and
@@ -27,25 +104,35 @@ digests, and active limitations.
 
 ## How it works
 
-1. Supply tokenized lexicons and a classification tree in Newick. CLDF ingestion
-   retains source identity, cognacy memberships, partial slices, and provenance.
-2. The harness traverses every internal node in post-order, preserving polytomies.
-3. A node session examines its direct children and available evidence. Children
-   may themselves be reconstructed candidate beams, not observed languages.
-4. The model tests and commits either an ordered, child-scoped rewrite cascade
-   or a proto-inventory mapping correspondence patterns to proto-segments.
-5. Deterministic code executes the commitment, builds the parent beam, records
-   diagnostics and trajectories, and checkpoints completed nodes.
+The harness supports two execution modes sharing the same deterministic
+alignment, phonology, and evaluation core:
 
-Both commitment types remain supported. Inventories assemble a form across
-aligned children; cascades transform each child's string. Rules can replace
-segments with new symbols: inventories do not have an exclusive ability to emit
-unattested proto-segments. Neither representation guarantees linguistic truth.
+- **Blind joint `FamilyWorkspace` mode (`infer --mode blind-workspace`, MCP server, Web UI):**
+  Begins from an ungrouped polytomy of attested varieties and lets the model
+  interleave topology proposals (`propose_clade`, `move_subclade`,
+  `dissolve_clade`, `reroot_tree`), ordered branch sound laws
+  (`test_sound_law`, `test_rule_cascade`, `edit_branch_rules`), contact/loan
+  stratification (`check_loan_stratum`, `mark_borrowing`), semantic shifts,
+  morpheme segmentation, proto-lexicon assembly (`test_proto_assembly`,
+  `commit_node_proto_lexicon`), and full-tree verification
+  (`verify_family_derivation`, `finalize_reconstruction`).
+- **Fixed-tree post-order node mode (`infer`):**
+  1. Supply tokenized lexicons and a classification tree in Newick. CLDF
+     ingestion retains source identity, cognacy memberships, partial slices,
+     and provenance.
+  2. The harness traverses every internal node in post-order, preserving
+     polytomies.
+  3. Each node session examines its direct children (observed languages or
+     reconstructed candidate beams) and commits either an ordered rewrite
+     cascade or a proto-inventory mapping correspondence patterns to
+     proto-segments.
+  4. Deterministic code executes the commitment, builds the parent beam,
+     records diagnostics and trajectories, and checkpoints completed nodes.
 
 Historical targets are withheld evaluation data; anchors are explicitly visible
-supplementary evidence with a declared policy. A supplied classification is
-recommended; lexical tree induction is exploratory. A failed node may receive an
-explicit identity fallback, which must be distinguished from a model commitment.
+supplementary evidence with a declared policy. A failed node in fixed-tree mode
+may receive an explicit identity fallback, which is always distinguished from a
+model commitment.
 
 ## Highlight evaluation metric (blind joint reconstruction)
 
@@ -119,7 +206,9 @@ and the regime-invariant `blind_observed__with_outgroups` oracle:
 | [Real-family benchmarks](docs/research/real_family_benchmarks.md) | Full-tree Burmish & Polynesian progression (`B01`–`B10b`) |
 | [Report, reject, or score](docs/report_reject_or_score.md) | Separate mechanical validity, workflow quality, and linguistic judgment |
 | [Operator skill](skills/run-cognate-reconstruction/SKILL.md) | Operational recipes for smokes, triage, and offline audit probes |
-| [Runtime system prompt](cognate_reconstruction/agent/prompts/system_prompt.md) | Packaged core model instructions |
+| [Blind workspace prompt](cognate_reconstruction/agent/prompts/family_workspace_prompt.md) | Packaged joint phylogeny + comparative-method system instructions |
+| [Plugin & MCP App guide](.agents/plugins/cognate-reconstructor/README.md) | Installable custom agent, stdio MCP config, Stop hook, and tree side-pane |
+| [Runtime system prompt](cognate_reconstruction/agent/prompts/system_prompt.md) | Packaged fixed-tree node-mode model instructions |
 | [Stored-hypothesis addendum](cognate_reconstruction/agent/prompts/stored_hypothesis.md) | Incremental `base_hypothesis_id` patching, conditioning, and class workflow |
 | [Inventory design archive](docs/proto_inventory_design.md) | Frozen 2026-08 design and experiment notebook; not the active queue |
 | [Shared-innovation proposal](docs/history/shared_innovation_note.md) | Deferred historical report design, not an implemented feature |
@@ -130,21 +219,33 @@ and the regime-invariant `blind_observed__with_outgroups` oracle:
 ```text
 cognate_reconstruction/
   cli.py, inspect_run.py, visualize_run.py   CLI entrypoints, text/JSON inspection, HTML viewer
-  schemas/       strict serialized contracts
-  ingestion/     JSON/CLDF, provenance, tree preparation
-  tree/          minimal Newick tree model and native n-ary traversal
-  alignment/     LingPy alignment, correspondences, units-v2, environments
-  rules/         literal DSL parser, execution, contrast diagnostics
-  traversal/     tree walk, beams, inventory assembly, checkpoints
-  agent/         provider adapters, typed tools, orchestrator, trajectories
-  evaluation/    exact/graded scoring, R06 forward prediction, R07 critic
-  benchmarks/    benchmark builder and repeated-run aggregation
-  synthesis/     synthetic families and answer-key scoring
-benchmarks/      published and synthetic definitions
-examples/        fixtures, trees, sampling and price-table configurations
-skills/          operator instructions and driver
-tests/workbench/ supported product tests
-tools/           offline research, ceiling, and audit probes
+  mcp_server.py       stdio MCP server (39 model-visible + 2 app-only tools) & MCP App host
+  mcp_app_static/     single-file side-pane Phylogeny Tree MCP App bundle (tree.html)
+  ui/                 FastAPI + SSE standalone workbench backend, dataset/provider APIs, replay
+  hitl/               workspace event bus (workspace_events.jsonl), UI traces, mid-run steering
+  workspace/          FamilyWorkspace state, topology mutations, cognacy, contact/loan strata
+  schemas/            strict Pydantic serialized contracts (WordlistInput, workspace, ingestion)
+  ingestion/          JSON/CLDF/SynthPhylo loaders, paradigm ingestion, provenance
+  tree/               minimal Newick tree model and native n-ary traversal
+  alignment/          LingPy alignment, correspondences, units-v2/v3, environments
+  phonology/          conservatism, tonal/prosodic profiles, natural classes
+  rules/              10-op forward sound-change engine, literal DSL parser, contrast diagnostics
+  forward/            forward branch & family derivation verifier
+  traversal/          tree walk, beams, inventory assembly, v4.0 atomic checkpoints
+  agent/              provider adapters, typed tools, orchestrators, context compaction
+  evaluation/         exact/graded scoring, SynthPhylo CRS/gRF-Sim, R06 forward, R07 critic
+  benchmarks/         benchmark builder and repeated-run aggregation
+  synthesis/          synthetic families and answer-key scoring
+frontend/             React + TypeScript + Tailwind v4 UI & MCP App source (Vite + Vitest)
+.agents/plugins/      installable Antigravity plugin (agent, mcp_config.json, Stop hook, logo)
+benchmarks/           published and synthetic definitions
+examples/             fixtures, trees, sampling and price-table configurations
+skills/               operator instructions and driver
+tests/
+  workbench/          core harness, phonology, evaluation, and protocol test suites
+  mcp/                stdio MCP server, schema/size budgets, plugin manifest & Stop hook tests
+  ui/                 FastAPI + SSE, replay, resume, CLDF cleanup, and security tests
+tools/                offline research, ceiling, and audit probes
 ```
 
 `runs/` and local corpus checkouts under `data/` are ignored. Never commit keys,
@@ -158,6 +259,7 @@ Python 3.11+; the existing local environment is `llm_reconstruction`.
 ```bash
 conda run -n llm_reconstruction python -m cognate_reconstruction.cli --help
 conda run -n llm_reconstruction python -m pytest -q -k 'not local_run_artifacts'
+pnpm --dir frontend test -- --run
 ```
 
 For a new environment, see `environment.yml` and `make install`. Do not rebuild a

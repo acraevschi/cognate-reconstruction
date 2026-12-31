@@ -5,9 +5,9 @@ Companion Antigravity plugin wrapping the deterministic `FamilyWorkspace` compar
 ## Included Components
 
 - **MCP Server (`mcp_config.json` -> `ws`)**
-  - Spawns `/opt/anaconda3/envs/llm_reconstruction/bin/python -m cognate_reconstruction.mcp_server`.
-  - Dynamically registers all `FamilyWorkspace` tools from `default_workspace_tool_registry` preserving exact Pydantic schemas and handler semantics (zero rewritten tool logic).
-  - Adds `load_wordlist_workspace` (CLDF, SynthPhylo `solver_input/`, `WordlistInput` JSON, or v4.0 `checkpoint.json` resume), `export_submission` (`synthphylo_submission.json` + `substance_v2_audit.json`), and app-only (`visibility: ["app"]`) `get_workspace_snapshot` + `get_workspace_diff`.
+  - Spawns `python -m cognate_reconstruction.mcp_server` (configured for the `llm_reconstruction` conda environment by default; update `command` in `mcp_config.json` and `hooks.json` to any Python 3.11+ interpreter with `pip install -e ".[mcp]"`).
+  - Dynamically registers **39 model-visible Pydantic-validated `FamilyWorkspace` tools** from `default_workspace_tool_registry` (plus 2 app-only UI snapshot/diff tools = 41 total) preserving exact schemas and handler semantics (zero rewritten tool logic).
+  - Adds `load_wordlist_workspace` (CLDF, SynthPhylo `solver_input/`, `WordlistInput` JSON, or v4.0 `checkpoint.json` resume), `export_submission` (`synthphylo_submission.json` + `substance_v2_audit.json`), deterministic `<= 8.8 KB` inline response compaction, and app-only (`visibility: ["app"]`) `get_workspace_snapshot` + `get_workspace_diff`.
   - Streams `workspace_events.jsonl` and atomically writes v4.0 `checkpoint.json` into `<runs_dir>/<session_id>/` on load and every workspace mutation so every Antigravity session is 100% replayable in the standalone web workbench.
 - **Interactive Side-Pane MCP App (`ui://cognate-workspace/tree.html`)**
   - Single-file HTML bundle (`text/html;profile=mcp-app`) mounted into one shared `aux_pane` tab (`tabKey: "resourceUri"`, title `"Phylogeny Tree"`) that updates live on every mutating workspace tool call.
