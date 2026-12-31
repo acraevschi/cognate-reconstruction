@@ -447,3 +447,54 @@ def test_stop_hook_integration_with_workspace_session_manager(tmp_path: Path) ->
     )
     assert rc == 0
     assert out == {}
+
+
+def test_stop_hook_scopes_strictly_to_conversations_using_cognate_tools(tmp_path: Path) -> None:
+    """Unrelated coding chats must NOT be blocked while a parallel reconstruction runs."""
+    status_file = tmp_path / "status_scoped.json"
+    status_file.write_text(
+        json.dumps({"active": True, "session_id": "s_live", "rev": 2, "finalized": False}),
+        encoding="utf-8",
+    )
+    env = {ENV_STATUS_FILE: str(status_file)}
+
+    # Unrelated conversation transcript (even if it mentions cognate-reconstructor in prose/shell)
+    coding_transcript = tmp_path / "coding_transcript.jsonl"
+    coding_transcript.write_text(
+        json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command"}], "content": "Checked cognate-reconstructor_ws"}) + "\n",
+        encoding="utf-8",
+    )
+    rc, out = _run_stop_hook(
+        {
+            "hookEventName": "Stop",
+            "continuationActive": False,
+            "terminationReason": "NO_TOOL_CALL",
+            "cwd": str(tmp_path),
+            "transcriptPath": str(coding_transcript),
+        },
+        env_overrides=env,
+    )
+    assert rc == 0
+    assert out == {}
+
+    # Owning reconstruction conversation transcript with actual cognate MCP tool call -> continues
+    recon_transcript = tmp_path / "recon_transcript.jsonl"
+    recon_transcript.write_text(
+        json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "mcp_cognate-reconstructor_ws_load_wordlist_workspace"}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    rc2, out2 = _run_stop_hook(
+        {
+            "hookEventName": "Stop",
+            "continuationActive": False,
+            "terminationReason": "NO_TOOL_CALL",
+            "cwd": str(tmp_path),
+            "transcriptPath": str(recon_transcript),
+        },
+        env_overrides=env,
+    )
+    assert rc2 == 0
+    assert out2["decision"] == "continue"

@@ -83,6 +83,54 @@ def _checkpoint_is_finalized(checkpoint_path: str | None) -> bool:
     return False
 
 
+def _conversation_used_cognate_workspace(payload: dict[str, Any]) -> bool:
+    """Return True iff this conversation invoked cognate-reconstructor MCP workspace tools.
+
+    Prevents the plugin's global Stop hook from blocking unrelated coding conversations
+    when a comparative-reconstructor run is actively in progress in another chat.
+    When ``transcriptPath`` is omitted (e.g. minimal unit-test payloads), returns True.
+    """
+    raw_path = payload.get("transcriptPath")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return True
+    transcript = Path(raw_path.strip()).expanduser()
+    if not transcript.is_file():
+        return False
+    try:
+        with transcript.open("r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                if "cognate-reconstructor" not in line and "load_wordlist_workspace" not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                tool_calls = entry.get("tool_calls")
+                if not isinstance(tool_calls, list):
+                    continue
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("name") or "")
+                    if (
+                        tname.startswith("mcp_cognate-reconstructor_")
+                        or tname == "load_wordlist_workspace"
+                        or tname.endswith("_load_wordlist_workspace")
+                    ):
+                        return True
+                    if tname == "call_mcp_tool":
+                        args = tc.get("arguments")
+                        if isinstance(args, dict) and str(args.get("ServerName") or "").startswith(
+                            "cognate-reconstructor"
+                        ):
+                            return True
+    except OSError:
+        return False
+    return False
+
+
 def evaluate_stop_hook(payload: dict[str, Any]) -> dict[str, Any]:
     """Compute the strict protojson Stop hook response for ``payload``."""
     if bool(payload.get("continuationActive", False)):
@@ -90,6 +138,9 @@ def evaluate_stop_hook(payload: dict[str, Any]) -> dict[str, Any]:
 
     termination_reason = str(payload.get("terminationReason") or "").strip()
     if termination_reason not in _NORMAL_TERMINATION_REASONS:
+        return {}
+
+    if not _conversation_used_cognate_workspace(payload):
         return {}
 
     status_data: dict[str, Any] | None = None
