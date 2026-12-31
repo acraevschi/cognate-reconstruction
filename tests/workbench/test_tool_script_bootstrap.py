@@ -20,10 +20,8 @@ TOOLS = REPO_ROOT / "tools"
 
 BOOTSTRAPPED_SCRIPTS = (
     "oracle_ceiling.py",
-    "tiebreak_probe.py",
-    "correspondence_inventory.py",
-    "branch_recoverability.py",
-    "outgroup_probe.py",
+    "evaluate_synthphylo_run.py",
+    "real_family_benchmark_probe.py",
 )
 
 

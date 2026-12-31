@@ -21,11 +21,10 @@ Polynesian (`B10b`: `10/10` internal nodes committed without fallback).
 This file summarizes currently implemented behavior, active contracts, canonical digests, latest
 empirical results, and standing design decisions. CLI and schema behavior is ultimately verified
 in code. Where a local `docs/session_handoff.md` exists, consult it for active in-session
-operational status. [Proto-Inventory Design](proto_inventory_design.md) is a **frozen historical
-archive**: its original approvals, stop conditions, and "not implemented" notes are dated
-claims, not active instructions. The September 2026 research plan supersedes legacy prompt
-numbering (`01`–`14`), rule-cascade deletion, mandatory 5-seed sweeps, monotonic test-count
-rules, and universal non-overlapping-spread verdicts.
+operational status. Earlier design notebooks (such as `docs/proto_inventory_design.md`)
+and completed `R01`–`R07` study notes are archived in git history. The September 2026 research
+plan supersedes legacy prompt numbering (`01`–`14`), rule-cascade deletion, mandatory 5-seed
+sweeps, monotonic test-count rules, and universal non-overlapping-spread verdicts.
 
 | Document | Scope |
 | --- | --- |
@@ -37,19 +36,12 @@ rules, and universal non-overlapping-spread verdicts.
 | [experiment_policy.md](experiment_policy.md) | Testing discipline, spend ceilings, and serial paid-run rules |
 | [research_plan.md](research_plan.md) | Active work packages, gates, and research dependencies |
 | [report_reject_or_score.md](report_reject_or_score.md) | Criteria for rejecting vs. scoring malformed or partial runs |
-| [proto_inventory_design.md](proto_inventory_design.md) | **Frozen archive** — original proto-inventory design notebook |
 | [research/README.md](research/README.md) | Index of tracked research contracts and consolidated reports |
 | [research/evaluation_contract.md](research/evaluation_contract.md) | `task02-v1` scoring contract, proxy annotations, and sweep views |
 | [research/evidence_contract.md](research/evidence_contract.md) | `units-v2` morpheme/alignment contract and `independent-etyma-v1` counts |
 | [research/protocol_revision.md](research/protocol_revision.md) | Protocol design, `stored-hypothesis` handles, and schema evolution |
 | [research/provider_recovery.md](research/provider_recovery.md) | `operational-retry-v1` error taxonomy, journaling, and safe resume |
-| [research/model_diagnostics_r01_r04.md](research/model_diagnostics_r01_r04.md) | Consolidated `R01`–`R04` contract repairs and Stage A/B/C diagnostics |
-| [research/propagation_robustness_study.md](research/propagation_robustness_study.md) | `R05` two-level propagation, tie retention, and provenance study |
-| [research/forward_prediction_feasibility.md](research/forward_prediction_feasibility.md) | `R06` masked-daughter forward prediction and corpus B-Cubed |
-| [research/hypothesis_criticism_feasibility.md](research/hypothesis_criticism_feasibility.md) | `R07` source-linked deterministic and LLM hypothesis critic study |
 | [research/real_family_benchmarks.md](research/real_family_benchmarks.md) | Consolidated `B01`–`B10b` live Burmish/Polynesian benchmarks & replays |
-| [history/shared_innovation_note.md](history/shared_innovation_note.md) | Deferred design note on cross-node shared-innovation evidence |
-| [history/migration_from_llm_cognate_reflexes.md](history/migration_from_llm_cognate_reflexes.md) | Historical migration record from `llm_cognate_reflexes` |
 
 ---
 
@@ -209,9 +201,8 @@ rules, and universal non-overlapping-spread verdicts.
 
 ## 4. Latest Empirical Results
 
-Full chronological benchmark and diagnostic results live in
-[real_family_benchmarks.md](research/real_family_benchmarks.md) (`B01`–`B10b`) and
-[model_diagnostics_r01_r04.md](research/model_diagnostics_r01_r04.md) (`R01`–`R04`).
+Full chronological benchmark results live in
+[real_family_benchmarks.md](research/real_family_benchmarks.md) (`B01`–`B10b`; earlier `R01`–`R04` notes are archived in git history).
 
 ### `B10b` Live Post-Part-1 Benchmarks vs. `B09` (`gemini/gemini-3.8-flash`)
 
@@ -305,8 +296,8 @@ quoting them.
    repetition only and can score high despite cross-word contradictions; cross-lexicon contrast
    consistency up to symbol relabelling is measured by the implemented `R06` corpus-wide aligned
    B-Cubed and Stage 2 2-pass `relabel_invariant_corpus_bcubed_f1` (top-1 and beam-best).
-9. **Deferred shared-innovation reports & read-only critic.** The cross-node proposal in
-   [shared_innovation_note.md](history/shared_innovation_note.md) remains unimplemented (an
+9. **Deferred shared-innovation reports & read-only critic.** The earlier cross-node
+   shared-innovation proposal (archived in git history) remains unimplemented (an
    inverse rule alone does not establish a historically shared innovation). Offline
    `r07-critic-v1` defaults to `deterministic_full`; the optional LLM critic stays strictly
    read-only and is never wired into an autonomous repair loop.

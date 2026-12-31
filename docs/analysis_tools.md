@@ -234,52 +234,23 @@ branch. On Polynesian (46 concepts):
 | `--method cascade --oracle contextual` | 40/46 | 5 (`1212, 1217, 1408, 1439, 1443`) | 1 (`778`) |
 
 The cascade lists are not nested because `--oracle contextual` maximizes exact
-count per branch rather than per concept. Read this table alongside
-`assembly_ceiling.py` and [proto-inventory design](proto_inventory_design.md)
-§7.4.
-
-### `identity_commit_probe.py` — verbatim-copy audit and selection baselines
-
-Audits completed runs for verbatim leaf copies and reconstructed-child copies
-(`--threshold` relaxes verbatim equality; `--json` emits per-node rows). It
-reports only and must never be used to filter scored runs:
-
-```bash
-python tools/identity_commit_probe.py polynesian --baseline
-python tools/identity_commit_probe.py burmish runs/sweeps/burmish-run
-```
-
-With `--baseline`, it computes the benchmark's two structural copy bars directly
-from the payload (no model run required) — **copy one whole daughter** vs.
-**best attested daughter form per concept** (an answer-key selection diagnostic):
-
-| Gold node | Copy one daughter | Best form per concept (selection bar) | Selection-bar mean NED | Stage 2 `assembly` oracle (outside bar) |
-| --- | --- | --- | --- | --- |
-| `proto_polynesian` | 0.587 (East Futuna) | **0.826** (38/46) | 0.045 | 41/46 (**3** outside: `1028, 1239, 1439`) |
-| `synthetic_hard:proto` | 0.560 | **0.840** (21/25) | 0.038 | 25/25 (**4** outside) |
-| `synthetic_hard:west` / `east` | 0.880 | **1.000** (25/25) | 0.000 | 25/25 / 22/25 (**0** outside) |
-| `burmish:proto_burmish` | 0.000 | **0.000** (0/54) | 0.604 | 49/54 (**49** outside) |
-| `burmish:burmic` | 0.000 | **0.000** (0/37) | 0.559 | 27/37 (**27** outside) |
-
-`selection_reachable` in `oracle_ceiling.py` and `best_form_baseline` here are
-independent implementations that agree on every row. On Burmish, every exact hit
-necessarily lies outside literal selection; on `synthetic_hard:west`/`east`,
-every gold form is already daughter-attested.
+count per branch rather than per concept.
 
 ## Evaluation, benchmark, and diagnostic scripts
 
-Beyond the seven core probes above, `tools/` contains 15 specialized offline
-evaluators, drivers, and contract probes:
+Active offline evaluators, drivers, and contract probes in `tools/`:
 
 ### Evaluation & auditing
 
-- **`evaluate_run.py`** — Read-only `task02-v1` evaluator for finished and
-  abandoned run directories (intended-set denominators, direct/descendant
-  fallback and missing-output labels, graded metrics, `suprasegmental_stripped`
-  diagnostics).
+- **`evaluate_synthphylo_run.py`** — Primary `synthphylo-eval-v2.1` evaluator
+  for blind joint `FamilyWorkspace` runs (`CRS`, Observable `gRF-Sim`,
+  `SetCons`, coalesced rule F1, and held-out `truth/` comparison).
+- **`evaluate_run.py`** — Read-only `task02-v1` evaluator for fixed-tree
+  finished and abandoned run directories (intended-set denominators, graded
+  metrics, `suprasegmental_stripped` diagnostics).
 - **`hypothesis_critic_probe.py`** — `R07` source-linked hypothesis critic
-  driver and corpus evaluator (`benchmarks/diagnostic/r07-hypothesis-critic-v1.json`,
-  tiered hard defects vs. non-blocking `advisory_warnings`).
+  driver, corpus evaluator (`benchmarks/diagnostic/r07-hypothesis-critic-v1.json`),
+  and `audit-run` CLI wrapper over `evaluation.critic.audit_run_directory`.
 - **`forward_prediction_probe.py`** — `R06` offline masked-daughter
   forward-prediction feasibility probe (`benchmarks/diagnostic/forward-prediction-v1.json`,
   corpus-wide and 2-pass `relabel_invariant_corpus_bcubed_f1`).
@@ -292,56 +263,35 @@ evaluators, drivers, and contract probes:
   counterfactual beam replays (including `b09_cladistic_tie`).
 - **`experiment_batch.py`** — Serial experiment launcher enforcing a
   whole-batch cost/time/turn resource ledger across multiple arms.
-- **`build_polynesian_benchmark.py`** — Thin compatibility wrapper around
-  `cognate-reconstruct build-benchmark --name polynesian`.
 
 ### Diagnostic & contract probes
 
-- **`diagnostic_suite.py`** — Generates `task02-v1` synthetic diagnostic cases
-  (`benchmarks/diagnostic/synthetic-diagnostic-suite-v1.json`) and offline
-  perfect/identity/wrong controls.
-- **`model_diagnostic_probe.py`** — `R02`/`R03` Stage A (supplied conditioned
-  hypothesis usability) and Stage B (single-outgroup retention judgment)
+- **`oracle_ceiling.py`** — Gold-assisted oracle ceilings (`context_free`,
+  `contextual`, `assembly`, `--units-v2`, CV, cycle breaking).
+- **`model_diagnostic_probe.py`** — `R02`/`R03` Stage A and Stage B
   instruments, scripted controls, and scorers.
 - **`multi_outgroup_judgment_probe.py`** — `R04` Stage C multi-outgroup
-  parsimony panel (`r04-stage-c-v1`), scripted baselines, `r04-judgment-v1`
-  scorer, and manifest freeze.
-- **`propagation_robustness_probe.py`** — `R05` offline two-level propagation,
-  unit-analysis preservation, tied-beam retention, and tree-rotation probe
-  (`benchmarks/diagnostic/two-level-propagation-v1.json`).
-- **`evidence_contract_probe.py`** — Offline frozen `units-v1` source-unit
-  repair controls (separate from whole-string `oracle_ceiling.py` baselines).
-- **`evidence_repair_probe.py`** — Offline `task04` (`units-v2`) count and
-  assembly-work measurements without inference or target witnesses.
+  parsimony panel (`r04-stage-c-v1`), scripted baselines, and `r04-judgment-v1`
+  scorer.
 - **`evidence_repair_controls.py`** — Scripted two-level morphology controls
   exercised end to end through tools, JSONL, and the normal evaluator.
 - **`protocol_revision_probe.py`** — Offline `Task 05` saved-call replay and
   immutable stored-hypothesis handle controls (`stored-hypothesis` vs
   `full-payload`).
-- **`outgroup_coverage.py`** — Audits what fraction of a node's committed rules
-  or sets were checked against out-group evidence (`polarize` / `search_forms`).
+
+*(Older one-off probes such as `assembly_ceiling.py`, `branch_recoverability.py`,
+`correspondence_inventory.py`, `identity_commit_probe.py`, `outgroup_probe.py`,
+`outgroup_coverage.py`, `propagation_robustness_probe.py`, and `tiebreak_probe.py`
+were retired and remain available in git history.)*
 
 ## When to re-run
 
+- **Blind joint `FamilyWorkspace` benchmark run** → `evaluate_synthphylo_run.py`
+  for `CRS`, Observable `gRF-Sim`, rule chronology, and matched-clade metrics.
 - **Beam, scorer, or rule-application change** → `oracle_ceiling.py` across
   `context_free`, `contextual`, and `assembly` (plus `--units-v2` on Burmish),
   reporting top-1, beam-exact, and selection gap separately; run
   `tests/workbench/test_oracle_ceiling_regression.py`.
-- **DSL or environment vocabulary change** → `oracle_ceiling.py --oracle
-  contextual` (using `context_free` as control) and `branch_recoverability.py`
-  (quoting `--method` and `--oracle`).
-- **Alignment, boundary handling, or commit-contract change** →
-  `assembly_ceiling.py` (both `flat` and `node-local`),
-  `correspondence_inventory.py` (quoting `--reading` and `--boundaries`), and
-  `evidence_repair_probe.py` / `evidence_repair_controls.py`.
-- **Tie-breaking, candidate merging, or `polarize` aggregation change** →
-  `tiebreak_probe.py` and `outgroup_probe.py` (checking per-clade vs
-  per-daughter divergence).
-- **New or edited benchmark definition** → rebuild with `build-benchmark`,
-  verify concept counts (46 Polynesian, 900 Romance, 54 Burmish), and run
-  `identity_commit_probe.py --baseline` plus `oracle_ceiling.py --selection-overlap`
-  before quoting live numbers.
-- **Any live sweep or staged benchmark run** → `evaluate_run.py` for `task02-v1`
-  outcomes, `identity_commit_probe.py` for copy rates (never filter on it), and
-  `hypothesis_critic_probe.py` / `forward_prediction_probe.py` for offline `R07`
-  and `R06` audits.
+- **Any fixed-tree live sweep or staged benchmark run** → `evaluate_run.py` for
+  `task02-v1` outcomes and `hypothesis_critic_probe.py` /
+  `forward_prediction_probe.py` for offline `R07` and `R06` audits.

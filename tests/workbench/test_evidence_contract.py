@@ -356,24 +356,6 @@ def test_realignment_rejects_analysis_ids_without_one_entry_per_child(analysis_i
             analysis_ids=analysis_ids, rationale="exact candidate analyses in child order")
 
 
-def test_frozen_real_defects_replay_and_source_unit_control_repairs_pairing():
-    import importlib.util
-    import sys
-    root = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(root / "tools"))
-    spec = importlib.util.spec_from_file_location("unit_probe", root / "tools/evidence_contract_probe.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    result = module.run_probe()
-    rows = {r["concept_id"]: r for r in result["concepts"]}
-    assert rows["96"]["legacy_top"].count("w") == 2
-    assert rows["96"]["units_control_top"].count("w") == 1
-    assert "+" in rows["239"]["legacy_top"] and "+" not in rows["239"]["units_control_top"]
-    assert len(rows["239"]["analysis"]["pieces"]) == 1
-    crawl_sources = [s for c in rows["96"]["core_columns"] for s in c["source_positions"]]
-    assert all(s["segment_indices"][0] < 4 for s in crawl_sources if "Rangoon" in s["form_id"])
-
-
 def test_a_unit_order_that_orders_nothing_is_refused_not_folded_into_set_ids():
     # R03b: a claim naming a scope id ("cog:u07") as its concept ordered nothing,
     # yet entered the evidence revision and renamed every set the model held.

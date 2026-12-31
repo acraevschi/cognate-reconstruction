@@ -138,7 +138,7 @@ from `joined_set_support_delta`.
   gating, and supplementary witness/anchor digests join active-column
   `evidence_revision` checks for both inventory profiles
   ([protocol_revision.md](protocol_revision.md);
-  [model_diagnostics_r01_r04.md](model_diagnostics_r01_r04.md)).
+  `R01`–`R04` diagnostics in git history).
 - **Co-occurrence components (`p0_components_v1`, Wave 1):**
   `concept_unit_components` in `cognate_reconstruction/alignment/units.py`
   partitions concepts with disjoint cognate-unit co-occurrence graphs into

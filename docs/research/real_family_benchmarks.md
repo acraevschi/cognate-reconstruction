@@ -181,7 +181,7 @@ and `cladistic_tie` added `+0.0358` more while demoting prefix/suffix contaminat
 
 ## 4. Post-Part-1 Audit Stabilization: `$0` Counterfactual Replays & Tiered Critic Audit (2026-11-27)
 
-Following `B09`, the Part 1 codebase audit ([codebase_audit_part1.md](codebase_audit_part1.md))
+Following `B09`, the Part 1 codebase audit
 drove two strictly offline stabilization waves (`fix/part1-audit-stabilization`, `$0` live
 spend):
 - **Beam Math & Scoring:** Normalized `beam.normalize_and_prune` so
@@ -315,7 +315,7 @@ canonical post-stabilization Polynesian ceilings at **`32/46` (`41/46` beam)** f
    `central_eastern` attempt)—leaving the entire Burmish `context_free -> contextual` jump
    (`6/54 -> 23/54`) untouched live. Closing this friction (within-pattern natural-class
    screening, `merges_with_set_id` on `SharedCorrespondenceClaim`, and live forward
-   verification) is tracked in [capability_gap_analysis.md](capability_gap_analysis.md).
+   verification) drove the subsequent `FamilyWorkspace` blind-workspace redesign.
 2. **Burmish Tone-Category vs. Chao-Contour Alignment:** While `B09` and `B10b`
    preserved `100%` of tone tokens and `B10b` raised `R06` 2-pass F1 to `0.5987`,
    reconstructing surface Chao contours (`*³¹`, `*⁵¹`, `*⁵⁵`) against abstract category
@@ -325,10 +325,7 @@ canonical post-stabilization Polynesian ceilings at **`32/46` (`41/46` beam)** f
    `B10b` (`34/46`, `0/46` ties) place most gold forms in the top-5 beam, leaving a
    `4`–`6`-concept top-1 ranking gap alongside remaining `unanimous_outgroup_contradiction`
    defects (`3` Burmish, `7` Polynesian). Closing this gap points to live parent-to-child
-   forward verification ([forward_prediction_feasibility.md](forward_prediction_feasibility.md)),
+   forward verification (`evaluation/forward.py`),
    replacing uncalibrated scalar confidence with calibrated scoring, and pairing real
    benchmarks with un-prefiltered and synthetic phylogenies (see
-   [codebase_audit_part1.md](codebase_audit_part1.md),
-   [hypothesis_criticism_feasibility.md](hypothesis_criticism_feasibility.md),
-   [model_diagnostics_r01_r04.md](model_diagnostics_r01_r04.md), and
    [../benchmarks.md](../benchmarks.md)).

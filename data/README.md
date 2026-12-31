@@ -10,13 +10,13 @@ fresh clone needs none of it to run the checked-in fixture smoke tests. Only
   does not define runtime traversal: `prepare-lexibank` can use it only to bind
   attested forms to an explicitly labelled internal node in a separately
   supplied Newick tree, as either hidden targets or visible anchors. Used by
-  `make smoke-iecor-historical` and `tests/workbench/test_historical_bindings.py`.
+  `tests/workbench/test_historical_bindings.py`.
 
 ## User-managed local checkouts (git-ignored, not present on a fresh clone)
 
 - `lexibank/<dataset>/` — CLDF datasets read directly by
   `prepare-lexibank --dataset data/lexibank/<dataset>`. Clone only the datasets
-  you actually want to run; `make smoke-iecor-historical` expects `lexibank/iecor`.
+  you actually want to run.
   The checked-in `examples/lexibank_fixture` covers the fresh-clone path.
 - `glottolog/` — optional. No code path reads it, and it is not needed to run
   anything. Glottocode handling is a hardcoded compatibility table

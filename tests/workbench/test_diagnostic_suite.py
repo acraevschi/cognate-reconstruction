@@ -133,20 +133,3 @@ def test_suite_has_no_answer_notes_in_model_evidence():
         for field in ("independent_evidence","equivalent_solutions","target_unit_layouts",
                       "alternative_proto_lexicon","target_validity_note"):
             assert field not in observed
-
-
-def test_diagnostic_cli_writes_separate_keys_and_no_unique_score_for_lost_contrast(tmp_path):
-    command=[sys.executable,str(ROOT / "tools/diagnostic_suite.py"),"--output-dir",str(tmp_path),"--json"]
-    completed=subprocess.run(command,capture_output=True,text=True,check=True)
-    report=json.loads(completed.stdout)
-    assert report["live_model_calls"]==0 and len(report["cases"])==6
-    retention=next(c for c in report["cases"] if c["case_id"]=="retention")
-    assert retention["controls"]["identity"]["raw"]["output_top_hits"]==0
-    assert retention["controls"]["perfect_fixture"]["raw"]["output_top_hits"]==6
-    lost=next(c for c in report["cases"] if c["case_id"]=="lost_contrast")
-    assert lost["controls"]["perfect_fixture"]["validated"]["end_to_end_model_top_exact_rate"] is None
-    for case in SUITE["cases"]:
-        observed=json.loads((tmp_path / f"{case['case_id']}.json").read_text())
-        key=json.loads((tmp_path / f"{case['case_id']}.answer-key.json").read_text())
-        assert "generated_truth" not in observed and "evaluation_notes" not in observed
-        assert "generated_truth" in key and "evaluation_notes" in key

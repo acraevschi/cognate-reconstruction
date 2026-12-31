@@ -182,12 +182,12 @@ propagation, and evaluation capabilities:
 | Suite file | Version | Scope & cases | Driver / study |
 | --- | --- | --- | --- |
 | `synthetic-diagnostic-suite-v1.json` | `task02-v1` | 6 cases (`retention`, `conditioned`, `morphology`, `propagation`, `identity`, `lost_contrast`) for offline controls and evaluation contracts | `tools/diagnostic_suite.py` |
-| `stage-a-usability-v1.json` | `r02-stage-a-v1` | Stage A: supplied token-conditioned hypothesis, unit choice, revision, and handle commit | `tools/model_diagnostic_probe.py`, [model diagnostics](research/model_diagnostics_r01_r04.md) |
-| `stage-b-retention-v1.json` | `r02-stage-b-v1` | Stage B: 16 synthetic etyma testing single-outgroup cognate-unit retention vs. counterevidence | `tools/model_diagnostic_probe.py`, [model diagnostics](research/model_diagnostics_r01_r04.md) |
-| `stage-c-multi-outgroup-v1.json` | `r04-stage-c-v1` | Stage C: multi-outgroup parsimony judgment (19 decided opportunities, 4 tied items for warranted uncertainty) | `tools/multi_outgroup_judgment_probe.py`, [model diagnostics](research/model_diagnostics_r01_r04.md) |
-| `two-level-propagation-v1.json` | `two-level-propagation-v1` | `R05`: two-level intermediate propagation, unit-analysis preservation, tied-beam retention, and tree rotation | `tools/propagation_robustness_probe.py`, [propagation study](research/propagation_robustness_study.md) |
-| `forward-prediction-v1.json` | `r06-forward-v1` | `R06`: masked-daughter forward-prediction feasibility and corpus-wide B-Cubed evaluation | `tools/forward_prediction_probe.py`, [forward prediction](research/forward_prediction_feasibility.md) |
-| `r07-hypothesis-critic-v1.json` | `r07-critic-corpus-v1` | `R07`: balanced paired corpus (6 dev, 10 held-out, 2 gold-boundary controls) for source-linked claim criticism | `tools/hypothesis_critic_probe.py`, [hypothesis criticism](research/hypothesis_criticism_feasibility.md) |
+| `stage-a-usability-v1.json` | `r02-stage-a-v1` | Stage A: supplied token-conditioned hypothesis, unit choice, revision, and handle commit | `tools/model_diagnostic_probe.py` |
+| `stage-b-retention-v1.json` | `r02-stage-b-v1` | Stage B: 16 synthetic etyma testing single-outgroup cognate-unit retention vs. counterevidence | `tools/model_diagnostic_probe.py` |
+| `stage-c-multi-outgroup-v1.json` | `r04-stage-c-v1` | Stage C: multi-outgroup parsimony judgment (19 decided opportunities, 4 tied items for warranted uncertainty) | `tools/multi_outgroup_judgment_probe.py` |
+| `two-level-propagation-v1.json` | `two-level-propagation-v1` | `R05`: two-level intermediate propagation, unit-analysis preservation, tied-beam retention, and tree rotation | `synthesis/diagnostics.py`, `tools/forward_prediction_probe.py` |
+| `forward-prediction-v1.json` | `r06-forward-v1` | `R06`: masked-daughter forward-prediction feasibility and corpus-wide B-Cubed evaluation | `tools/forward_prediction_probe.py` |
+| `r07-hypothesis-critic-v1.json` | `r07-critic-corpus-v1` | `R07`: balanced paired corpus (6 dev, 10 held-out, 2 gold-boundary controls) for source-linked claim criticism | `tools/hypothesis_critic_probe.py` |
 
 ## Running benchmarks and staged real-family probes
 
@@ -274,11 +274,11 @@ layers (run offline against any finished or abandoned run directory via
   after stripping tone/length/suprasegmental markers (separating segmental
   reconstruction from tone-notation mismatches on tonal families like Burmish
   without altering strict scores).
-- **`R06` forward & corpus-wide B-Cubed (`evaluation/forward.py`, [forward prediction](research/forward_prediction_feasibility.md)):**
+- **`R06` forward & corpus-wide B-Cubed (`evaluation/forward.py`):**
   Measures cross-lexicon phoneme-correspondence consistency via corpus-wide
   B-Cubed F1, Stage-2 2-pass relabelling-invariant
   `relabel_invariant_corpus_bcubed_f1`, and beam-best `R06` F1.
-- **`R07` tiered hypothesis critic (`evaluation/critic.py`, `audit_run_directory`, [hypothesis criticism](research/hypothesis_criticism_feasibility.md)):**
+- **`R07` tiered hypothesis critic (`evaluation/critic.py`, `audit_run_directory`):**
   Source-linked mechanical checks separating **hard defects**
   (`invalid_proto_symbol_commitment`, `unanimous_outgroup_contradiction`,
   `uninspected_outgroup_citation`) from non-blocking **`advisory_warnings`**

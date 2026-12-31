@@ -58,7 +58,6 @@ from tools.hypothesis_critic_probe import (
     run_live,
     verify_independent_ground_truth,
 )
-from tools.experiment_batch import build_ledger, load_plan, refusal
 
 
 def test_corpus_loading_and_independent_ground_truth_derivations() -> None:

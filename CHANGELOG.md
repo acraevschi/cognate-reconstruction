@@ -141,7 +141,7 @@
 ### Proto-Inventory Architecture, Provider Controls, & Baselines (2026-08)
 
 Detailed design rationale and dated experiments from this period are archived in
-[docs/proto_inventory_design.md](docs/proto_inventory_design.md).
+`docs/proto_inventory_design.md` (archived in git history).
 
 - **Per-correspondence-set proto-inventories:** Added the proto-inventory commit
   path, deterministic `ProtoInventoryAssembler`, `test_proto_assembly`, derived

@@ -210,9 +210,6 @@ and the regime-invariant `blind_observed__with_outgroups` oracle:
 | [Plugin & MCP App guide](.agents/plugins/cognate-reconstructor/README.md) | Installable custom agent, stdio MCP config, Stop hook, and tree side-pane |
 | [Runtime system prompt](cognate_reconstruction/agent/prompts/system_prompt.md) | Packaged fixed-tree node-mode model instructions |
 | [Stored-hypothesis addendum](cognate_reconstruction/agent/prompts/stored_hypothesis.md) | Incremental `base_hypothesis_id` patching, conditioning, and class workflow |
-| [Inventory design archive](docs/proto_inventory_design.md) | Frozen 2026-08 design and experiment notebook; not the active queue |
-| [Shared-innovation proposal](docs/history/shared_innovation_note.md) | Deferred historical report design, not an implemented feature |
-| [Predecessor migration note](docs/history/migration_from_llm_cognate_reflexes.md) | Boundary with the predecessor corpus-generation repository |
 
 ## Repository map
 

@@ -326,7 +326,7 @@ cognate-reconstruct lm-studio-models
 cognate-reconstruct infer \
   --preset lm-studio \
   --model '<model-id-from-discovery>' \
-  --input examples/lm_studio_smoke_input.json
+  --input examples/reconstruction_input.json
 ```
 
 The preset targets `http://localhost:1234/v1` (override with `--api-base`), validates
@@ -362,28 +362,6 @@ Gemini always resolves to `drop` (it carries thought signatures, and
 `--reasoning-history keep` is rejected on Gemini). Only `keep` joins
 `configuration_sha256` so dropping runs preserve historical digests; every run records
 its decision in `run_summary.json` under `reasoning_history`.
-
-#### Bounded local smoke test
-
-`starostintujia` plus `examples/starostintujia_classification.nwk` provides a fast
-one-node local smoke payload (two Southern Tujia varieties, six shared concepts):
-
-```bash
-cognate-reconstruct prepare-lexibank \
-  --dataset data/lexibank/starostintujia \
-  --variety-id starostintujia:boluotujia --variety-id starostintujia:tanxitujia \
-  --concept-id 1035 --concept-id 1040 --concept-id 1198 \
-  --concept-id 1202 --concept-id 1203 --concept-id 1205 \
-  --newick-file examples/starostintujia_classification.nwk \
-  --output runs/tujia-smoke/input.json
-
-cognate-reconstruct infer \
-  --preset lm-studio --model '<local-model-id>' \
-  --input runs/tujia-smoke/input.json \
-  --provider-config examples/sampling/qwen3.6-35b-a3b.json \
-  --output runs/tujia-smoke/result.json --checkpoint runs/tujia-smoke/checkpoint.json \
-  --max-turns 16 --max-tool-calls 32 --max-run-seconds 600
-```
 
 When invoking via `conda run`, pass `--no-capture-output` so console traces stream live
 instead of buffering until exit.

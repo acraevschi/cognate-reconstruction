@@ -16,15 +16,11 @@ reports for the comparative cognate reconstruction workbench.
 
 | Document | Scope |
 | --- | --- |
-| [model_diagnostics_r01_r04.md](model_diagnostics_r01_r04.md) | Post-review contract repairs (`R01`), usability and retention diagnostic design (`R02`), cloud/local capability sweeps (`R03`), and Stage C multi-outgroup judgment (`R04`). |
-| [propagation_robustness_study.md](propagation_robustness_study.md) | Two-level intermediate propagation study (`R05`, `two-level-propagation-v1`): tied-alternative beam retention (`tied_confidence_threshold=0.5`), `FormAnalysis` provenance isolation, and banked checkpoint replays. |
-| [forward_prediction_feasibility.md](forward_prediction_feasibility.md) | Withheld-daughter forward-prediction evaluator and feasibility prototype (`R06`, `r06-forward-v1`, `r06-etymon-split-v1`, plus Stage 2 relabelling-invariant and beam-best `R06`). |
-| [hypothesis_criticism_feasibility.md](hypothesis_criticism_feasibility.md) | Source-linked deterministic and optional LLM hypothesis criticism prototype (`R07`, `r07-critic-v1`, plus Stage 2 tiered `audit_run_directory` hard defects and advisory warnings). |
 | [real_family_benchmarks.md](real_family_benchmarks.md) | End-to-end real-family benchmark progression (`B01`–`B10b`) across Burmish and Polynesian, post-Stage-2 banked counterfactual replays, and `B10b` post-Part-1 live validation. |
 
 ## Diagnostic Outputs & History
 
 Offline probe drivers (`tools/*_probe.py`) write raw JSON diagnostic outputs to
 the git-ignored `runs/diagnostics/` directory rather than tracking generated
-machine blobs beside prose reports. Historical task diaries, intermediate
-delivery snapshots, and superseded design drafts are preserved in git history.
+machine blobs beside prose reports. Historical task diaries, earlier `R01`–`R07`
+feasibility reports, and frozen design drafts are preserved in git history.

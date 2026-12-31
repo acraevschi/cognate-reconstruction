@@ -120,7 +120,7 @@ OLD MAN's unresolved scope still have unknown piece quality.
 ## R02 amendment — additive stage diagnostics, 2026-10-25
 
 task02-v1 and task04-units-v1 readings are unchanged. Two additive, report-only
-versions sit beside them for the R02 stages ([R01–R04 diagnostics](model_diagnostics_r01_r04.md)):
+versions sit beside them for the R02 stages (`R01`–`R04` diagnostics):
 
 - `r02-usability-v1` (Stage A): exact execution of a supplied hypothesis. Claims
   are compared after expansion to local sets with canonical conditions; prose is
@@ -139,7 +139,7 @@ payloads from observed pieces; their operator fields never enter model evidence.
 
 ## R04 amendment — Stage C multi-outgroup judgment, 2026-10-30
 
-- `r04-judgment-v1` (Stage C, [R01–R04 diagnostics](model_diagnostics_r01_r04.md)): sits
+- `r04-judgment-v1` (Stage C, `R01`–`R04` diagnostics): sits
   beside `r02-decisions-v1` (whose value readings it reuses unchanged),
   `task02-v1` and `task04-units-v1` on `r04-stage-c-v1`
   (`benchmarks/diagnostic/stage-c-multi-outgroup-v1.json`). It adds the deciding committed
@@ -153,7 +153,7 @@ payloads from observed pieces; their operator fields never enter model evidence.
 ## R06 amendment — withheld-daughter forward prediction, 2026-10-30
 
 - `r06-forward-v1` and `r06-etymon-split-v1`
-  ([feasibility study](forward_prediction_feasibility.md),
+  (`R06` feasibility study,
   `cognate_reconstruction/evaluation/forward.py`,
   `benchmarks/diagnostic/forward-prediction-v1.json`): additive, report-only
   evaluator for explicit parent-to-child cascades (`direction="parent_to_child"`)

@@ -37,7 +37,7 @@ Recent Qwen thinking runs (`R03c` and `R04`) pass Qwen's published thinking
 temperature (`--temperature 0.6`), and Inkling 2 Mini runs under
 `--preset unsloth-studio` pass its published `--temperature 1.0` alongside
 `examples/sampling/inkling-2-mini.json`. By contrast, the historical August 2026
-sweeps (such as §7.24 of `docs/proto_inventory_design.md`) pinned
+sweeps (preserved in git history) pinned
 `--temperature 1.0` across models—Gemma's published temperature—so
 `--provider-seed-base` produced independent draws under one shared sampler, and
 recorded that deviation beside the figure rather than burying it. A comparison

@@ -324,9 +324,10 @@ def test_the_local_sampling_options_are_untouched_by_the_new_guards(
 def test_the_checked_in_local_config_still_loads() -> None:
     from pathlib import Path as _Path
 
-    assert load_provider_options(
-        _Path("examples/lm_studio_qwen_config.json")
-    ) == {"max_tokens": 1024}
+    options = load_provider_options(
+        _Path("examples/sampling/qwen3.6-35b-a3b.json")
+    )
+    assert "top_p" in options and "top_k" in options
 
 
 def test_litellm_adapter_constructs_request_and_normalizes_usage() -> None:

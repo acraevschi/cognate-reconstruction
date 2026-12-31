@@ -38,7 +38,7 @@ check is not a linguistic finding; do not silently rebuild dependencies.
 ## Local models and hardware
 
 Local model choice trades speed against multi-outgroup reasoning capacity (see
-[model diagnostics](research/model_diagnostics_r01_r04.md)):
+the `R01`–`R04` model diagnostics in git history):
 
 - **Quick protocol smokes:** a loaded, tool-capable small or MoE model (e.g.,
   Gemma 4 26B A4B or Qwen3.6 35B-A3B) suffices to verify interface wiring, with

@@ -4,7 +4,7 @@ This document specifies the active hypothesis-preview and commitment protocol
 (`stored-hypothesis`, with backward-compatible alias `stored-hypothesis-v2`) and
 its compatibility with `full-payload` and rule-cascade commitments. Historical
 Task 05 measurements, early smoke diaries, and R01–R04 empirical diagnostics are
-summarized in [model_diagnostics_r01_r04.md](model_diagnostics_r01_r04.md) and
+summarized in the `R01`–`R04` diagnostics (archived in git history) and
 preserved in git history.
 
 ## Scope and Representational Boundaries

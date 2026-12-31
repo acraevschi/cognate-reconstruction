@@ -788,53 +788,6 @@ def test_oracle_ceiling_assembly_never_commits_boundary_proto_segments() -> None
 
 
 # ---------------------------------------------------------------------------
-# 4. tools/assembly_ceiling.py: --boundaries strip symmetry on gold forms
-# ---------------------------------------------------------------------------
-
-
-def test_assembly_ceiling_boundaries_strip_strips_gold_symmetrically() -> None:
-    ac = _load_tool_module("assembly_ceiling", "assembly_ceiling.py")
-    payload = WorkbenchPayload(
-        lexicons=(
-            LanguageLexicon(
-                variety_id="A",
-                name="A",
-                forms=(
-                    LexicalForm(form_id="A:c1", variety_id="A", concept_id="c1", segments=("p", "a", "+", "t", "u")),
-                    LexicalForm(form_id="A:c2", variety_id="A", concept_id="c2", segments=("k", "i", "+", "m", "a")),
-                ),
-            ),
-            LanguageLexicon(
-                variety_id="B",
-                name="B",
-                forms=(
-                    LexicalForm(form_id="B:c1", variety_id="B", concept_id="c1", segments=("p", "a", "+", "t", "u")),
-                    LexicalForm(form_id="B:c2", variety_id="B", concept_id="c2", segments=("k", "i", "+", "m", "a")),
-                ),
-            ),
-        ),
-        newick="(A,B)PROTO;",
-        historical_form_bindings=(
-            HistoricalFormBinding(
-                node_id="PROTO",
-                role=HistoricalFormRole.TARGET,
-                source_variety_id="gold_proto",
-                forms=(
-                    LexicalForm(form_id="G:c1", variety_id="PROTO", concept_id="c1", segments=("p", "a", "+", "t", "u")),
-                    LexicalForm(form_id="G:c2", variety_id="PROTO", concept_id="c2", segments=("k", "i", "+", "m", "a")),
-                ),
-            ),
-        ),
-    )
-    included = ac.measure(payload, boundaries="include")
-    stripped = ac.measure(payload, boundaries="strip")
-    assert included["flat_reachable"] == 2
-    assert included["node_local_reachable"] == 2
-    assert stripped["flat_reachable"] == 2
-    assert stripped["node_local_reachable"] == 2
-
-
-# ---------------------------------------------------------------------------
 # 5. synthesis/generator.py & synthesis/scoring.py
 # ---------------------------------------------------------------------------
 
