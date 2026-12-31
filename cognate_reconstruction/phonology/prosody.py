@@ -58,6 +58,54 @@ from cognate_reconstruction.schemas.prosody import (
 DEFAULT_MEDIAL_GLIDES: Final[frozenset[str]] = frozenset({"j", "w", "ɥ", "ɰ"})
 DEFAULT_MEDIAL_LIQUIDS: Final[frozenset[str]] = frozenset({"l", "r", "ɾ", "ɹ", "ɻ", "ʎ", "ɭ"})
 _MEDIAL_SEGMENTS = DEFAULT_MEDIAL_GLIDES | DEFAULT_MEDIAL_LIQUIDS
+_SINITIC_APICAL_VOWELS: Final[frozenset[str]] = frozenset({"ɿ", "ʅ"})
+
+
+def _is_syllabic_or_tonal_prosodic_token(tok: str) -> bool:
+    """Return True iff ``tok`` licenses a prosodically minimal compound member."""
+    if not tok or tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        return False
+    if is_vowel_segment(tok) or is_tone_token(tok):
+        return True
+    base = strip_stress_marks(unicodedata.normalize("NFC", tok))
+    return base in _SINITIC_APICAL_VOWELS or (
+        bool(base) and base[0] in _SINITIC_APICAL_VOWELS
+    )
+
+
+def opaque_compound_boundary_indices(
+    segments: Sequence[str],
+    *,
+    require_syllabic_members: bool = True,
+) -> frozenset[int]:
+    """Return indices of ``'+'`` tokens acting as opaque prosodic-word boundaries.
+
+    A ``'+'`` at index ``i`` is opaque iff ``not require_syllabic_members`` OR both
+    immediate ``'+'``-delimited flanking chunks (between the previous ``'+'``/start
+    and ``i``, and between ``i`` and the next ``'+'``/end) contain at least one
+    syllabic/tonal token (``is_vowel_segment(tok) or is_tone_token(tok) or tok in {'ɿ', 'ʅ'}``).
+    Vowelless bound morphs (e.g. ``+ tɬ``, ``+ t``, ``+ n``, ``+ k``, ``+ ʔ``) are
+    prosodically sub-minimal and treated transparently like ``'-'``.
+    """
+    plus_indices = [i for i, tok in enumerate(segments) if tok == "+"]
+    if not plus_indices:
+        return frozenset()
+    if not require_syllabic_members:
+        return frozenset(plus_indices)
+
+    chunk_minimal = [False] * (len(plus_indices) + 1)
+    chunk_idx = 0
+    for tok in segments:
+        if tok == "+":
+            chunk_idx += 1
+        elif not chunk_minimal[chunk_idx] and _is_syllabic_or_tonal_prosodic_token(tok):
+            chunk_minimal[chunk_idx] = True
+
+    return frozenset(
+        p_idx
+        for k, p_idx in enumerate(plus_indices)
+        if chunk_minimal[k] and chunk_minimal[k + 1]
+    )
 
 
 @dataclass(frozen=True)
@@ -76,6 +124,7 @@ class SyllableGrammar:
     allowed_medial_symbols: frozenset[str] | None = None
     compound_boundary_opaque: bool = True
     affix_boundary_transparent: bool = True
+    require_syllabic_compound_members: bool = True
 
     def __post_init__(self) -> None:
         if self.max_onset < 0:
@@ -109,6 +158,7 @@ class SyllableGrammar:
             "allowed_medial_symbols": self.allowed_medial_symbols,
             "compound_boundary_opaque": self.compound_boundary_opaque,
             "affix_boundary_transparent": self.affix_boundary_transparent,
+            "require_syllabic_compound_members": self.require_syllabic_compound_members,
         }
         for raw_key, val in items:
             key = "allow_medial_glide" if raw_key == "medial_glide" else raw_key
@@ -123,6 +173,7 @@ class SyllableGrammar:
                 "allow_medial_liquid",
                 "compound_boundary_opaque",
                 "affix_boundary_transparent",
+                "require_syllabic_compound_members",
             ):
                 kwargs[key] = bool(val)
             elif key == "licensed_onset_classes":
@@ -593,13 +644,21 @@ def analyze_prosodic_word(
         raise ValueError("Cannot analyze empty segment sequence")
 
     grammar = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
-    split_plus = grammar.compound_boundary_opaque
+    opaque_plus = (
+        opaque_compound_boundary_indices(
+            segs,
+            require_syllabic_members=grammar.require_syllabic_compound_members,
+        )
+        if grammar.compound_boundary_opaque
+        else frozenset()
+    )
     split_dash = not grammar.affix_boundary_transparent
 
     boundary_indices: list[int] = []
     # Split prosodic syllabification spans matching SynthPhylo `_domain_spans_from_parts`:
-    # split on '+' when `compound_boundary_opaque` is True (default True), and on '-'
-    # when `not affix_boundary_transparent` (default affix_boundary_transparent=True).
+    # split on opaque '+' when `compound_boundary_opaque` is True (respecting prosodic-word
+    # minimality when `require_syllabic_compound_members` is True), and on '-' when
+    # `not affix_boundary_transparent` (default affix_boundary_transparent=True).
     # All morphological boundary tokens keep role="boundary" and are never placed in
     # onset/medial/nucleus/coda tuples.
     plus_domains: list[list[int]] = []
@@ -607,7 +666,7 @@ def analyze_prosodic_word(
     for idx, tok in enumerate(segs):
         if tok in boundary_tokens:
             boundary_indices.append(idx)
-            if (tok == "+" and split_plus) or (tok == "-" and split_dash):
+            if (idx in opaque_plus) or (tok == "-" and split_dash):
                 if current:
                     plus_domains.append(current)
                     current = []
@@ -668,10 +727,20 @@ def explicit_stressed_syllable_indices(
     if not segs or not any(PRIMARY_STRESS_MARK in tok for tok in segs):
         return ()
 
+    grammar = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
+    opaque_plus = (
+        opaque_compound_boundary_indices(
+            segs,
+            require_syllabic_members=grammar.require_syllabic_compound_members,
+        )
+        if grammar.compound_boundary_opaque
+        else frozenset()
+    )
+
     plus_domains: list[list[int]] = []
     cur: list[int] = []
     for idx, tok in enumerate(segs):
-        if tok == "+":
+        if idx in opaque_plus:
             if cur:
                 plus_domains.append(cur)
                 cur = []
@@ -752,10 +821,19 @@ def normalize_stress_to_nucleus(
         for tok in segs
     ]
     if any(PRIMARY_STRESS_MARK in tok for tok in segs):
+        grammar = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
+        opaque_plus = (
+            opaque_compound_boundary_indices(
+                segs,
+                require_syllabic_members=grammar.require_syllabic_compound_members,
+            )
+            if grammar.compound_boundary_opaque
+            else frozenset()
+        )
         plus_domains: list[list[int]] = []
         cur: list[int] = []
         for idx, tok in enumerate(segs):
-            if tok == "+":
+            if idx in opaque_plus:
                 if cur:
                     plus_domains.append(cur)
                     cur = []
@@ -1198,5 +1276,6 @@ __all__ = [
     "explicit_stressed_syllable_indices",
     "explicit_stressed_vowel_indices",
     "normalize_stress_to_nucleus",
+    "opaque_compound_boundary_indices",
     "sonority_rank",
 ]

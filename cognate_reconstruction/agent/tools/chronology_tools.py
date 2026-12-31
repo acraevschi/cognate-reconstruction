@@ -22,6 +22,7 @@ from cognate_reconstruction.agent.tools.topology_tools import OrderedSoundRuleSp
 from cognate_reconstruction.alignment.short_ids import validate_branch_rule_id
 from cognate_reconstruction.forward.synthesizer import (
     resolve_node_forms,
+    segments_match_target,
     taxon_has_explicit_stress,
 )
 from cognate_reconstruction.forward.verifier import (
@@ -32,13 +33,17 @@ from cognate_reconstruction.forward.verifier import (
 )
 from cognate_reconstruction.phonology.features import (
     BUILTIN_BIPA_NATURAL_CLASSES,
+    STRESS_MARKS,
+    apply_stress_mark,
     is_consonant_segment,
     segment_matches_features,
+    strip_stress_marks,
 )
 from cognate_reconstruction.rules.forward_engine import (
     ForwardRuleEngine,
     is_chao_tone_token,
     is_stress_shift_rule,
+    is_syllable_grammar_rule,
 )
 from cognate_reconstruction.schemas.common import (
     MinLen12Str,
@@ -47,6 +52,7 @@ from cognate_reconstruction.schemas.common import (
     order_json_schema_properties,
 )
 from cognate_reconstruction.schemas.forward import (
+    FamilyBranchRollup,
     ForwardRuleOperation,
     ParsedForwardRule,
     ProsodicTier,
@@ -145,6 +151,12 @@ class EditBranchRulesResult(WorkbenchModel):
     edge_key: NonEmptyStr
     action: Literal["append", "insert_at", "replace", "remove", "reorder", "batch_set"]
     rule_ids: tuple[NonEmptyStr, ...] = ()
+    before_exact_match_rate: float | None = None
+    after_exact_match_rate: float | None = None
+    exact_match_delta: float | None = None
+    before_mean_feature_ned: float | None = None
+    after_mean_feature_ned: float | None = None
+    newly_broken_concepts: tuple[str, ...] = ()
     refreshed_backfill_nodes: tuple[NonEmptyStr, ...] = ()
     reconciled_borrowing_refs: tuple[str, ...] = ()
     advisories: tuple[str, ...] = ()
@@ -699,6 +711,345 @@ def _reconcile_borrowings_for_branch_edit(
     return (updated_borrowings if borrowings_changed else None), reconciled_refs, advisories
 
 
+def _effective_branch_fit_metrics(
+    workspace: FamilyWorkspace,
+    parent_id: str,
+    res: VerifyBranchDerivationResult | FamilyBranchRollup,
+) -> tuple[float, float]:
+    """Return ``(effective_exact_match_rate, effective_mean_feature_ned)`` matching ``verifier.py``."""
+    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
+    use_seg_stress_adj = (
+        not parent_has_stress
+        and res.stress_only_residual_count > 0
+        and res.stress_adjusted_exact_match_rate is not None
+    )
+    eff_rate = (
+        float(res.stress_adjusted_exact_match_rate)
+        if use_seg_stress_adj and res.stress_adjusted_exact_match_rate is not None
+        else float(res.exact_match_rate)
+    )
+    eff_ned = (
+        float(res.stress_adjusted_mean_feature_ned)
+        if use_seg_stress_adj and res.stress_adjusted_mean_feature_ned is not None
+        else float(res.mean_feature_ned)
+    )
+    return eff_rate, eff_ned
+
+
+def _entry_effective_pass_map(
+    workspace: FamilyWorkspace,
+    parent_id: str,
+    res: VerifyBranchDerivationResult,
+) -> dict[str, bool]:
+    """Return per-concept effective pass/fail map aligned with stress-adjusted branch fit."""
+    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
+    use_seg_stress_adj = (
+        not parent_has_stress
+        and res.stress_only_residual_count > 0
+        and res.stress_adjusted_exact_match_rate is not None
+    )
+    passed: dict[str, bool] = {}
+    for entry in res.entries:
+        if entry.exact_match:
+            passed[entry.concept_id] = True
+        elif use_seg_stress_adj:
+            seg_ok, _ = segments_match_target(
+                entry.predicted_segments,
+                entry.observed_segments,
+                target_stress_transcribed=False,
+            )
+            passed[entry.concept_id] = seg_ok
+        else:
+            passed[entry.concept_id] = False
+    return passed
+
+
+def _extract_simple_substitution_pairs(
+    parsed_rule: ParsedForwardRule,
+) -> list[tuple[str, str]]:
+    """Extract 1-to-1 ``(src, dst)`` substitution pairs with ``src != dst`` from a parsed rule."""
+    if (
+        parsed_rule.operation != ForwardRuleOperation.SUBSTITUTE
+        or is_stress_shift_rule(parsed_rule)
+        or is_syllable_grammar_rule(parsed_rule)
+        or len(parsed_rule.targets) != 1
+        or len(parsed_rule.replacements) != 1
+    ):
+        return []
+    target = parsed_rule.targets[0]
+    rep = parsed_rule.replacements[0]
+    pairs: list[tuple[str, str]] = []
+    if rep.kind == "set_map" and rep.set_map:
+        for src, dst in rep.set_map:
+            if src and dst and src != dst:
+                pairs.append((src, dst))
+    elif rep.kind == "literal" and rep.literal:
+        if target.kind in {"literal", "disjunction"} and target.literals:
+            for src in target.literals:
+                if src and src != rep.literal:
+                    pairs.append((src, rep.literal))
+    return list(dict.fromkeys(pairs))
+
+
+def _replace_segment_preserving_stress(tok: str, new_base: str) -> str:
+    """Replace ``tok`` with ``new_base`` while preserving any leading stress mark on ``tok``."""
+    for mark in STRESS_MARKS:
+        if mark in tok:
+            return apply_stress_mark(new_base, mark)
+    return new_base
+
+
+def _detect_parent_contains_daughter_innovation_advisories(
+    workspace: FamilyWorkspace,
+    *,
+    parent_id: str,
+    child_id: str,
+    edge_key: str,
+    added_parsed_rules: Sequence[ParsedForwardRule],
+) -> list[str]:
+    """Emit ``PARENT_CONTAINS_DAUGHTER_INNOVATION`` when parent proto holds a daughter's innovation.
+
+    For each simple 1-to-1 substitution ``X -> Y`` added on ``parent_id -> child_id`` (when
+    ``parent_id`` has >= 3 children and a committed proto-lexicon), tests whether reverse-substituting
+    ``Y -> X`` in ``parent_segs`` preserves/improves the forward derivation to ``child_id``
+    (``<= current_child_ned + 1e-6``) while strictly lowering ``feature_ned`` (``<= 0.40``) toward
+    ``>= 2`` sibling branches of ``parent_id``. Emits an advisory when ``>= 2`` concepts match.
+    """
+    snap = workspace.current_snapshot
+    parent_node = snap.nodes.get(parent_id)
+    if parent_node is None or len(parent_node.children) < 3:
+        return []
+    parent_lex = snap.node_proto_lexicons.get(parent_id)
+    if parent_lex is None or not parent_lex.proto_forms_by_concept:
+        return []
+
+    sub_pairs: list[tuple[str, str]] = []
+    for pr in added_parsed_rules:
+        for pair in _extract_simple_substitution_pairs(pr):
+            if pair not in sub_pairs:
+                sub_pairs.append(pair)
+    if not sub_pairs:
+        return []
+
+    sibling_ids = tuple(ch for ch in parent_node.children if ch != child_id)
+    if len(sibling_ids) < 2:
+        return []
+
+    phoneme_classes = _workspace_phoneme_classes(workspace)
+    eval_engine = ForwardRuleEngine(
+        phoneme_classes=phoneme_classes,
+        candidate_inventory=_workspace_candidate_inventory(workspace),
+    )
+    try:
+        edge_rules = _compile_existing_branch_prefix_rules(
+            workspace, eval_engine, parent_id, child_id
+        )
+    except ValueError:
+        return []
+
+    sib_rules_by_id: dict[str, tuple[ParsedForwardRule, ...]] = {}
+    for sib in sibling_ids:
+        try:
+            sib_rules_by_id[sib] = _compile_existing_branch_prefix_rules(
+                workspace, eval_engine, parent_id, sib
+            )
+        except ValueError:
+            sib_rules_by_id[sib] = ()
+
+    child_forms_by_c, _ = resolve_node_forms(
+        workspace,
+        child_id,
+        exclude_borrowed=True,
+        apply_morpheme_patterns=True,
+        apply_semantic_shifts=True,
+        observer_node_id=parent_id,
+    )
+    if not child_forms_by_c:
+        return []
+
+    sib_forms_by_id: dict[str, Mapping[str, Sequence[Any]]] = {}
+    for sib in sibling_ids:
+        sf, _ = resolve_node_forms(
+            workspace,
+            sib,
+            exclude_borrowed=True,
+            apply_morpheme_patterns=True,
+            apply_semantic_shifts=True,
+            observer_node_id=parent_id,
+        )
+        if sf:
+            sib_forms_by_id[sib] = sf
+    if len(sib_forms_by_id) < 2:
+        return []
+
+    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
+    child_stress_raw = taxon_has_explicit_stress(workspace, child_id)
+    child_has_stress_rule = any(
+        is_stress_shift_rule(r) or _rule_references_stress(r) for r in edge_rules
+    )
+    eff_child_stress = child_stress_raw and (parent_has_stress or child_has_stress_rule)
+
+    eff_sib_stress: dict[str, bool] = {}
+    for sib in sib_forms_by_id:
+        s_raw = taxon_has_explicit_stress(workspace, sib)
+        s_rule = any(
+            is_stress_shift_rule(r) or _rule_references_stress(r)
+            for r in sib_rules_by_id.get(sib, ())
+        )
+        eff_sib_stress[sib] = s_raw and (parent_has_stress or s_rule)
+
+    advisories: list[str] = []
+    proto_forms = parent_lex.proto_forms_by_concept
+
+    for x_i, y_i in sub_pairs:
+        y_clean = strip_stress_marks(y_i)
+        matching_concepts: list[str] = []
+        for cid in sorted(proto_forms):
+            parent_segs = proto_forms[cid]
+            child_targets = child_forms_by_c.get(cid)
+            if not parent_segs or not child_targets:
+                continue
+            y_positions = [
+                pos
+                for pos, tok in enumerate(parent_segs)
+                if tok == y_i or (y_clean and strip_stress_marks(tok) == y_clean)
+            ]
+            if not y_positions:
+                continue
+
+            # Candidate reverse-substitutions: all Y->X first, then single-position variants.
+            cand_list: list[tuple[str, ...]] = []
+            all_rest = list(parent_segs)
+            for pos in y_positions:
+                all_rest[pos] = _replace_segment_preserving_stress(parent_segs[pos], x_i)
+            all_rest_t = tuple(all_rest)
+            if all_rest_t != parent_segs:
+                cand_list.append(all_rest_t)
+            if len(y_positions) > 1:
+                for pos in y_positions[:6]:
+                    single_rest = list(parent_segs)
+                    single_rest[pos] = _replace_segment_preserving_stress(
+                        parent_segs[pos], x_i
+                    )
+                    single_t = tuple(single_rest)
+                    if single_t != parent_segs and single_t not in cand_list:
+                        cand_list.append(single_t)
+            if not cand_list:
+                continue
+
+            cur_child_pred = (
+                eval_engine.apply_cascade(
+                    edge_rules, parent_segs, concept_id=cid
+                ).predicted_segments
+                if edge_rules
+                else parent_segs
+            )
+            _, _, _, cur_child_ned = _best_target_match(
+                cur_child_pred,
+                child_targets,
+                target_stress_transcribed=eff_child_stress,
+            )
+
+            # Precompute current sibling NEDs for this concept once.
+            sib_cur_neds: dict[str, tuple[float, Sequence[Any]]] = {}
+            for sib, sf_map in sib_forms_by_id.items():
+                sib_targets = sf_map.get(cid)
+                if not sib_targets:
+                    continue
+                s_rules = sib_rules_by_id.get(sib, ())
+                cur_sib_pred = (
+                    eval_engine.apply_cascade(
+                        s_rules, parent_segs, concept_id=cid
+                    ).predicted_segments
+                    if s_rules
+                    else parent_segs
+                )
+                _, _, _, cur_sib_ned = _best_target_match(
+                    cur_sib_pred,
+                    sib_targets,
+                    target_stress_transcribed=eff_sib_stress[sib],
+                )
+                sib_cur_neds[sib] = (cur_sib_ned, sib_targets)
+            if len(sib_cur_neds) < 2:
+                continue
+
+            matched_cid = False
+            for rest_segs in cand_list:
+                rest_child_pred = (
+                    eval_engine.apply_cascade(
+                        edge_rules, rest_segs, concept_id=cid
+                    ).predicted_segments
+                    if edge_rules
+                    else rest_segs
+                )
+                _, _, _, rest_child_ned = _best_target_match(
+                    rest_child_pred,
+                    child_targets,
+                    target_stress_transcribed=eff_child_stress,
+                )
+                if rest_child_ned > cur_child_ned + 1e-6:
+                    continue
+
+                improved_sibs = 0
+                for sib, (cur_sib_ned, sib_targets) in sib_cur_neds.items():
+                    s_rules = sib_rules_by_id.get(sib, ())
+                    rest_sib_pred = (
+                        eval_engine.apply_cascade(
+                            s_rules, rest_segs, concept_id=cid
+                        ).predicted_segments
+                        if s_rules
+                        else rest_segs
+                    )
+                    _, _, _, rest_sib_ned = _best_target_match(
+                        rest_sib_pred,
+                        sib_targets,
+                        target_stress_transcribed=eff_sib_stress[sib],
+                    )
+                    if rest_sib_ned < cur_sib_ned - 1e-6 and rest_sib_ned <= 0.40:
+                        improved_sibs += 1
+                if improved_sibs >= 2:
+                    matched_cid = True
+                    break
+
+            if matched_cid:
+                matching_concepts.append(cid)
+
+        if len(matching_concepts) >= 2:
+            sample = matching_concepts[:10]
+            extra = (
+                f" (+{len(matching_concepts) - 10} more)"
+                if len(matching_concepts) > 10
+                else ""
+            )
+            advisories.append(
+                f"PARENT_CONTAINS_DAUGHTER_INNOVATION ({edge_key}, {x_i} > {y_i}): "
+                f"{parent_id} proto-lexicon appears to contain {child_id}'s innovated segment "
+                f"{y_i!r} instead of *{x_i!r} in {len(matching_concepts)} concept(s): "
+                f"{sample}{extra} (reverse-substituting {y_i} -> {x_i} preserves {child_id} "
+                f"derivation via {edge_key} while strictly lowering feature_ned toward >=2 "
+                f"sibling branches). Recommend override_proto_forms / re-assembly on {parent_id}."
+            )
+
+    return advisories
+
+
+def _can_verify_branch_pair(
+    snap: Any,
+    parent_id: str,
+    child_id: str,
+) -> bool:
+    parent_lex = snap.node_proto_lexicons.get(parent_id)
+    if parent_lex is None or not parent_lex.proto_forms_by_concept:
+        return False
+    child_node = snap.nodes.get(child_id)
+    if child_node is None:
+        return False
+    if child_node.is_leaf:
+        return True
+    child_lex = snap.node_proto_lexicons.get(child_id)
+    return child_lex is not None and bool(child_lex.proto_forms_by_concept)
+
+
 def edit_branch_rules(
     raw_arguments: WorkbenchModel,
     context: Any,
@@ -937,6 +1288,21 @@ def edit_branch_rules(
                 )
         return updates
 
+    before_ver: VerifyBranchDerivationResult | None = None
+    if _can_verify_branch_pair(snap, args.parent_id, args.child_id):
+        try:
+            before_ver = run_verify_branch_derivation(
+                workspace,
+                args.parent_id,
+                args.child_id,
+                test_pairwise_order_swaps=False,
+                failures_only=False,
+                include_passing=True,
+                max_residuals=10_000,
+            )
+        except ToolInputError:
+            before_ver = None
+
     before_count = len(existing)
     commit = workspace.commit_mutation(
         "edit_branch_rules",
@@ -963,11 +1329,92 @@ def edit_branch_rules(
                     _build_node_units_v3_map(
                         workspace, bf_parent, aligner_kind=ak, use_rebind_cache=True
                     )
+
+    cur_snap = workspace.current_snapshot
+    after_ver: VerifyBranchDerivationResult | None = None
+    if _can_verify_branch_pair(cur_snap, args.parent_id, args.child_id):
+        try:
+            after_ver = run_verify_branch_derivation(
+                workspace,
+                args.parent_id,
+                args.child_id,
+                test_pairwise_order_swaps=False,
+                failures_only=False,
+                include_passing=True,
+                max_residuals=10_000,
+            )
+        except ToolInputError:
+            after_ver = None
+
+    before_exact_rate: float | None = None
+    after_exact_rate: float | None = None
+    exact_delta: float | None = None
+    before_mean_ned: float | None = None
+    after_mean_ned: float | None = None
+    newly_broken: tuple[str, ...] = ()
+
+    if after_ver is not None and after_ver.evaluated_concept_count > 0:
+        after_exact_rate, after_mean_ned = _effective_branch_fit_metrics(
+            workspace, args.parent_id, after_ver
+        )
+        if hasattr(workspace, "record_live_branch_fit"):
+            workspace.record_live_branch_fit(commit.rev, edge_key, after_exact_rate)
+
+    if (
+        before_ver is not None
+        and before_ver.evaluated_concept_count > 0
+        and after_ver is not None
+        and after_ver.evaluated_concept_count > 0
+        and after_exact_rate is not None
+    ):
+        before_exact_rate, before_mean_ned = _effective_branch_fit_metrics(
+            workspace, args.parent_id, before_ver
+        )
+        exact_delta = round(after_exact_rate - before_exact_rate, 6)
+        before_pass_map = _entry_effective_pass_map(workspace, args.parent_id, before_ver)
+        after_pass_map = _entry_effective_pass_map(workspace, args.parent_id, after_ver)
+        newly_broken = tuple(
+            sorted(
+                cid
+                for cid, was_ok in before_pass_map.items()
+                if was_ok and cid in after_pass_map and not after_pass_map[cid]
+            )
+        )
+        if exact_delta < -0.02 and len(newly_broken) >= 1:
+            broken_sample = list(newly_broken[:10])
+            extra_broken = (
+                f" (+{len(newly_broken) - 10} more)"
+                if len(newly_broken) > 10
+                else ""
+            )
+            edit_advisories.append(
+                f"REGRESSION WARNING ({edge_key}): exact_match dropped "
+                f"{before_exact_rate:.1%} -> {after_exact_rate:.1%} ({exact_delta:+.1%}); "
+                f"{len(newly_broken)} newly broken concept(s): {broken_sample}{extra_broken}. "
+                "Inspect residuals or narrow/revert the offending rule before proceeding."
+            )
+
+    if args.action in {"append", "insert_at", "replace", "batch_set"} and parsed_by_idx:
+        edit_advisories.extend(
+            _detect_parent_contains_daughter_innovation_advisories(
+                workspace,
+                parent_id=args.parent_id,
+                child_id=args.child_id,
+                edge_key=edge_key,
+                added_parsed_rules=tuple(parsed_by_idx[i] for i in sorted(parsed_by_idx)),
+            )
+        )
+
     final_ids = tuple(
-        r.rule_id for r in workspace.current_snapshot.branch_rules.get(edge_key, ())
+        r.rule_id for r in cur_snap.branch_rules.get(edge_key, ())
     )
     all_advisories = tuple(dict.fromkeys([*edit_advisories, *reconcile_advisories_holder]))
     summary_txt = f"Branch {edge_key} updated via {args.action}: rule order = {list(final_ids)}"
+    if before_exact_rate is not None and after_exact_rate is not None and exact_delta is not None:
+        summary_txt += (
+            f"; exact_match {before_exact_rate:.1%} -> {after_exact_rate:.1%} "
+            f"({exact_delta:+.1%})"
+        )
     if refreshed_nodes_holder:
         summary_txt += f"; refreshed backfilled proto-lexicons on {refreshed_nodes_holder}"
     return EditBranchRulesResult(
@@ -975,6 +1422,12 @@ def edit_branch_rules(
         edge_key=edge_key,
         action=args.action,
         rule_ids=final_ids,
+        before_exact_match_rate=before_exact_rate,
+        after_exact_match_rate=after_exact_rate,
+        exact_match_delta=exact_delta,
+        before_mean_feature_ned=before_mean_ned,
+        after_mean_feature_ned=after_mean_ned,
+        newly_broken_concepts=newly_broken,
         refreshed_backfill_nodes=tuple(refreshed_nodes_holder),
         reconciled_borrowing_refs=tuple(reconciled_borrowing_refs_holder),
         advisories=all_advisories,
@@ -992,7 +1445,7 @@ def verify_branch_derivation_tool(
     del call_id
     args = VerifyBranchDerivationArgs.model_validate(raw_arguments)
     workspace = _resolve_workspace(context)
-    return run_verify_branch_derivation(
+    res = run_verify_branch_derivation(
         workspace,
         args.parent_id,
         args.child_id,
@@ -1002,6 +1455,17 @@ def verify_branch_derivation_tool(
         include_passing=args.include_passing,
         max_residuals=args.max_residuals,
     )
+    if (
+        not args.concept_ids
+        and res.evaluated_concept_count > 0
+        and hasattr(workspace, "record_live_branch_fit")
+    ):
+        edge_key = f"{args.parent_id}->{args.child_id}"
+        eff_rate, _ = _effective_branch_fit_metrics(workspace, args.parent_id, res)
+        cached = getattr(workspace, "_live_branch_fit_cache", {}).get(edge_key)
+        if not (isinstance(cached, tuple) and len(cached) == 3 and cached[2] == workspace.rev):
+            workspace.record_live_branch_fit(workspace.rev, edge_key, eff_rate)
+    return res
 
 
 def verify_family_derivation_tool(
@@ -1013,13 +1477,27 @@ def verify_family_derivation_tool(
     del call_id
     args = VerifyFamilyDerivationArgs.model_validate(raw_arguments)
     workspace = _resolve_workspace(context)
-    return run_verify_family_derivation(
+    res = run_verify_family_derivation(
         workspace,
         concept_ids=args.concept_ids,
         failures_only=args.failures_only,
         include_passing=args.include_passing,
         max_residuals=args.max_residuals,
     )
+    if not args.concept_ids and hasattr(workspace, "record_live_branch_fit"):
+        cache_map = getattr(workspace, "_live_branch_fit_cache", {})
+        for rollup in res.branch_rollups:
+            if rollup.evaluated_concept_count <= 0:
+                continue
+            eff_rate, _ = _effective_branch_fit_metrics(
+                workspace, rollup.parent_id, rollup
+            )
+            cached = cache_map.get(rollup.edge_key)
+            if not (
+                isinstance(cached, tuple) and len(cached) == 3 and cached[2] == workspace.rev
+            ):
+                workspace.record_live_branch_fit(workspace.rev, rollup.edge_key, eff_rate)
+    return res
 
 
 def _compile_existing_branch_prefix_rules(

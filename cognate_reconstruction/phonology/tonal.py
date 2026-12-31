@@ -25,6 +25,7 @@ from cognate_reconstruction.phonology.prosody import (
     DEFAULT_SYLLABLE_GRAMMAR,
     SyllableGrammar,
     analyze_prosodic_word,
+    opaque_compound_boundary_indices,
 )
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.evidence import FormAnalysis
@@ -1010,6 +1011,7 @@ def identify_affix_token_roles(
     orig_idx_of_bare: Sequence[int] | None = None,
     respect_compound_boundary: bool = True,
     stress_is_positional: bool = False,
+    syllable_grammar: SyllableGrammar | None = None,
 ) -> dict[int, Literal["prefix", "suffix", "infix"]]:
     """Identify affix token indices and roles (prefix/suffix/infix) within each ``+``-domain.
 
@@ -1056,11 +1058,20 @@ def identify_affix_token_roles(
     if "-" not in bare_segments:
         return roles
 
-    # Partition into `+`-delimited domains.
+    # Partition into opaque `+`-delimited domains.
+    gram = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
+    opaque_plus = (
+        opaque_compound_boundary_indices(
+            bare_segments,
+            require_syllabic_members=gram.require_syllabic_compound_members,
+        )
+        if (respect_compound_boundary and gram.compound_boundary_opaque)
+        else frozenset()
+    )
     domains: list[tuple[int, int]] = []
     start = 0
-    for idx, tok in enumerate(bare_segments):
-        if respect_compound_boundary and tok == "+":
+    for idx, _tok in enumerate(bare_segments):
+        if idx in opaque_plus:
             if idx > start:
                 domains.append((start, idx))
             start = idx + 1
@@ -1250,13 +1261,20 @@ def _domain_ids_for_bare_segments(
     syllable_grammar: SyllableGrammar | None = None,
 ) -> list[int]:
     gram = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
-    split_plus = respect_compound_boundary and gram.compound_boundary_opaque
+    opaque_plus = (
+        opaque_compound_boundary_indices(
+            bare_segments,
+            require_syllabic_members=gram.require_syllabic_compound_members,
+        )
+        if (respect_compound_boundary and gram.compound_boundary_opaque)
+        else frozenset()
+    )
     split_dash = not gram.affix_boundary_transparent
     dom_ids: list[int] = []
     cur = 0
-    for tok in bare_segments:
+    for idx, tok in enumerate(bare_segments):
         dom_ids.append(cur)
-        if (tok == "+" and split_plus) or (tok == "-" and split_dash):
+        if (idx in opaque_plus) or (tok == "-" and split_dash):
             cur += 1
     return dom_ids
 
@@ -1577,6 +1595,7 @@ def reconcile_and_constrain_tones(
             docked_tone_by_idx=tones_by_nuc,
             respect_compound_boundary=gram.compound_boundary_opaque,
             stress_is_positional=stress_is_positional,
+            syllable_grammar=gram,
         )
     )
 

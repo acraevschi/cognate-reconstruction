@@ -46,6 +46,7 @@ from cognate_reconstruction.phonology.prosody import (
     SyllableGrammar,
     _syllabify_domain,
     analyze_prosodic_word,
+    opaque_compound_boundary_indices,
 )
 from cognate_reconstruction.phonology.tonal import (
     ToneConstraintConfig,
@@ -240,6 +241,7 @@ _SYLLABLE_GRAMMAR_BOOL_KEYS: frozenset[str] = frozenset(
         "allow_medial_liquid",
         "compound_boundary_opaque",
         "affix_boundary_transparent",
+        "require_syllabic_compound_members",
     }
 )
 _SYLLABLE_GRAMMAR_KEY_ALIASES: Mapping[str, str] = {
@@ -305,6 +307,10 @@ def _parse_syllable_grammar_overrides(raw: str) -> _GrammarOverrides:
             ("max_coda", DEFAULT_SYLLABLE_GRAMMAR.max_coda),
             ("max_onset", DEFAULT_SYLLABLE_GRAMMAR.max_onset),
             ("medial_glide_only", DEFAULT_SYLLABLE_GRAMMAR.medial_glide_only),
+            (
+                "require_syllabic_compound_members",
+                DEFAULT_SYLLABLE_GRAMMAR.require_syllabic_compound_members,
+            ),
             ("sonority_sequencing", DEFAULT_SYLLABLE_GRAMMAR.sonority_sequencing),
         )
 
@@ -1558,6 +1564,47 @@ class ForwardRuleEngine:
             notes=notes,
         )
 
+    def _opaque_plus_indices(
+        self,
+        segments: Sequence[str],
+        respect_compound_boundary: bool,
+        *,
+        syllable_grammar: SyllableGrammar | None = None,
+    ) -> frozenset[int]:
+        """Return indices of ``'+'`` tokens acting as opaque compound boundaries."""
+        if not respect_compound_boundary:
+            return frozenset()
+        gram = (
+            syllable_grammar
+            if syllable_grammar is not None
+            else (
+                self.syllable_grammar
+                if self.syllable_grammar is not None
+                else DEFAULT_SYLLABLE_GRAMMAR
+            )
+        )
+        if not gram.compound_boundary_opaque:
+            return frozenset()
+        return opaque_compound_boundary_indices(
+            segments,
+            require_syllabic_members=gram.require_syllabic_compound_members,
+        )
+
+    @staticmethod
+    def _is_transparent_boundary(
+        segments: Sequence[str],
+        idx: int,
+        opaque_plus: frozenset[int],
+    ) -> bool:
+        tok = segments[idx]
+        return tok in MORPHOLOGICAL_BOUNDARY_TOKENS and idx not in opaque_plus
+
+    @staticmethod
+    def _matcher_mentions_boundary(matcher: ForwardTokenMatcher) -> bool:
+        return matcher.kind == "literal" and any(
+            lit in MORPHOLOGICAL_BOUNDARY_TOKENS for lit in matcher.literals
+        )
+
     def _matches_prosodic(
         self,
         anchor: SyllablePositionAnchor,
@@ -1565,6 +1612,8 @@ class ForwardRuleEngine:
         token_index: int,
         *,
         respect_compound_boundary: bool = True,
+        opaque_plus: frozenset[int] | None = None,
+        syllable_grammar: SyllableGrammar | None = None,
     ) -> bool:
         if anchor == "any":
             return True
@@ -1583,9 +1632,22 @@ class ForwardRuleEngine:
         if anchor in {"checked_stop_coda", "sonorant_coda", "open"}:
             return syl.syllable_type == anchor
         if anchor in {"initial_syllable", "final_syllable", "penultimate_syllable"}:
-            if respect_compound_boundary and "+" in prosody.segments:
+            eff_opaque = (
+                opaque_plus
+                if opaque_plus is not None
+                else self._opaque_plus_indices(
+                    prosody.segments,
+                    respect_compound_boundary,
+                    syllable_grammar=syllable_grammar,
+                )
+            )
+            if eff_opaque:
                 dom_lo, dom_hi = self._compound_domain_bounds(
-                    prosody.segments, token_index, True
+                    prosody.segments,
+                    token_index,
+                    respect_compound_boundary,
+                    opaque_plus=eff_opaque,
+                    syllable_grammar=syllable_grammar,
                 )
                 dom_syls = [
                     s
@@ -1623,6 +1685,8 @@ class ForwardRuleEngine:
         token_index: int | None = None,
         *,
         respect_compound_boundary: bool = True,
+        opaque_plus: frozenset[int] | None = None,
+        syllable_grammar: SyllableGrammar | None = None,
     ) -> bool:
         if token in MORPHOLOGICAL_BOUNDARY_TOKENS:
             return matcher.kind == "literal" and token in matcher.literals
@@ -1635,6 +1699,8 @@ class ForwardRuleEngine:
                 prosody,
                 token_index,
                 respect_compound_boundary=respect_compound_boundary,
+                opaque_plus=opaque_plus,
+                syllable_grammar=syllable_grammar,
             )
         ):
             return False
@@ -1698,15 +1764,27 @@ class ForwardRuleEngine:
         segments: tuple[str, ...],
         index: int,
         respect_compound_boundary: bool,
+        *,
+        opaque_plus: frozenset[int] | None = None,
+        syllable_grammar: SyllableGrammar | None = None,
     ) -> tuple[int, int]:
-        """Return ``[dom_start, dom_end)`` delimited by ``+`` when ``respect_compound_boundary``."""
+        """Return ``[dom_start, dom_end)`` delimited by opaque ``+`` when ``respect_compound_boundary``."""
         if not respect_compound_boundary:
             return 0, len(segments)
+        eff_opaque = (
+            opaque_plus
+            if opaque_plus is not None
+            else self._opaque_plus_indices(
+                segments, respect_compound_boundary, syllable_grammar=syllable_grammar
+            )
+        )
+        if not eff_opaque:
+            return 0, len(segments)
         lo = index
-        while lo > 0 and segments[lo - 1] != "+":
+        while lo > 0 and (lo - 1) not in eff_opaque:
             lo -= 1
         hi = index
-        while hi < len(segments) and segments[hi] != "+":
+        while hi < len(segments) and hi not in eff_opaque:
             hi += 1
         return lo, hi
 
@@ -1717,10 +1795,26 @@ class ForwardRuleEngine:
         prosody: ProsodicWordStructure,
         span_start: int,
         span_end: int,
+        *,
+        opaque_plus: frozenset[int] | None = None,
+        syllable_grammar: SyllableGrammar | None = None,
     ) -> bool:
+        eff_opaque = (
+            opaque_plus
+            if opaque_plus is not None
+            else self._opaque_plus_indices(
+                segments,
+                rule.respect_compound_boundary,
+                syllable_grammar=syllable_grammar,
+            )
+        )
         anchor_idx = span_start if span_start < len(segments) else max(0, span_start - 1)
         dom_start, dom_end = self._compound_domain_bounds(
-            segments, anchor_idx, rule.respect_compound_boundary
+            segments,
+            anchor_idx,
+            rule.respect_compound_boundary,
+            opaque_plus=eff_opaque,
+            syllable_grammar=syllable_grammar,
         )
 
         # Prosodic environment anchor check.
@@ -1729,22 +1823,30 @@ class ForwardRuleEngine:
             if span_start == span_end:
                 # Epenthesis: respect left-vs-right placement of standalone @prosodic anchor relative to '_'.
                 r_idx = span_end
-                while r_idx < dom_end and segments[r_idx] == "-":
+                while r_idx < dom_end and self._is_transparent_boundary(
+                    segments, r_idx, eff_opaque
+                ):
                     r_idx += 1
                 l_idx = span_start - 1
-                while l_idx >= dom_start and segments[l_idx] == "-":
+                while l_idx >= dom_start and self._is_transparent_boundary(
+                    segments, l_idx, eff_opaque
+                ):
                     l_idx -= 1
                 right_ok = r_idx < dom_end and self._matches_prosodic(
                     env_anchor,
                     prosody,
                     r_idx,
                     respect_compound_boundary=rule.respect_compound_boundary,
+                    opaque_plus=eff_opaque,
+                    syllable_grammar=syllable_grammar,
                 )
                 left_ok = l_idx >= dom_start and self._matches_prosodic(
                     env_anchor,
                     prosody,
                     l_idx,
                     respect_compound_boundary=rule.respect_compound_boundary,
+                    opaque_plus=eff_opaque,
+                    syllable_grammar=syllable_grammar,
                 )
                 if rule.environment_prosodic_side == "right":
                     if not right_ok:
@@ -1770,6 +1872,8 @@ class ForwardRuleEngine:
                         prosody,
                         idx,
                         respect_compound_boundary=rule.respect_compound_boundary,
+                        opaque_plus=eff_opaque,
+                        syllable_grammar=syllable_grammar,
                     )
                     for idx in range(span_start, span_end)
                 ):
@@ -1782,6 +1886,8 @@ class ForwardRuleEngine:
                         prosody,
                         span_start,
                         respect_compound_boundary=rule.respect_compound_boundary,
+                        opaque_plus=eff_opaque,
+                        syllable_grammar=syllable_grammar,
                     ):
                         return False
                 else:
@@ -1792,10 +1898,13 @@ class ForwardRuleEngine:
                         prosody,
                         span_end - 1,
                         respect_compound_boundary=rule.respect_compound_boundary,
+                        opaque_plus=eff_opaque,
+                        syllable_grammar=syllable_grammar,
                     )
                     next_idx = span_end
                     while next_idx < dom_end and (
-                        segments[next_idx] == "-" or is_tone_token(segments[next_idx])
+                        self._is_transparent_boundary(segments, next_idx, eff_opaque)
+                        or is_tone_token(segments[next_idx])
                     ):
                         next_idx += 1
                     next_is_coda = next_idx < dom_end and self._matches_prosodic(
@@ -1803,6 +1912,8 @@ class ForwardRuleEngine:
                         prosody,
                         next_idx,
                         respect_compound_boundary=rule.respect_compound_boundary,
+                        opaque_plus=eff_opaque,
+                        syllable_grammar=syllable_grammar,
                     )
                     if not (last_is_coda or next_is_coda):
                         return False
@@ -1813,6 +1924,8 @@ class ForwardRuleEngine:
                         prosody,
                         idx,
                         respect_compound_boundary=rule.respect_compound_boundary,
+                        opaque_plus=eff_opaque,
+                        syllable_grammar=syllable_grammar,
                     )
                     for idx in range(span_start, span_end)
                 ):
@@ -1821,15 +1934,16 @@ class ForwardRuleEngine:
         is_tone_epenthesis = (
             span_start == span_end and self._rule_replaces_explicit_tone(rule)
         )
-        # Left context (transparent across `-`, stops at `+` domain boundary).
+        # Left context (transparent across `-` and sub-minimal `+`, stops at opaque `+` boundary).
         cursor = span_start - 1
         for ctx_idx, matcher in enumerate(reversed(rule.left_context)):
             skip_tones = (
                 not self._matcher_targets_tone(matcher)
                 and not (is_tone_epenthesis and ctx_idx == 0)
             )
+            skip_bnd = not self._matcher_mentions_boundary(matcher)
             while cursor >= dom_start and (
-                segments[cursor] == "-"
+                (skip_bnd and self._is_transparent_boundary(segments, cursor, eff_opaque))
                 or (skip_tones and is_tone_token(segments[cursor]))
             ):
                 cursor -= 1
@@ -1839,6 +1953,8 @@ class ForwardRuleEngine:
                 prosody,
                 cursor,
                 respect_compound_boundary=rule.respect_compound_boundary,
+                opaque_plus=eff_opaque,
+                syllable_grammar=syllable_grammar,
             ):
                 return False
             cursor -= 1
@@ -1848,22 +1964,23 @@ class ForwardRuleEngine:
                 or self._rule_replaces_explicit_tone(rule)
             )
             while cursor >= dom_start and (
-                segments[cursor] == "-"
+                self._is_transparent_boundary(segments, cursor, eff_opaque)
                 or (skip_edge_tones and is_tone_token(segments[cursor]))
             ):
                 cursor -= 1
             if cursor >= dom_start:
                 return False
 
-        # Right context (transparent across `-`, stops at `+` domain boundary).
+        # Right context (transparent across `-` and sub-minimal `+`, stops at opaque `+` boundary).
         cursor = span_end
         for ctx_idx, matcher in enumerate(rule.right_context):
             skip_tones = (
                 not self._matcher_targets_tone(matcher)
                 and not (is_tone_epenthesis and ctx_idx == 0)
             )
+            skip_bnd = not self._matcher_mentions_boundary(matcher)
             while cursor < dom_end and (
-                segments[cursor] == "-"
+                (skip_bnd and self._is_transparent_boundary(segments, cursor, eff_opaque))
                 or (skip_tones and is_tone_token(segments[cursor]))
             ):
                 cursor += 1
@@ -1873,6 +1990,8 @@ class ForwardRuleEngine:
                 prosody,
                 cursor,
                 respect_compound_boundary=rule.respect_compound_boundary,
+                opaque_plus=eff_opaque,
+                syllable_grammar=syllable_grammar,
             ):
                 return False
             cursor += 1
@@ -1882,7 +2001,7 @@ class ForwardRuleEngine:
                 or self._rule_replaces_explicit_tone(rule)
             )
             while cursor < dom_end and (
-                segments[cursor] == "-"
+                self._is_transparent_boundary(segments, cursor, eff_opaque)
                 or (skip_edge_tones and is_tone_token(segments[cursor]))
             ):
                 cursor += 1
@@ -2027,33 +2146,48 @@ class ForwardRuleEngine:
         start_idx: int,
         *,
         skip_intervening_tones: bool = False,
+        opaque_plus: frozenset[int] | None = None,
+        syllable_grammar: SyllableGrammar | None = None,
     ) -> tuple[int, tuple[str, ...]] | None:
-        """Match ``rule.targets`` starting at ``start_idx`` within one ``+``-domain.
+        """Match ``rule.targets`` starting at ``start_idx`` within one opaque ``+``-domain.
 
-        Transparent across ``-`` affix boundaries for multi-target rules such as
-        ``COALESCE`` and ``COMPENSATORY_LENGTHENING``, except ``METATHESIS`` which
-        blocks at overt ``-`` (matching SynthPhylo ``rules.py``).
+        Transparent across ``-`` affix boundaries and sub-minimal ``+`` boundaries for
+        multi-target rules such as ``COALESCE`` and ``COMPENSATORY_LENGTHENING``, except
+        ``METATHESIS`` which blocks at overt ``-`` and transparent ``+`` (matching SynthPhylo).
         """
         if start_idx >= len(segments) or segments[start_idx] in MORPHOLOGICAL_BOUNDARY_TOKENS:
             return None
+        eff_opaque = (
+            opaque_plus
+            if opaque_plus is not None
+            else self._opaque_plus_indices(
+                segments,
+                rule.respect_compound_boundary,
+                syllable_grammar=syllable_grammar,
+            )
+        )
         _, dom_end = self._compound_domain_bounds(
-            segments, start_idx, rule.respect_compound_boundary
+            segments,
+            start_idx,
+            rule.respect_compound_boundary,
+            opaque_plus=eff_opaque,
+            syllable_grammar=syllable_grammar,
         )
         matched: list[str] = []
         cursor = start_idx
         for t_idx, matcher in enumerate(rule.targets):
             if t_idx > 0:
                 while cursor < dom_end and (
-                    segments[cursor] == "-"
+                    self._is_transparent_boundary(segments, cursor, eff_opaque)
                     or (skip_intervening_tones and is_tone_token(segments[cursor]))
                 ):
                     if (
-                        segments[cursor] == "-"
+                        self._is_transparent_boundary(segments, cursor, eff_opaque)
                         and rule.operation == ForwardRuleOperation.METATHESIS
                     ):
                         return None
                     cursor += 1
-            if cursor >= dom_end or segments[cursor] == "+":
+            if cursor >= dom_end or cursor in eff_opaque:
                 return None
             if not self._matches_token(
                 matcher,
@@ -2061,6 +2195,8 @@ class ForwardRuleEngine:
                 prosody,
                 cursor,
                 respect_compound_boundary=rule.respect_compound_boundary,
+                opaque_plus=eff_opaque,
+                syllable_grammar=syllable_grammar,
             ):
                 return None
             matched.append(segments[cursor])
@@ -2099,6 +2235,9 @@ class ForwardRuleEngine:
         prosody: ProsodicWordStructure,
         analysis: FormAnalysis | None,
         form_id: str,
+        *,
+        opaque_plus: frozenset[int] | None = None,
+        syllable_grammar: SyllableGrammar | None = None,
     ) -> ForwardFormStep:
         """Execute non-local ``[tier=vowel]`` harmony skipping consonants and transparent neutral vowels."""
         progressive = bool(rule.left_context) or not bool(rule.right_context)
@@ -2136,11 +2275,20 @@ class ForwardRuleEngine:
                 return False
             return True
 
-        # Split into `+`-delimited domains when respecting compound boundaries.
+        # Split into opaque `+`-delimited domains when respecting compound boundaries.
+        eff_opaque = (
+            opaque_plus
+            if opaque_plus is not None
+            else self._opaque_plus_indices(
+                segments,
+                rule.respect_compound_boundary,
+                syllable_grammar=syllable_grammar,
+            )
+        )
         domains: list[tuple[int, int]] = []
         start = 0
-        for idx, tok in enumerate(segments):
-            if rule.respect_compound_boundary and tok == "+":
+        for idx, _tok in enumerate(segments):
+            if idx in eff_opaque:
                 if idx > start:
                     domains.append((start, idx))
                 start = idx + 1
@@ -2160,6 +2308,8 @@ class ForwardRuleEngine:
                         prosody,
                         curr_idx,
                         respect_compound_boundary=rule.respect_compound_boundary,
+                        opaque_plus=eff_opaque,
+                        syllable_grammar=syllable_grammar,
                     ):
                         continue
                     if (
@@ -2169,6 +2319,8 @@ class ForwardRuleEngine:
                             prosody,
                             curr_idx,
                             respect_compound_boundary=rule.respect_compound_boundary,
+                            opaque_plus=eff_opaque,
+                            syllable_grammar=syllable_grammar,
                         )
                     ):
                         continue
@@ -2185,6 +2337,8 @@ class ForwardRuleEngine:
                                 prosody,
                                 prev_idx,
                                 respect_compound_boundary=rule.respect_compound_boundary,
+                                opaque_plus=eff_opaque,
+                                syllable_grammar=syllable_grammar,
                             ):
                                 triggered = True
                                 break
@@ -2209,6 +2363,8 @@ class ForwardRuleEngine:
                         prosody,
                         curr_idx,
                         respect_compound_boundary=rule.respect_compound_boundary,
+                        opaque_plus=eff_opaque,
+                        syllable_grammar=syllable_grammar,
                     ):
                         continue
                     if (
@@ -2218,6 +2374,8 @@ class ForwardRuleEngine:
                             prosody,
                             curr_idx,
                             respect_compound_boundary=rule.respect_compound_boundary,
+                            opaque_plus=eff_opaque,
+                            syllable_grammar=syllable_grammar,
                         )
                     ):
                         continue
@@ -2234,6 +2392,8 @@ class ForwardRuleEngine:
                                 prosody,
                                 next_idx,
                                 respect_compound_boundary=rule.respect_compound_boundary,
+                                opaque_plus=eff_opaque,
+                                syllable_grammar=syllable_grammar,
                             ):
                                 triggered = True
                                 break
@@ -2878,6 +3038,12 @@ class ForwardRuleEngine:
             and (eff_affix_policy is not None or cfg is not None)
         )
 
+        orig_opaque_plus = self._opaque_plus_indices(
+            segments,
+            rule.respect_compound_boundary,
+            syllable_grammar=eff_grammar,
+        )
+
         if use_autoseg_reg or use_autoseg_tono:
             (
                 bare_segs,
@@ -2887,6 +3053,11 @@ class ForwardRuleEngine:
                 _had_tone_after,
                 bare_prosody,
             ) = extract_nucleus_docked_tones(segments, prosody)
+            bare_opaque_plus = frozenset(
+                b_idx
+                for b_idx, o_idx in enumerate(orig_of_bare)
+                if o_idx in orig_opaque_plus
+            )
 
             parent_tone_map = self._resolve_active_tone_map(
                 tone_inventory=tone_inventory,
@@ -2924,6 +3095,7 @@ class ForwardRuleEngine:
                 orig_idx_of_bare=orig_of_bare,
                 respect_compound_boundary=rule.respect_compound_boundary,
                 stress_is_positional=stress_is_pos,
+                syllable_grammar=eff_grammar,
             )
             equipollent = (
                 is_equipollent_syllable_tone_system(eff_cfg.tone_domain, active_tone_map)
@@ -2972,8 +3144,16 @@ class ForwardRuleEngine:
                             bare_prosody,
                             idx,
                             respect_compound_boundary=rule.respect_compound_boundary,
+                            opaque_plus=bare_opaque_plus,
+                            syllable_grammar=eff_grammar,
                         ) and self._environment_matches(
-                            rule, bare_segs, bare_prosody, idx, idx + 1
+                            rule,
+                            bare_segs,
+                            bare_prosody,
+                            idx,
+                            idx + 1,
+                            opaque_plus=bare_opaque_plus,
+                            syllable_grammar=eff_grammar,
                         ):
                             matched_indices.append(idx)
                             break
@@ -3005,8 +3185,16 @@ class ForwardRuleEngine:
                             bare_prosody,
                             idx,
                             respect_compound_boundary=rule.respect_compound_boundary,
+                            opaque_plus=bare_opaque_plus,
+                            syllable_grammar=eff_grammar,
                         ) and self._environment_matches(
-                            rule, bare_segs, bare_prosody, idx, idx + 1
+                            rule,
+                            bare_segs,
+                            bare_prosody,
+                            idx,
+                            idx + 1,
+                            opaque_plus=bare_opaque_plus,
+                            syllable_grammar=eff_grammar,
                         ):
                             matched_voiced.append(idx)
 
@@ -3139,6 +3327,7 @@ class ForwardRuleEngine:
                     docked_tone_by_idx=tones_out,
                     respect_compound_boundary=rule.respect_compound_boundary,
                     stress_is_positional=stress_is_pos,
+                    syllable_grammar=eff_grammar,
                 )
                 tones_out = reconcile_and_constrain_tones(
                     bare_out,
@@ -3223,7 +3412,17 @@ class ForwardRuleEngine:
                         prosody,
                         idx,
                         respect_compound_boundary=rule.respect_compound_boundary,
-                    ) and self._environment_matches(rule, segments, prosody, idx, idx + 1):
+                        opaque_plus=orig_opaque_plus,
+                        syllable_grammar=eff_grammar,
+                    ) and self._environment_matches(
+                        rule,
+                        segments,
+                        prosody,
+                        idx,
+                        idx + 1,
+                        opaque_plus=orig_opaque_plus,
+                        syllable_grammar=eff_grammar,
+                    ):
                         matched_indices.append(idx)
                         break
             else:
@@ -3237,8 +3436,18 @@ class ForwardRuleEngine:
                         prosody,
                         idx,
                         respect_compound_boundary=rule.respect_compound_boundary,
+                        opaque_plus=orig_opaque_plus,
+                        syllable_grammar=eff_grammar,
                     )
-                    and self._environment_matches(rule, segments, prosody, idx, idx + 1)
+                    and self._environment_matches(
+                        rule,
+                        segments,
+                        prosody,
+                        idx,
+                        idx + 1,
+                        opaque_plus=orig_opaque_plus,
+                        syllable_grammar=eff_grammar,
+                    )
                 ]
             if not matched_indices:
                 continue
@@ -3395,13 +3604,20 @@ class ForwardRuleEngine:
             )
 
         gram = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
-        split_plus = respect_compound_boundary and gram.compound_boundary_opaque
+        opaque_plus = (
+            opaque_compound_boundary_indices(
+                segments,
+                require_syllabic_members=gram.require_syllabic_compound_members,
+            )
+            if (respect_compound_boundary and gram.compound_boundary_opaque)
+            else frozenset()
+        )
         split_dash = not gram.affix_boundary_transparent
 
         domains: list[tuple[int, int]] = []
         start = 0
         for idx, tok in enumerate(segments):
-            if (tok == "+" and split_plus) or (tok == "-" and split_dash):
+            if (idx in opaque_plus) or (tok == "-" and split_dash):
                 if idx > start:
                     domains.append((start, idx))
                 start = idx + 1
@@ -3595,6 +3811,16 @@ class ForwardRuleEngine:
             had_tone_after_bare,
             bare_prosody,
         ) = extract_nucleus_docked_tones(segments, prosody)
+        orig_opaque_plus = self._opaque_plus_indices(
+            segments,
+            rule.respect_compound_boundary,
+            syllable_grammar=syllable_grammar,
+        )
+        bare_opaque_plus = frozenset(
+            b_idx
+            for b_idx, o_idx in enumerate(orig_of_bare)
+            if o_idx in orig_opaque_plus
+        )
 
         cfg = tone_constraint_config
         rule_tones = (rule.coupled_tone_value,) if rule.coupled_tone_value else None
@@ -3631,7 +3857,13 @@ class ForwardRuleEngine:
             or rule.tier == ProsodicTier.VOWEL
         ) and self._context_has_no_consonant_matchers(rule):
             vh_step = self._apply_vowel_harmony(
-                rule, bare_segs, bare_prosody, None, form_id
+                rule,
+                bare_segs,
+                bare_prosody,
+                None,
+                form_id,
+                opaque_plus=bare_opaque_plus,
+                syllable_grammar=syllable_grammar,
             )
             if not vh_step.applied:
                 return ForwardFormStep(
@@ -3659,12 +3891,21 @@ class ForwardRuleEngine:
             inserted = self._materialize_replacement(rule, ())
             raw_sites: list[int] = []
             for pos in range(len(bare_segs) + 1):
-                if self._environment_matches(rule, bare_segs, bare_prosody, pos, pos):
+                if self._environment_matches(
+                    rule,
+                    bare_segs,
+                    bare_prosody,
+                    pos,
+                    pos,
+                    opaque_plus=bare_opaque_plus,
+                    syllable_grammar=syllable_grammar,
+                ):
                     raw_sites.append(pos)
             insert_sites: list[int] = []
             for pos in raw_sites:
                 if insert_sites and all(
-                    bare_segs[k] == "-" for k in range(insert_sites[-1], pos)
+                    self._is_transparent_boundary(bare_segs, k, bare_opaque_plus)
+                    for k in range(insert_sites[-1], pos)
                 ):
                     continue
                 insert_sites.append(pos)
@@ -3700,6 +3941,8 @@ class ForwardRuleEngine:
                     bare_prosody,
                     idx,
                     skip_intervening_tones=False,
+                    opaque_plus=bare_opaque_plus,
+                    syllable_grammar=syllable_grammar,
                 )
                 if found is None:
                     idx += 1
@@ -3733,17 +3976,32 @@ class ForwardRuleEngine:
                         continue
 
                 target_hits += 1
-                if self._environment_matches(rule, bare_segs, bare_prosody, idx, span_end):
+                if self._environment_matches(
+                    rule,
+                    bare_segs,
+                    bare_prosody,
+                    idx,
+                    span_end,
+                    opaque_plus=bare_opaque_plus,
+                    syllable_grammar=syllable_grammar,
+                ):
                     if rep is None:
                         rep = self._materialize_replacement(rule, matched_tokens)
                     if (
                         rule.operation == ForwardRuleOperation.COMPENSATORY_LENGTHENING
                         and len(rule.targets) == 2
                         and len(rep) == 1
-                        and "-" in bare_segs[idx:span_end]
+                        and any(
+                            self._is_transparent_boundary(bare_segs, k, bare_opaque_plus)
+                            for k in range(idx, span_end)
+                        )
                     ):
                         _, dom_end = self._compound_domain_bounds(
-                            bare_segs, idx, rule.respect_compound_boundary
+                            bare_segs,
+                            idx,
+                            rule.respect_compound_boundary,
+                            opaque_plus=bare_opaque_plus,
+                            syllable_grammar=syllable_grammar,
                         )
                         affix_continues = False
                         for k in range(span_end, dom_end):
@@ -3825,11 +4083,7 @@ class ForwardRuleEngine:
             if not rep_toks and not explicit_stress_target:
                 del_stress = self._extract_span_stress(bare_segs[bs:be])
                 if del_stress:
-                    dom_idx = (
-                        sum(1 for k in range(bs) if bare_segs[k] == "+")
-                        if rule.respect_compound_boundary
-                        else 0
-                    )
+                    dom_idx = sum(1 for k in bare_opaque_plus if k < bs)
                     deleted_stress_sites.append((dom_idx, out_start, del_stress))
 
             bare_out_list.extend(rep_toks)
@@ -3941,11 +4195,18 @@ class ForwardRuleEngine:
             unchanged_orig_to_bare_out.append((orig_of_bare[k], out_k))
 
         # Re-dock primary/secondary stress when DELETE removes a stress-bearing token.
+        # Map pre-deletion opaque `+` indices onto `bare_out_list` via `kept_before_to_after`
+        # so deleting a compound stem's sole vowel never shifts `dom_idx` mid-rule.
         if deleted_stress_sites:
+            out_opaque_plus = frozenset(
+                kept_before_to_after[k]
+                for k in bare_opaque_plus
+                if k in kept_before_to_after
+            )
             out_domains: list[tuple[int, int]] = []
             d_start = 0
-            for pos_i, tok in enumerate(bare_out_list):
-                if rule.respect_compound_boundary and tok == "+":
+            for pos_i in range(len(bare_out_list)):
+                if pos_i in out_opaque_plus:
                     out_domains.append((d_start, pos_i))
                     d_start = pos_i + 1
             out_domains.append((d_start, len(bare_out_list)))
@@ -4033,6 +4294,7 @@ class ForwardRuleEngine:
                 docked_tone_by_idx=tones_after,
                 respect_compound_boundary=rule.respect_compound_boundary,
                 stress_is_positional=stress_is_pos,
+                syllable_grammar=syllable_grammar,
             )
             if new_vowel_out_indices:
                 tones_after = dock_tones_on_new_nuclei(
@@ -4218,27 +4480,50 @@ class ForwardRuleEngine:
                 active_stress_policy=norm_stress_policy,
             )
 
+        eff_opaque = self._opaque_plus_indices(
+            segs,
+            rule.respect_compound_boundary,
+            syllable_grammar=eff_grammar,
+        )
+
         if (
             rule.operation == ForwardRuleOperation.VOWEL_HARMONY
             or rule.tier == ProsodicTier.VOWEL
         ) and self._context_has_no_consonant_matchers(rule):
-            return self._apply_vowel_harmony(rule, segs, prosody, analysis, form_id)
+            return self._apply_vowel_harmony(
+                rule,
+                segs,
+                prosody,
+                analysis,
+                form_id,
+                opaque_plus=eff_opaque,
+                syllable_grammar=eff_grammar,
+            )
 
         # Zero-width EPENTHESIS.
         if rule.operation == ForwardRuleOperation.EPENTHESIS:
             inserted = self._materialize_replacement(rule, ())
             raw_sites: list[int] = []
             for pos in range(len(segs) + 1):
-                if self._environment_matches(rule, segs, prosody, pos, pos):
+                if self._environment_matches(
+                    rule,
+                    segs,
+                    prosody,
+                    pos,
+                    pos,
+                    opaque_plus=eff_opaque,
+                    syllable_grammar=eff_grammar,
+                ):
                     raw_sites.append(pos)
-            # Collapse consecutive zero-width sites straddling transparent '-' affix
+            # Collapse consecutive zero-width sites straddling transparent `-`/sub-minimal `+`
             # boundary tokens or standalone tone tokens (which _environment_matches skips
             # unless the rule explicitly references tones).
             dedup_skip_tones = not self._rule_references_explicit_tone(rule)
             insert_sites: list[int] = []
             for pos in raw_sites:
                 if insert_sites and all(
-                    segs[k] == "-" or (dedup_skip_tones and is_tone_token(segs[k]))
+                    self._is_transparent_boundary(segs, k, eff_opaque)
+                    or (dedup_skip_tones and is_tone_token(segs[k]))
                     for k in range(insert_sites[-1], pos)
                 ):
                     continue
@@ -4334,6 +4619,8 @@ class ForwardRuleEngine:
                 prosody,
                 idx,
                 skip_intervening_tones=can_skip_tones,
+                opaque_plus=eff_opaque,
+                syllable_grammar=eff_grammar,
             )
             if found is None:
                 idx += 1
@@ -4354,7 +4641,15 @@ class ForwardRuleEngine:
                     continue
 
             target_hits += 1
-            if self._environment_matches(rule, segs, prosody, idx, span_end):
+            if self._environment_matches(
+                rule,
+                segs,
+                prosody,
+                idx,
+                span_end,
+                opaque_plus=eff_opaque,
+                syllable_grammar=eff_grammar,
+            ):
                 if rep is None:
                     rep = self._materialize_replacement(rule, matched_tokens)
                     output_is_syllabic = any(is_vowel_segment(tok) for tok in rep)
@@ -4463,10 +4758,17 @@ class ForwardRuleEngine:
                     rule.operation == ForwardRuleOperation.COMPENSATORY_LENGTHENING
                     and len(rule.targets) == 2
                     and len(rep) == 1
-                    and "-" in segs[idx:span_end]
+                    and any(
+                        self._is_transparent_boundary(segs, k, eff_opaque)
+                        for k in range(idx, span_end)
+                    )
                 ):
                     _, dom_end = self._compound_domain_bounds(
-                        segs, idx, rule.respect_compound_boundary
+                        segs,
+                        idx,
+                        rule.respect_compound_boundary,
+                        opaque_plus=eff_opaque,
+                        syllable_grammar=eff_grammar,
                     )
                     affix_continues = False
                     for k in range(span_end, dom_end):
@@ -4557,11 +4859,11 @@ class ForwardRuleEngine:
             deleted_indices = {
                 k for s_t, e_t, r_t in applied_spans if not r_t for k in range(s_t, e_t)
             }
-            # Split indices into '+'-delimited domains.
+            # Split indices into opaque `+`-delimited domains.
             dom_ranges: list[tuple[int, int]] = []
             d_lo = 0
-            for k, tok in enumerate(segs):
-                if rule.respect_compound_boundary and tok == "+":
+            for k in range(len(segs)):
+                if k in eff_opaque:
                     dom_ranges.append((d_lo, k))
                     d_lo = k + 1
             dom_ranges.append((d_lo, len(segs)))
@@ -4633,17 +4935,16 @@ class ForwardRuleEngine:
         deleted_stress_sites: list[tuple[int, int, str]] = []
         out_list: list[str] = []
         locs_list: list[MatchLocation] = []
+        kept_before_to_after: dict[int, int] = {}
         cursor = 0
         for s_tok, e_tok, rep_toks in applied_spans:
-            out_list.extend(segs[cursor:s_tok])
+            for k in range(cursor, s_tok):
+                kept_before_to_after[k] = len(out_list)
+                out_list.append(segs[k])
             if not rep_toks and not explicit_stress_target:
                 del_stress = self._extract_span_stress(segs[s_tok:e_tok])
                 if del_stress:
-                    dom_idx = (
-                        sum(1 for k in range(s_tok) if segs[k] == "+")
-                        if rule.respect_compound_boundary
-                        else 0
-                    )
+                    dom_idx = sum(1 for k in eff_opaque if k < s_tok)
                     deleted_stress_sites.append((dom_idx, len(out_list), del_stress))
             out_list.extend(rep_toks)
             locs_list.append(
@@ -4654,16 +4955,23 @@ class ForwardRuleEngine:
                 )
             )
             cursor = e_tok
-        out_list.extend(segs[cursor:])
+        for k in range(cursor, len(segs)):
+            kept_before_to_after[k] = len(out_list)
+            out_list.append(segs[k])
 
         # Re-dock primary/secondary stress ˈ/ˌ when DELETE removes a stress-bearing token
         # so the domain never silently reverts to fake syllable-0 default stress (prefer
-        # preceding vowel, else following vowel, strictly within the same '+'-delimited domain).
+        # preceding vowel, else following vowel, strictly within the same pre-deletion domain).
         if deleted_stress_sites:
+            out_opaque_plus = frozenset(
+                kept_before_to_after[k]
+                for k in eff_opaque
+                if k in kept_before_to_after
+            )
             out_domains: list[tuple[int, int]] = []
             d_start = 0
-            for pos_i, tok in enumerate(out_list):
-                if rule.respect_compound_boundary and tok == "+":
+            for pos_i in range(len(out_list)):
+                if pos_i in out_opaque_plus:
                     out_domains.append((d_start, pos_i))
                     d_start = pos_i + 1
             out_domains.append((d_start, len(out_list)))

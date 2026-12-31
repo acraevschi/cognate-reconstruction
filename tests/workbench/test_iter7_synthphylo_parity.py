@@ -218,10 +218,23 @@ def test_cr1c_compound_secondary_stress_and_per_member_initial_default() -> None
         r_high_st, ("ɪ", "t", "i", "r", "+", "l", "ɪ", "j", "-", "i", "n")
     ).output_segments == ("i", "t", "i", "r", "+", "l", "i", "j", "-", "i", "n")
 
-    # 4. Degenerate vowelless second `+` member gets local syl 0 stress when unmarked
-    pw_degen = analyze_prosodic_word(("p", "a", "+", "k"))
+    # 4. Degenerate vowelless second `+` member:
+    #    - With `require_syllabic_compound_members=False`: 2 prosodic domains, both get local syl 0 stress.
+    #    - With default `SyllableGrammar()` (`require_syllabic_compound_members=True`): `+ k` is
+    #      prosodically sub-minimal and integrates into 1 prosodic word (`pak`).
+    from cognate_reconstruction.phonology.prosody import SyllableGrammar
+
+    pw_degen = analyze_prosodic_word(
+        ("p", "a", "+", "k"),
+        syllable_grammar=SyllableGrammar(require_syllabic_compound_members=False),
+    )
     assert len(pw_degen.syllables) == 2
     assert [s.stressed for s in pw_degen.syllables] == [True, True]
+
+    pw_subminimal = analyze_prosodic_word(("p", "a", "+", "k"))
+    assert len(pw_subminimal.syllables) == 1
+    assert [s.stressed for s in pw_subminimal.syllables] == [True]
+    assert pw_subminimal.syllables[0].coda_indices == (3,)
 
 
 # ---------------------------------------------------------------------------

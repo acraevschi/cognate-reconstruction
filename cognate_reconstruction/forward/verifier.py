@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from cognate_reconstruction.forward.synthesizer import (
     ResolvedNodeForm,
@@ -15,10 +16,13 @@ from cognate_reconstruction.forward.synthesizer import (
     stress_aware_feature_ned,
     taxon_has_explicit_stress,
 )
+from cognate_reconstruction.phonology.conservatism import _fisher_exact_2x2
 from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
     apply_stress_mark,
     is_tone_token,
+    is_vowel_segment,
+    parse_bipa_segment,
     strip_stress_from_segment,
     strip_stress_from_segments,
     strip_stress_marks,
@@ -26,7 +30,12 @@ from cognate_reconstruction.phonology.features import (
 from cognate_reconstruction.phonology.prosody import (
     DEFAULT_SYLLABLE_GRAMMAR,
     SyllableGrammar,
+    analyze_prosodic_word,
     normalize_stress_to_nucleus,
+)
+from cognate_reconstruction.phonology.tonal import (
+    extract_nucleus_docked_tones,
+    is_implosive_token,
 )
 from cognate_reconstruction.rules.forward_engine import (
     ForwardRuleEngine,
@@ -37,6 +46,7 @@ from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.forward import (
     BranchDerivationItem,
     FamilyBranchRollup,
+    ForwardRuleOperation,
     InteractionKind,
     LeafResidualAttribution,
     OrderingSwapDiagnostic,
@@ -360,6 +370,657 @@ def _evaluate_rule_sequence(
         pure_seg_exacts,
         pure_seg_neds,
     )
+
+
+def _coarse_seg_env_class(tok: str) -> str:
+    if tok == "#":
+        return "#"
+    return "V" if is_vowel_segment(tok) else "C"
+
+
+def _detect_hoenigswald_unconditioned_split_warnings(
+    engine: ForwardRuleEngine,
+    parsed_rules: Sequence[ParsedForwardRule],
+    unmasked_items: Sequence[BranchDerivationItem],
+    *,
+    parent_id: str,
+    child_id: str,
+    edge_key: str,
+) -> list[str]:
+    """Lint authored ``SUBSTITUTE`` rules causing Hoenigswald unconditioned-split clashes.
+
+    Flags rules shifting ``y > x`` where observed forms in ``child_id`` simultaneously
+    retain unchanged ``y`` in overlapping contexts, producing ``>= 3`` over-application
+    clashes (predicted ``x`` vs observed ``y``) while helping fewer or comparable items.
+    """
+    if not parsed_rules or not unmasked_items:
+        return []
+
+    # Precompute per-step (cur_segs, after_segs) for every unmasked item.
+    step_io_by_rule: list[list[tuple[tuple[str, ...], tuple[str, ...], BranchDerivationItem]]] = [
+        [] for _ in range(len(parsed_rules))
+    ]
+    for it in unmasked_items:
+        cur = it.parent_segments
+        for idx, pr in enumerate(parsed_rules):
+            step = engine.apply_rule(pr, cur, form_id=it.concept_id)
+            if step.applied:
+                step_io_by_rule[idx].append((cur, step.output_segments, it))
+            cur = step.output_segments
+
+    warnings: list[str] = []
+    for idx, pr in enumerate(parsed_rules):
+        if (
+            pr.operation != ForwardRuleOperation.SUBSTITUTE
+            or is_stress_shift_rule(pr)
+            or is_syllable_grammar_rule(pr)
+            or len(pr.targets) != 1
+            or len(pr.replacements) != 1
+        ):
+            continue
+        applied_rows = step_io_by_rule[idx]
+        if len(applied_rows) < 3:
+            continue
+
+        is_unconditioned = (
+            not pr.left_context
+            and not pr.right_context
+            and not pr.word_initial
+            and not pr.word_final
+            and pr.environment_prosodic_anchor == "any"
+            and all(m.prosodic_slot == "any" for m in pr.targets)
+        )
+
+        over_counts: Counter[tuple[str, str]] = Counter()
+        helped_counts: Counter[tuple[str, str]] = Counter()
+        over_ctxs: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+        helped_ctxs: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+
+        for cur_segs, after_segs, it in applied_rows:
+            c_seg = [
+                strip_stress_marks(t)
+                for t in cur_segs
+                if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
+            ]
+            a_seg = [
+                strip_stress_marks(t)
+                for t in after_segs
+                if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
+            ]
+            p_seg = [
+                strip_stress_marks(t)
+                for t in it.predicted_segments
+                if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
+            ]
+            o_seg = [
+                strip_stress_marks(t)
+                for t in it.observed_segments
+                if t not in MORPHOLOGICAL_BOUNDARY_TOKENS and not is_tone_token(t)
+            ]
+            if not (len(c_seg) == len(a_seg) == len(p_seg) == len(o_seg)):
+                continue
+            n_seg = len(c_seg)
+            for k in range(n_seg):
+                y = c_seg[k]
+                x = a_seg[k]
+                if not y or not x or y == x:
+                    continue
+                l_cls = _coarse_seg_env_class(c_seg[k - 1] if k > 0 else "#")
+                r_cls = _coarse_seg_env_class(c_seg[k + 1] if k + 1 < n_seg else "#")
+                ctx = (l_cls, r_cls)
+                if p_seg[k] == x and o_seg[k] == y:
+                    over_counts[(y, x)] += 1
+                    over_ctxs[(y, x)].add(ctx)
+                elif p_seg[k] == o_seg[k] and o_seg[k] != y:
+                    helped_counts[(y, x)] += 1
+                    helped_ctxs[(y, x)].add(ctx)
+
+        flagged_pairs: list[tuple[str, str]] = []
+        for (y, x), over_n in sorted(
+            over_counts.items(), key=lambda kv: (-kv[1], kv[0])
+        ):
+            if over_n < 3:
+                continue
+            helped_n = helped_counts[(y, x)]
+            if helped_n > int(math.ceil(over_n * 1.5)):
+                continue
+            has_overlap = bool(over_ctxs[(y, x)] & helped_ctxs[(y, x)])
+            if is_unconditioned or helped_n == 0 or has_overlap:
+                flagged_pairs.append((y, x))
+
+        if flagged_pairs:
+            pairs_txt = "; ".join(
+                f"{y}>{x}: {over_counts[(y, x)]} clashes vs {helped_counts[(y, x)]} helped"
+                for y, x in flagged_pairs[:4]
+            )
+            warnings.append(
+                f"hoenigswald_unconditioned_split_warning: Rule {pr.rule_id} ({pr.dsl}) on "
+                f"{edge_key} over-applies where {child_id} retains unchanged source reflexes "
+                f"({pairs_txt}); {child_id} contrasts x and y in overlapping contexts, so "
+                f"{parent_id} likely preserved *x != *y (or the split requires sharper "
+                f"conditioning) rather than an unconditioned y > x split."
+            )
+            if len(warnings) >= 3:
+                break
+    return warnings
+
+
+def _log_comb_verifier(n: int, k: int) -> float:
+    if k < 0 or k > n:
+        return float("-inf")
+    return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+
+
+def _fisher_exact_2xc(row_h: Sequence[int], row_l: Sequence[int]) -> float:
+    """Exact two-sided Freeman-Halton / Fisher p-value for a ``2 x C`` contingency table."""
+    cols = [
+        (h, l)
+        for h, l in zip(row_h, row_l, strict=True)
+        if (h + l) > 0
+    ]
+    if len(cols) < 2:
+        return 1.0
+    if len(cols) == 2:
+        return _fisher_exact_2x2(cols[0][0], cols[0][1], cols[1][0], cols[1][1])
+
+    # Keep top-3 columns by total count and fold any remaining tail columns into column 4
+    # so exact Freeman-Halton enumeration stays fast and bounded.
+    if len(cols) > 4:
+        cols.sort(key=lambda hl: -(hl[0] + hl[1]))
+        tail_h = sum(h for h, _ in cols[3:])
+        tail_l = sum(l for _, l in cols[3:])
+        cols = cols[:3] + [(tail_h, tail_l)]
+
+    r_h = sum(h for h, _ in cols)
+    r_l = sum(l for _, l in cols)
+    col_sums = [h + l for h, l in cols]
+    n_tot = r_h + r_l
+    if r_h <= 0 or r_l <= 0:
+        return 1.0
+
+    denom = _log_comb_verifier(n_tot, r_h)
+    obs_log_p = (
+        sum(_log_comb_verifier(c_s, h) for (h, _), c_s in zip(cols, col_sums, strict=True))
+        - denom
+    )
+    obs_p = math.exp(obs_log_p)
+    tol = obs_p * (1.0 + 1e-12)
+
+    k_cols = len(cols)
+    suffix_sums = [0] * (k_cols + 1)
+    for i in range(k_cols - 1, -1, -1):
+        suffix_sums[i] = suffix_sums[i + 1] + col_sums[i]
+
+    p_total = 0.0
+    visited = 0
+    max_tables = 20000
+    aborted = False
+
+    def _dfs(col_idx: int, rem_h: int, acc_log: float) -> None:
+        nonlocal p_total, visited, aborted
+        if aborted:
+            return
+        if col_idx == k_cols - 1:
+            if 0 <= rem_h <= col_sums[col_idx]:
+                visited += 1
+                if visited > max_tables:
+                    aborted = True
+                    return
+                pk = math.exp(acc_log + _log_comb_verifier(col_sums[col_idx], rem_h) - denom)
+                if pk <= tol:
+                    p_total += pk
+            return
+        rem_cap = suffix_sums[col_idx + 1]
+        lo = max(0, rem_h - rem_cap)
+        hi = min(col_sums[col_idx], rem_h)
+        c_s = col_sums[col_idx]
+        for x in range(lo, hi + 1):
+            _dfs(col_idx + 1, rem_h - x, acc_log + _log_comb_verifier(c_s, x))
+            if aborted:
+                return
+
+    _dfs(0, r_h, 0.0)
+    if aborted:
+        # Fallback: exact 2x2 on the modal H outcome vs rest
+        best_idx = max(range(len(cols)), key=lambda i: (cols[i][0], -cols[i][1]))
+        h0, l0 = cols[best_idx]
+        return _fisher_exact_2x2(h0, r_h - h0, l0, r_l - l0)
+    return min(1.0, p_total)
+
+
+def _classify_parent_onset_laryngeal(
+    syl: Any,
+    bare_segs: Sequence[str],
+) -> tuple[Literal["vd_obs", "vd_son", "vl_or_zero"], str | None]:
+    """Classify syllable onset into ``ForwardRuleEngine``'s exact 3 laryngeal register classes."""
+    has_implosive = False
+    vd_obs_tok: str | None = None
+    for idx in syl.onset_indices:
+        tok = strip_stress_marks(bare_segs[idx])
+        if is_implosive_token(tok):
+            has_implosive = True
+            continue
+        fv = parse_bipa_segment(tok).features
+        if fv["syllabic"] == "-" and fv["sonorant"] == "-" and fv["voice"] == "+":
+            if vd_obs_tok is None:
+                vd_obs_tok = tok
+    if vd_obs_tok is not None:
+        return "vd_obs", vd_obs_tok
+    if has_implosive:
+        return "vl_or_zero", None
+    if syl.onset_indices:
+        tok0 = strip_stress_marks(bare_segs[syl.onset_indices[0]])
+        fv0 = parse_bipa_segment(tok0).features
+        if fv0["syllabic"] == "-" and fv0["sonorant"] == "+" and fv0["voice"] == "+":
+            return "vd_son", tok0
+    return "vl_or_zero", None
+
+
+def _is_onset_devoicing_pair(src_tok: str, dst_tok: str) -> bool:
+    """Return True if ``src_tok`` (voiced obstruent) devoiced to ``dst_tok`` (voiceless obstruent)."""
+    if not src_tok or not dst_tok or src_tok == dst_tok:
+        return False
+    if is_implosive_token(src_tok):
+        return False
+    fp = parse_bipa_segment(src_tok).features
+    fo = parse_bipa_segment(dst_tok).features
+    if not (
+        fp["syllabic"] == "-"
+        and fo["syllabic"] == "-"
+        and fp["sonorant"] == "-"
+        and fo["sonorant"] == "-"
+        and fp["voice"] == "+"
+        and fo["voice"] == "-"
+    ):
+        return False
+    diff_feats = {k for k, v in fp.items() if k != "voice" and v != fo.get(k)}
+    return diff_feats <= {"spread_glottis", "constricted_glottis"}
+
+
+def _syllable_bare_segments(syl: Any, bare_segs: Sequence[str]) -> tuple[str, ...]:
+    idxs = sorted(
+        set(syl.onset_indices) | set(syl.nucleus_indices) | set(syl.coda_indices)
+    )
+    return tuple(strip_stress_marks(bare_segs[i]) for i in idxs)
+
+
+def _syllable_rhyme_segments(syl: Any, bare_segs: Sequence[str]) -> tuple[str, ...]:
+    idxs = sorted(set(syl.nucleus_indices) | set(syl.coda_indices))
+    return tuple(strip_stress_marks(bare_segs[i]) for i in idxs)
+
+
+def _detect_onset_conditioned_tone_split_hint(
+    workspace: FamilyWorkspace,
+    parent_id: str,
+    child_id: str,
+    edge_key: str,
+    parsed_rules: Sequence[ParsedForwardRule],
+    unmasked_items: Sequence[BranchDerivationItem],
+    *,
+    tone_only_resid_n: int,
+) -> str | None:
+    """Detect onset-conditioned register tone splits and emit an actionable ``REGISTROGENESIS_ONSET`` hint."""
+    if not unmasked_items:
+        return None
+    has_tonal_forms = any(
+        is_tone_token(tok)
+        for it in unmasked_items
+        for tok in (*it.parent_segments, *it.observed_segments)
+    )
+    if not has_tonal_forms:
+        return None
+
+    # Extract syllable triples (parent_onset_class, parent_tone_or_Ø, child_obs_tone_or_Ø)
+    # directly from parent_form.segments vs observed child_form.segments so irreversible
+    # unconditional tone mergers already authored on the branch cannot mask the split.
+    triples: list[tuple[Literal["vd_obs", "vd_son", "vl_or_zero"], str, str]] = []
+    vd_obs_tokens: Counter[str] = Counter()
+    devoiced_pairs: Counter[tuple[str, str]] = Counter()
+    tone_mismatch_syls = 0
+    matched_concepts: set[str] = set()
+
+    for it in unmasked_items:
+        p_bare, _, p_dock, _, _, p_pros = extract_nucleus_docked_tones(
+            it.parent_segments, analyze_prosodic_word(it.parent_segments)
+        )
+        o_bare, _, o_dock, _, _, o_pros = extract_nucleus_docked_tones(
+            it.observed_segments, analyze_prosodic_word(it.observed_segments)
+        )
+        if len(p_pros.syllables) != len(o_pros.syllables) or not p_pros.syllables:
+            continue
+        pr_bare, _, pr_dock, _, _, pr_pros = extract_nucleus_docked_tones(
+            it.predicted_segments, analyze_prosodic_word(it.predicted_segments)
+        )
+        has_pr_aligned = len(pr_pros.syllables) == len(o_pros.syllables)
+
+        for si, (ps, os_) in enumerate(zip(p_pros.syllables, o_pros.syllables, strict=True)):
+            if not ps.nucleus_indices or not os_.nucleus_indices:
+                continue
+            p_segs_s = _syllable_bare_segments(ps, p_bare)
+            o_segs_s = _syllable_bare_segments(os_, o_bare)
+            pr_syl = pr_pros.syllables[si] if has_pr_aligned else None
+            pr_segs_s = _syllable_bare_segments(pr_syl, pr_bare) if pr_syl is not None else None
+
+            seg_ok = False
+            dev_pair: tuple[str, str] | None = None
+            if pr_segs_s is not None and pr_segs_s == o_segs_s:
+                seg_ok = True
+                if len(ps.onset_indices) == len(os_.onset_indices):
+                    for pi, oi in zip(ps.onset_indices, os_.onset_indices, strict=True):
+                        ptok = strip_stress_marks(p_bare[pi])
+                        otok = strip_stress_marks(o_bare[oi])
+                        if _is_onset_devoicing_pair(ptok, otok):
+                            dev_pair = (ptok, otok)
+                            break
+            elif p_segs_s == o_segs_s:
+                seg_ok = True
+            else:
+                # Allow onset [±voice] devoicing mismatch even before devoicing rules are authored!
+                rhyme_ok = (
+                    _syllable_rhyme_segments(ps, p_bare) == _syllable_rhyme_segments(os_, o_bare)
+                    or (
+                        pr_syl is not None
+                        and _syllable_rhyme_segments(pr_syl, pr_bare)
+                        == _syllable_rhyme_segments(os_, o_bare)
+                    )
+                )
+                if rhyme_ok and len(ps.onset_indices) == len(os_.onset_indices) and ps.onset_indices:
+                    onset_all_ok = True
+                    for pi, oi in zip(ps.onset_indices, os_.onset_indices, strict=True):
+                        ptok = strip_stress_marks(p_bare[pi])
+                        otok = strip_stress_marks(o_bare[oi])
+                        if ptok == otok:
+                            continue
+                        if _is_onset_devoicing_pair(ptok, otok):
+                            dev_pair = (ptok, otok)
+                            continue
+                        onset_all_ok = False
+                        break
+                    if onset_all_ok:
+                        seg_ok = True
+
+            if not seg_ok:
+                continue
+
+            ocls, otok = _classify_parent_onset_laryngeal(ps, p_bare)
+            if ocls == "vd_obs" and otok is not None:
+                vd_obs_tokens[otok] += 1
+            if dev_pair is not None:
+                devoiced_pairs[dev_pair] += 1
+
+            p_tone = p_dock.get(ps.nucleus_indices[0]) or "Ø"
+            o_tone = o_dock.get(os_.nucleus_indices[0]) or "Ø"
+            pr_tone = (
+                (pr_dock.get(pr_syl.nucleus_indices[0]) or "Ø")
+                if (pr_syl is not None and pr_syl.nucleus_indices)
+                else p_tone
+            )
+            if pr_tone != o_tone:
+                tone_mismatch_syls += 1
+            triples.append((ocls, p_tone, o_tone))
+            matched_concepts.add(it.concept_id)
+
+    if tone_only_resid_n < 3 and tone_mismatch_syls < 3:
+        return None
+    if len(triples) < 6:
+        return None
+
+    # Test both ForwardRuleEngine binary register partitions across all parent_tones with >= 4 syls.
+    partitions: tuple[tuple[Literal["low", "high"], frozenset[str], frozenset[str]], ...] = (
+        ("low", frozenset({"vl_or_zero"}), frozenset({"vd_obs", "vd_son"})),
+        ("high", frozenset({"vl_or_zero", "vd_son"}), frozenset({"vd_obs"})),
+    )
+
+    by_pt_by_cls: dict[str, dict[str, Counter[str]]] = defaultdict(
+        lambda: defaultdict(Counter)
+    )
+    for ocls, pt, ot in triples:
+        by_pt_by_cls[pt][ocls][ot] += 1
+
+    raw_tests: list[dict[str, Any]] = []
+    for son_reg, h_classes, l_classes in partitions:
+        for pt in sorted(by_pt_by_cls):
+            h_cnt: Counter[str] = Counter()
+            l_cnt: Counter[str] = Counter()
+            for ocls, c in by_pt_by_cls[pt].items():
+                if ocls in h_classes:
+                    h_cnt.update(c)
+                elif ocls in l_classes:
+                    l_cnt.update(c)
+            n_h = sum(h_cnt.values())
+            n_l = sum(l_cnt.values())
+            if (n_h + n_l) < 4 or n_h < 1 or n_l < 1:
+                continue
+            all_cnt = h_cnt + l_cnt
+            h_mode, h_mode_n = max(h_cnt.items(), key=lambda kv: (kv[1], kv[0]))
+            l_mode, l_mode_n = max(l_cnt.items(), key=lambda kv: (kv[1], kv[0]))
+            _u_mode, u_mode_n = max(all_cnt.items(), key=lambda kv: (kv[1], kv[0]))
+            gain = (h_mode_n + l_mode_n) - u_mode_n
+            cats = sorted(all_cnt.keys())
+            p_raw = _fisher_exact_2xc(
+                [h_cnt[c] for c in cats],
+                [l_cnt[c] for c in cats],
+            )
+            raw_tests.append(
+                {
+                    "son_reg": son_reg,
+                    "pt": pt,
+                    "p_raw": p_raw,
+                    "h_cnt": h_cnt,
+                    "l_cnt": l_cnt,
+                    "n_h": n_h,
+                    "n_l": n_l,
+                    "h_mode": h_mode,
+                    "h_mode_n": h_mode_n,
+                    "l_mode": l_mode,
+                    "l_mode_n": l_mode_n,
+                    "gain": gain,
+                    "minor_witnesses": min(h_mode_n, l_mode_n),
+                }
+            )
+
+    if not raw_tests:
+        return None
+
+    # Holm step-down correction across all tested (partition, parent_tone) hypotheses.
+    raw_tests.sort(key=lambda t: (t["p_raw"], -t["gain"], t["pt"], t["son_reg"]))
+    m_tests = len(raw_tests)
+    running_max = 0.0
+    for idx, t in enumerate(raw_tests):
+        p_adj = min(1.0, t["p_raw"] * float(m_tests - idx))
+        if p_adj < running_max:
+            p_adj = running_max
+        else:
+            running_max = p_adj
+        t["p_holm"] = p_adj
+
+    qualifying_by_reg: dict[Literal["low", "high"], list[dict[str, Any]]] = {
+        "low": [],
+        "high": [],
+    }
+    for t in raw_tests:
+        if (
+            t["p_holm"] <= 0.05
+            and t["h_mode"] != t["l_mode"]
+            and t["minor_witnesses"] >= 3
+            and t["gain"] > 0
+        ):
+            qualifying_by_reg[t["son_reg"]].append(t)
+
+    best_son_reg: Literal["low", "high"] | None = None
+    best_rank: tuple[int, int, float, int] | None = None
+    for son_reg in ("low", "high"):
+        qlist = qualifying_by_reg[son_reg]
+        if not qlist:
+            continue
+        tot_gain = sum(t["gain"] for t in qlist)
+        min_p = min(t["p_holm"] for t in qlist)
+        rank = (tot_gain, len(qlist), -min_p, 1 if son_reg == "low" else 0)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_son_reg = son_reg
+
+    if best_son_reg is None:
+        return None
+
+    win_h_classes = (
+        frozenset({"vl_or_zero"})
+        if best_son_reg == "low"
+        else frozenset({"vl_or_zero", "vd_son"})
+    )
+    win_l_classes = (
+        frozenset({"vd_obs", "vd_son"})
+        if best_son_reg == "low"
+        else frozenset({"vd_obs"})
+    )
+    qual_pts = {t["pt"] for t in qualifying_by_reg[best_son_reg]}
+
+    # Build full TONE_SPLIT_H / TONE_SPLIT_L maps across all parent_tones (including Ø).
+    h_entries: list[str] = []
+    l_entries: list[str] = []
+    evidence_parts: list[str] = []
+    h_lbl = "H: voiceless/zero" if best_son_reg == "low" else "H: voiceless/sonorant/zero"
+    l_lbl = "L: voiced/sonorant" if best_son_reg == "low" else "L: voiced obstruent"
+
+    sorted_pts = sorted(by_pt_by_cls.keys(), key=lambda s: (s == "Ø", s))
+    for pt in sorted_pts:
+        h_cnt = Counter()
+        l_cnt = Counter()
+        for ocls, c in by_pt_by_cls[pt].items():
+            if ocls in win_h_classes:
+                h_cnt.update(c)
+            elif ocls in win_l_classes:
+                l_cnt.update(c)
+        n_h = sum(h_cnt.values())
+        n_l = sum(l_cnt.values())
+        all_cnt = h_cnt + l_cnt
+        n_tot = n_h + n_l
+        if n_tot < 2:
+            continue
+        h_mode, h_mode_n = (
+            max(h_cnt.items(), key=lambda kv: (kv[1], kv[0])) if n_h else (pt, 0)
+        )
+        l_mode, l_mode_n = (
+            max(l_cnt.items(), key=lambda kv: (kv[1], kv[0])) if n_l else (pt, 0)
+        )
+        u_mode, u_mode_n = max(all_cnt.items(), key=lambda kv: (kv[1], kv[0]))
+
+        if pt in qual_pts:
+            h_entries.append(f"{pt}>{h_mode}")
+            l_entries.append(f"{pt}>{l_mode}")
+            evidence_parts.append(
+                f"*{pt}->{h_mode}({h_mode_n}/{n_h} {h_lbl}) vs {l_mode}({l_mode_n}/{n_l} {l_lbl})"
+            )
+        elif (
+            n_h >= 1
+            and n_l >= 1
+            and h_mode != l_mode
+            and (h_mode_n + l_mode_n) > u_mode_n
+            and (h_mode_n / float(n_h)) >= 0.50
+            and (l_mode_n / float(n_l)) >= 0.50
+        ):
+            h_entries.append(f"{pt}>{h_mode}")
+            l_entries.append(f"{pt}>{l_mode}")
+            if pt == "Ø" or len(evidence_parts) < 3:
+                evidence_parts.append(
+                    f"*{pt}->{h_mode}({h_mode_n}/{n_h} H) vs {l_mode}({l_mode_n}/{n_l} L)"
+                )
+        elif u_mode != pt and (u_mode_n / float(n_tot)) >= 0.65:
+            h_entries.append(f"{pt}>{u_mode}")
+            l_entries.append(f"{pt}>{u_mode}")
+
+    if not h_entries or not l_entries:
+        return None
+
+    # Build executable REGISTROGENESIS_ONSET LHS (actual devoicing pairs if attested, else no-op).
+    is_noop_lhs = False
+    if devoiced_pairs:
+        top_pairs = [p for p, _cnt in devoiced_pairs.most_common(4)]
+        if len(top_pairs) == 1:
+            lhs_clause = f"{top_pairs[0][0]} > {top_pairs[0][1]} / _ @onset"
+        else:
+            srcs = ", ".join(p[0] for p in top_pairs)
+            dsts = ", ".join(p[1] for p in top_pairs)
+            lhs_clause = f"{{{srcs}}} > {{{dsts}}} / _ @onset"
+    else:
+        is_noop_lhs = True
+        rep_vd = vd_obs_tokens.most_common(1)[0][0] if vd_obs_tokens else "d"
+        lhs_clause = f"{rep_vd} > {rep_vd} / _ @onset"
+
+    son_reg_clause = " & SONORANT_REGISTER:=high" if best_son_reg == "high" else ""
+    template = (
+        f"REGISTROGENESIS_ONSET: {lhs_clause} "
+        f"& TONE_SPLIT_H:={{{', '.join(h_entries)}}} "
+        f"& TONE_SPLIT_L:={{{', '.join(l_entries)}}}{son_reg_clause}"
+    )
+
+    # Identify existing unconditional tone-substitution and onset-devoicing rules to replace/fold.
+    fold_rule_ids: list[str] = []
+    for pr in parsed_rules:
+        if pr.operation != ForwardRuleOperation.SUBSTITUTE:
+            continue
+        if pr.tier == ProsodicTier.TONE or (
+            pr.targets
+            and all(
+                m.literals and all(is_tone_token(lit) for lit in m.literals)
+                for m in pr.targets
+            )
+        ):
+            fold_rule_ids.append(pr.rule_id)
+            continue
+        if pr.targets and pr.replacements:
+            t_lits = [lit for m in pr.targets for lit in m.literals]
+            r_lits = [
+                rep.literal for rep in pr.replacements if rep.literal
+            ] + [dst for rep in pr.replacements for _src, dst in rep.set_map]
+            if t_lits and r_lits and any(
+                _is_onset_devoicing_pair(tl, rl) for tl in t_lits for rl in r_lits
+            ):
+                fold_rule_ids.append(pr.rule_id)
+
+    # Check whether ancestor of parent_id retained voiced obstruents when parent_id has 0.
+    upstream_note = ""
+    if sum(vd_obs_tokens.values()) == 0:
+        snap = workspace.current_snapshot
+        gp_id = snap.nodes[parent_id].parent_id if parent_id in snap.nodes else None
+        if gp_id is not None and gp_id in snap.node_proto_lexicons:
+            gp_lex = snap.node_proto_lexicons[gp_id].proto_forms_by_concept
+            gp_vd_obs = 0
+            for cid in matched_concepts:
+                gp_segs = gp_lex.get(cid)
+                if not gp_segs:
+                    continue
+                gp_bare, _, _, _, _, gp_pros = extract_nucleus_docked_tones(
+                    gp_segs, analyze_prosodic_word(gp_segs)
+                )
+                for syl in gp_pros.syllables:
+                    ocls, _ = _classify_parent_onset_laryngeal(syl, gp_bare)
+                    if ocls == "vd_obs":
+                        gp_vd_obs += 1
+            if gp_vd_obs >= 2:
+                upstream_note = (
+                    f" Ancestor {gp_id} retains voiced obstruents ({gp_vd_obs} syls); "
+                    f"consider moving the split above devoicing or restoring voiced obstruents on {parent_id}."
+                )
+
+    ev_str = "; ".join(evidence_parts[:3])
+    noop_note = (
+        " (A no-op voiced-obstruent LHS activates full TONE_SPLIT_H/TONE_SPLIT_L in ForwardRuleEngine.)"
+        if is_noop_lhs
+        else ""
+    )
+    fold_note = (
+        f" Replace/fold existing rule(s) [{', '.join(fold_rule_ids[:6])}] rather than appending after an unconditional tone merger."
+        if fold_rule_ids
+        else " Replace/fold any unconditional tone-substitution or onset-devoicing rules on this branch."
+    )
+    msg = (
+        f"onset_conditioned_tone_split_hint: On {edge_key}, parent tones split by onset register "
+        f"({ev_str}). Template: `{template}`.{noop_note}{fold_note}{upstream_note}"
+    )
+    if len(msg) > 760:
+        msg = msg[:757] + "..."
+    return msg
 
 
 def _build_residual_clusters(
@@ -1445,6 +2106,27 @@ def verify_branch_derivation(
             f"tone_only_residuals: {tone_only_resid_n}/{total_n} forms on {edge_key} "
             "match segmentally and differ only on tone tokens; inspect tone rules on this branch."
         )
+    tone_split_hint = _detect_onset_conditioned_tone_split_hint(
+        workspace,
+        parent_id,
+        child_id,
+        edge_key,
+        parsed_rules,
+        unmasked_items,
+        tone_only_resid_n=tone_only_resid_n,
+    )
+    if tone_split_hint is not None:
+        advisories.append(tone_split_hint)
+    advisories.extend(
+        _detect_hoenigswald_unconditioned_split_warnings(
+            engine,
+            parsed_rules,
+            unmasked_items,
+            parent_id=parent_id,
+            child_id=child_id,
+            edge_key=edge_key,
+        )
+    )
     for it in unmasked_items:
         if it.suspect_loan and it.child_form_id is not None:
             b_ann = snap.borrowings.get(it.child_form_id)

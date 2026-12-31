@@ -388,6 +388,8 @@ class NodeProtoLexiconState(WorkbenchModel):
     total_target_concepts: int = Field(ge=0)
     unaccounted_column_rate: float = Field(ge=0.0, le=1.0)
     forward_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    override_count: int = Field(default=0, ge=0)
+    revision_count: int = Field(default=0, ge=0)
     status: ProtoLexiconStatus = "draft"
 
 

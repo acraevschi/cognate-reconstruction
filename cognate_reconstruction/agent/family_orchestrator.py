@@ -51,7 +51,9 @@ from cognate_reconstruction.agent.orchestrator import (
     RunCancelled,
     _MessageLog,
     _estimate_prompt_tokens,
+    _format_provider_retry_reason,
     _message_utf8_bytes,
+    validate_unknown_cost_reserve_usd,
 )
 from cognate_reconstruction.agent.providers.protocol import LLMProvider
 from cognate_reconstruction.agent.providers.errors import (
@@ -212,24 +214,20 @@ def _build_batch_aborted_payload(message: str) -> str:
     ).model_dump_json()
 
 
-def _heal_trailing_partial_tool_batch(msg_list: list[LLMMessage]) -> int:
-    """Repair an incomplete trailing ``ASSISTANT(tool_calls) + TOOL*`` turn in place.
-
-    Preserves any existing trailing ``TOOL`` messages that already form a prefix of
-    ``assistant.tool_calls`` (keeping KV-cache prefixes intact) and appends synthetic
-    ``batch-aborted`` ``TOOL`` closures for all missing ``call_id``s.
-    Returns the number of synthetic closures appended (or repaired).
-    """
+def _heal_trailing_partial_tool_batch_detail(
+    msg_list: list[LLMMessage],
+) -> tuple[list[LLMToolCall], int]:
+    """Internal helper returning ``(missing_calls, repaired_count)`` for trailing partial batches."""
     if not msg_list:
-        return 0
+        return [], 0
     k = len(msg_list) - 1
     while k >= 0 and msg_list[k].role is MessageRole.TOOL:
         k -= 1
     if k < 0:
-        return 0
+        return [], 0
     assistant_msg = msg_list[k]
     if assistant_msg.role is not MessageRole.ASSISTANT or not assistant_msg.tool_calls:
-        return 0
+        return [], 0
 
     expected_calls = assistant_msg.tool_calls
     expected_ids = [c.call_id for c in expected_calls]
@@ -242,7 +240,7 @@ def _heal_trailing_partial_tool_batch(msg_list: list[LLMMessage]) -> int:
     tail_ids = [m.tool_call_id for m in tail_tools]
     missing_calls = [c for c in expected_calls if c.call_id not in existing_by_id]
     if not missing_calls and tail_ids == expected_ids:
-        return 0
+        return [], 0
 
     heal_payload = _build_batch_aborted_payload(
         "Tool call was not executed before session interruption; re-issue on this turn if still needed."
@@ -257,7 +255,7 @@ def _heal_trailing_partial_tool_batch(msg_list: list[LLMMessage]) -> int:
                     name=rem_call.name,
                 )
             )
-        return len(missing_calls)
+        return list(missing_calls), len(missing_calls)
 
     # Non-prefix partial/out-of-order tail: rebuild exact tool_calls order preserving existing responses.
     rebuilt_tail: list[LLMMessage] = []
@@ -275,7 +273,27 @@ def _heal_trailing_partial_tool_batch(msg_list: list[LLMMessage]) -> int:
                 )
             )
     msg_list[k + 1 :] = rebuilt_tail
-    return max(len(missing_calls), 1)
+    return list(missing_calls), max(len(missing_calls), 1)
+
+
+def _heal_trailing_partial_tool_batch_calls(
+    msg_list: list[LLMMessage],
+) -> list[LLMToolCall]:
+    """Repair an incomplete trailing tool batch in place and return strictly the missing calls."""
+    missing_calls, _ = _heal_trailing_partial_tool_batch_detail(msg_list)
+    return missing_calls
+
+
+def _heal_trailing_partial_tool_batch(msg_list: list[LLMMessage]) -> int:
+    """Repair an incomplete trailing ``ASSISTANT(tool_calls) + TOOL*`` turn in place.
+
+    Preserves any existing trailing ``TOOL`` messages that already form a prefix of
+    ``assistant.tool_calls`` (keeping KV-cache prefixes intact) and appends synthetic
+    ``batch-aborted`` ``TOOL`` closures for all missing ``call_id``s.
+    Returns the number of synthetic closures appended (or repaired).
+    """
+    _, repaired_count = _heal_trailing_partial_tool_batch_detail(msg_list)
+    return repaired_count
 
 
 def _estimate_inline_lexicon_tokens(text: str) -> int:
@@ -696,6 +714,8 @@ class FamilySessionContext:
         self.finalized: bool = False
         self.finalize_payload: dict[str, Any] | None = None
         self.finalize_rejection_count: int = 0
+        self.first_finalize_branch_exact_rates: dict[str, float] = {}
+        self.first_finalize_branch_residual_counts: dict[str, int] = {}
         self.enable_ask_linguist: bool = bool(enable_ask_linguist)
         self.max_ask_linguist_calls: int = int(max_ask_linguist_calls)
         self.min_turns_between_asks: int = int(min_turns_between_asks)
@@ -805,17 +825,26 @@ def _reconcile_workspace_resume_usage(
     turn_count: int,
     tool_call_count: int,
     journal_records: Sequence[Mapping[str, Any]] | None,
-) -> tuple[float, float, SessionUsageTotals, int]:
+    base_responses_without_cost: int = 0,
+) -> tuple[float, float, SessionUsageTotals, int, int]:
     """Reconcile checkpointed totals with any unrecorded request-journal tail.
 
-    Delegates cost and wall-time recovery to ``request_journal.reconcile_resume_usage``
-    while filtering out any tail attempts whose ``provider_turn_index`` is already
-    persisted in ``base_usage_totals.provider_turn_count`` so tokens, cost, and time
-    are neither lost nor double-counted across crashes or resumes.
+    Delegates cost, unknown-cost response count, and wall-time recovery to
+    ``request_journal.reconcile_resume_usage`` while filtering out any tail
+    attempts whose ``provider_turn_index`` is already persisted in
+    ``base_usage_totals.provider_turn_count`` so tokens, cost, unknown-cost
+    counts, and time are neither lost nor double-counted across crashes or resumes.
     """
+    base_unknown = max(0, int(base_responses_without_cost))
     max_seen_attempt = base_usage_totals.provider_turn_count
     if not journal_records:
-        return base_cost_usd, base_elapsed_seconds, base_usage_totals, max_seen_attempt
+        return (
+            base_cost_usd,
+            base_elapsed_seconds,
+            base_usage_totals,
+            max_seen_attempt,
+            base_unknown,
+        )
 
     for rec in journal_records:
         att = rec.get("attempt")
@@ -853,13 +882,19 @@ def _reconcile_workspace_resume_usage(
         )
     ]
     if not unrecorded_tail:
-        return base_cost_usd, base_elapsed_seconds, base_usage_totals, max_seen_attempt
+        return (
+            base_cost_usd,
+            base_elapsed_seconds,
+            base_usage_totals,
+            max_seen_attempt,
+            base_unknown,
+        )
 
     saved_usage = {
         "turns": turn_count,
         "tool_calls": tool_call_count,
         "reported_cost_usd": base_cost_usd,
-        "responses_without_cost": 0,
+        "responses_without_cost": base_unknown,
         "elapsed_seconds": base_elapsed_seconds,
         "unrecorded_requests": 0,
         "effort_counts_known": True,
@@ -874,6 +909,7 @@ def _reconcile_workspace_resume_usage(
     )
     reconciled_cost = float(reconciled.usage["reported_cost_usd"])
     reconciled_elapsed = float(reconciled.usage["elapsed_seconds"])
+    reconciled_unknown = int(reconciled.usage["responses_without_cost"])
 
     seen_response_attempts: dict[tuple[Any, Any], Mapping[str, Any]] = {}
     for rec in unrecorded_tail:
@@ -903,6 +939,7 @@ def _reconcile_workspace_resume_usage(
         reconciled_elapsed,
         reconciled_usage,
         max(max_seen_attempt, reconciled_usage.provider_turn_count),
+        reconciled_unknown,
     )
 
 
@@ -923,6 +960,7 @@ class FamilySessionResult(WorkbenchModel):
     prompt_messages: tuple[LLMMessage, ...] = ()
     audit_messages: tuple[LLMMessage, ...] = ()
     total_cost_usd: float = Field(default=0.0, ge=0.0)
+    responses_without_cost: int = Field(default=0, ge=0)
     elapsed_seconds: float = Field(default=0.0, ge=0.0)
     usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)
 
@@ -956,6 +994,7 @@ class FamilySessionOrchestrator:
         max_tool_calls: int | str | None = None,
         max_tool_calls_explicit: bool = False,
         max_total_cost_usd: float | None = None,
+        unknown_cost_reserve_usd: float | None = None,
         max_run_seconds: float | None = None,
         max_retries: int = 6,
         retry_backoff_seconds: float = 10.0,
@@ -1005,6 +1044,9 @@ class FamilySessionOrchestrator:
             max_run_seconds=max_run_seconds,
         )
         self.max_total_cost_usd = max_total_cost_usd
+        self.unknown_cost_reserve_usd = validate_unknown_cost_reserve_usd(
+            unknown_cost_reserve_usd
+        )
         self.max_run_seconds = max_run_seconds
         if (
             isinstance(max_retries, bool)
@@ -1094,6 +1136,8 @@ class FamilySessionOrchestrator:
         self._turn_count: int = 0
         self._tool_call_count: int = 0
         self._total_cost_usd: float = 0.0
+        self._responses_without_cost: int = 0
+        self._resumed_from_checkpoint: bool = False
         self._prior_elapsed_seconds: float = 0.0
         self._started_monotonic: float = self.clock_fn()
         self._usage_totals: SessionUsageTotals = SessionUsageTotals()
@@ -1132,6 +1176,10 @@ class FamilySessionOrchestrator:
     def usage_totals(self) -> SessionUsageTotals:
         return self._usage_totals
 
+    @property
+    def responses_without_cost(self) -> int:
+        return self._responses_without_cost
+
     def _elapsed_seconds(self) -> float:
         return self._prior_elapsed_seconds + max(
             0.0, self.clock_fn() - self._started_monotonic
@@ -1150,7 +1198,29 @@ class FamilySessionOrchestrator:
                 raise RunBudgetExceeded(
                     f"Family session exceeded max_run_seconds ({elapsed:.1f}s >= {self.max_run_seconds}s)"
                 )
-        if self.max_total_cost_usd is not None and self._total_cost_usd >= self.max_total_cost_usd:
+        if self.max_total_cost_usd is not None and self._responses_without_cost > 0:
+            if self.unknown_cost_reserve_usd is None:
+                raise RunBudgetExceeded(
+                    "Family session cannot enforce max_total_cost_usd "
+                    f"(${self.max_total_cost_usd:.4f}): {self._responses_without_cost} "
+                    "provider request(s) have unavailable cost. Supply --price-table "
+                    "for this model or pass --unknown-cost-reserve-usd with a worst-case "
+                    "per-request reserve."
+                )
+            reserved_cost = (
+                self._responses_without_cost * self.unknown_cost_reserve_usd
+            )
+            if self._total_cost_usd + reserved_cost >= self.max_total_cost_usd:
+                raise RunBudgetExceeded(
+                    "Family session exceeded max_total_cost_usd including unknown-cost reserve "
+                    f"(${self._total_cost_usd:.4f} reported + "
+                    f"{self._responses_without_cost} * ${self.unknown_cost_reserve_usd:.4f} reserve "
+                    f">= ${self.max_total_cost_usd:.4f})"
+                )
+        if (
+            self.max_total_cost_usd is not None
+            and self._total_cost_usd >= self.max_total_cost_usd
+        ):
             raise RunBudgetExceeded(
                 f"Family session exceeded max_total_cost_usd (${self._total_cost_usd:.4f} >= ${self.max_total_cost_usd:.4f})"
             )
@@ -1280,21 +1350,39 @@ class FamilySessionOrchestrator:
         ):
             raise RunCancelled("Family session stopped during provider retry backoff")
 
+    def _check_run_budget_with_pending_error(
+        self, error: ProviderError | None
+    ) -> None:
+        try:
+            self._check_retry_not_stopped()
+            self._check_run_budget()
+        except (RunBudgetExceeded, RunCancelled):
+            if (
+                error is not None
+                and error.metadata.response_state == "unknown"
+                and error.metadata.retryable
+            ):
+                self._responses_without_cost += 1
+            raise
+
     def _wait_for_retry(
         self, delay: float, *, deadline: float, error: ProviderError
     ) -> None:
         remaining = delay
         while remaining > 0:
-            self._check_retry_not_stopped()
-            self._check_run_budget()
+            self._check_run_budget_with_pending_error(error)
             if self.clock_fn() >= deadline:
                 error.stop_reason = "retry_elapsed_limit"
+                if (
+                    error.metadata.response_state == "unknown"
+                    and error.metadata.retryable
+                ):
+                    self._responses_without_cost += 1
                 raise error
             interval = min(remaining, 0.25)
             self.sleep_fn(interval)
             remaining -= interval
-        self._check_retry_not_stopped()
-        self._check_run_budget()
+        self._check_run_budget_with_pending_error(error)
 
     def _complete_with_retry(
         self,
@@ -1305,13 +1393,17 @@ class FamilySessionOrchestrator:
         request_started = self.clock_fn()
         last_error: ProviderError | None = None
         for retry_index in range(self.max_retries + 1):
-            self._check_retry_not_stopped()
-            self._check_run_budget()
+            self._check_run_budget_with_pending_error(last_error)
             if (
                 last_error is not None
                 and self.clock_fn() - request_started >= self.max_retry_seconds
             ):
                 last_error.stop_reason = "retry_elapsed_limit"
+                if (
+                    last_error.metadata.response_state == "unknown"
+                    and last_error.metadata.retryable
+                ):
+                    self._responses_without_cost += 1
                 raise last_error
             self._journal_attempt += 1
             attempt_num = self._journal_attempt
@@ -1348,6 +1440,7 @@ class FamilySessionOrchestrator:
                 except ProviderError:
                     raise
                 except (Exception, KeyboardInterrupt):
+                    self._responses_without_cost += 1
                     if self.request_journal is not None:
                         self.request_journal.record(
                             "request_end",
@@ -1368,28 +1461,25 @@ class FamilySessionOrchestrator:
                 req_duration = max(0.0, self.clock_fn() - attempt_started)
                 usage = response.metadata.usage
                 self._usage_totals = self._usage_totals.record_turn(usage)
-                if usage is not None:
-                    if usage.cost_usd is not None:
-                        self._total_cost_usd += float(usage.cost_usd)
-                    if usage.input_tokens is not None:
-                        observed_in = int(usage.input_tokens)
-                        if (
-                            self._last_observed_input_tokens is not None
-                            and self._pending_tool_bytes_since_last_request > 0
-                        ):
-                            delta_in = observed_in - self._last_observed_input_tokens
-                            if delta_in > 0:
-                                self.tool_bpt_tracker.update(
-                                    self._pending_tool_bytes_since_last_request,
-                                    delta_in,
-                                )
-                        self._last_observed_input_tokens = observed_in
-                        self._latest_prompt_tokens = observed_in
-                        self._pending_tool_bytes_since_last_request = 0
-                    else:
-                        self._latest_prompt_tokens = _estimate_prompt_tokens(
-                            self._messages.prompt
-                        )
+                if usage is not None and usage.cost_usd is not None:
+                    self._total_cost_usd += float(usage.cost_usd)
+                else:
+                    self._responses_without_cost += 1
+                if usage is not None and usage.input_tokens is not None:
+                    observed_in = int(usage.input_tokens)
+                    if (
+                        self._last_observed_input_tokens is not None
+                        and self._pending_tool_bytes_since_last_request > 0
+                    ):
+                        delta_in = observed_in - self._last_observed_input_tokens
+                        if delta_in > 0:
+                            self.tool_bpt_tracker.update(
+                                self._pending_tool_bytes_since_last_request,
+                                delta_in,
+                            )
+                    self._last_observed_input_tokens = observed_in
+                    self._latest_prompt_tokens = observed_in
+                    self._pending_tool_bytes_since_last_request = 0
                 else:
                     self._latest_prompt_tokens = _estimate_prompt_tokens(
                         self._messages.prompt
@@ -1427,6 +1517,7 @@ class FamilySessionOrchestrator:
                         ),
                     )
                 self._sync_context_telemetry()
+                self._check_run_budget()
                 return response
             except ProviderError as error:
                 last_error = error
@@ -1442,6 +1533,8 @@ class FamilySessionOrchestrator:
                         response_state=metadata.response_state,
                         retryable=metadata.retryable,
                     )
+                if metadata.response_state == "unknown" and not metadata.retryable:
+                    self._responses_without_cost += 1
                 elapsed = max(0.0, self.clock_fn() - request_started)
                 remaining = self.max_retry_seconds - elapsed
                 if self.max_run_seconds is not None:
@@ -1480,11 +1573,13 @@ class FamilySessionOrchestrator:
                 )
                 if reason is not None:
                     error.stop_reason = reason
+                    if metadata.response_state == "unknown" and metadata.retryable:
+                        self._responses_without_cost += 1
                     raise
                 self.workspace.emit_event(
                     "provider_retry",
                     summary=(
-                        f"Provider request rejected ({metadata.kind.value}); "
+                        f"Provider request rejected ({_format_provider_retry_reason(metadata)}); "
                         f"retrying {retry_index + 1}/{self.max_retries} in {delay:g}s"
                     ),
                     payload_excerpt={
@@ -2069,24 +2164,29 @@ class FamilySessionOrchestrator:
     def run(self) -> FamilySessionResult:
         """Execute the continuous family-wide session until finalization or budget limit."""
         definitions = self.registry.definitions()
-        self.workspace.emit_event(
-            "session_started",
-            summary=f"Started FamilySessionOrchestrator run {self.run_id} for {self.workspace.dataset_id}",
-            board=self.workspace.render_working_board(
-                context_tokens_used=self._latest_prompt_tokens,
-                context_ceiling_tokens=self.thresholds.ceiling_tokens,
-                soft_compaction_watermark_tokens=self.thresholds.opportunistic_soft_watermark,
-                hard_reserve_watermark_tokens=self.thresholds.hard_reserve_watermark,
-                compaction_count=self.telemetry.total_compactions,
-            ),
+        resumed_from_checkpoint = bool(
+            getattr(self, "_resumed_from_checkpoint", False)
         )
-        if (
-            self.ui_trace_writer is not None
-            and self.checkpoint_callback is not None
-            and self.workspace.rev == 0
-        ):
-            self._sync_context_telemetry()
-            self.checkpoint_callback(self)
+        self._resumed_from_checkpoint = False
+        if not resumed_from_checkpoint:
+            self.workspace.emit_event(
+                "session_started",
+                summary=f"Started FamilySessionOrchestrator run {self.run_id} for {self.workspace.dataset_id}",
+                board=self.workspace.render_working_board(
+                    context_tokens_used=self._latest_prompt_tokens,
+                    context_ceiling_tokens=self.thresholds.ceiling_tokens,
+                    soft_compaction_watermark_tokens=self.thresholds.opportunistic_soft_watermark,
+                    hard_reserve_watermark_tokens=self.thresholds.hard_reserve_watermark,
+                    compaction_count=self.telemetry.total_compactions,
+                ),
+            )
+            if (
+                self.ui_trace_writer is not None
+                and self.checkpoint_callback is not None
+                and self.workspace.rev == 0
+            ):
+                self._sync_context_telemetry()
+                self.checkpoint_callback(self)
 
         # Resume guard 1: heal any trailing ASSISTANT(tool_calls) with missing TOOL responses
         # independently on prompt and audit (preserving KV-cache prefix on already-answered calls).
@@ -2132,6 +2232,7 @@ class FamilySessionOrchestrator:
             self._latest_prompt_tokens = _estimate_prompt_tokens(self._messages.prompt)
             self._sync_context_telemetry()
 
+        self._resumed_from_checkpoint = False
         while True:
             # Turn-boundary pause (checkpoint + 0-token idle until resumed) and stop check
             self._wait_if_paused_at_turn_boundary()
@@ -2621,6 +2722,7 @@ class FamilySessionOrchestrator:
             prompt_messages=tuple(self._messages.prompt),
             audit_messages=tuple(self._messages.audit),
             total_cost_usd=round(self._total_cost_usd, 6),
+            responses_without_cost=self._responses_without_cost,
             elapsed_seconds=round(self._elapsed_seconds(), 4),
             usage_totals=self._usage_totals,
         )
@@ -2692,6 +2794,29 @@ class FamilySessionOrchestrator:
             provider_thinking_blocks=provider_thinking_blocks,
             cumulative_cost_usd=round(self._total_cost_usd, 6),
             cumulative_elapsed_seconds=round(self._elapsed_seconds(), 4),
+            responses_without_cost=self._responses_without_cost,
+            first_finalize_branch_exact_rates={
+                str(k): float(v)
+                for k, v in (
+                    getattr(
+                        self.session_context,
+                        "first_finalize_branch_exact_rates",
+                        None,
+                    )
+                    or {}
+                ).items()
+            },
+            first_finalize_branch_residual_counts={
+                str(k): int(v)
+                for k, v in (
+                    getattr(
+                        self.session_context,
+                        "first_finalize_branch_residual_counts",
+                        None,
+                    )
+                    or {}
+                ).items()
+            },
             usage_totals=self._usage_totals,
         )
 
@@ -2709,6 +2834,7 @@ class FamilySessionOrchestrator:
         max_tool_calls: int | str | None = None,
         max_tool_calls_explicit: bool = False,
         max_total_cost_usd: float | None = None,
+        unknown_cost_reserve_usd: float | None = None,
         max_run_seconds: float | None = None,
         max_retries: int = 6,
         retry_backoff_seconds: float = 10.0,
@@ -2762,6 +2888,7 @@ class FamilySessionOrchestrator:
             max_tool_calls=max_tool_calls,
             max_tool_calls_explicit=max_tool_calls_explicit,
             max_total_cost_usd=max_total_cost_usd,
+            unknown_cost_reserve_usd=unknown_cost_reserve_usd,
             max_run_seconds=max_run_seconds,
             max_retries=max_retries,
             retry_backoff_seconds=retry_backoff_seconds,
@@ -2820,6 +2947,19 @@ class FamilySessionOrchestrator:
         orch.session_context.finalize_rejection_count = int(
             getattr(session_state, "finalize_rejection_count", 0)
         )
+        orch.session_context.first_finalize_branch_exact_rates = {
+            str(k): float(v)
+            for k, v in (
+                getattr(session_state, "first_finalize_branch_exact_rates", None) or {}
+            ).items()
+        }
+        orch.session_context.first_finalize_branch_residual_counts = {
+            str(k): int(v)
+            for k, v in (
+                getattr(session_state, "first_finalize_branch_residual_counts", None)
+                or {}
+            ).items()
+        }
         orch.session_context.ask_linguist_calls_used = int(
             getattr(session_state, "ask_linguist_calls_used", 0)
         )
@@ -2876,6 +3016,9 @@ class FamilySessionOrchestrator:
         base_elapsed = float(
             getattr(session_state, "cumulative_elapsed_seconds", 0.0) or 0.0
         )
+        base_responses_without_cost = int(
+            getattr(session_state, "responses_without_cost", 0) or 0
+        )
         raw_usage = getattr(session_state, "usage_totals", None)
         base_usage = (
             raw_usage
@@ -2887,6 +3030,7 @@ class FamilySessionOrchestrator:
             reconciled_elapsed,
             reconciled_usage,
             max_attempt,
+            reconciled_responses_without_cost,
         ) = _reconcile_workspace_resume_usage(
             base_cost_usd=base_cost,
             base_elapsed_seconds=base_elapsed,
@@ -2894,23 +3038,62 @@ class FamilySessionOrchestrator:
             turn_count=orch._turn_count,
             tool_call_count=orch._tool_call_count,
             journal_records=resumed_journal_records,
+            base_responses_without_cost=base_responses_without_cost,
         )
         orch._total_cost_usd = reconciled_cost
         orch._prior_elapsed_seconds = reconciled_elapsed
+        orch._responses_without_cost = reconciled_responses_without_cost
         orch._usage_totals = reconciled_usage
         orch._journal_attempt = max_attempt
         orch._human_reply_shield_active = bool(session_state.human_reply_shield_active)
+        healed_prompt_calls: list[LLMToolCall] = []
         if not orch.session_context.finalized:
-            _heal_trailing_partial_tool_batch(orch._messages.prompt)
-            _heal_trailing_partial_tool_batch(orch._messages.audit)
+            healed_prompt_calls = _heal_trailing_partial_tool_batch_calls(
+                orch._messages.prompt
+            )
+            _heal_trailing_partial_tool_batch_calls(orch._messages.audit)
         orch._latest_prompt_tokens = _estimate_prompt_tokens(orch._messages.prompt)
         orch._sync_context_telemetry()
+        orch._resumed_from_checkpoint = True
         orch.workspace.emit_event(
             "session_resumed",
             summary=f"Resumed family session {orch.run_id} at rev={workspace.rev}, turn={orch._turn_count}",
             board=orch.workspace._live_board_for_event(),
             payload_excerpt={"turn_count": orch._turn_count},
         )
+        for call in healed_prompt_calls:
+            orch.workspace.emit_event(
+                "tool_called",
+                tool_name=call.name,
+                summary=f"{call.name}({call.call_id}) -> error [batch-aborted] (healed on resume)",
+                payload_excerpt={
+                    "tool_name": call.name,
+                    "call_id": call.call_id,
+                    "ok": False,
+                    "error_code": "batch-aborted",
+                    "healed_on_resume": True,
+                },
+            )
+            if orch.ui_trace_writer is not None:
+                orch.ui_trace_writer.write_tool_detail(
+                    turn=orch._turn_count,
+                    rev=workspace.rev,
+                    call_id=call.call_id,
+                    tool_name=call.name,
+                    ok=False,
+                    arguments=call.arguments,
+                    result=None,
+                    error={
+                        "error_type": "BatchAbortedError",
+                        "code": "batch-aborted",
+                        "message": (
+                            "Tool call was not executed before session interruption; "
+                            "re-issue on this turn if still needed."
+                        ),
+                        "healed_on_resume": True,
+                    },
+                    duration_seconds=0.0,
+                )
         return orch
 
 

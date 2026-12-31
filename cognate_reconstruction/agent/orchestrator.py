@@ -28,7 +28,10 @@ from cognate_reconstruction.agent.events import (
 from cognate_reconstruction.agent.inspection import inspected_concept_ids
 from cognate_reconstruction.agent.instructions import load_agent_instructions
 from cognate_reconstruction.agent.providers import ProviderError
-from cognate_reconstruction.agent.providers.errors import normalized_provider_error
+from cognate_reconstruction.agent.providers.errors import (
+    ProviderFailureMetadata,
+    normalized_provider_error,
+)
 from cognate_reconstruction.agent.providers.protocol import LLMProvider
 from cognate_reconstruction.agent.request_journal import (
     USAGE_ACCOUNTING_VERSION,
@@ -924,6 +927,18 @@ def validate_unknown_cost_reserve_usd(
     return float(value)
 
 
+def _format_provider_retry_reason(metadata: ProviderFailureMetadata) -> str:
+    """Format concise human-readable retry cause with HTTP status and structured code."""
+    detail_parts: list[str] = []
+    if metadata.http_status is not None:
+        detail_parts.append(f"HTTP {metadata.http_status}")
+    if metadata.structured_code:
+        detail_parts.append(metadata.structured_code)
+    if detail_parts:
+        return f"{' '.join(detail_parts)} / {metadata.kind.value}"
+    return metadata.kind.value
+
+
 class AgentOrchestrator:
     def __init__(
         self,
@@ -1470,7 +1485,7 @@ class AgentOrchestrator:
                     raise
                 self._emit(
                     AgentEventKind.PROVIDER_RETRY, node_id,
-                    f"provider request rejected; retrying in {delay:g}s",
+                    f"provider request rejected ({_format_provider_retry_reason(metadata)}); retrying in {delay:g}s",
                     retry_index=retry_index + 1, max_retries=self.max_retries,
                     delay_seconds=delay, elapsed_seconds=elapsed,
                     remaining_seconds=remaining,

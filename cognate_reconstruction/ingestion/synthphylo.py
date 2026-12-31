@@ -92,6 +92,7 @@ class SynthPhyloManifest(_SynthPhyloSidecarModel):
     git_sha: str | None = None
     family_id: NonEmptyStr
     dataset_id: NonEmptyStr
+    blind_dataset_id: NonEmptyStr | None = None
     created_utc: NonEmptyStr
     seed: int = Field(ge=0)
     preset: NonEmptyStr
@@ -522,7 +523,10 @@ def compute_cldf_directory_sha256(cldf_dir: str | Path) -> str:
     if not root.is_dir():
         raise CLDFIngestionError(f"CLDF directory does not exist: {root}")
     entries: list[str] = []
-    for path in sorted((p for p in root.iterdir() if p.is_file()), key=lambda p: p.name):
+    for path in sorted(
+        (p for p in root.iterdir() if p.is_file() and p.name != ".DS_Store"),
+        key=lambda p: p.name,
+    ):
         file_digest = hashlib.sha256(path.read_bytes()).hexdigest()
         entries.append(f"{path.name}:{file_digest}")
     if not entries:
@@ -2345,6 +2349,7 @@ class SynthPhyloTruthBundle(_SynthPhyloSidecarModel):
     bundle_root: NonEmptyStr
     truth_dir: NonEmptyStr
     family_id: NonEmptyStr
+    blind_dataset_id: NonEmptyStr | None = None
     tree_newick: NonEmptyStr
     manifest: SynthPhyloManifest | None = None
     proto_lexicons: SynthPhyloProtoLexicons
@@ -2373,9 +2378,19 @@ class SynthPhyloTruthBundle(_SynthPhyloSidecarModel):
     def raw_to_blind_form_id_map(self) -> dict[str, str]:
         return {raw: blind for blind, raw in self.proto_lexicons.blind_form_id_map.items()}
 
-    def strip_family_prefix(self, identifier: str) -> str:
-        prefix = f"{self.family_id}:"
-        return identifier[len(prefix) :] if identifier.startswith(prefix) else identifier
+    def strip_family_prefix(
+        self,
+        identifier: str,
+        *,
+        extra_prefixes: Sequence[str | None] = (),
+    ) -> str:
+        for raw_prefix in (self.family_id, self.blind_dataset_id, *extra_prefixes):
+            if not raw_prefix:
+                continue
+            prefix = f"{raw_prefix}:"
+            if identifier.startswith(prefix):
+                return identifier[len(prefix) :]
+        return identifier
 
     def remap_blind_leaf_id(self, solver_leaf_id: str) -> str:
         """Map an opaque solver leaf ID (e.g. ``L01`` or ``FAM:L01``) to the true simulator leaf ID."""
@@ -2421,7 +2436,9 @@ def verify_zero_leakage_bundle(
     errors: list[str] = []
     checked_files: list[str] = []
 
-    all_files = sorted(p for p in solver_dir.rglob("*") if p.is_file())
+    all_files = sorted(
+        p for p in solver_dir.rglob("*") if p.is_file() and p.name != ".DS_Store"
+    )
     for file_path in all_files:
         rel = file_path.relative_to(solver_dir).as_posix()
         checked_files.append(rel)
@@ -3126,10 +3143,25 @@ def load_synthphylo_truth_bundle(
 
     cldf_truth = _load_cldf_truth_tables(truth_dir, bundle_root, proto_lexicons)
 
+    blind_dataset_id: str | None = (
+        manifest.blind_dataset_id if manifest is not None else None
+    )
+    if blind_dataset_id is None:
+        blind_manifest_path = bundle_root / "solver_input" / "blind_manifest.json"
+        if blind_manifest_path.is_file():
+            try:
+                bm_obj = json.loads(blind_manifest_path.read_text(encoding="utf-8"))
+                raw_bm_did = bm_obj.get("dataset_id")
+                if isinstance(raw_bm_did, str) and raw_bm_did.strip():
+                    blind_dataset_id = raw_bm_did.strip()
+            except Exception:
+                pass
+
     return SynthPhyloTruthBundle(
         bundle_root=str(bundle_root),
         truth_dir=str(truth_dir),
         family_id=family_id,
+        blind_dataset_id=blind_dataset_id,
         tree_newick=tree_newick,
         manifest=manifest,
         proto_lexicons=proto_lexicons,

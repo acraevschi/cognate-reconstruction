@@ -31,7 +31,9 @@ from typing import Any
 import lingpy
 
 from cognate_reconstruction.ingestion.cldf import (
+    _normalize_row_segments,
     _phoneme_side,
+    _qualifying_grapheme_stress_languages,
     load_cldf_dataset,
 )
 from cognate_reconstruction.ingestion.synthphylo import (
@@ -769,6 +771,8 @@ def _stream_filter_cldf_forms(
             param_idx = _find_col(_CLDF_PROP_PARAM_REF, "Parameter_ID", "Concept_ID")
             seg_idx = _find_col(_CLDF_PROP_SEGMENTS, "Segments")
             pseg_idx = col_idx.get("Phonemic_Segments")
+            form_col_idx = _find_col("http://cldf.clld.org/v1.0/terms.rdf#form", "Form")
+            val_col_idx = _find_col("http://cldf.clld.org/v1.0/terms.rdf#value", "Value")
             pos_idx = col_idx.get("POS")
             if pos_idx is None:
                 pos_idx = col_idx.get("Part_Of_Speech")
@@ -802,6 +806,11 @@ def _stream_filter_cldf_forms(
             req_max_idx = max(id_idx, lang_idx, param_idx)
             params = header.parameters
 
+            staged_rows: list[
+                tuple[str, str, str, tuple[str, ...], str, str, str | None, str]
+            ] = []
+            rows_by_clean_lang: dict[str, list[tuple[str, tuple[str, ...]]]] = defaultdict(list)
+
             for row_num, row in enumerate(reader, start=2):
                 row_len = len(row)
                 if row_len <= req_max_idx:
@@ -834,13 +843,17 @@ def _stream_filter_cldf_forms(
                 )
                 if not raw_tokens:
                     continue
-                try:
-                    segments = tuple(
-                        _phoneme_side(tok, raw_form_id=raw_form_id)
-                        for tok in raw_tokens
-                    )
-                except Exception as exc:
-                    return [], [], [], {}, warnings, [f"Dataset validation failed: {exc}"]
+
+                form_text = (
+                    row[form_col_idx].strip()
+                    if form_col_idx is not None and row_len > form_col_idx
+                    else ""
+                )
+                value_text = (
+                    row[val_col_idx].strip()
+                    if val_col_idx is not None and row_len > val_col_idx
+                    else ""
+                )
 
                 param_entry = params.get(param_id)
                 if param_entry is not None:
@@ -858,6 +871,53 @@ def _stream_filter_cldf_forms(
                 if fid in seen_form_ids:
                     fid = f"{fid}_{row_num}"
                 seen_form_ids.add(fid)
+                staged_rows.append(
+                    (
+                        fid,
+                        clean_lang_id,
+                        concept_id,
+                        raw_tokens,
+                        form_text,
+                        value_text,
+                        form_pos,
+                        raw_form_id,
+                    )
+                )
+                rows_by_clean_lang[clean_lang_id].append((raw_form_id, raw_tokens))
+
+            try:
+                qualifying_stress_taxa = _qualifying_grapheme_stress_languages(
+                    rows_by_clean_lang
+                )
+            except Exception as exc:
+                return [], [], [], {}, warnings, [f"Dataset validation failed: {exc}"]
+
+            for (
+                fid,
+                clean_lang_id,
+                concept_id,
+                raw_tokens,
+                form_text,
+                value_text,
+                form_pos,
+                raw_form_id,
+            ) in staged_rows:
+                try:
+                    segments, _ = _normalize_row_segments(
+                        raw_tokens,
+                        raw_form_id=raw_form_id,
+                        form_text=form_text,
+                        value_text=value_text,
+                        normalize_affix_boundaries=True,
+                        preserve_grapheme_stress=True,
+                        taxon_qualifies_for_stress=(
+                            clean_lang_id in qualifying_stress_taxa
+                        ),
+                        normalize_ejective_apostrophes=True,
+                    )
+                except Exception as exc:
+                    return [], [], [], {}, warnings, [f"Dataset validation failed: {exc}"]
+
                 raw_form_id_by_temp_fid[fid] = raw_form_id
                 taxa_with_forms.add(clean_lang_id)
 
@@ -1673,6 +1733,9 @@ def _load_wordlist_bundle(
                     include_paradigms=include_paradigms,
                     read_loan_metadata=False,
                     read_tree_table=False,
+                    normalize_affix_boundaries=True,
+                    preserve_grapheme_stress=True,
+                    normalize_ejective_apostrophes=True,
                 )
                 dataset_id = loaded.dataset_id
                 prefix = f"{dataset_id}:"

@@ -299,6 +299,8 @@ class CognacyMorphemeShiftOrthographyEvaluation(WorkbenchModel):
     morpheme_boundary_explicit: PrecisionRecallF1
     morpheme_boundary_fused: PrecisionRecallF1
     cross_concept_shift: PrecisionRecallF1
+    strict_cross_concept_shift: PrecisionRecallF1 | None = None
+    neutral_t0_identical_pair_count: int = Field(default=0, ge=0)
     root_concept_candidate_recall: float | None = Field(default=None, ge=0.0, le=1.0)
     orthography_false_emendation_rate: float = Field(ge=0.0, le=1.0)
     orthography_false_emendation_count: int = Field(default=0, ge=0)
@@ -521,16 +523,24 @@ def _canonical_split(
 def _clone_and_normalize_tree(
     root: TreeNode,
     *,
-    strip_prefix: str | None = None,
+    strip_prefix: str | Sequence[str | None] | None = None,
     leaf_remap: Mapping[str, str] | None = None,
 ) -> tuple[TreeNode, dict[int, str], dict[str, TreeNode]]:
-    """Copy a parsed TreeNode stripping optional family prefix and remapping leaf IDs."""
-    prefix = f"{strip_prefix}:" if strip_prefix else None
+    """Copy a parsed TreeNode stripping optional family/blind prefixes and remapping leaf IDs."""
+    if strip_prefix is None:
+        prefixes: tuple[str, ...] = ()
+    elif isinstance(strip_prefix, str):
+        prefixes = (f"{strip_prefix}:",) if strip_prefix else ()
+    else:
+        prefixes = tuple(f"{p}:" for p in dict.fromkeys(p for p in strip_prefix if p))
 
     def _visit(node: TreeNode) -> TreeNode:
         label = node.label
-        if label is not None and prefix and label.startswith(prefix):
-            label = label[len(prefix) :]
+        if label is not None and prefixes:
+            for pfx in prefixes:
+                if label.startswith(pfx):
+                    label = label[len(pfx) :]
+                    break
         if node.is_leaf and label is not None and leaf_remap is not None:
             label = leaf_remap.get(label, label)
         children = [_visit(c) for c in node.children]
@@ -899,15 +909,23 @@ def _combine_branch_lengths(
 def _clone_tree_with_lengths(
     root: TreeNode,
     *,
-    strip_prefix: str | None = None,
+    strip_prefix: str | Sequence[str | None] | None = None,
 ) -> tuple[TreeNode, dict[int, str], dict[str, TreeNode]]:
-    """Copy a parsed TreeNode stripping optional family prefix while preserving branch lengths."""
-    prefix = f"{strip_prefix}:" if strip_prefix else None
+    """Copy a parsed TreeNode stripping optional family/blind prefixes while preserving branch lengths."""
+    if strip_prefix is None:
+        prefixes: tuple[str, ...] = ()
+    elif isinstance(strip_prefix, str):
+        prefixes = (f"{strip_prefix}:",) if strip_prefix else ()
+    else:
+        prefixes = tuple(f"{p}:" for p in dict.fromkeys(p for p in strip_prefix if p))
 
     def _visit(node: TreeNode) -> TreeNode:
         label = node.label
-        if label is not None and prefix and label.startswith(prefix):
-            label = label[len(prefix) :]
+        if label is not None and prefixes:
+            for pfx in prefixes:
+                if label.startswith(pfx):
+                    label = label[len(pfx) :]
+                    break
         children = [_visit(c) for c in node.children]
         cloned = TreeNode(
             label=label,
@@ -1073,11 +1091,12 @@ def _evaluate_phylogeny_axis(
     # Keep inf_root node IDs strictly in solver namespace (avoiding permutation collisions like L01<->L02!),
     # remapping leaves only when computing each node's true-namespace leaf set L(u_hat).
     true_root, true_id_map, true_by_id = _clone_and_normalize_tree(
-        true_parsed, strip_prefix=truth.family_id
+        true_parsed,
+        strip_prefix=(truth.family_id, truth.blind_dataset_id),
     )
     inf_root, inf_id_map, inf_by_id = _clone_and_normalize_tree(
         inf_parsed,
-        strip_prefix=truth.family_id,
+        strip_prefix=(truth.family_id, truth.blind_dataset_id, submission.dataset_id),
         leaf_remap=None,
     )
 
@@ -2214,42 +2233,75 @@ def _evaluate_cognacy_morphology_orthography_axis(
     )
 
     # 3. Cross-concept semantic shifts & root_concept_candidate_recall
-    root_etymon_to_root_concept: dict[str, str] = {}
+    root_etymon_to_root_concepts: dict[str, set[str]] = defaultdict(set)
+    root_tokens_by_concept: dict[str, tuple[str, ...]] = {}
     root_node_id = truth.proto_lexicons.root_node_id
     for pf in truth.proto_lexicons.proto_forms:
         if pf.node_id == root_node_id:
-            root_etymon_to_root_concept[pf.etymon_id] = pf.concept_id
+            cid_clean = truth.strip_family_prefix(pf.concept_id)
+            root_etymon_to_root_concepts[pf.etymon_id].add(cid_clean)
+            if pf.cell_id == "citation" or cid_clean not in root_tokens_by_concept:
+                root_tokens_by_concept[cid_clean] = tuple(
+                    unicodedata.normalize("NFC", tok) for tok in pf.tokens
+                )
 
     etymon_to_leaf_concepts: dict[str, set[str]] = defaultdict(set)
     for raw_fid, row in forms_by_raw_id.items():
         et = true_form_etymon.get(raw_fid)
         if et:
-            etymon_to_leaf_concepts[et].add(row.parameter_id)
+            etymon_to_leaf_concepts[et].add(truth.strip_family_prefix(row.parameter_id))
 
-    true_shift_pairs: dict[frozenset[str], set[str]] = defaultdict(set)
+    raw_true_shift_pairs: dict[frozenset[str], set[str]] = defaultdict(set)
     for et, cset in etymon_to_leaf_concepts.items():
         if len(cset) >= 2:
-            root_c = root_etymon_to_root_concept.get(et)
+            root_cs = root_etymon_to_root_concepts.get(et)
             for c1, c2 in itertools.combinations(sorted(cset), 2):
                 pair = frozenset({c1, c2})
-                if root_c is not None:
-                    true_shift_pairs[pair].add(root_c)
+                if root_cs:
+                    raw_true_shift_pairs[pair].update(root_cs)
                 else:
-                    true_shift_pairs[pair].update({c1, c2})
+                    raw_true_shift_pairs[pair].update({c1, c2})
 
-    # Also capture explicit semantic_shift events whose source/target core concepts are recorded
+    # Also capture explicit post-t=0 semantic_shift events whose source/target core concepts are recorded
+    post_t0_event_shift_pairs: set[frozenset[str]] = set()
     for ev in truth.events.events:
         if ev.event_kind == "semantic_shift":
-            src_c = ev.details.get("source_concept_id")
-            tgt_c = ev.details.get("target_concept_id")
-            if (
-                isinstance(src_c, str)
-                and isinstance(tgt_c, str)
-                and src_c != tgt_c
-                and not src_c.startswith("POOL_")
-                and not tgt_c.startswith("POOL_")
-            ):
-                true_shift_pairs[frozenset({src_c, tgt_c})].add(src_c)
+            raw_src = ev.details.get("source_core_concept_id") or ev.details.get(
+                "source_concept_id"
+            )
+            raw_tgt = (
+                getattr(ev, "concept_id", None)
+                or ev.details.get("concept_id")
+                or ev.details.get("target_concept_id")
+            )
+            if isinstance(raw_src, str) and isinstance(raw_tgt, str):
+                src_c = truth.strip_family_prefix(raw_src)
+                tgt_c = truth.strip_family_prefix(raw_tgt)
+                if (
+                    src_c
+                    and tgt_c
+                    and src_c != tgt_c
+                    and not src_c.startswith("POOL_")
+                    and not tgt_c.startswith("POOL_")
+                ):
+                    pair = frozenset({src_c, tgt_c})
+                    post_t0_event_shift_pairs.add(pair)
+                    raw_true_shift_pairs[pair].add(src_c)
+
+    # Neutralize t=0 identical-surface N00 citation pairs (full NFC token tuple including
+    # Chao tone & suprasegmentals) that have zero post-t=0 semantic_shift event linking them.
+    root_concepts_by_tokens: dict[tuple[str, ...], list[str]] = defaultdict(list)
+    for cid_clean, toks in sorted(root_tokens_by_concept.items()):
+        if toks and not cid_clean.startswith("POOL_"):
+            root_concepts_by_tokens[toks].append(cid_clean)
+
+    t0_identical_surface_pairs: set[frozenset[str]] = set()
+    for _toks, cids in root_concepts_by_tokens.items():
+        if len(cids) >= 2:
+            for c1, c2 in itertools.combinations(sorted(cids), 2):
+                pair = frozenset({c1, c2})
+                if pair not in post_t0_event_shift_pairs:
+                    t0_identical_surface_pairs.add(pair)
 
     pred_shift_map: dict[frozenset[str], InferredSemanticShift] = {}
     for sh in submission.semantic_shifts:
@@ -2258,19 +2310,28 @@ def _evaluate_cognacy_morphology_orthography_axis(
         if c1 != c2:
             pred_shift_map[frozenset({c1, c2})] = sh
 
-    true_shift_keys = set(true_shift_pairs.keys())
+    raw_true_shift_keys = set(raw_true_shift_pairs.keys())
     pred_shift_keys = set(pred_shift_map.keys())
-    shift_tp_keys = true_shift_keys & pred_shift_keys
+    strict_tp_keys = raw_true_shift_keys & pred_shift_keys
+    strict_shift_prf = compute_prf(
+        len(strict_tp_keys),
+        len(pred_shift_keys - raw_true_shift_keys),
+        len(raw_true_shift_keys - pred_shift_keys),
+    )
+
+    true_shift_keys = raw_true_shift_keys - t0_identical_surface_pairs
+    eval_pred_shift_keys = pred_shift_keys - t0_identical_surface_pairs
+    shift_tp_keys = true_shift_keys & eval_pred_shift_keys
     shift_prf = compute_prf(
         len(shift_tp_keys),
-        len(pred_shift_keys - true_shift_keys),
-        len(true_shift_keys - pred_shift_keys),
+        len(eval_pred_shift_keys - true_shift_keys),
+        len(true_shift_keys - eval_pred_shift_keys),
     )
 
     root_cand_hits = 0
     root_cand_total = 0
     for pair in sorted(shift_tp_keys, key=lambda p: sorted(p)):
-        true_roots = true_shift_pairs[pair]
+        true_roots = raw_true_shift_pairs[pair]
         sh = pred_shift_map[pair]
         cands = {truth.strip_family_prefix(c) for c in sh.root_concept_candidates}
         if sh.preferred_root_concept_id:
@@ -2318,6 +2379,8 @@ def _evaluate_cognacy_morphology_orthography_axis(
         morpheme_boundary_explicit=mb_explicit,
         morpheme_boundary_fused=mb_fused,
         cross_concept_shift=shift_prf,
+        strict_cross_concept_shift=strict_shift_prf,
+        neutral_t0_identical_pair_count=len(t0_identical_surface_pairs),
         root_concept_candidate_recall=root_cand_recall,
         orthography_false_emendation_rate=false_rate,
         orthography_false_emendation_count=len(false_emendations),
@@ -3237,6 +3300,25 @@ def evaluate_synthphylo_reconstruction(
     crs_weights: tuple[float, float, float] = DEFAULT_CRS_WEIGHTS,
 ) -> SynthPhyloEvalReport:
     """Evaluate a blind, human-steered, or hierarchical reconstruction on all 6 axes."""
+    if (
+        submission.dataset_id
+        and truth.blind_dataset_id is not None
+        and submission.dataset_id not in {truth.family_id, truth.blind_dataset_id}
+    ):
+        raise ValueError(
+            f"Submission dataset_id {submission.dataset_id!r} does not match "
+            f"truth family_id {truth.family_id!r} or blind_dataset_id "
+            f"{truth.blind_dataset_id!r}."
+        )
+    eval_truth = (
+        truth.model_copy(update={"blind_dataset_id": submission.dataset_id})
+        if (
+            truth.blind_dataset_id is None
+            and submission.dataset_id
+            and submission.dataset_id != truth.family_id
+        )
+        else truth
+    )
     norm_crs_weights = _validate_and_normalize_crs_weights(crs_weights)
 
     # Axis 1: Polytomy-Aware Phylogeny & Rooting (+ Observable Reference Tree T*_obs)
@@ -3255,11 +3337,11 @@ def evaluate_synthphylo_reconstruction(
         obs_true_node_leaves,
         inh_changed_by_node,
         delta_fned_inh_by_node,
-    ) = _evaluate_phylogeny_axis(truth, submission, view=view)
+    ) = _evaluate_phylogeny_axis(eval_truth, submission, view=view)
 
-    # Resolve optional "Root" -> "internal:root" alias and strip optional family prefix on rule/proto keys
+    # Resolve optional "Root" -> "internal:root" alias and strip optional family/blind prefix on rule/proto keys
     def _norm_node(nid: str) -> str:
-        stripped = truth.strip_family_prefix(nid)
+        stripped = eval_truth.strip_family_prefix(nid)
         return root_alias_map.get(stripped, stripped)
 
     normalized_rules = tuple(
@@ -3277,7 +3359,7 @@ def evaluate_synthphylo_reconstruction(
 
     # Axis 2: Relative Chronology & Ordered Branch Rules
     rules_eval = _evaluate_branch_rules_with_chains(
-        truth=truth,
+        truth=eval_truth,
         inferred_rules=normalized_rules,
         branch_to_true_path=branch_to_true_path,
         branch_chains=branch_chains,
@@ -3289,7 +3371,7 @@ def evaluate_synthphylo_reconstruction(
 
     # Axis 3: Borrowing Detection, Donor & Relative Stratum
     borrowing_eval = _evaluate_borrowing_axis(
-        truth=truth,
+        truth=eval_truth,
         submission=submission,
         inf_node_leaves=inf_node_leaves,
         true_node_leaves=true_node_leaves,
@@ -3299,7 +3381,7 @@ def evaluate_synthphylo_reconstruction(
 
     # Axis 4: Cognacy, Morphemes, Shifts & Orthography Restraint
     cognacy_eval = _evaluate_cognacy_morphology_orthography_axis(
-        truth=truth,
+        truth=eval_truth,
         submission=submission,
     )
 
@@ -3310,7 +3392,7 @@ def evaluate_synthphylo_reconstruction(
         else submission
     )
     proto_eval = _evaluate_proto_reconstruction_axis(
-        truth=truth,
+        truth=eval_truth,
         submission=normalized_submission,
         matched_node_map=matched_node_map,
         regime=regime,
@@ -3319,7 +3401,7 @@ def evaluate_synthphylo_reconstruction(
 
     # Axis 6 (Part B): Macro-Family Promotion Revision Gain
     macro_eval = _evaluate_macro_promotion_axis(
-        truth=truth,
+        truth=eval_truth,
         submission=submission,
         true_node_leaves=true_node_leaves,
         regime=regime,
@@ -3328,7 +3410,7 @@ def evaluate_synthphylo_reconstruction(
 
     # Unified Comparative Reconstruction Score (CRS) on T*_obs
     crs_summary = _compute_comparative_reconstruction_summary(
-        truth=truth,
+        truth=eval_truth,
         normalized_submission=normalized_submission,
         matched_node_map=matched_node_map,
         inf_node_leaves=inf_node_leaves,

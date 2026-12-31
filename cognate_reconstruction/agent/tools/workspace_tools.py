@@ -799,6 +799,18 @@ def finalize_reconstruction(
             if isinstance(raw_res, int):
                 current_blocking_residuals[f.edge_key] = raw_res
 
+    first_rates_raw = getattr(context, "first_finalize_branch_exact_rates", None)
+    first_residuals_raw = getattr(context, "first_finalize_branch_residual_counts", None)
+    has_first_empirical_shortfalls = (
+        isinstance(first_rates_raw, Mapping) and len(first_rates_raw) > 0
+    )
+    first_rates: Mapping[str, float] | None = (
+        first_rates_raw if has_first_empirical_shortfalls else None
+    )
+    first_residuals: Mapping[str, int] = (
+        first_residuals_raw if isinstance(first_residuals_raw, Mapping) else {}
+    )
+
     prev_rates_raw = getattr(context, "last_finalize_branch_exact_rates", None)
     prev_residuals_raw = getattr(context, "last_finalize_branch_residual_counts", None)
     has_prior_empirical_shortfalls = (
@@ -810,6 +822,9 @@ def finalize_reconstruction(
     prev_residuals: Mapping[str, int] = (
         prev_residuals_raw if isinstance(prev_residuals_raw, Mapping) else {}
     )
+
+    base_rates: Mapping[str, float] | None = first_rates or prev_rates
+    base_residuals: Mapping[str, int] = first_residuals or prev_residuals
 
     any_failing_branch_improved_residuals = False
     if prev_rates is not None:
@@ -827,13 +842,59 @@ def finalize_reconstruction(
                 any_failing_branch_improved_residuals = True
                 break
 
+    def _is_strictly_regressed_vs_baseline(ek: str) -> bool:
+        if not base_rates:
+            return False
+        if ek not in base_rates:
+            return True
+        cur_rate = current_blocking_rates.get(ek, 0.0)
+        base_rate = float(base_rates[ek])
+        cur_res = current_blocking_residuals.get(ek)
+        base_res = base_residuals.get(ek)
+        return cur_rate < base_rate - 0.02 and (
+            base_res is None or cur_res is None or cur_res > base_res
+        )
+
+    def _is_zero_improvement_vs_baseline(ek: str) -> bool:
+        if not base_rates or ek not in base_rates:
+            return False
+        cur_rate = current_blocking_rates.get(ek, 0.0)
+        base_rate = float(base_rates[ek])
+        cur_res = current_blocking_residuals.get(ek)
+        base_res = base_residuals.get(ek)
+        return cur_rate <= base_rate + 1e-6 and (
+            cur_res is None or base_res is None or cur_res >= base_res
+        )
+
     effective_findings: list[SubstanceV2Finding] = []
     downgraded_count = 0
     unimproved_attempt2_edges: list[str] = []
+    regressed_attempt3_edges: list[str] = []
+    zero_improvement_downgraded_edges: list[str] = []
+    regressed_downgraded_edges: list[str] = []
     for f in report.findings:
         if not missing_nodes and _is_empirical_branch_residual_shortfall(f):
-            if prior_rejections >= 2:
+            edge_regressed_on_downgrade = False
+            if prior_rejections >= 3:
+                # Attempt #4+: deadlock-escape downgrade even on regressed edges,
+                # preserving full audit provenance for regressed / zero-improvement edges.
                 allow_downgrade = True
+                if f.edge_key is not None:
+                    if _is_strictly_regressed_vs_baseline(f.edge_key):
+                        edge_regressed_on_downgrade = True
+                        regressed_downgraded_edges.append(f.edge_key)
+                    elif _is_zero_improvement_vs_baseline(f.edge_key):
+                        zero_improvement_downgraded_edges.append(f.edge_key)
+            elif prior_rejections == 2:
+                # Attempt #3: block downgrade on any empirical shortfall edge that strictly
+                # regressed relative to Attempt #1 immutable baseline; allow non-regressed edges.
+                if f.edge_key is not None and _is_strictly_regressed_vs_baseline(f.edge_key):
+                    allow_downgrade = False
+                    regressed_attempt3_edges.append(f.edge_key)
+                else:
+                    allow_downgrade = True
+                    if f.edge_key is not None and _is_zero_improvement_vs_baseline(f.edge_key):
+                        zero_improvement_downgraded_edges.append(f.edge_key)
             elif prior_rejections == 1:
                 if prev_rates is None:
                     # Attempt #1 failed purely on structural defects with 0 empirical shortfalls:
@@ -866,14 +927,19 @@ def finalize_reconstruction(
                         )
                     if not allow_downgrade:
                         unimproved_attempt2_edges.append(f.edge_key)
+                    elif _is_zero_improvement_vs_baseline(f.edge_key):
+                        zero_improvement_downgraded_edges.append(f.edge_key)
             else:
                 allow_downgrade = False
             if allow_downgrade:
+                extra_ev: dict[str, Any] = {"downgraded_post_repair": True}
+                if edge_regressed_on_downgrade:
+                    extra_ev["regressed_vs_baseline"] = True
                 effective_findings.append(
                     f.model_copy(
                         update={
                             "severity": "advisory",
-                            "evidence": {**f.evidence, "downgraded_post_repair": True},
+                            "evidence": {**f.evidence, **extra_ev},
                         }
                     )
                 )
@@ -933,6 +999,13 @@ def finalize_reconstruction(
                 "blocking_count": new_blocking_count,
                 "advisory_count": new_advisory_count,
                 "counts_by_check": new_counts,
+                "downgraded_post_repair_count": downgraded_count,
+                "zero_improvement_downgraded_edges": tuple(
+                    sorted(dict.fromkeys(zero_improvement_downgraded_edges))
+                ),
+                "regressed_downgraded_edges": tuple(
+                    sorted(dict.fromkeys(regressed_downgraded_edges))
+                ),
                 "passed": (new_blocking_count == 0),
             }
         )
@@ -944,6 +1017,17 @@ def finalize_reconstruction(
         if not missing_nodes and hasattr(context, "finalize_rejection_count"):
             context.finalize_rejection_count = prior_rejections + 1
             try:
+                if not has_first_empirical_shortfalls and current_blocking_rates:
+                    setattr(
+                        context,
+                        "first_finalize_branch_exact_rates",
+                        dict(current_blocking_rates),
+                    )
+                    setattr(
+                        context,
+                        "first_finalize_branch_residual_counts",
+                        dict(current_blocking_residuals),
+                    )
                 setattr(
                     context,
                     "last_finalize_branch_exact_rates",
@@ -989,6 +1073,13 @@ def finalize_reconstruction(
                 "branch improved its exact_match_rate or residual_count since Attempt #1; "
                 "perform a genuine rule/lexicon repair pass (or call finalize_reconstruction "
                 "a 3rd time to finalize with advisories if residuals are irreducible)."
+            )
+        elif regressed_attempt3_edges:
+            summary_text += (
+                f". Attempt #3 kept {regressed_attempt3_edges} blocking because they strictly "
+                "regressed relative to your Attempt #1 baseline; revert or repair the regressing "
+                "rule(s) (or call finalize_reconstruction a 4th time for deadlock escape with "
+                "regression audit provenance)."
             )
         return FinalizeReconstructionResult(
             rev=workspace.rev,

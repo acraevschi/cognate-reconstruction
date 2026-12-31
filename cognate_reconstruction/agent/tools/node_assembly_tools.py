@@ -82,6 +82,7 @@ from cognate_reconstruction.phonology.features import (
     has_stress_mark,
     is_consonant_segment,
     reattach_standalone_stress_tokens,
+    segment_matches_builtin_class,
     sequence_feature_ned,
     strip_stress_from_segments,
     strip_stress_marks,
@@ -109,6 +110,7 @@ from cognate_reconstruction.schemas.common import (
     order_json_schema_properties,
 )
 from cognate_reconstruction.schemas.evidence import UNITS_V3_CONTRACT_VERSION
+from cognate_reconstruction.schemas.forward import ForwardRuleOperation
 from cognate_reconstruction.schemas.inventory import (
     AssemblyDetail,
     validate_live_proto_segment,
@@ -4984,6 +4986,71 @@ def _detect_boundary_affix_spans(
     return spans_by_start
 
 
+_ARCHAIC_ENRICHMENT_MARKS: frozenset[str] = frozenset(
+    {"ː", "ʰ", "ʼ", "ʷ", "ʲ", "\u0303", "ˤ"}
+)
+_UVULAR_VELAR_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {("q", "k"), ("ɢ", "g"), ("χ", "x"), ("ʁ", "ɣ")}
+)
+_LENITED_TARGET_SEGMENTS: frozenset[str] = frozenset(
+    {"h", "ʔ", "r", "ɾ", "w", "j", "s", "x", "ɣ", "β", "ð"}
+)
+
+
+def _is_archaic_witness_retention(w_seg: str, maj_seg: str) -> bool:
+    """Return True when ``w_seg`` preserves an archaic phonological feature lost in ``maj_seg``."""
+    w_nfd = unicodedata.normalize("NFD", w_seg)
+    m_nfd = unicodedata.normalize("NFD", maj_seg)
+    w_marks = {ch for ch in w_nfd if ch in _ARCHAIC_ENRICHMENT_MARKS}
+    m_marks = {ch for ch in m_nfd if ch in _ARCHAIC_ENRICHMENT_MARKS}
+    if w_marks - m_marks:
+        return True
+    w_clean = strip_stress_marks(w_seg)
+    m_clean = strip_stress_marks(maj_seg)
+    if (w_clean, m_clean) in _UVULAR_VELAR_PAIRS:
+        return True
+    w_is_stop_or_aff = (
+        segment_matches_builtin_class(w_clean, "STOP")
+        or segment_matches_builtin_class(w_clean, "AFFRICATE")
+    ) and w_clean != "ʔ"
+    if w_is_stop_or_aff:
+        m_is_lenited = (
+            m_clean in _LENITED_TARGET_SEGMENTS
+            or segment_matches_builtin_class(m_clean, "FRICATIVE")
+            or segment_matches_builtin_class(m_clean, "LIQUID")
+            or segment_matches_builtin_class(m_clean, "GLIDE")
+            or segment_matches_builtin_class(m_clean, "LARYNGEAL")
+        )
+        if m_is_lenited:
+            return True
+    return False
+
+
+def _extract_rule_sub_pairs(parsed_rule: Any) -> list[tuple[str, str]]:
+    """Extract simple 1-to-1 ``(src, dst)`` substitution pairs with ``src != dst`` from a parsed rule."""
+    if (
+        getattr(parsed_rule, "operation", None) != ForwardRuleOperation.SUBSTITUTE
+        or is_stress_shift_rule(parsed_rule)
+        or is_syllable_grammar_rule(parsed_rule)
+        or len(getattr(parsed_rule, "targets", ())) != 1
+        or len(getattr(parsed_rule, "replacements", ())) != 1
+    ):
+        return []
+    target = parsed_rule.targets[0]
+    rep = parsed_rule.replacements[0]
+    pairs: list[tuple[str, str]] = []
+    if rep.kind == "set_map" and rep.set_map:
+        for src, dst in rep.set_map:
+            if src and dst and src != dst:
+                pairs.append((src, dst))
+    elif rep.kind == "literal" and rep.literal:
+        if target.kind in {"literal", "disjunction"} and target.literals:
+            for src in target.literals:
+                if src and src != rep.literal:
+                    pairs.append((src, rep.literal))
+    return list(dict.fromkeys(pairs))
+
+
 def _assemble_aligned_rows(
     ordered_children: tuple[str, ...],
     present_children: tuple[str, ...],
@@ -5005,6 +5072,10 @@ def _assemble_aligned_rows(
         tuple[str | None, ...], WorkspaceSharedClaimSpec
     ]
     | None = None,
+    confirmed_witness_innovations: Mapping[str, frozenset[tuple[str, str]]] | None = None,
+    claimed_proto_with_peer_by_witness: Mapping[str, frozenset[tuple[str, str]]] | None = None,
+    lone_witness_pair_concepts: Mapping[tuple[str, str, str], int] | None = None,
+    descendant_leaf_counts: Mapping[str, int] | None = None,
     out_diagnostics: dict[str, Any] | None = None,
 ) -> tuple[tuple[str, ...], list[tuple[tuple[str, ...], float]], int, int]:
     """Assemble top-1 proto-form, adaptive beam, unaccounted count, and width for aligned rows."""
@@ -5055,6 +5126,7 @@ def _assemble_aligned_rows(
     leaked_stress = 0
     leaked_length = 0
     leaked_boundary = 0
+    witness_innovation_override_count = 0
     col_idx = 0
 
     def _emit_claim_options(
@@ -5226,17 +5298,21 @@ def _assemble_aligned_rows(
                 col_idx += 1
                 continue
 
-        # Width-1 '-' boundary-only column (explicit vs fused morpheme boundary):
-        # retain '-' when >= 50% of present children (or >= 2 before a shared suffix)
-        # mark '-', without inflating concept_unacc.
+        # Width-1 morphological boundary-only column ('-' and/or '+' vs fused None):
+        # retain majority boundary token when structural interior/shared-affix criteria hold,
+        # without inflating concept_unacc.
         if (
-            all(s in (None, "-") for s in present_reflexes)
-            and any(s == "-" for s in present_reflexes)
+            all(s is None or s in MORPHOLOGICAL_BOUNDARY_TOKENS for s in present_reflexes)
+            and any(s in MORPHOLOGICAL_BOUNDARY_TOKENS for s in present_reflexes)
         ):
-            n_dash = sum(1 for s in present_reflexes if s == "-")
+            n_bnd = sum(
+                1 for s in present_reflexes if s in MORPHOLOGICAL_BOUNDARY_TOKENS
+            )
             n_pres = len(present_children)
-            dash_children = [
-                ch for ch, s in zip(present_children, present_reflexes) if s == "-"
+            bnd_children = [
+                ch
+                for ch, s in zip(present_children, present_reflexes)
+                if s in MORPHOLOGICAL_BOUNDARY_TOKENS
             ]
             fused_children = [
                 ch for ch, s in zip(present_children, present_reflexes) if s is None
@@ -5246,7 +5322,7 @@ def _assemble_aligned_rows(
                 and any(
                     by_v[ch][k] is not None
                     and by_v[ch][k] not in MORPHOLOGICAL_BOUNDARY_TOKENS
-                    for ch in dash_children
+                    for ch in bnd_children
                     for k in range(col_idx + 1, width)
                 )
                 and any(
@@ -5256,7 +5332,7 @@ def _assemble_aligned_rows(
                     for k in range(col_idx + 1, width)
                 )
             )
-            has_interior_dash_child = any(
+            has_interior_bnd_child = any(
                 any(
                     by_v[ch][k] is not None
                     and by_v[ch][k] not in MORPHOLOGICAL_BOUNDARY_TOKENS
@@ -5267,15 +5343,16 @@ def _assemble_aligned_rows(
                     and by_v[ch][k] not in MORPHOLOGICAL_BOUNDARY_TOKENS
                     for k in range(col_idx + 1, width)
                 )
-                for ch in dash_children
+                for ch in bnd_children
             )
-            if n_pres == 2 and n_dash == 1:
-                # On binary width-1 '-' columns, require EITHER phonological compatibility
-                # on the shared affix side OR witness membership in dash_children before
-                # retaining '-' (kills unaligned stray '-' artifacts while preserving kat-s/kats).
-                d_ch = dash_children[0]
+            if n_pres == 2 and n_bnd == 1:
+                # On binary width-1 boundary columns, require EITHER phonological compatibility
+                # on the shared affix side OR witness membership in bnd_children before
+                # retaining the boundary (kills unaligned stray boundary artifacts while
+                # preserving kat-s/kats and omi+tɬ/omitɬ).
+                d_ch = bnd_children[0]
                 f_ch = fused_children[0]
-                r_dash = tuple(
+                r_bnd = tuple(
                     t
                     for t in by_v[d_ch][col_idx + 1 :]
                     if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
@@ -5285,7 +5362,7 @@ def _assemble_aligned_rows(
                     for t in by_v[f_ch][col_idx + 1 :]
                     if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
                 )
-                l_dash = tuple(
+                l_bnd = tuple(
                     t
                     for t in by_v[d_ch][:col_idx]
                     if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
@@ -5296,33 +5373,54 @@ def _assemble_aligned_rows(
                     if t is not None and t not in MORPHOLOGICAL_BOUNDARY_TOKENS
                 )
                 suffix_compat = (
-                    bool(r_dash and r_fused)
-                    and abs(len(r_dash) - len(r_fused)) <= 1
+                    bool(r_bnd and r_fused)
+                    and abs(len(r_bnd) - len(r_fused)) <= 1
                     and (
-                        sequence_feature_ned(r_dash, r_fused) <= 0.30
-                        or r_dash[-len(r_fused) :] == r_fused
-                        or r_fused[-len(r_dash) :] == r_dash
+                        sequence_feature_ned(r_bnd, r_fused) <= 0.30
+                        or r_bnd[-len(r_fused) :] == r_fused
+                        or r_fused[-len(r_bnd) :] == r_bnd
                     )
                 )
                 prefix_compat = (
-                    bool(l_dash and l_fused)
-                    and len(l_dash) <= 3
-                    and abs(len(l_dash) - len(l_fused)) <= 1
+                    bool(l_bnd and l_fused)
+                    and len(l_bnd) <= 3
+                    and abs(len(l_bnd) - len(l_fused)) <= 1
                     and (
-                        sequence_feature_ned(l_dash, l_fused) <= 0.30
-                        or l_dash[: len(l_fused)] == l_fused
-                        or l_fused[: len(l_dash)] == l_dash
+                        sequence_feature_ned(l_bnd, l_fused) <= 0.30
+                        or l_bnd[: len(l_fused)] == l_fused
+                        or l_fused[: len(l_bnd)] == l_bnd
                     )
                 )
-                retain_dash = has_interior_dash_child and (
-                    suffix_compat or prefix_compat or eff_witness_ch in dash_children
+                retain_bnd = has_interior_bnd_child and (
+                    suffix_compat or prefix_compat or eff_witness_ch in bnd_children
                 )
             else:
-                retain_dash = has_interior_dash_child and (
-                    2 * n_dash >= n_pres or (n_dash >= 2 and has_shared_suffix)
+                retain_bnd = has_interior_bnd_child and (
+                    2 * n_bnd >= n_pres or (n_bnd >= 2 and has_shared_suffix)
                 )
-            if retain_dash:
-                step_options.append([(("-",), 0.0)])
+            if retain_bnd:
+                bnd_tok_by_ch = {
+                    ch: s
+                    for ch, s in zip(present_children, present_reflexes)
+                    if s in MORPHOLOGICAL_BOUNDARY_TOKENS
+                }
+                bnd_counts = Counter(bnd_tok_by_ch.values())
+                max_bnd_cnt = max(bnd_counts.values())
+                top_bnd_toks = [
+                    tok for tok, cnt in bnd_counts.items() if cnt == max_bnd_cnt
+                ]
+                if len(top_bnd_toks) == 1:
+                    chosen_bnd = top_bnd_toks[0]
+                elif (
+                    eff_witness_ch in bnd_tok_by_ch
+                    and bnd_tok_by_ch[eff_witness_ch] in top_bnd_toks
+                ):
+                    chosen_bnd = bnd_tok_by_ch[eff_witness_ch]
+                elif "-" in top_bnd_toks:
+                    chosen_bnd = "-"
+                else:
+                    chosen_bnd = sorted(top_bnd_toks)[0]
+                step_options.append([((chosen_bnd,), 0.0)])
             else:
                 step_options.append([((), 0.0)])
             col_idx += 1
@@ -5336,14 +5434,153 @@ def _assemble_aligned_rows(
             step_options.append([((), math.log(0.25))])
         else:
             w_seg = _maybe_strip(reflexes[eff_witness_idx])
-            if out_diagnostics is not None and w_seg is not None:
-                if any(m in w_seg for m in STRESS_MARKS):
+            override_seg: str | None = None
+            if w_seg is not None and w_seg not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                non_null_items = [
+                    (ch, norm_rows[ch][col_idx])
+                    for ch in present_children
+                    if norm_rows[ch][col_idx] is not None
+                ]
+                nn_counts = Counter(
+                    seg
+                    for _, seg in non_null_items
+                    if seg is not None and seg not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                )
+                w_count = nn_counts.get(w_seg, 0)
+                peer_counts = {
+                    seg: cnt for seg, cnt in nn_counts.items() if seg != w_seg
+                }
+                max_peer_count = max(peer_counts.values(), default=0)
+
+                # (7b-i) Claim / rule-backed witness innovation override (merger-safe):
+                witness_innovs = (
+                    confirmed_witness_innovations.get(eff_witness_ch, frozenset())
+                    if confirmed_witness_innovations is not None
+                    else frozenset()
+                )
+                if witness_innovs and w_count < max_peer_count:
+                    matching_xs = [
+                        x
+                        for x, cnt in peer_counts.items()
+                        if cnt >= 2 and (x, w_seg) in witness_innovs
+                    ]
+                    if len(matching_xs) == 1:
+                        override_seg = matching_xs[0]
+
+                # (7b-ii) Lone-witness supermajority lenition guard (recurrence + archaic-preserver safe):
+                if override_seg is None and w_count == 1:
+                    other_items = [
+                        (ch, seg)
+                        for ch, seg in non_null_items
+                        if ch != eff_witness_ch and seg is not None
+                    ]
+                    other_segs = {seg for _, seg in other_items}
+                    if len(other_segs) == 1:
+                        maj_seg = next(iter(other_segs))
+                        if (
+                            maj_seg != w_seg
+                            and maj_seg not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                        ):
+                            n_other_children = len(other_items)
+                            if descendant_leaf_counts is not None:
+                                other_leaves = sum(
+                                    descendant_leaf_counts.get(ch, 1)
+                                    for ch, _ in other_items
+                                )
+                                total_nn_leaves = other_leaves + descendant_leaf_counts.get(
+                                    eff_witness_ch, 1
+                                )
+                            else:
+                                other_leaves = n_other_children
+                                total_nn_leaves = n_other_children + 1
+                            cond1_supermajority = n_other_children >= 3 or (
+                                n_other_children >= 2
+                                and other_leaves >= 3
+                                and (4 * other_leaves >= 3 * total_nn_leaves)
+                            )
+                            cond2_recurrent = (
+                                lone_witness_pair_concepts is not None
+                                and lone_witness_pair_concepts.get(
+                                    (eff_witness_ch, w_seg, maj_seg), 0
+                                )
+                                >= 2
+                            )
+                            witness_claimed_peers = (
+                                claimed_proto_with_peer_by_witness.get(
+                                    eff_witness_ch, frozenset()
+                                )
+                                if claimed_proto_with_peer_by_witness is not None
+                                else frozenset()
+                            )
+                            cond3_not_claimed_w = (w_seg, maj_seg) not in witness_claimed_peers
+                            cond4_not_archaic = not _is_archaic_witness_retention(
+                                w_seg, maj_seg
+                            )
+                            if (
+                                cond1_supermajority
+                                and cond2_recurrent
+                                and cond3_not_claimed_w
+                                and cond4_not_archaic
+                            ):
+                                # Contextual column directional naturalness score (avoids
+                                # 1-token word_final=True false final-devoicing distortion).
+                                def _col_nat_score(cand_seg: str) -> float:
+                                    tot_lp = 0.0
+                                    cnt_lp = 0
+                                    for ch_i, obs_i in non_null_items:
+                                        if (
+                                            obs_i is None
+                                            or obs_i in MORPHOLOGICAL_BOUNDARY_TOKENS
+                                        ):
+                                            continue
+                                        row_i = norm_rows[ch_i]
+                                        l_tok: str | None = None
+                                        for k in range(col_idx - 1, -1, -1):
+                                            tk = row_i[k]
+                                            if (
+                                                tk is not None
+                                                and tk not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                                            ):
+                                                l_tok = tk
+                                                break
+                                        r_tok: str | None = None
+                                        for k in range(col_idx + 1, width):
+                                            tk = row_i[k]
+                                            if (
+                                                tk is not None
+                                                and tk not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                                            ):
+                                                r_tok = tk
+                                                break
+                                        tot_lp += log_naturalness_prior(
+                                            cand_seg,
+                                            obs_i,
+                                            left=l_tok,
+                                            right=r_tok,
+                                            word_initial=(l_tok is None),
+                                            word_final=(r_tok is None),
+                                        )
+                                        cnt_lp += 1
+                                    return tot_lp / float(cnt_lp) if cnt_lp else 0.0
+
+                                if _col_nat_score(maj_seg) >= _col_nat_score(w_seg):
+                                    override_seg = maj_seg
+
+            if override_seg is not None:
+                witness_innovation_override_count += 1
+                ranked_segs = list(
+                    dict.fromkeys([override_seg, w_seg, *norm_present_reflexes])
+                )
+            else:
+                ranked_segs = list(dict.fromkeys([w_seg, *norm_present_reflexes]))
+            top_seg_diag = ranked_segs[0] if ranked_segs else None
+            if out_diagnostics is not None and top_seg_diag is not None:
+                if any(m in top_seg_diag for m in STRESS_MARKS):
                     leaked_stress += 1
-                if "ː" in w_seg:
+                if "ː" in top_seg_diag:
                     leaked_length += 1
-                if w_seg in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                if top_seg_diag in MORPHOLOGICAL_BOUNDARY_TOKENS:
                     leaked_boundary += 1
-            ranked_segs = list(dict.fromkeys([w_seg, *norm_present_reflexes]))
             opts = []
             for r_i, seg in enumerate(ranked_segs[:3]):
                 penalty = 0.0 if r_i == 0 else -0.45 * r_i
@@ -5433,6 +5670,9 @@ def _assemble_aligned_rows(
         out_diagnostics["leaked_stress_count"] = leaked_stress
         out_diagnostics["leaked_length_count"] = leaked_length
         out_diagnostics["leaked_boundary_count"] = leaked_boundary
+        out_diagnostics["witness_innovation_override_count"] = (
+            witness_innovation_override_count
+        )
     return normalized[0][0], normalized, concept_unacc, width
 
 
@@ -5699,6 +5939,144 @@ def _assemble_node_proto_candidates(
 
         return sorted(found, key=lambda s: (-len(s), s))
 
+    # Precompute witness-innovation guard inputs across node_id alignments, shared_claims,
+    # and committed outgoing branch rules (Packages 7b-i & 7b-ii).
+    def _norm_tok(seg: str | None) -> str | None:
+        if seg is None or effective_auto_stress:
+            return seg
+        cleaned = strip_stress_marks(seg)
+        return cleaned if cleaned else None
+
+    claimed_proto_with_peer_by_witness: dict[str, set[tuple[str, str]]] = {
+        ch: set() for ch in child_ids
+    }
+    for full_ref, c_spec in claim_by_reflexes.items():
+        if c_spec.proto_segment is None or len(full_ref) != len(child_ids):
+            continue
+        p_norm = _norm_tok(c_spec.proto_segment)
+        if p_norm is None or p_norm in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            continue
+        norm_full = tuple(_norm_tok(s) for s in full_ref)
+        for w_i, w_ch in enumerate(child_ids):
+            for j, peer_s in enumerate(norm_full):
+                if j == w_i or peer_s is None or peer_s in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                    continue
+                claimed_proto_with_peer_by_witness[w_ch].add((p_norm, peer_s))
+
+    confirmed_witness_innovations_mut: dict[str, set[tuple[str, str]]] = {
+        ch: set() for ch in child_ids
+    }
+    # (7b-i-a) Claim-backed witness innovations: >=1 claim with witness_reflex==w, >=2 peers==x,
+    # proto_segment==x, and 0 claims with proto_segment==w when any peer has x.
+    for full_ref, c_spec in claim_by_reflexes.items():
+        if c_spec.proto_segment is None or len(full_ref) != len(child_ids):
+            continue
+        p_norm = _norm_tok(c_spec.proto_segment)
+        if p_norm is None or p_norm in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            continue
+        norm_full = tuple(_norm_tok(s) for s in full_ref)
+        for w_i, w_ch in enumerate(child_ids):
+            w_ref = norm_full[w_i]
+            if (
+                w_ref is None
+                or w_ref == p_norm
+                or w_ref in MORPHOLOGICAL_BOUNDARY_TOKENS
+            ):
+                continue
+            peer_x_cnt = sum(
+                1 for j, s in enumerate(norm_full) if j != w_i and s == p_norm
+            )
+            if (
+                peer_x_cnt >= 2
+                and (w_ref, p_norm) not in claimed_proto_with_peer_by_witness[w_ch]
+            ):
+                confirmed_witness_innovations_mut[w_ch].add((p_norm, w_ref))
+
+    # (7b-i-b) Rule-backed witness innovations: branch_rules[node_id->w_ch] has 1-to-1 x -> w
+    # while < 2 sibling edges have w -> x.
+    if any(snap_cur.branch_rules.get(f"{node_id}->{ch}") for ch in child_ids):
+        _, compiled_edge_rules = _get_guard_engine()
+        sub_pairs_by_ch: dict[str, set[tuple[str, str]]] = {
+            ch: set() for ch in child_ids
+        }
+        for ch in child_ids:
+            for pr in compiled_edge_rules.get(f"{node_id}->{ch}", ()):
+                for src_s, dst_s in _extract_rule_sub_pairs(pr):
+                    ns = _norm_tok(src_s)
+                    nd = _norm_tok(dst_s)
+                    if (
+                        ns is not None
+                        and nd is not None
+                        and ns != nd
+                        and ns not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                        and nd not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                    ):
+                        sub_pairs_by_ch[ch].add((ns, nd))
+        for w_ch in child_ids:
+            for x_s, w_s in sub_pairs_by_ch[w_ch]:
+                rev_sib_cnt = sum(
+                    1
+                    for sib in child_ids
+                    if sib != w_ch and (w_s, x_s) in sub_pairs_by_ch[sib]
+                )
+                if rev_sib_cnt < 2:
+                    confirmed_witness_innovations_mut[w_ch].add((x_s, w_s))
+
+    confirmed_witness_innovations: dict[str, frozenset[tuple[str, str]]] = {
+        ch: frozenset(pairs) for ch, pairs in confirmed_witness_innovations_mut.items()
+    }
+    claimed_proto_with_peer_frozen: dict[str, frozenset[tuple[str, str]]] = {
+        ch: frozenset(pairs)
+        for ch, pairs in claimed_proto_with_peer_by_witness.items()
+    }
+
+    # Precompute lone-witness discrepancy recurrence counts across all alignments at node_id.
+    lone_witness_cids: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    for aln_scan in aln_map.alignments:
+        cid_scan = aln_scan.concept_id
+        m_scan = {m.variety_id: m for m in aln_scan.members if not m.is_anchor}
+        if not all(ch in m_scan for ch in child_ids):
+            continue
+        pres_scan = tuple(
+            ch
+            for ch in child_ids
+            if not m_scan[ch].form_id.startswith("missing:")
+            and any(t is not None for t in m_scan[ch].aligned_segments)
+        )
+        if len(pres_scan) < 3:
+            continue
+        w_scan = len(m_scan[pres_scan[0]].aligned_segments)
+        for c_i in range(w_scan):
+            nn_scan = [
+                (ch, ns)
+                for ch in pres_scan
+                if (ns := _norm_tok(m_scan[ch].aligned_segments[c_i])) is not None
+            ]
+            if len(nn_scan) < 3:
+                continue
+            seg_counts = Counter(seg for _, seg in nn_scan)
+            if len(seg_counts) != 2:
+                continue
+            singles = [
+                (ch, seg) for ch, seg in nn_scan if seg_counts[seg] == 1
+            ]
+            if len(singles) != 1:
+                continue
+            w_ch_s, w_seg_s = singles[0]
+            maj_seg_s = next(s for s in seg_counts if s != w_seg_s)
+            if (
+                w_seg_s not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                and maj_seg_s not in MORPHOLOGICAL_BOUNDARY_TOKENS
+            ):
+                lone_witness_cids[(w_ch_s, w_seg_s, maj_seg_s)].add(cid_scan)
+
+    lone_witness_pair_concepts: dict[tuple[str, str, str], int] = {
+        key: len(cids) for key, cids in lone_witness_cids.items()
+    }
+    descendant_leaf_counts: dict[str, int] = {
+        ch: max(1, len(workspace.descendant_leaves(ch))) for ch in child_ids
+    }
+
     proto_by_concept: dict[str, tuple[str, ...]] = {}
     beam_by_concept: dict[str, list[tuple[tuple[str, ...], float]]] = {}
     unaccounted_by_concept: dict[str, int] = {}
@@ -5719,6 +6097,7 @@ def _assemble_node_proto_candidates(
     fallback_witness_by_concept: dict[str, str] = {}
     unacc_reflexes_by_concept: dict[str, list[tuple[str | None, ...]]] = {}
     leaked_by_concept: dict[str, tuple[int, int, int]] = {}
+    witness_override_by_concept: dict[str, int] = {}
     guard_advisory_by_concept: dict[str, str] = {}
     assembly_advisories: list[str] = []
 
@@ -5919,6 +6298,10 @@ def _assemble_node_proto_candidates(
             conservatism_rank=cons_ranks_for_row,
             projected_claim_by_present_reflexes=proj_raw,
             projected_norm_claim_by_present_reflexes=proj_norm,
+            confirmed_witness_innovations=confirmed_witness_innovations,
+            claimed_proto_with_peer_by_witness=claimed_proto_with_peer_frozen,
+            lone_witness_pair_concepts=lone_witness_pair_concepts,
+            descendant_leaf_counts=descendant_leaf_counts,
             out_diagnostics=row_diag,
         )
         eff_witness_used = str(row_diag.get("effective_witness_child_id", default_witness_ch))
@@ -5929,6 +6312,9 @@ def _assemble_node_proto_candidates(
             int(row_diag.get("leaked_stress_count", 0)),
             int(row_diag.get("leaked_length_count", 0)),
             int(row_diag.get("leaked_boundary_count", 0)),
+        )
+        row_witness_overrides = int(
+            row_diag.get("witness_innovation_override_count", 0)
         )
 
         # Generalized multi-outlier truncation guard: if >= 3 witnesses collapse to a severe stub
@@ -5986,6 +6372,7 @@ def _assemble_node_proto_candidates(
                 str,
                 list[tuple[str | None, ...]],
                 tuple[int, int, int],
+                int,
             ] | None = None
 
             for raw_sub in cand_subsets:
@@ -6126,6 +6513,10 @@ def _assemble_node_proto_candidates(
                     allow_auto_stress=effective_auto_stress,
                     outgroup_forms=og_forms_for_cid,
                     conservatism_rank=cons_ranks,
+                    confirmed_witness_innovations=confirmed_witness_innovations,
+                    claimed_proto_with_peer_by_witness=claimed_proto_with_peer_frozen,
+                    lone_witness_pair_concepts=lone_witness_pair_concepts,
+                    descendant_leaf_counts=descendant_leaf_counts,
                     out_diagnostics=sub_diag,
                 )
                 sub_lengths = [len(phon_by_ch[ch]) for ch in sub_children if phon_by_ch[ch]]
@@ -6151,6 +6542,10 @@ def _assemble_node_proto_candidates(
                         allow_auto_stress=effective_auto_stress,
                         outgroup_forms=og_forms_for_cid,
                         conservatism_rank=cons_ranks,
+                        confirmed_witness_innovations=confirmed_witness_innovations,
+                        claimed_proto_with_peer_by_witness=claimed_proto_with_peer_frozen,
+                        lone_witness_pair_concepts=lone_witness_pair_concepts,
+                        descendant_leaf_counts=descendant_leaf_counts,
                         out_diagnostics=sub_diag,
                     )
                     sub_top1_len = len(_phonetic_tokens(sub_top1))
@@ -6198,6 +6593,7 @@ def _assemble_node_proto_candidates(
                             int(sub_diag.get("leaked_length_count", 0)),
                             int(sub_diag.get("leaked_boundary_count", 0)),
                         ),
+                        int(sub_diag.get("witness_innovation_override_count", 0)),
                     )
 
             if best_sub is not None:
@@ -6213,6 +6609,7 @@ def _assemble_node_proto_candidates(
                     sub_eff_witness,
                     sub_unacc_full,
                     sub_leaked,
+                    sub_witness_overrides,
                 ) = best_sub
                 winning_children = tuple(ch for ch in present_children if ch not in excluded)
                 orig_top1_txt = "".join(top1)
@@ -6227,6 +6624,7 @@ def _assemble_node_proto_candidates(
                 eff_witness_used = sub_eff_witness
                 row_unacc_reflexes = sub_unacc_full
                 row_leaked = sub_leaked
+                row_witness_overrides = sub_witness_overrides
 
                 # Stage advisory per cid (emitted ONLY for winning component); distinguish
                 # stub_truncation_guard vs outlier_chaos_guard and suppress no-op orig == sub
@@ -6282,6 +6680,7 @@ def _assemble_node_proto_candidates(
         source_kind_by_concept[cid] = "aligned"
         unacc_reflexes_by_concept[cid] = row_unacc_reflexes
         leaked_by_concept[cid] = row_leaked
+        witness_override_by_concept[cid] = row_witness_overrides
         if eff_witness_used and eff_witness_used != default_witness_ch:
             fallback_witness_by_concept[cid] = eff_witness_used
         else:
@@ -6438,6 +6837,9 @@ def _assemble_node_proto_candidates(
             sorted(Counter(fallback_witness_by_concept.values()).items())
         )
         assembly_meta["top_unaccounted_patterns"] = tuple(top_unacc_lines)
+        assembly_meta["witness_innovation_override_count"] = sum(
+            witness_override_by_concept.values()
+        )
 
     return (
         proto_by_concept,
@@ -6845,6 +7247,7 @@ def workspace_test_proto_assembly(
         "proto_forms_by_concept": dict(proto_by_concept),
         "displayed_proto_forms_by_concept": dict(proto_by_concept),
         "source_cluster_by_concept": dict(source_cluster_by_concept),
+        "source_kind_by_concept": dict(source_kind_by_concept),
         "beam_by_concept": dict(beam_by_concept),
         "unaccounted_column_rate": unacc_rate,
         "tie_break_policy": effective_tie_break_policy,
@@ -7126,6 +7529,18 @@ def commit_node_proto_lexicon(
     }
     unacc_rate: float = float(hyp["unaccounted_column_rate"])
     total_targets = len(workspace.wordlist_input.concept_ids)
+    hyp_source_kinds = hyp.get("source_kind_by_concept")
+    if isinstance(hyp_source_kinds, Mapping):
+        override_count = sum(1 for v in hyp_source_kinds.values() if v == "override")
+    else:
+        override_count = sum(
+            1 for cid in hyp.get("concept_overrides", {}) if cid in proto_forms
+        )
+    revision_count = (
+        (prev_state.revision_count + 1)
+        if (prev_state is not None and is_revision)
+        else (prev_state.revision_count if prev_state is not None else 0)
+    )
 
     backfilled_nodes_holder: list[str] = []
 
@@ -7146,6 +7561,8 @@ def commit_node_proto_lexicon(
             reconstructed_concept_count=len(proto_forms),
             total_target_concepts=total_targets,
             unaccounted_column_rate=unacc_rate,
+            override_count=override_count,
+            revision_count=revision_count,
             status=new_status,
         )
         # Immediately refresh node_id as child witness for parent(node_id):

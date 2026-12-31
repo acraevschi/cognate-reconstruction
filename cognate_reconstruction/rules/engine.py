@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TypeAlias
 
+from cognate_reconstruction.phonology.prosody import (
+    opaque_compound_boundary_indices,
+)
 from cognate_reconstruction.schemas.common import MORPHOLOGICAL_BOUNDARY_TOKENS
 from cognate_reconstruction.schemas.evidence import FormAnalysis
 from cognate_reconstruction.schemas.lexicon import LexicalForm
@@ -36,6 +39,7 @@ def _context_matches(
     start: int,
     *,
     compound_boundary_opaque: bool = False,
+    require_syllabic_compound_members: bool = True,
 ) -> bool:
     environment = rule.environment
     end = start + len(rule.target.tokens)
@@ -43,17 +47,23 @@ def _context_matches(
     right_slots = environment.right.slots if environment.right is not None else ()
 
     if compound_boundary_opaque:
+        opaque_plus = opaque_compound_boundary_indices(
+            sequence,
+            require_syllabic_members=require_syllabic_compound_members,
+        )
         dom_start = start
-        while dom_start > 0 and sequence[dom_start - 1] != "+":
+        while dom_start > 0 and (dom_start - 1) not in opaque_plus:
             dom_start -= 1
         dom_end = end
-        while dom_end < len(sequence) and sequence[dom_end] != "+":
+        while dom_end < len(sequence) and dom_end not in opaque_plus:
             dom_end += 1
-        skippable_boundaries = MORPHOLOGICAL_BOUNDARY_TOKENS - {"+"}
     else:
+        opaque_plus = frozenset()
         dom_start = 0
         dom_end = len(sequence)
-        skippable_boundaries = MORPHOLOGICAL_BOUNDARY_TOKENS
+
+    def _is_skippable_boundary(idx: int) -> bool:
+        return sequence[idx] in MORPHOLOGICAL_BOUNDARY_TOKENS and idx not in opaque_plus
 
     # Match left slots walking leftward from `start - 1`.
     # Morphological boundary tokens (`+`, `-`) are skipped by default unless
@@ -61,13 +71,13 @@ def _context_matches(
     cursor = start - 1
     for slot in reversed(left_slots):
         if not _slot_mentions_boundary(slot):
-            while cursor >= dom_start and sequence[cursor] in skippable_boundaries:
+            while cursor >= dom_start and _is_skippable_boundary(cursor):
                 cursor -= 1
         if cursor < dom_start or sequence[cursor] not in slot:
             return False
         cursor -= 1
     if environment.word_initial:
-        while cursor >= dom_start and sequence[cursor] in skippable_boundaries:
+        while cursor >= dom_start and _is_skippable_boundary(cursor):
             cursor -= 1
         if cursor >= dom_start:
             return False
@@ -76,13 +86,13 @@ def _context_matches(
     cursor = end
     for slot in right_slots:
         if not _slot_mentions_boundary(slot):
-            while cursor < dom_end and sequence[cursor] in skippable_boundaries:
+            while cursor < dom_end and _is_skippable_boundary(cursor):
                 cursor += 1
         if cursor >= dom_end or sequence[cursor] not in slot:
             return False
         cursor += 1
     if environment.word_final:
-        while cursor < dom_end and sequence[cursor] in skippable_boundaries:
+        while cursor < dom_end and _is_skippable_boundary(cursor):
             cursor += 1
         if cursor < dom_end:
             return False
@@ -356,8 +366,14 @@ def _anchors_for_form(
 class RuleEngine:
     """Apply parsed rules without any dependency on tree traversal."""
 
-    def __init__(self, *, compound_boundary_opaque: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        compound_boundary_opaque: bool = False,
+        require_syllabic_compound_members: bool = True,
+    ) -> None:
         self.compound_boundary_opaque = bool(compound_boundary_opaque)
+        self.require_syllabic_compound_members = bool(require_syllabic_compound_members)
 
     def apply_rule(
         self,
@@ -367,6 +383,7 @@ class RuleEngine:
         anchor_expected: AnchorExpectation | None = None,
         source_candidate_ids: Mapping[str, str] | None = None,
         compound_boundary_opaque: bool | None = None,
+        require_syllabic_compound_members: bool | None = None,
     ) -> RuleApplicationReport:
         anchors = anchor_expected or {}
         candidate_ids = source_candidate_ids or {}
@@ -374,6 +391,11 @@ class RuleEngine:
             self.compound_boundary_opaque
             if compound_boundary_opaque is None
             else bool(compound_boundary_opaque)
+        )
+        eff_req_syl = (
+            self.require_syllabic_compound_members
+            if require_syllabic_compound_members is None
+            else bool(require_syllabic_compound_members)
         )
         results: list[FormRuleResult] = []
         for form in forms:
@@ -386,6 +408,7 @@ class RuleEngine:
                     form.segments,
                     start,
                     compound_boundary_opaque=eff_opaque,
+                    require_syllabic_compound_members=eff_req_syl,
                 )
             )
             applied = _select_non_overlapping(matching, len(rule.target.tokens))
@@ -460,6 +483,7 @@ class RuleEngine:
         anchor_expected: AnchorExpectation | None = None,
         source_candidate_ids: Mapping[str, str] | None = None,
         compound_boundary_opaque: bool | None = None,
+        require_syllabic_compound_members: bool | None = None,
     ) -> tuple[tuple[LexicalForm, ...], tuple[RuleApplicationReport, ...]]:
         """Apply an ordered rule cascade, returning final forms and every diff."""
         current = tuple(forms)
@@ -471,6 +495,7 @@ class RuleEngine:
                 anchor_expected=anchor_expected,
                 source_candidate_ids=source_candidate_ids,
                 compound_boundary_opaque=compound_boundary_opaque,
+                require_syllabic_compound_members=require_syllabic_compound_members,
             )
             reports.append(report)
             current = tuple(

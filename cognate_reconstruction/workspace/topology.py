@@ -288,6 +288,15 @@ def _is_front_vowel(token: str | None) -> bool:
     return base in _FRONT_VOWELS or base[0] in {"i", "e", "y", "ɪ", "ɛ", "æ"}
 
 
+def _is_low_vowel(token: str | None) -> bool:
+    if not token or token == "#":
+        return False
+    base = strip_stress_marks(_norm_tok(token))
+    if not base or base == "#":
+        return False
+    return segment_matches_builtin_class(base, "LOW_VOWEL")
+
+
 def _strip_length_mark(token: str) -> str:
     stripped = token.replace("ː", "").replace("ˑ", "")
     return stripped if stripped else token
@@ -443,7 +452,18 @@ class _CorrespondencePattern:
     is_conditioned_homoplasy_prone: bool
     homoplasy_reason: str | None
     specificity_bits: float
+    base_specificity_bits: float = 0.0
     is_merger_participant: bool = False
+    unconditioned_merger_polarities: tuple[
+        tuple[str, frozenset[str], frozenset[str]], ...
+    ] = ()
+
+    def __post_init__(self) -> None:
+        if self.base_specificity_bits <= 0.0 and self.specificity_bits > 0.0:
+            self.base_specificity_bits = self.specificity_bits
+
+
+_SYMPLESIOMORPHY_RETENTION_DISCOUNT: float = 0.40
 
 
 @dataclass(frozen=True)
@@ -1196,12 +1216,15 @@ def _extract_correspondence_patterns(
                 is_conditioned_homoplasy_prone=is_homoplasy_prone,
                 homoplasy_reason=homoplasy_reason,
                 specificity_bits=specificity,
+                base_specificity_bits=specificity,
             )
         )
 
     # Detect irreversible 2-to-1 merger pairs across non-complementary patterns.
-    # Restrict the 8.2-bit merger boost strictly to multi-taxon mergers (>=2 merged AND >=2 distinguishing)
-    # so single-leaf mergers cannot globally inflate conflict weights.
+    # Restrict the 8.2-bit merger boost strictly to multi-taxon mergers (>=2 merged AND >=2 distinguishing
+    # with positive support >= 2 on both patterns), and store directional polarity metadata so
+    # synapomorphy scoring awards 8.2 bits ONLY on the derived merged side while discounting the
+    # contrast-retaining (symplesiomorphy) side to 0.40 * base_specificity_bits.
     mergers = _detect_merger_pairs(patterns)
     unconditioned_mergers = [
         m
@@ -1209,21 +1232,31 @@ def _extract_correspondence_patterns(
         if not m.is_conditioned_split
         and len(m.merged_taxa) >= 2
         and len(m.distinguishing_taxa) >= 2
+        and m.support_a >= 2
+        and m.support_b >= 2
     ]
-    merger_pids = {m.pattern_a_id for m in unconditioned_mergers} | {
-        m.pattern_b_id for m in unconditioned_mergers
-    }
+    mergers_by_pid: dict[str, list[_MergerPair]] = defaultdict(list)
+    for m in unconditioned_mergers:
+        mergers_by_pid[m.pattern_a_id].append(m)
+        mergers_by_pid[m.pattern_b_id].append(m)
     from cognate_reconstruction.phonology.naturalness import rule_specificity_weight as _rsw
 
     merger_bits = _rsw(is_merger=True)
     for pat in patterns:
+        pat_mergers = mergers_by_pid.get(pat.pattern_id)
         if (
-            pat.pattern_id in merger_pids
+            pat_mergers
             and not pat.is_conditioned_homoplasy_prone
             and len({v for v in pat.reflexes.values() if v is not None}) >= 2
         ):
             pat.is_merger_participant = True
-            pat.specificity_bits = max(pat.specificity_bits, merger_bits)
+            pat.specificity_bits = max(pat.base_specificity_bits, merger_bits)
+            pat.unconditioned_merger_polarities = tuple(
+                dict.fromkeys(
+                    (m.merged_reflex, m.merged_taxa, m.distinguishing_taxa)
+                    for m in pat_mergers
+                )
+            )
 
     return patterns, mergers
 
@@ -1288,9 +1321,9 @@ def _assess_merger_conditioning(
     """Test whether reflexes ``{ra, rb}`` in ``distinguishing_taxa`` are environmentally conditioned.
 
     Uses exact 2x2 Fisher tests across phonological views (coarse flanking class,
-    front vowel adjacency, intervocalic, nasal consonant adjacency ``$NASAL``,
-    plus syllable/stress views for vowels and onset-voicing views for tones) with
-    Bonferroni correction across all binary environment splits, requiring:
+    front vowel adjacency, low vowel adjacency, intervocalic, nasal consonant adjacency
+    ``$NASAL``, plus syllable/stress views for vowels and onset-voicing views for tones)
+    with Bonferroni correction across all binary environment splits, requiring:
     1. Minimum per-reflex support ``n1 >= 3`` and ``n2 >= 3``;
     2. Bonferroni-corrected significance ``p_bonf < 0.02``;
     3. Merged-taxa environment check: ``merged_reflex`` in ``merged_taxa`` must
@@ -1320,6 +1353,8 @@ def _assess_merger_conditioning(
         ("left_coarse", ("C", "V", "#")),
         ("right_front", ("V_front",)),
         ("left_front", ("V_front",)),
+        ("right_low", ("V_low",)),
+        ("left_low", ("V_low",)),
         ("intervocalic", ("V_V",)),
         ("left_nasal", ("N",)),
         ("right_nasal", ("N",)),
@@ -1350,8 +1385,16 @@ def _assess_merger_conditioning(
     views_a: dict[str, Counter[str]] = {v: Counter() for v in view_names}
     views_b: dict[str, Counter[str]] = {v: Counter() for v in view_names}
     views_merged: dict[str, Counter[str]] = {v: Counter() for v in view_names}
+    # Witness-level outgroup (merged_taxa) environment counters for P1 vs P2,
+    # guarding against secondary splits whose conditioning trigger was later lost in C
+    # but preserved in outgroup O (deduplicated per (group_id, column_index) to prevent
+    # pseudo-replication across multiple outgroup taxa).
+    views_out_a: dict[str, Counter[str]] = {v: Counter() for v in view_names}
+    views_out_b: dict[str, Counter[str]] = {v: Counter() for v in view_names}
     seen_dist_occ: set[tuple[str, int, str]] = set()
     seen_merged_occ: set[tuple[str, int, str]] = set()
+    seen_out_witness_a: set[tuple[str, int]] = set()
+    seen_out_witness_b: set[tuple[str, int]] = set()
 
     def _column_onset_voicing(w: _ColumnWitness) -> str:
         vals = set(w.onset_voicing.values())
@@ -1361,35 +1404,58 @@ def _assess_merger_conditioning(
             return "vl_obs"
         return "other"
 
-    def _record_env(dst: dict[str, Counter[str]], w: _ColumnWitness, tid: str) -> None:
+    def _extract_env_labels(w: _ColumnWitness, tid: str) -> dict[str, str]:
         ltok = w.left_context.get(tid, "#")
         rtok = w.right_context.get(tid, "#")
-        dst["right_coarse"][_coarse_env_class(rtok)] += 1
-        dst["left_coarse"][_coarse_env_class(ltok)] += 1
-        dst["right_front"]["V_front" if _is_front_vowel(rtok) else "other"] += 1
-        dst["left_front"]["V_front" if _is_front_vowel(ltok) else "other"] += 1
-        dst["intervocalic"]["V_V" if (_is_vowel(ltok) and _is_vowel(rtok)) else "other"] += 1
-        dst["left_nasal"]["N" if _is_nasal_consonant(ltok) else "other"] += 1
-        dst["right_nasal"]["N" if _is_nasal_consonant(rtok) else "other"] += 1
+        labels: dict[str, str] = {
+            "right_coarse": _coarse_env_class(rtok),
+            "left_coarse": _coarse_env_class(ltok),
+            "right_front": "V_front" if _is_front_vowel(rtok) else "other",
+            "left_front": "V_front" if _is_front_vowel(ltok) else "other",
+            "right_low": "V_low" if _is_low_vowel(rtok) else "other",
+            "left_low": "V_low" if _is_low_vowel(ltok) else "other",
+            "intervocalic": "V_V" if (_is_vowel(ltok) and _is_vowel(rtok)) else "other",
+            "left_nasal": "N" if _is_nasal_consonant(ltok) else "other",
+            "right_nasal": "N" if _is_nasal_consonant(rtok) else "other",
+        }
         if is_vowel_pair:
             vpos_info = w.vowel_pos.get(tid)
             if vpos_info is not None:
                 vp, nv = vpos_info
-                dst["initial_syllable"]["init" if vp == 0 else "other"] += 1
-                dst["final_syllable"]["final" if vp == nv - 1 else "other"] += 1
-                dst["penultimate_syllable"][
+                labels["initial_syllable"] = "init" if vp == 0 else "other"
+                labels["final_syllable"] = "final" if vp == nv - 1 else "other"
+                labels["penultimate_syllable"] = (
                     "penult" if (nv >= 2 and vp == nv - 2) else "other"
-                ] += 1
+                )
             else:
-                dst["initial_syllable"]["other"] += 1
-                dst["final_syllable"]["other"] += 1
-                dst["penultimate_syllable"]["other"] += 1
-            dst["stressed_vowel"][
+                labels["initial_syllable"] = "other"
+                labels["final_syllable"] = "other"
+                labels["penultimate_syllable"] = "other"
+            labels["stressed_vowel"] = (
                 "stressed" if w.is_stressed.get(tid, False) else "unstressed"
-            ] += 1
+            )
         if is_tone_pair:
-            dst["onset_voicing"][w.onset_voicing.get(tid, "other")] += 1
-            dst["onset_voicing_column"][_column_onset_voicing(w)] += 1
+            labels["onset_voicing"] = w.onset_voicing.get(tid, "other")
+            labels["onset_voicing_column"] = _column_onset_voicing(w)
+        return labels
+
+    def _record_env(dst: dict[str, Counter[str]], w: _ColumnWitness, tid: str) -> None:
+        for vname, lbl in _extract_env_labels(w, tid).items():
+            dst[vname][lbl] += 1
+
+    def _record_env_witness_majority(
+        dst: dict[str, Counter[str]],
+        w: _ColumnWitness,
+        tids: Sequence[str],
+    ) -> None:
+        per_view: dict[str, Counter[str]] = {v: Counter() for v in view_names}
+        for tid in tids:
+            for vname, lbl in _extract_env_labels(w, tid).items():
+                per_view[vname][lbl] += 1
+        for vname, cnts in per_view.items():
+            if cnts:
+                top_lbl = max(cnts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                dst[vname][top_lbl] += 1
 
     for pat in all_patterns:
         # Pool all compatible witnesses where merged_taxa attest merged_reflex without
@@ -1412,25 +1478,41 @@ def _assess_merger_conditioning(
                 continue
         for w in pat.witnesses:
             has_dist_pair = False
+            witness_has_a = False
+            witness_has_b = False
             for tid, (ra_t, rb_t) in pair_by_taxon.items():
                 val = w.reflexes.get(tid)
                 if val not in {ra_t, rb_t}:
                     continue
                 has_dist_pair = True
+                if val == ra_t:
+                    witness_has_a = True
+                else:
+                    witness_has_b = True
                 occ = (w.group_id, w.column_index, tid)
                 if occ in seen_dist_occ:
                     continue
                 seen_dist_occ.add(occ)
                 _record_env(views_a if val == ra_t else views_b, w, tid)
             if has_dist_pair:
-                for mt in merged_taxa:
+                present_mts: list[str] = []
+                for mt in sorted(merged_taxa):
                     if w.reflexes.get(mt) != merged_reflex:
                         continue
+                    present_mts.append(mt)
                     m_occ = (w.group_id, w.column_index, mt)
                     if m_occ in seen_merged_occ:
                         continue
                     seen_merged_occ.add(m_occ)
                     _record_env(views_merged, w, mt)
+                if present_mts and (witness_has_a ^ witness_has_b):
+                    wkey = (w.group_id, w.column_index)
+                    if witness_has_a and wkey not in seen_out_witness_a:
+                        seen_out_witness_a.add(wkey)
+                        _record_env_witness_majority(views_out_a, w, present_mts)
+                    elif witness_has_b and wkey not in seen_out_witness_b:
+                        seen_out_witness_b.add(wkey)
+                        _record_env_witness_majority(views_out_b, w, present_mts)
 
     # Require minimum per-reflex support n1 >= 3 and n2 >= 3 so tiny samples (2+2, 5+1) never fire.
     n1 = sum(views_a["right_coarse"].values())
@@ -1482,10 +1564,49 @@ def _assess_merger_conditioning(
                 best_view = vname
                 best_verified_in_merged = m_total > 0
 
+    is_conditioned = best_verified_in_merged and best_p_bonf < 0.02 and best_tvd >= 0.65
+    if not is_conditioned:
+        # Secondary-split safeguard: check whether outgroup (merged_taxa) witness-level
+        # environments significantly separate P1 vs P2 (e.g. umlaut or palatalization whose
+        # conditioning trigger was later lost in distinguishing_taxa but preserved in O).
+        # Uses Bonferroni alpha=0.05 at the deduplicated cognate-set witness level (requiring
+        # tvd >= 0.75 and e.g. >= 6 vs 6 clean witnesses with 0 pseudo-replication across taxa).
+        n1_out = sum(views_out_a["right_coarse"].values())
+        n2_out = sum(views_out_b["right_coarse"].values())
+        if n1_out >= 3 and n2_out >= 3:
+            out_best_p = 1.0
+            out_best_tvd = 0.0
+            out_best_view: str | None = None
+            for vname, cats in view_splits:
+                ca_o = views_out_a[vname]
+                cb_o = views_out_b[vname]
+                for cat in cats:
+                    a_in = ca_o.get(cat, 0)
+                    a_out = n1_out - a_in
+                    b_in = cb_o.get(cat, 0)
+                    b_out = n2_out - b_in
+                    if (a_in + b_in) < 1 or (a_out + b_out) < 1:
+                        continue
+                    tvd_o = abs((a_in / float(n1_out)) - (b_in / float(n2_out)))
+                    p_raw_o = _fisher_exact_2x2_two_sided(a_in, a_out, b_in, b_out)
+                    p_bonf_o = min(1.0, p_raw_o * float(num_bonferroni_tests))
+                    if (p_bonf_o < out_best_p) or (
+                        abs(p_bonf_o - out_best_p) <= 1e-12 and tvd_o > out_best_tvd
+                    ):
+                        out_best_p = p_bonf_o
+                        out_best_tvd = tvd_o
+                        out_best_view = vname
+            if out_best_p < 0.05 and out_best_tvd >= 0.75:
+                return (
+                    round(out_best_tvd, 4),
+                    f"outgroup:{out_best_view}",
+                    round(out_best_p, 6),
+                    True,
+                )
+
     if not best_verified_in_merged:
         return (round(raw_max_tvd, 4), raw_max_view, 1.0, False)
 
-    is_conditioned = best_p_bonf < 0.02 and best_tvd >= 0.65
     report_tvd = best_tvd if best_p_bonf < 0.02 else raw_max_tvd
     report_view = best_view if best_p_bonf < 0.02 else raw_max_view
     return (round(report_tvd, 4), report_view, round(best_p_bonf, 6), is_conditioned)
@@ -3080,6 +3201,9 @@ def propose_clade(
         "net_weighted_score": net_w,
         "consistency_verdict": consistency_verdict,
         "consistency_advisory": consistency_advisory,
+        "symplesiomorphy_retention_warning": consistency.get(
+            "symplesiomorphy_retention_warning"
+        ),
         "chronology_violation_count": len(consistency["chronology_prefix_violations"]),
         "top_suggested_partition": top_alt,
     }
@@ -3103,6 +3227,73 @@ def propose_clade(
 # =============================================================================
 # 2. test_clade_consistency (Read-Only)
 # =============================================================================
+
+def _directional_pattern_specificity(
+    pat: _CorrespondencePattern,
+    in_att_nn: frozenset[str],
+    out_att_nn: frozenset[str],
+    in_non_null: set[str],
+    out_non_null: set[str],
+    *,
+    is_unpolarized_single_outgroup: bool,
+) -> tuple[float, bool, str | None]:
+    """Compute directional specificity for a consistent clade synapomorphy.
+
+    Preserves exact 1-for-1 score parity between ``_audit_single_clade`` and
+    ``_score_candidate_clade_exact``:
+    - Derived merged side of an unconditioned 2-to-1 merger: awards
+      ``max(base_specificity_bits, specificity_bits)`` (8.2 bits).
+    - Contrast-retaining (symplesiomorphy) distinguishing side: strips the 8.2-bit
+      boost and applies ``0.40 * base_specificity_bits``.
+    - Non-merger / mixed polarity pattern: uses ``base_specificity_bits``.
+    """
+    base_bits = (
+        pat.base_specificity_bits
+        if pat.base_specificity_bits > 0.0
+        else pat.specificity_bits
+    )
+    spec = base_bits
+    is_retention = False
+    retention_merged_reflex: str | None = None
+
+    if (
+        pat.is_merger_participant
+        and pat.unconditioned_merger_polarities
+        and not pat.is_conditioned_homoplasy_prone
+    ):
+        is_merged_side = False
+        for merged_reflex, merged_taxa, dist_taxa in pat.unconditioned_merger_polarities:
+            if (
+                in_non_null == {merged_reflex}
+                and bool(in_att_nn & merged_taxa)
+                and not (in_att_nn & dist_taxa)
+                and bool(out_att_nn & dist_taxa)
+            ):
+                is_merged_side = True
+                break
+        if is_merged_side:
+            spec = max(base_bits, pat.specificity_bits)
+        else:
+            for (
+                merged_reflex,
+                merged_taxa,
+                dist_taxa,
+            ) in pat.unconditioned_merger_polarities:
+                if (
+                    merged_reflex not in in_non_null
+                    and merged_reflex in out_non_null
+                    and bool(in_att_nn & dist_taxa)
+                    and not (in_att_nn & merged_taxa)
+                    and bool(out_att_nn & merged_taxa)
+                ):
+                    spec = base_bits * _SYMPLESIOMORPHY_RETENTION_DISCOUNT
+                    is_retention = True
+                    retention_merged_reflex = merged_reflex
+                    break
+
+    eff_spec = round(spec * (0.25 if is_unpolarized_single_outgroup else 1.0), 2)
+    return eff_spec, is_retention, retention_merged_reflex
+
 
 def _audit_single_clade(
     workspace: FamilyWorkspace,
@@ -3155,6 +3346,9 @@ def _audit_single_clade(
     consistent: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
     alt_partition_witnesses: dict[tuple[tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
+    non_tone_seg_witness_total = 0
+    retention_seg_witness_total = 0
+    retention_examples: list[str] = []
 
     for pat in patterns:
         in_att_nn = frozenset(
@@ -3295,10 +3489,26 @@ def _audit_single_clade(
             if not admitted:
                 continue
 
-            eff_spec = round(
-                pat.specificity_bits * (0.25 if is_unpolarized_single_outgroup else 1.0),
-                2,
+            eff_spec, is_retention, ret_merged_reflex = _directional_pattern_specificity(
+                pat,
+                in_att_nn,
+                out_att_nn,
+                in_non_null,
+                out_non_null,
+                is_unpolarized_single_outgroup=is_unpolarized_single_outgroup,
             )
+            is_non_tone_seg = any(
+                not is_tone_token(v) for v in (in_non_null | out_non_null)
+            )
+            if is_non_tone_seg:
+                non_tone_seg_witness_total += pat.support
+                if is_retention:
+                    retention_seg_witness_total += pat.support
+                    if len(retention_examples) < 3 and ret_merged_reflex is not None:
+                        in_lbl = "/".join(sorted(in_non_null))
+                        retention_examples.append(
+                            f"{pat.pattern_id} ({in_lbl} vs merged {ret_merged_reflex})"
+                        )
             syn_item: dict[str, Any] = {
                 "pattern_id": pat.pattern_id,
                 "support": pat.support,
@@ -3311,6 +3521,8 @@ def _audit_single_clade(
                 "is_conditioned_homoplasy_prone": pat.is_conditioned_homoplasy_prone,
                 "dominant_context": pat.dominant_context,
             }
+            if is_retention:
+                syn_item["is_symplesiomorphy_retention"] = True
             if is_unpolarized_single_outgroup:
                 syn_item["unpolarized_single_outgroup"] = True
             if pat.homoplasy_reason:
@@ -3364,6 +3576,23 @@ def _audit_single_clade(
     net_weighted_total = round(
         consistent_weighted_total - conflicting_weighted_total, 2
     )
+    symplesiomorphy_retention_warning: str | None = None
+    if (
+        non_tone_seg_witness_total > 0
+        and (retention_seg_witness_total / float(non_tone_seg_witness_total)) >= 0.50
+    ):
+        pct = round(
+            100.0 * retention_seg_witness_total / float(non_tone_seg_witness_total)
+        )
+        ex_txt = "; ".join(retention_examples) if retention_examples else "contrast-retention"
+        symplesiomorphy_retention_warning = (
+            f"Symplesiomorphy retention warning: {retention_seg_witness_total}/"
+            f"{non_tone_seg_witness_total} ({pct}%) of non-tone segmental supporting "
+            f"witnesses for {node_id} come from discounted contrast-retention patterns "
+            f"({ex_txt}), where {node_id} retains an unconditioned contrast x != y "
+            f"merged to y in the outgroup; this may reflect archaic retention rather "
+            f"than shared innovation."
+        )
 
     return {
         "rev": snap.rev,
@@ -3379,6 +3608,7 @@ def _audit_single_clade(
         "conflicting_witness_total": conflicting_witness_total,
         "conflicting_weighted_score": conflicting_weighted_total,
         "net_weighted_score": net_weighted_total,
+        "symplesiomorphy_retention_warning": symplesiomorphy_retention_warning,
         "chronology_prefix_violations": chronology_violations,
         "alternative_clade_suggestions": alternatives,
     }
@@ -3489,9 +3719,13 @@ def _score_candidate_clade_exact(
             if not admitted:
                 continue
 
-            eff_spec = round(
-                pat.specificity_bits * (0.25 if is_unpolarized_single_outgroup else 1.0),
-                2,
+            eff_spec, _is_retention, _ret_merged = _directional_pattern_specificity(
+                pat,
+                in_att_nn,
+                out_att_nn,
+                in_non_null,
+                out_non_null,
+                is_unpolarized_single_outgroup=is_unpolarized_single_outgroup,
             )
             pat_weight = eff_spec * pat.support
             consistent_witness_total += pat.support
@@ -3884,6 +4118,11 @@ def test_clade_consistency(
         total_conflicting_weighted = round(
             sum(r["conflicting_weighted_score"] for r in per_clade.values()), 2
         )
+        per_clade_ret_warnings = [
+            w
+            for r in per_clade.values()
+            if (w := r.get("symplesiomorphy_retention_warning"))
+        ]
         return {
             "rev": snap.rev,
             "node_id": "Root",
@@ -3900,6 +4139,9 @@ def test_clade_consistency(
             "conflicting_weighted_score": total_conflicting_weighted,
             "net_weighted_score": round(
                 total_consistent_weighted - total_conflicting_weighted, 2
+            ),
+            "symplesiomorphy_retention_warning": (
+                " | ".join(per_clade_ret_warnings[:3]) if per_clade_ret_warnings else None
             ),
             "chronology_prefix_violations": all_chron,
             "alternative_clade_suggestions": all_alts[:5],
@@ -3928,6 +4170,7 @@ def test_clade_consistency(
         "conflicting_witness_total": 0,
         "conflicting_weighted_score": 0.0,
         "net_weighted_score": 0.0,
+        "symplesiomorphy_retention_warning": None,
         "chronology_prefix_violations": [],
         "alternative_clade_suggestions": suggestions,
     }

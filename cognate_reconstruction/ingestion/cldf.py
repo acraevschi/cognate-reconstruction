@@ -5,12 +5,20 @@ from __future__ import annotations
 import unicodedata
 import re
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic import Field, field_serializer
 from pycldf import Dataset
 
+from cognate_reconstruction.phonology.features import (
+    PRIMARY_STRESS_MARK,
+    STRESS_MARKS,
+    is_vowel_segment,
+    parse_bipa_segment,
+)
+from cognate_reconstruction.phonology.tonal import is_chao_tone_token
 from cognate_reconstruction.schemas.common import (
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     NonEmptyStr,
@@ -134,6 +142,11 @@ morphemes appear. `Rangoon-962_alleverything-1` has segments
 
 
 GRAPHEME_PHONEME_RULE_ID = "lexibank-grapheme-phoneme-split"
+AFFIX_HYPHEN_BOUNDARY_RULE_ID = "cldf-affix-hyphen-boundary"
+EJECTIVE_APOSTROPHE_RULE_ID = "cldf-ejective-apostrophe-norm"
+GRAPHEME_ACUTE_STRESS_RULE_ID = "cldf-grapheme-acute-stress"
+
+_INTERNAL_BOUNDARY_RUN_RE = re.compile(r"-+|[\s+_]+")
 """Recorded on every form whose tokens carried a `pylexibank` slash.
 
 `pylexibank` writes one segment as `grapheme/phoneme` when an orthography
@@ -176,6 +189,223 @@ def _phoneme_side(token: str, *, raw_form_id: str) -> str:
             "plain token nor a grapheme/phoneme pair"
         )
     return parts[1]
+
+
+def _analyze_acute_slash_token(
+    raw_token: str,
+    *,
+    raw_form_id: str,
+) -> tuple[bool, bool, str]:
+    """Inspect ``raw_token`` -> ``(has_grapheme_acute, is_stress_candidate, phoneme)``."""
+    phoneme = _phoneme_side(raw_token, raw_form_id=raw_form_id)
+    if "/" not in raw_token:
+        return (False, False, phoneme)
+    grapheme = raw_token.split("/", 1)[0]
+    nfd_grapheme = unicodedata.normalize("NFD", grapheme)
+    if "\u0301" not in nfd_grapheme:
+        return (False, False, phoneme)
+    base_grapheme = unicodedata.normalize("NFC", nfd_grapheme.replace("\u0301", ""))
+    is_candidate = is_vowel_segment(phoneme) and (base_grapheme == phoneme)
+    return (True, is_candidate, phoneme)
+
+
+def _qualifying_grapheme_stress_languages(
+    rows_by_language: Mapping[str, Sequence[tuple[str, tuple[str, ...]]]],
+) -> frozenset[str]:
+    """Identify taxa where ``grapheme/phoneme`` acutes unambiguously encode word stress.
+
+    Fail-safe two-pass guards against false positives on quality acutes (French ``é``),
+    length acutes (Czech/Hungarian ``á/aː``), and tonal acutes (Bantu H-tones):
+    1. Dataset must have 0 Chao tone tokens across all rows.
+    2. Taxon must have 0 explicit ``ˈ``/``ˌ`` tokens already.
+    3. Candidate acute slash-token requires NFD ``\\u0301`` in ``grapheme``,
+       ``is_vowel_segment(phoneme)``, and ``base(grapheme) == phoneme``.
+    4. Per-taxon: ``>= 90%`` of forms containing candidate acute slash-tokens have
+       ``<= 1`` candidate acute per ``+``/``-``-delimited prosodic word, AND
+       ``>= 85%`` of all ``\\u0301``-bearing slash-tokens in that taxon satisfy
+       ``base(grapheme) == phoneme``.
+    """
+    # Dataset-wide guard: 0 Chao tone tokens across all rows.
+    for lang_rows in rows_by_language.values():
+        for raw_form_id, raw_segments in lang_rows:
+            for raw_tok in raw_segments:
+                phoneme = _phoneme_side(raw_tok, raw_form_id=raw_form_id)
+                if is_chao_tone_token(phoneme):
+                    return frozenset()
+
+    qualifying: set[str] = set()
+    for source_language_id, lang_rows in rows_by_language.items():
+        has_explicit_stress = False
+        total_acute_slash = 0
+        matching_acute_slash = 0
+        forms_with_cand_acute = 0
+        forms_ok_per_word = 0
+
+        for raw_form_id, raw_segments in lang_rows:
+            form_cand_in_word = 0
+            form_max_per_word = 0
+            form_has_cand = False
+            for raw_tok in raw_segments:
+                has_acute, is_cand, phoneme = _analyze_acute_slash_token(
+                    raw_tok, raw_form_id=raw_form_id
+                )
+                if any(ch in STRESS_MARKS for ch in phoneme):
+                    has_explicit_stress = True
+                    break
+                if phoneme in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                    if form_cand_in_word > form_max_per_word:
+                        form_max_per_word = form_cand_in_word
+                    form_cand_in_word = 0
+                    continue
+                if has_acute:
+                    total_acute_slash += 1
+                    if is_cand:
+                        matching_acute_slash += 1
+                        form_has_cand = True
+                        form_cand_in_word += 1
+            if has_explicit_stress:
+                break
+            if form_cand_in_word > form_max_per_word:
+                form_max_per_word = form_cand_in_word
+            if form_has_cand:
+                forms_with_cand_acute += 1
+                if form_max_per_word <= 1:
+                    forms_ok_per_word += 1
+
+        if has_explicit_stress or total_acute_slash == 0 or forms_with_cand_acute == 0:
+            continue
+        if (matching_acute_slash / float(total_acute_slash)) < 0.85:
+            continue
+        if (forms_ok_per_word / float(forms_with_cand_acute)) < 0.90:
+            continue
+        qualifying.add(source_language_id)
+
+    return frozenset(qualifying)
+
+
+def _normalize_ejective_apostrophe_token(token: str) -> tuple[str, bool]:
+    """Normalize trailing U+2019 ``’`` on obstruent/affricate tokens to U+02BC ``ʼ``."""
+    if len(token) <= 1 or not token.endswith("\u2019"):
+        return (token, False)
+    stem = token[:-1]
+    parsed = parse_bipa_segment(stem)
+    if (
+        not parsed.is_boundary
+        and not parsed.is_tone_only
+        and parsed.features["syllabic"] == "-"
+        and parsed.features["sonorant"] == "-"
+        and parsed.features["consonantal"] == "+"
+    ):
+        return (f"{stem}\u02bc", True)
+    return (token, False)
+
+
+def _normalize_affix_boundaries_for_row(
+    segments: tuple[str, ...],
+    *,
+    form_text: str,
+    value_text: str,
+) -> tuple[tuple[str, ...], bool]:
+    """Per-row fail-closed mapping of hyphenated affix ``+`` boundaries to ``-``."""
+    plus_count = sum(1 for tok in segments if tok == "+")
+    if plus_count == 0:
+        return (segments, False)
+    raw = form_text.strip() or value_text.strip()
+    if not raw:
+        return (segments, False)
+    cleaned = raw.rstrip(" \t\r\n_?")
+    if cleaned.startswith("*"):
+        cleaned = cleaned[1:]
+    cleaned = cleaned.strip(" \t\r\n-")
+    if not cleaned:
+        return (segments, False)
+
+    runs = _INTERNAL_BOUNDARY_RUN_RE.findall(cleaned)
+    if not runs:
+        return (segments, False)
+
+    if len(runs) == plus_count:
+        mapped = ["-" if run.startswith("-") else "+" for run in runs]
+    elif any(run.startswith("-") for run in runs) and not any(
+        not run.startswith("-") for run in runs
+    ):
+        mapped = ["-"] * plus_count
+    else:
+        return (segments, False)
+
+    if "-" not in mapped:
+        return (segments, False)
+    it = iter(mapped)
+    out = tuple(next(it) if tok == "+" else tok for tok in segments)
+    return (out, out != segments)
+
+
+def _normalize_row_segments(
+    source_segments: tuple[str, ...],
+    *,
+    raw_form_id: str,
+    form_text: str,
+    value_text: str,
+    normalize_affix_boundaries: bool,
+    preserve_grapheme_stress: bool,
+    taxon_qualifies_for_stress: bool,
+    normalize_ejective_apostrophes: bool,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Apply phoneme extraction and optional CLDF ingestion normalizations.
+
+    Returns ``(normalized_segments, triggered_compatibility_rule_ids)``.
+    """
+    rule_ids: list[str] = []
+    did_grapheme_split = False
+    did_acute_stress = False
+    out_tokens: list[str] = []
+    for raw_tok in source_segments:
+        if preserve_grapheme_stress and taxon_qualifies_for_stress:
+            _, is_cand, phoneme = _analyze_acute_slash_token(
+                raw_tok, raw_form_id=raw_form_id
+            )
+            if "/" in raw_tok:
+                did_grapheme_split = True
+            if is_cand:
+                out_tokens.append(f"{PRIMARY_STRESS_MARK}{phoneme}")
+                did_acute_stress = True
+            else:
+                out_tokens.append(phoneme)
+        else:
+            phoneme = _phoneme_side(raw_tok, raw_form_id=raw_form_id)
+            if phoneme != raw_tok:
+                did_grapheme_split = True
+            out_tokens.append(phoneme)
+
+    if did_grapheme_split:
+        rule_ids.append(GRAPHEME_PHONEME_RULE_ID)
+    if did_acute_stress:
+        rule_ids.append(GRAPHEME_ACUTE_STRESS_RULE_ID)
+
+    segments = tuple(out_tokens)
+
+    if normalize_ejective_apostrophes:
+        did_ejective = False
+        ejective_tokens: list[str] = []
+        for tok in segments:
+            norm_tok, changed = _normalize_ejective_apostrophe_token(tok)
+            if changed:
+                did_ejective = True
+            ejective_tokens.append(norm_tok)
+        if did_ejective:
+            segments = tuple(ejective_tokens)
+            rule_ids.append(EJECTIVE_APOSTROPHE_RULE_ID)
+
+    if normalize_affix_boundaries:
+        segments, did_affix = _normalize_affix_boundaries_for_row(
+            segments,
+            form_text=form_text,
+            value_text=value_text,
+        )
+        if did_affix:
+            rule_ids.append(AFFIX_HYPHEN_BOUNDARY_RULE_ID)
+
+    return segments, tuple(rule_ids)
 
 
 def _morpheme_groups(segments: tuple[str, ...]) -> tuple[tuple[int, ...], ...]:
@@ -355,6 +585,10 @@ def _read_paradigms_table(
     languages: dict[str, dict[str, Any]],
     parameters: dict[str, dict[str, Any]],
     strip_dataset_prefix: bool = False,
+    normalize_affix_boundaries: bool = False,
+    preserve_grapheme_stress: bool = False,
+    normalize_ejective_apostrophes: bool = False,
+    stress_qualifying_languages: frozenset[str] | None = None,
 ) -> tuple[LexemeParadigm, ...]:
     """Read optional ``paradigms.csv`` / ``ParadigmTable`` (never reading ``Etymon_ID``)."""
     table = None
@@ -367,9 +601,8 @@ def _read_paradigms_table(
     if table is None:
         return ()
 
-    grouped: dict[tuple[str, str], list[ParadigmCellForm]] = defaultdict(list)
-    citation_by_pair: dict[tuple[str, str], str] = {}
-
+    staged_rows: list[tuple[int, Any, str, str, str, str, tuple[str, ...]]] = []
+    rows_by_lang: dict[str, list[tuple[str, tuple[str, ...]]]] = defaultdict(list)
     for row_number, row in enumerate(table, start=2):
         raw_cell_form_id = _safe_str(row.get("ID")).strip() or f"par-row-{row_number}"
         source_language_id = _safe_str(row.get("Language_ID")).strip()
@@ -381,9 +614,49 @@ def _read_paradigms_table(
         raw_segments = _tokens(row.get("Segments"))
         if not raw_segments:
             continue
-        segments = tuple(
-            _phoneme_side(token, raw_form_id=raw_cell_form_id)
-            for token in raw_segments
+        staged_rows.append(
+            (
+                row_number,
+                row,
+                raw_cell_form_id,
+                source_language_id,
+                parameter_id,
+                cell_id,
+                raw_segments,
+            )
+        )
+        rows_by_lang[source_language_id].append((raw_cell_form_id, raw_segments))
+
+    if preserve_grapheme_stress:
+        if stress_qualifying_languages is not None:
+            qualifying_langs = stress_qualifying_languages
+        else:
+            qualifying_langs = _qualifying_grapheme_stress_languages(rows_by_lang)
+    else:
+        qualifying_langs = frozenset()
+
+    grouped: dict[tuple[str, str], list[ParadigmCellForm]] = defaultdict(list)
+    citation_by_pair: dict[tuple[str, str], str] = {}
+
+    for (
+        _row_number,
+        row,
+        raw_cell_form_id,
+        source_language_id,
+        parameter_id,
+        cell_id,
+        raw_segments,
+    ) in staged_rows:
+        language = languages[source_language_id]
+        segments, _ = _normalize_row_segments(
+            raw_segments,
+            raw_form_id=raw_cell_form_id,
+            form_text=_safe_str(row.get("Form")),
+            value_text=_safe_str(row.get("Value")),
+            normalize_affix_boundaries=normalize_affix_boundaries,
+            preserve_grapheme_stress=preserve_grapheme_stress,
+            taxon_qualifies_for_stress=source_language_id in qualifying_langs,
+            normalize_ejective_apostrophes=normalize_ejective_apostrophes,
         )
         parameter = parameters.get(parameter_id)
         if strip_dataset_prefix:
@@ -452,6 +725,9 @@ def load_cldf_dataset(
     include_paradigms: bool = False,
     read_loan_metadata: bool = False,
     read_tree_table: bool = False,
+    normalize_affix_boundaries: bool = False,
+    preserve_grapheme_stress: bool = False,
+    normalize_ejective_apostrophes: bool = False,
 ) -> CLDFLoadResult:
     """Load a local Lexibank/CLDF wordlist with tokenized forms and optional cognates/paradigms/loans/trees.
 
@@ -649,8 +925,12 @@ def load_cldf_dataset(
         dataset, "FormTable", "Part_Of_Speech"
     )
 
-    forms_by_variety: dict[str, list[LexicalForm]] = defaultdict(list)
-    loan_form_ids: set[str] = set()
+    staged_form_rows: list[
+        tuple[int, Any, str, str, str, tuple[str, ...], str]
+    ] = []
+    rows_by_language_for_stress: dict[str, list[tuple[str, tuple[str, ...]]]] = (
+        defaultdict(list)
+    )
     for row_number, row in enumerate(dataset["FormTable"], start=2):
         raw_form_id = _safe_str(row.get("ID")).strip()
         source_language_id = _safe_str(row.get("Language_ID")).strip()
@@ -666,13 +946,55 @@ def load_cldf_dataset(
             segment_source = "Phonemic_Segments"
         if not segments:
             continue
+        staged_form_rows.append(
+            (
+                row_number,
+                row,
+                raw_form_id,
+                source_language_id,
+                parameter_id,
+                segments,
+                segment_source,
+            )
+        )
+        if preserve_grapheme_stress:
+            rows_by_language_for_stress[source_language_id].append(
+                (raw_form_id, segments)
+            )
+
+    stress_qualifying_languages: frozenset[str] = (
+        _qualifying_grapheme_stress_languages(rows_by_language_for_stress)
+        if preserve_grapheme_stress
+        else frozenset()
+    )
+
+    forms_by_variety: dict[str, list[LexicalForm]] = defaultdict(list)
+    loan_form_ids: set[str] = set()
+    for (
+        row_number,
+        row,
+        raw_form_id,
+        source_language_id,
+        parameter_id,
+        source_segments,
+        segment_source,
+    ) in staged_form_rows:
+        language = languages[source_language_id]
         # Before anything reads them. The reduction is one token in, one token
         # out, so every later index into `segments` means the same position
         # either way — but the boundary scan and the aligner both have to see
         # the phoneme rather than the spelling.
-        source_segments = segments
-        segments = tuple(
-            _phoneme_side(token, raw_form_id=raw_form_id) for token in segments
+        segments, row_compatibility_rule_ids = _normalize_row_segments(
+            source_segments,
+            raw_form_id=raw_form_id,
+            form_text=_safe_str(row.get("Form")),
+            value_text=_safe_str(row.get("Value")),
+            normalize_affix_boundaries=normalize_affix_boundaries,
+            preserve_grapheme_stress=preserve_grapheme_stress,
+            taxon_qualifies_for_stress=(
+                source_language_id in stress_qualifying_languages
+            ),
+            normalize_ejective_apostrophes=normalize_ejective_apostrophes,
         )
         rewrote_segments = segments != source_segments
 
@@ -847,7 +1169,14 @@ def load_cldf_dataset(
                     source_segments=source_segments if rewrote_segments else (),
                     source_reference=str(metadata_path),
                     compatibility_rule_ids=(
-                        (*language["compatibility_rule_ids"], GRAPHEME_PHONEME_RULE_ID)
+                        tuple(
+                            dict.fromkeys(
+                                (
+                                    *language["compatibility_rule_ids"],
+                                    *row_compatibility_rule_ids,
+                                )
+                            )
+                        )
                         if rewrote_segments
                         else language["compatibility_rule_ids"]
                     ),
@@ -914,6 +1243,12 @@ def load_cldf_dataset(
             languages=languages,
             parameters=parameters,
             strip_dataset_prefix=False,
+            normalize_affix_boundaries=normalize_affix_boundaries,
+            preserve_grapheme_stress=preserve_grapheme_stress,
+            normalize_ejective_apostrophes=normalize_ejective_apostrophes,
+            stress_qualifying_languages=(
+                stress_qualifying_languages if preserve_grapheme_stress else None
+            ),
         )
 
     loaded_trees: dict[str, str] = {}
@@ -940,6 +1275,9 @@ def load_cldf_wordlist_input(
     leaf_phoneme_classes: PhonemeClassFileSpec | None = None,
     partial_priors: PartialStructuredPriors | None = None,
     prompt_priors: InitialPromptPriors | None = None,
+    normalize_affix_boundaries: bool = True,
+    preserve_grapheme_stress: bool = True,
+    normalize_ejective_apostrophes: bool = True,
 ) -> WordlistInput:
     """Ingest a cognate-free (or annotated) CLDF wordlist directly into ``WordlistInput``."""
     loaded = load_cldf_dataset(
@@ -949,6 +1287,9 @@ def load_cldf_wordlist_input(
         include_paradigms=include_paradigms,
         read_loan_metadata=False,
         read_tree_table=False,
+        normalize_affix_boundaries=normalize_affix_boundaries,
+        preserve_grapheme_stress=preserve_grapheme_stress,
+        normalize_ejective_apostrophes=normalize_ejective_apostrophes,
     )
     prefix = f"{loaded.dataset_id}:"
 

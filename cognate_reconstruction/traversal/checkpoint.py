@@ -85,6 +85,9 @@ class WorkspaceSessionCheckpoint(WorkbenchModel):
     )
     cumulative_cost_usd: NonNegativeFloat = 0.0
     cumulative_elapsed_seconds: NonNegativeFloat = 0.0
+    responses_without_cost: int = Field(default=0, ge=0)
+    first_finalize_branch_exact_rates: dict[str, float] = Field(default_factory=dict)
+    first_finalize_branch_residual_counts: dict[str, int] = Field(default_factory=dict)
     usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)
 
     @field_validator("provider_thinking_blocks")
