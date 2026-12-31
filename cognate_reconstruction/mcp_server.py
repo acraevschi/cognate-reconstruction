@@ -92,6 +92,73 @@ ENV_RUNS_DIR = "COGNATE_RUNS_DIR"
 # Keep the Turn-1 [FORMS_GRID] block comfortably inside Antigravity's 1 MiB
 # trajectory CallToolResult limit alongside JSON metadata and working_board.
 MAX_MCP_INITIAL_MESSAGE_BYTES = 600_000
+# Antigravity enforces an eager MCP declaration budget (~28–30 KB total / ~1.5 KB per tool).
+# Compact wire schemas keep all 40 workspace tools strictly within budget while
+# full Pydantic validation still executes on every call inside ToolRegistry / args models.
+MAX_MCP_WIRE_DESCRIPTION_CHARS = 80
+_COMPACT_SCHEMA_STRIP_KEYS: frozenset[str] = frozenset(
+    {
+        "title",
+        "description",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+        "pattern",
+        "propertyNames",
+    }
+)
+
+
+def _trim_wire_description(text: str, max_len: int = MAX_MCP_WIRE_DESCRIPTION_CHARS) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[: max_len - 1].rsplit(" ", 1)[0]
+    return (cut or cleaned[: max_len - 1]).rstrip(".,;:") + "…"
+
+
+def compact_mcp_tool_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip verbose Pydantic JSON-schema boilerplate for compact MCP eager wire declarations.
+
+    Preserves 100% of property names, exact key ordering (``rationale`` strictly #1),
+    types, enums, ``const``, ``required``, and ``$defs``/``$ref`` while removing
+    redundant ``title``/``description``/facet metadata and simplifying ``Optional[T]``
+    ``anyOf: [T, {"type": "null"}]`` unions into ``T``. Full Pydantic validation still
+    runs on every invocation inside ``call_tool``.
+    """
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if not isinstance(node, Mapping):
+            return node
+        any_of = node.get("anyOf")
+        if isinstance(any_of, list):
+            non_null = [item for item in any_of if item != {"type": "null"}]
+            if len(non_null) == 1 and len(non_null) < len(any_of):
+                merged = dict(non_null[0]) if isinstance(non_null[0], Mapping) else {}
+                for k, v in node.items():
+                    if k not in ("anyOf", "default") and k not in _COMPACT_SCHEMA_STRIP_KEYS and k not in merged:
+                        merged[k] = v
+                return _walk(merged)
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in _COMPACT_SCHEMA_STRIP_KEYS:
+                continue
+            if k == "default" and v is None:
+                continue
+            if k == "additionalProperties" and v is False:
+                continue
+            out[k] = _walk(v)
+        return out
+
+    result = _walk(schema)
+    return result if isinstance(result, dict) else {}
 
 AUX_PANE_TOOL_META: dict[str, Any] = {
     "ui": {
@@ -839,44 +906,44 @@ class WorkspaceSessionManager:
             types.Tool(
                 name="load_wordlist_workspace",
                 title="Load Wordlist Workspace",
-                description=(
-                    "Load a CLDF directory, SynthPhylo solver_input/ bundle, WordlistInput JSON, "
-                    "or v4.0 checkpoint.json into a live FamilyWorkspace session with full harness "
-                    "Turn-1 parity (CLDF prefix stripping, readable glosses, canonical form_ids, "
-                    "default proto-language exclusion, and verbatim [LEXICON_PROFILE]/[FORMS_GRID] "
-                    "return), binding workspace_events.jsonl and atomic checkpoint.json persistence "
-                    "and opening the Phylogeny Tree side pane. Pass {} to inspect the currently loaded session."
+                description=_trim_wire_description(
+                    "Load CLDF, SynthPhylo solver_input/, WordlistInput JSON, or checkpoint.json; returns Turn-1 [FORMS_GRID] and opens Phylogeny Tree."
                 ),
-                input_schema=LoadWordlistWorkspaceArgs.model_json_schema(),
+                input_schema=compact_mcp_tool_schema(
+                    LoadWordlistWorkspaceArgs.model_json_schema()
+                ),
                 _meta=dict(AUX_PANE_TOOL_META),
             ),
             types.Tool(
                 name="export_submission",
                 title="Export Reconstruction Submission",
-                description=(
-                    "Export synthphylo_submission.json and substance_v2_audit.json from the "
-                    "active FamilyWorkspace session and return paths and audit summary."
+                description=_trim_wire_description(
+                    "Export synthphylo_submission.json and substance_v2_audit.json from the active session."
                 ),
-                input_schema=ExportSubmissionArgs.model_json_schema(),
+                input_schema=compact_mcp_tool_schema(
+                    ExportSubmissionArgs.model_json_schema()
+                ),
             ),
             types.Tool(
                 name="get_workspace_snapshot",
                 title="Get Workspace Snapshot (App)",
-                description=(
-                    "App-only helper returning full WorkspaceSnapshot state, revision metadata, "
-                    "and optional wordlist tables for the Phylogeny Tree MCP App."
+                description=_trim_wire_description(
+                    "App-only helper returning full WorkspaceSnapshot state and optional wordlist."
                 ),
-                input_schema=GetWorkspaceSnapshotArgs.model_json_schema(),
+                input_schema=compact_mcp_tool_schema(
+                    GetWorkspaceSnapshotArgs.model_json_schema()
+                ),
                 _meta=dict(APP_ONLY_TOOL_META),
             ),
             types.Tool(
                 name="get_workspace_diff",
                 title="Get Workspace Revision Diff (App)",
-                description=(
-                    "App-only helper returning structured topology, sound-rule, proto-lexicon, "
-                    "and borrowing diffs between two workspace revisions."
+                description=_trim_wire_description(
+                    "App-only helper returning structured topology, rule, proto-lexicon, and borrowing diffs."
                 ),
-                input_schema=GetWorkspaceDiffArgs.model_json_schema(),
+                input_schema=compact_mcp_tool_schema(
+                    GetWorkspaceDiffArgs.model_json_schema()
+                ),
                 _meta=dict(APP_ONLY_TOOL_META),
             ),
         ]
@@ -888,8 +955,8 @@ class WorkspaceSessionManager:
             tools.append(
                 types.Tool(
                     name=defn.name,
-                    description=defn.description,
-                    input_schema=defn.parameters,
+                    description=_trim_wire_description(defn.description),
+                    input_schema=compact_mcp_tool_schema(defn.parameters),
                     _meta=meta,
                 )
             )
@@ -897,16 +964,16 @@ class WorkspaceSessionManager:
 
     def get_tool_input_schema(self, name: str) -> Mapping[str, Any] | None:
         if name == "load_wordlist_workspace":
-            return LoadWordlistWorkspaceArgs.model_json_schema()
+            return compact_mcp_tool_schema(LoadWordlistWorkspaceArgs.model_json_schema())
         if name == "export_submission":
-            return ExportSubmissionArgs.model_json_schema()
+            return compact_mcp_tool_schema(ExportSubmissionArgs.model_json_schema())
         if name == "get_workspace_snapshot":
-            return GetWorkspaceSnapshotArgs.model_json_schema()
+            return compact_mcp_tool_schema(GetWorkspaceSnapshotArgs.model_json_schema())
         if name == "get_workspace_diff":
-            return GetWorkspaceDiffArgs.model_json_schema()
+            return compact_mcp_tool_schema(GetWorkspaceDiffArgs.model_json_schema())
         spec = self._tool_specs_by_name.get(name)
         if spec is not None:
-            return spec.definition().parameters
+            return compact_mcp_tool_schema(spec.definition().parameters)
         return None
 
     def _build_checkpoint(self, session: ActiveWorkspaceSession) -> FamilyCheckpoint:
@@ -1875,6 +1942,7 @@ __all__ = [
     "UI_RESOURCE_URI",
     "WORKSPACE_MUTATING_UI_TOOLS",
     "WorkspaceSessionManager",
+    "compact_mcp_tool_schema",
     "compute_snapshot_diff",
     "create_mcp_server",
     "default_status_file_path",

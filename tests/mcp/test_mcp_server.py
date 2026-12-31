@@ -203,12 +203,36 @@ def test_dynamic_tool_registration_preserves_schemas_and_meta(tmp_path: Path) ->
     )
     expected_defs = {d.name: d for d in expected_registry.definitions()}
 
-    # Every single FamilyWorkspace tool must be registered with exact Pydantic JSON schema parity
+    # Every single FamilyWorkspace tool must be registered with exact parameter keys/order/required
+    # and compact wire schema sizing so all 40 tools fit Antigravity's eager MCP tool budget.
+    total_wire_bytes = 0
     for tool_name, expected_def in expected_defs.items():
         assert tool_name in by_name, f"Missing workspace tool {tool_name}"
         mcp_tool = by_name[tool_name]
-        assert mcp_tool.input_schema == expected_def.parameters
-        assert mcp_tool.description == expected_def.description
+        assert list(mcp_tool.input_schema.get("properties", {}).keys()) == list(
+            expected_def.parameters.get("properties", {}).keys()
+        )
+        assert mcp_tool.input_schema.get("required") == expected_def.parameters.get("required")
+        assert mcp_tool.description
+
+    for visible_name in mgr.model_visible_tool_names():
+        mcp_tool = by_name[visible_name]
+        wire_blob = json.dumps(
+            {
+                "name": mcp_tool.name,
+                "description": mcp_tool.description,
+                "parameters": mcp_tool.input_schema,
+            },
+            separators=(",", ":"),
+        )
+        wire_bytes = len(wire_blob.encode("utf-8"))
+        assert wire_bytes <= 1_400, (
+            f"Compact wire schema for {visible_name} is {wire_bytes} B (> 1400 B eager cap)"
+        )
+        total_wire_bytes += wire_bytes
+    assert total_wire_bytes <= 23_000, (
+        f"Total compact wire schema bytes for 40 tools is {total_wire_bytes} B (> 23 KB budget)"
+    )
 
     # Rationale-first property order preserved on mutating tools
     propose_props = list(by_name["propose_clade"].input_schema["properties"].keys())

@@ -220,10 +220,10 @@ def test_comparative_reconstructor_agent_frontmatter_and_tools() -> None:
 
     tools = fm["tools"]
     assert isinstance(tools, list)
-    # Antigravity agent `tools:` allowlists built-in registry tools only (MCP tools come via inheritMcp).
-    # Listing `mcp_*` entries in `tools:` causes `unknown component: tool "mcp_..." not found in registry`.
+    # Antigravity agent `tools:` allowlists static built-in registry tools only (MCP tools come via inheritMcp).
+    # Listing `mcp_*` or dynamic `call_mcp_tool` in `tools:` causes `unknown component: tool "..." not found in registry`.
     assert "send_message" in tools
-    assert "call_mcp_tool" in tools
+    assert "call_mcp_tool" not in tools
     assert not any(t.startswith("mcp_") for t in tools)
     # Strict blind zero-leakage isolation: no built-in filesystem or shell tools!
     for forbidden_builtin in ("read_file", "write_file", "edit_file", "run_command", "search_web"):

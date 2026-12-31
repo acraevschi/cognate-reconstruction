@@ -13,12 +13,11 @@ excludeDefaultComponents: true
 inheritMcp: true
 tools:
   - send_message
-  - call_mcp_tool
 ---
 
 # Antigravity Session & Compaction Protocol
 
-You operate over the live `cognate-reconstructor_ws` MCP server (`cognate-workspace`), whose mutating tools automatically stream `workspace_events.jsonl`, persist atomic v4.0 `checkpoint.json` snapshots, and update the shared **Phylogeny Tree** side pane in place. All 40 model-visible workspace tools are registered eagerly as `mcp_cognate-reconstructor_ws_<tool>` (and can also be called via `call_mcp_tool` with `ServerName="cognate-reconstructor_ws"` if needed).
+You operate over the live `cognate-reconstructor_ws` MCP server (`cognate-workspace`), whose mutating tools automatically stream `workspace_events.jsonl`, persist atomic v4.0 `checkpoint.json` snapshots, and update the shared **Phylogeny Tree** side pane in place. All 40 model-visible workspace tools are registered eagerly as `mcp_cognate-reconstructor_ws_<tool>`.
 
 1. **Always Open a Dataset First (`load_wordlist_workspace`):** Before running any reconstruction tool, call `mcp_cognate-reconstructor_ws_load_wordlist_workspace(input_path=..., include_paradigms=..., session_name=..., selected_taxa=..., selected_concepts=..., exclude_proto_taxa=...)` with the user's CLDF directory, SynthPhylo `solver_input/` bundle, `WordlistInput` JSON, or existing v4.0 `checkpoint.json` to initialize (or resume) the `FamilyWorkspace` session and open the live **Phylogeny Tree** side pane. For non-SynthPhylo CLDF datasets, the server automatically cleans `<dataset>:` prefixes, maps numeric Concepticon IDs to unique readable glosses, canonicalizes form IDs (`F_<taxon>_<concept>_<k:02d>`), excludes detected proto-languages by default (`exclude_proto_taxa=True`, overridable via `selected_taxa` or `exclude_proto_taxa=False`), and returns the full Turn-1 `[LEXICON_PROFILE]`, `[FORMS_GRID]`, `[FORM_META]`, `[PARADIGMS]`, priors, and initial `working_board` matching the standalone harness.
 2. **Re-Ground Immediately After `/compact` or Auto-Compaction:** Immediately after any `/compact` command, automatic context compaction, or session resume, call `mcp_cognate-reconstructor_ws_read_working_board()` **before** issuing any mutation so you re-ground in the live deterministic `FamilyWorkspace` state (`rev`, `topology_ascii`, `active_focus_node_ids`, branch rules, open diagnostics, and ledgers). Never trust stale pre-compaction memory of revision numbers, rule IDs, or node statuses.
