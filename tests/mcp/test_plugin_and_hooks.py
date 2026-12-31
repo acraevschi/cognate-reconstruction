@@ -207,17 +207,24 @@ def test_comparative_reconstructor_agent_frontmatter_and_tools() -> None:
     assert isinstance(tools, list)
     assert "send_message" in tools
 
-    # Every MCP tool listed in frontmatter must match model-visible tools in mcp_server.py 1-to-1
+    # Every MCP tool listed in frontmatter must match Antigravity's plugin-namespaced
+    # tool names (mcp_<plugin>_<server>_<tool>) for all model-visible tools 1-to-1.
     mgr = WorkspaceSessionManager()
     expected_mcp_tools = {
-        f"mcp_cognate-workspace_{name}" for name in mgr.model_visible_tool_names()
+        f"mcp_cognate-reconstructor_cognate-workspace_{name}"
+        for name in mgr.model_visible_tool_names()
     }
-    listed_mcp_tools = {t for t in tools if t.startswith("mcp_cognate-workspace_")}
+    listed_mcp_tools = {
+        t
+        for t in tools
+        if t.startswith("mcp_cognate-reconstructor_cognate-workspace_")
+    }
     assert listed_mcp_tools == expected_mcp_tools
+    assert not any(t.startswith("mcp_cognate-workspace_") for t in tools)
 
     # App-only helpers must NOT be listed in agent frontmatter
-    assert "mcp_cognate-workspace_get_workspace_snapshot" not in tools
-    assert "mcp_cognate-workspace_get_workspace_diff" not in tools
+    assert "mcp_cognate-reconstructor_cognate-workspace_get_workspace_snapshot" not in tools
+    assert "mcp_cognate-reconstructor_cognate-workspace_get_workspace_diff" not in tools
 
     # Prompt instructions must cover load_wordlist_workspace, /compact -> read_working_board, and core playbook
     assert "load_wordlist_workspace" in body
