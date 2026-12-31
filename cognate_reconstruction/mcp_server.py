@@ -41,8 +41,9 @@ from cognate_reconstruction.agent.compaction import (
     is_mutating_tool,
 )
 from cognate_reconstruction.agent.family_orchestrator import (
+    DEFAULT_MAX_INLINE_LEXICON_TOKENS,
     FamilySessionContext,
-    _build_lexicon_profile_section,
+    build_initial_family_user_message,
 )
 from cognate_reconstruction.agent.schemas import LLMToolCall
 from cognate_reconstruction.agent.tools.registry import ToolRegistry, ToolSpec
@@ -56,12 +57,7 @@ from cognate_reconstruction.evaluation.synthphylo_eval import (
     workspace_to_synthphylo_submission,
 )
 from cognate_reconstruction.hitl.events import WorkspaceEventBus
-from cognate_reconstruction.ingestion.cldf import load_cldf_wordlist_input
 from cognate_reconstruction.ingestion.service import ingest_payload
-from cognate_reconstruction.ingestion.synthphylo import (
-    load_synthphylo_solver_input,
-)
-from cognate_reconstruction.schemas.common import WorkbenchModel
 from cognate_reconstruction.schemas.ingestion import WorkbenchPayload
 from cognate_reconstruction.schemas.wordlist_input import (
     InitialPromptPriors,
@@ -75,6 +71,9 @@ from cognate_reconstruction.traversal.checkpoint import (
     CheckpointStore,
     FamilyCheckpoint,
     WorkspaceSessionCheckpoint,
+)
+from cognate_reconstruction.ui.dataset_api import (
+    load_wordlist_bundle,
 )
 from cognate_reconstruction.workspace.state import FamilyWorkspace
 
@@ -90,6 +89,9 @@ DEFAULT_MCP_APP_HTML_PATH = (
 ENV_MCP_APP_HTML = "COGNATE_MCP_APP_HTML"
 ENV_STATUS_FILE = "COGNATE_MCP_STATUS_FILE"
 ENV_RUNS_DIR = "COGNATE_RUNS_DIR"
+# Keep the Turn-1 [FORMS_GRID] block comfortably inside Antigravity's 1 MiB
+# trajectory CallToolResult limit alongside JSON metadata and working_board.
+MAX_MCP_INITIAL_MESSAGE_BYTES = 600_000
 
 AUX_PANE_TOOL_META: dict[str, Any] = {
     "ui": {
@@ -225,68 +227,170 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
-def load_wordlist_from_path(
+@dataclass(frozen=True)
+class _MCPWordlistLoadResult:
+    wordlist: WordlistInput
+    raw_text: str
+    kind: str
+    is_synthphylo: bool
+    needs_subsetting: bool
+    auto_excluded_proto_taxa: tuple[str, ...] = ()
+    cldf_id_map: dict[str, Any] | None = None
+    warnings: tuple[str, ...] = ()
+
+
+def _render_mcp_initial_user_message(
+    workspace: FamilyWorkspace,
+    *,
+    max_bytes: int = MAX_MCP_INITIAL_MESSAGE_BYTES,
+) -> str:
+    """Render the exact FamilySessionOrchestrator Turn-1 prompt block with a byte-cap safety guard."""
+    token_budget = DEFAULT_MAX_INLINE_LEXICON_TOKENS
+    text = build_initial_family_user_message(
+        workspace,
+        max_inline_lexicon_tokens=token_budget,
+    )
+    while len(text.encode("utf-8")) > max_bytes and token_budget > 128:
+        token_budget = max(128, token_budget // 2)
+        text = build_initial_family_user_message(
+            workspace,
+            max_inline_lexicon_tokens=token_budget,
+        )
+    return text
+
+
+def _load_wordlist_for_mcp(
     input_path: str | Path,
     *,
     include_paradigms: bool | None = None,
-) -> tuple[WordlistInput, str]:
-    """Load CLDF directory, SynthPhylo solver_input/, WordlistInput JSON, or legacy JSON."""
+    selected_taxa: list[str] | None = None,
+    selected_concepts: list[str] | None = None,
+    exclude_proto_taxa: bool = True,
+) -> _MCPWordlistLoadResult:
+    """Load CLDF, SynthPhylo solver_input/, WordlistInput JSON, or legacy JSON with UI/CLI parity.
+
+    Non-SynthPhylo CLDF datasets receive the exact same cleanup as the standalone UI:
+    default proto-language auto-exclusion (when ``exclude_proto_taxa=True`` and
+    ``selected_taxa`` is omitted), stripped ``<dataset_id>:`` prefixes, unique readable
+    uppercase concept glosses, canonical ``F_<taxon>_<concept>_<k:02d>`` form IDs,
+    and full ``cldf_id_map.json`` traceability. SynthPhylo blind ``solver_input/``
+    bundles remain 100% untouched (zero-leakage verified).
+    """
     path = Path(input_path).expanduser()
     if not path.exists():
         raise FileNotFoundError(f"Input dataset path does not exist: {path}")
 
     if path.is_dir():
-        # Support passing either the bundle root containing solver_input/ OR solver_input/ directly.
         if (path / "solver_input" / "blind_manifest.json").exists():
-            bundle_root = path
-            manifest_path = path / "solver_input" / "blind_manifest.json"
+            manifest_path: Path | None = path / "solver_input" / "blind_manifest.json"
         elif (path / "blind_manifest.json").exists():
-            bundle_root = path.parent
             manifest_path = path / "blind_manifest.json"
         else:
-            bundle_root = None
             manifest_path = None
 
-        if bundle_root is not None and manifest_path is not None:
-            if include_paradigms is None:
-                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                resolved_include = bool(manifest_data.get("include_paradigms", False))
-            else:
-                resolved_include = bool(include_paradigms)
-            wl = load_synthphylo_solver_input(
-                bundle_root, include_paradigms=resolved_include
-            )
-            return wl, wl.model_dump_json(indent=2)
+        if manifest_path is not None and include_paradigms is None:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            resolved_include = bool(manifest_data.get("include_paradigms", False))
+        else:
+            resolved_include = bool(include_paradigms) if include_paradigms is not None else False
 
-        resolved_include = False if include_paradigms is None else bool(include_paradigms)
-        wl = load_cldf_wordlist_input(path, include_paradigms=resolved_include)
-        return wl, wl.model_dump_json(indent=2)
+        bundle = load_wordlist_bundle(
+            path,
+            include_paradigms=resolved_include,
+            selected_taxa=selected_taxa,
+            selected_concepts=selected_concepts,
+            exclude_proto_taxa=exclude_proto_taxa,
+        )
+        if bundle.errors or bundle.wordlist is None:
+            raise ValueError("; ".join(bundle.errors) or f"Failed to load dataset from {path}")
+        wl = bundle.wordlist
+        return _MCPWordlistLoadResult(
+            wordlist=wl,
+            raw_text=wl.model_dump_json(indent=2),
+            kind=bundle.kind,
+            is_synthphylo=bundle.is_synthphylo,
+            needs_subsetting=bundle.needs_subsetting,
+            auto_excluded_proto_taxa=tuple(bundle.auto_excluded_proto_taxa),
+            cldf_id_map=bundle.cldf_id_map,
+            warnings=tuple(bundle.warnings),
+        )
 
     raw_text = path.read_text(encoding="utf-8")
+    raw_wl: WordlistInput | None = None
     try:
-        wl = WordlistInput.model_validate_json(raw_text)
+        raw_wl = WordlistInput.model_validate_json(raw_text)
     except Exception:
-        if include_paradigms is True:
-            raise ValueError(
-                "include_paradigms=True cannot be enabled for legacy WorkbenchPayload JSON inputs lacking paradigms"
-            )
-        payload = WorkbenchPayload.model_validate_json(raw_text)
-        dataset = ingest_payload(payload)
-        dataset_id = (
-            next((lex.dataset_id for lex in dataset.lexicons if lex.dataset_id), None)
-            or path.stem
-        )
-        wl = lexicons_to_wordlist_input(dataset_id, dataset.lexicons)
-        return wl, raw_text
+        raw_wl = None
 
-    if include_paradigms is False and (wl.include_paradigms or wl.paradigms):
-        wl = wl.model_copy(update={"include_paradigms": False, "paradigms": ()})
-        return wl, wl.model_dump_json(indent=2)
-    if include_paradigms is True and (not wl.include_paradigms or not wl.paradigms):
-        raise ValueError(
-            "include_paradigms=True was requested, but the input WordlistInput JSON has no paradigms"
+    if raw_wl is not None:
+        if include_paradigms is None:
+            resolved_include = bool(raw_wl.include_paradigms)
+        elif include_paradigms is True and (not raw_wl.include_paradigms or not raw_wl.paradigms):
+            raise ValueError(
+                "include_paradigms=True was requested, but the input WordlistInput JSON has no paradigms"
+            )
+        else:
+            resolved_include = bool(include_paradigms)
+
+        bundle = load_wordlist_bundle(
+            path,
+            include_paradigms=resolved_include,
+            selected_taxa=selected_taxa,
+            selected_concepts=selected_concepts,
+            exclude_proto_taxa=exclude_proto_taxa,
         )
-    return wl, raw_text
+        if bundle.errors or bundle.wordlist is None:
+            raise ValueError("; ".join(bundle.errors) or f"Failed to load WordlistInput from {path}")
+        wl = bundle.wordlist
+        return _MCPWordlistLoadResult(
+            wordlist=wl,
+            raw_text=wl.model_dump_json(indent=2),
+            kind=bundle.kind,
+            is_synthphylo=bundle.is_synthphylo,
+            needs_subsetting=bundle.needs_subsetting,
+            auto_excluded_proto_taxa=tuple(bundle.auto_excluded_proto_taxa),
+            cldf_id_map=bundle.cldf_id_map,
+            warnings=tuple(bundle.warnings),
+        )
+
+    # Legacy WorkbenchPayload JSON fallback
+    if include_paradigms is True:
+        raise ValueError(
+            "include_paradigms=True cannot be enabled for legacy WorkbenchPayload JSON inputs lacking paradigms"
+        )
+    payload = WorkbenchPayload.model_validate_json(raw_text)
+    dataset = ingest_payload(payload)
+    dataset_id = (
+        next((lex.dataset_id for lex in dataset.lexicons if lex.dataset_id), None)
+        or path.stem
+    )
+    wl = lexicons_to_wordlist_input(dataset_id, dataset.lexicons)
+    return _MCPWordlistLoadResult(
+        wordlist=wl,
+        raw_text=raw_text,
+        kind="wordlist_json",
+        is_synthphylo=False,
+        needs_subsetting=False,
+    )
+
+
+def load_wordlist_from_path(
+    input_path: str | Path,
+    *,
+    include_paradigms: bool | None = None,
+    selected_taxa: list[str] | None = None,
+    selected_concepts: list[str] | None = None,
+    exclude_proto_taxa: bool = True,
+) -> tuple[WordlistInput, str]:
+    """Load CLDF directory, SynthPhylo solver_input/, WordlistInput JSON, or legacy JSON."""
+    loaded = _load_wordlist_for_mcp(
+        input_path,
+        include_paradigms=include_paradigms,
+        selected_taxa=selected_taxa,
+        selected_concepts=selected_concepts,
+        exclude_proto_taxa=exclude_proto_taxa,
+    )
+    return loaded.wordlist, loaded.raw_text
 
 
 def compute_snapshot_diff(
@@ -542,6 +646,29 @@ class LoadWordlistWorkspaceArgs(BaseModel):
         default=None,
         description="Optional free-text historical-linguistics priors recorded into WordlistInput.prompt_priors.",
     )
+    selected_taxa: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional explicit subset of taxon/variety IDs to include (accepts stripped "
+            "or '<dataset>:'-prefixed IDs). Overrides default proto-language auto-exclusion "
+            "and enables fast streaming on large CLDF families."
+        ),
+    )
+    selected_concepts: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional explicit subset of concept IDs to include (accepts clean uppercase "
+            "glosses, raw numeric Concepticon IDs, Parameter_IDs, or '<dataset>:'-prefixed IDs)."
+        ),
+    )
+    exclude_proto_taxa: bool = Field(
+        default=True,
+        description=(
+            "Automatically exclude detected proto-languages / historical varieties "
+            "(e.g. ProtoAztecan) on non-SynthPhylo datasets when selected_taxa is omitted "
+            "and at least 2 modern varieties remain. Set False to include them."
+        ),
+    )
 
 
 class ExportSubmissionArgs(BaseModel):
@@ -714,9 +841,11 @@ class WorkspaceSessionManager:
                 title="Load Wordlist Workspace",
                 description=(
                     "Load a CLDF directory, SynthPhylo solver_input/ bundle, WordlistInput JSON, "
-                    "or v4.0 checkpoint.json into a live FamilyWorkspace session, binding "
-                    "workspace_events.jsonl and atomic checkpoint.json persistence and opening "
-                    "the Phylogeny Tree side pane. Pass {} to inspect the currently loaded session."
+                    "or v4.0 checkpoint.json into a live FamilyWorkspace session with full harness "
+                    "Turn-1 parity (CLDF prefix stripping, readable glosses, canonical form_ids, "
+                    "default proto-language exclusion, and verbatim [LEXICON_PROFILE]/[FORMS_GRID] "
+                    "return), binding workspace_events.jsonl and atomic checkpoint.json persistence "
+                    "and opening the Phylogeny Tree side pane. Pass {} to inspect the currently loaded session."
                 ),
                 input_schema=LoadWordlistWorkspaceArgs.model_json_schema(),
                 _meta=dict(AUX_PANE_TOOL_META),
@@ -1082,12 +1211,27 @@ class WorkspaceSessionManager:
                 )
                 self._persist_checkpoint_and_status(session)
                 resumed = True
+                auto_excluded_proto_taxa: list[str] = []
+                load_warnings: list[str] = []
+                existing_wl_file = run_dir / "input_wordlist.json"
+                input_wordlist_path: str | None = (
+                    str(existing_wl_file) if existing_wl_file.is_file() else None
+                )
+                existing_id_map_file = run_dir / "cldf_id_map.json"
+                cldf_id_map_path: str | None = (
+                    str(existing_id_map_file) if existing_id_map_file.is_file() else None
+                )
             else:
                 assert resolved_input is not None
-                wordlist_input, raw_text = load_wordlist_from_path(
+                loaded = _load_wordlist_for_mcp(
                     resolved_input,
                     include_paradigms=args.include_paradigms,
+                    selected_taxa=args.selected_taxa,
+                    selected_concepts=args.selected_concepts,
+                    exclude_proto_taxa=args.exclude_proto_taxa,
                 )
+                wordlist_input = loaded.wordlist
+                raw_text = loaded.raw_text
                 updates: dict[str, Any] = {}
                 if args.initial_tree_newick is not None:
                     base_priors = wordlist_input.partial_priors or PartialStructuredPriors()
@@ -1118,6 +1262,29 @@ class WorkspaceSessionManager:
                 events_path = run_dir / "workspace_events.jsonl"
                 checkpoint_path = run_dir / "checkpoint.json"
 
+                is_non_synthphylo_cldf = loaded.kind == "cldf" and not loaded.is_synthphylo
+                needs_materialization = bool(
+                    is_non_synthphylo_cldf
+                    or loaded.needs_subsetting
+                    or bool(loaded.auto_excluded_proto_taxa)
+                    or args.selected_taxa
+                    or args.selected_concepts
+                    or bool(updates)
+                )
+                input_wordlist_path = None
+                cldf_id_map_path = None
+                if needs_materialization:
+                    wl_out_path = run_dir / "input_wordlist.json"
+                    wl_out_path.write_text(
+                        wordlist_input.model_dump_json(indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    input_wordlist_path = str(wl_out_path)
+                if is_non_synthphylo_cldf and loaded.cldf_id_map is not None:
+                    id_map_out_path = run_dir / "cldf_id_map.json"
+                    _atomic_write_json(id_map_out_path, loaded.cldf_id_map)
+                    cldf_id_map_path = str(id_map_out_path)
+
                 event_bus = WorkspaceEventBus(jsonl_path=events_path)
                 workspace = FamilyWorkspace(
                     wordlist_input,
@@ -1146,6 +1313,9 @@ class WorkspaceSessionManager:
                 )
                 self.session = session
 
+                auto_excluded_proto_taxa = list(loaded.auto_excluded_proto_taxa)
+                load_warnings = list(loaded.warnings)
+
                 workspace.emit_event(
                     "session_started",
                     tool_name="load_wordlist_workspace",
@@ -1163,6 +1333,8 @@ class WorkspaceSessionManager:
                         "concept_count": len(wordlist_input.concept_ids),
                         "form_count": len(wordlist_input.forms),
                         "include_paradigms": bool(wordlist_input.include_paradigms),
+                        "auto_excluded_proto_taxa": auto_excluded_proto_taxa,
+                        "cldf_cleaned": is_non_synthphylo_cldf,
                         "source": "antigravity_mcp",
                     },
                 )
@@ -1181,14 +1353,19 @@ class WorkspaceSessionManager:
         ws = self.session.workspace
         wl = ws.wordlist_input
         board = ws.render_working_board()
-        profile_text = _build_lexicon_profile_section(wl)
+        initial_user_message = _render_mcp_initial_user_message(ws)
+        excluded_note = (
+            f", auto_excluded_proto_taxa={auto_excluded_proto_taxa}"
+            if auto_excluded_proto_taxa
+            else ""
+        )
         summary_msg = (
             f"{'Resumed' if resumed else 'Loaded'} workspace {ws.dataset_id!r} "
             f"(session_id={self.session.session_id}, rev={ws.rev}, "
             f"{len(wl.taxa)} taxa, {len(wl.concept_ids)} concepts, {len(wl.forms)} forms, "
-            f"paradigms={wl.include_paradigms})."
+            f"paradigms={wl.include_paradigms}{excluded_note})."
         )
-        result_payload = {
+        result_payload: dict[str, Any] = {
             "ok": True,
             "loaded": True,
             "resumed": resumed,
@@ -1200,19 +1377,31 @@ class WorkspaceSessionManager:
             "rev": ws.rev,
             "finalized": bool(self.session.context.finalized),
             "taxon_ids": list(wl.taxon_ids),
+            "auto_excluded_proto_taxa": auto_excluded_proto_taxa,
             "concept_count": len(wl.concept_ids),
             "form_count": len(wl.forms),
             "include_paradigms": bool(wl.include_paradigms),
-            "lexicon_profile": profile_text,
+            "initial_user_message_included": True,
             "working_board": board.model_dump(mode="json"),
             "summary": summary_msg,
         }
+        if input_wordlist_path is not None:
+            result_payload["input_wordlist_path"] = input_wordlist_path
+        if cldf_id_map_path is not None:
+            result_payload["cldf_id_map_path"] = cldf_id_map_path
+        if load_warnings:
+            result_payload["warnings"] = load_warnings
+
         return types.CallToolResult(
             content=[
                 types.TextContent(
                     type="text",
                     text=json.dumps(result_payload, ensure_ascii=False),
-                )
+                ),
+                types.TextContent(
+                    type="text",
+                    text=initial_user_message,
+                ),
             ],
             structured_content=self._compact_ui_envelope(
                 tool_name="load_wordlist_workspace",
@@ -1678,6 +1867,7 @@ __all__ = [
     "GetWorkspaceDiffArgs",
     "GetWorkspaceSnapshotArgs",
     "LoadWordlistWorkspaceArgs",
+    "MAX_MCP_INITIAL_MESSAGE_BYTES",
     "MCP_APP_MIME_TYPE",
     "SERVER_NAME",
     "SERVER_VERSION",

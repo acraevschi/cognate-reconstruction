@@ -11,6 +11,9 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
+from cognate_reconstruction.agent.family_orchestrator import (
+    build_initial_family_user_message,
+)
 from cognate_reconstruction.agent.tools.workspace_tools import (
     default_workspace_tool_registry,
 )
@@ -19,11 +22,13 @@ from cognate_reconstruction.mcp_server import (
     APP_ONLY_TOOL_META,
     AUX_PANE_TOOL_META,
     ENV_MCP_APP_HTML,
+    MAX_MCP_INITIAL_MESSAGE_BYTES,
     MCP_APP_MIME_TYPE,
     UI_RESOURCE_META,
     UI_RESOURCE_URI,
     WORKSPACE_MUTATING_UI_TOOLS,
     WorkspaceSessionManager,
+    _render_mcp_initial_user_message,
     create_mcp_server,
 )
 from cognate_reconstruction.schemas.wordlist_input import (
@@ -701,3 +706,318 @@ def test_full_finalization_updates_checkpoint_and_status_file(tmp_path: Path) ->
     assert "Root" in proto_nodes_diffed
     assert proto_nodes_diffed["Root"]["after_status"] == "finalized"
     assert proto_nodes_diffed["Root"]["after_count"] == 12
+
+
+def _write_lexibank_like_cldf_with_proto(cldf_root: Path) -> Path:
+    """Create a Lexibank-style CLDF wordlist with ProtoMock, OldHist, and numeric Concepticon IDs."""
+    from pycldf import Wordlist
+
+    cldf_dir = cldf_root / "cldf"
+    cldf_dir.mkdir(parents=True, exist_ok=True)
+    ds = Wordlist.in_dir(cldf_dir)
+    ds.add_component("LanguageTable")
+    ds.add_component("ParameterTable")
+    ds.add_columns("LanguageTable", "historical")
+    ds.add_columns("ParameterTable", "Concepticon_ID", "Concepticon_Gloss")
+
+    taxa_rows = [
+        {"ID": "LangA", "Name": "Language A", "historical": "false"},
+        {"ID": "LangB", "Name": "Language B", "historical": "false"},
+        {"ID": "LangC", "Name": "Language C", "historical": "false"},
+        {"ID": "ProtoMock", "Name": "Proto-Mock", "historical": "false"},
+        {"ID": "OldHist", "Name": "Old Historical", "historical": "true"},
+    ]
+    concept_defs = [
+        ("948_water", "water", "948", "WATER", ["p", "a", "t", "a"]),
+        ("221_fire", "fire", "221", "FIRE", ["p", "u", "r"]),
+        ("1042_burn_tr", "burn (tr.)", "1042", "BURN", ["t", "a", "k", "a"]),
+        ("1043_burn_intr", "burn (intr.)", "1043", "BURN", ["t", "i", "k", "a"]),
+        ("111_sun", "sun", "111", "SUN", ["s", "a", "l", "a"]),
+        ("222_moon", "moon", "222", "MOON", ["m", "a", "n", "a"]),
+        ("333_star", "star", "333", "STAR", ["k", "a", "r", "a"]),
+        ("444_stone", "stone", "444", "STONE", ["p", "e", "l", "a"]),
+        ("555_tree", "tree", "555", "TREE", ["l", "o", "m", "a"]),
+        ("666_leaf", "leaf", "666", "LEAF", ["n", "a", "p", "a"]),
+        ("777_hand", "hand", "777", "HAND", ["m", "i", "t", "a"]),
+        ("888_foot", "foot", "888", "FOOT", ["p", "o", "k", "a"]),
+    ]
+    param_rows = [
+        {
+            "ID": pid,
+            "Name": name,
+            "Concepticon_ID": cc_id,
+            "Concepticon_Gloss": cc_gloss,
+        }
+        for pid, name, cc_id, cc_gloss, _ in concept_defs
+    ]
+    form_rows: list[dict[str, Any]] = []
+    idx = 0
+    for pid, _name, _cc_id, _cc_gloss, base_segs in concept_defs:
+        for trow in taxa_rows:
+            idx += 1
+            tid = trow["ID"]
+            segs = ["f" if s == "p" else s for s in base_segs] if tid == "LangA" else list(base_segs)
+            form_rows.append(
+                {
+                    "ID": f"{tid}-{pid}-{idx}",
+                    "Language_ID": tid,
+                    "Parameter_ID": pid,
+                    "Value": "".join(segs),
+                    "Form": "".join(segs),
+                    "Segments": segs,
+                }
+            )
+
+    ds.write(
+        LanguageTable=taxa_rows,
+        ParameterTable=param_rows,
+        FormTable=form_rows,
+    )
+    return cldf_root
+
+
+def test_cldf_turn1_parity_proto_exclusion_canonical_ids_and_overrides(tmp_path: Path) -> None:
+    """load_wordlist_workspace applies UI CLDF cleanup and returns verbatim Turn-1 [FORMS_GRID]."""
+    import re
+
+    cldf_dir = _write_lexibank_like_cldf_with_proto(tmp_path / "mocklex")
+    runs_dir = tmp_path / "runs_cldf_parity"
+    mgr = WorkspaceSessionManager(
+        status_file=tmp_path / "status_cldf_parity.json",
+        default_runs_dir=runs_dir,
+        workspace_root=tmp_path,
+    )
+
+    # 1. Default load: auto-excludes ProtoMock & OldHist, strips prefixes, maps numeric glosses,
+    # canonicalizes form_ids, writes input_wordlist.json + cldf_id_map.json, and returns Turn-1 msg.
+    res = mgr.call_tool(
+        "load_wordlist_workspace",
+        {
+            "input_path": str(cldf_dir),
+            "runs_dir": str(runs_dir),
+            "initial_prior_text": "Check labial lenition in LangA.",
+        },
+    )
+    assert not res.is_error
+    assert len(res.content) == 2
+
+    payload = json.loads(res.content[0].text)
+    initial_msg = res.content[1].text
+    assert payload["ok"] is True
+    assert payload["initial_user_message_included"] is True
+    assert set(payload["auto_excluded_proto_taxa"]) == {"ProtoMock", "OldHist"}
+    assert payload["taxon_ids"] == ["LangA", "LangB", "LangC"]
+    assert not any(":" in tid for tid in payload["taxon_ids"])
+
+    # Exact 1-to-1 Turn-1 parity with build_initial_family_user_message(workspace)
+    assert mgr.session is not None
+    ws = mgr.session.workspace
+    expected_msg = build_initial_family_user_message(ws)
+    assert initial_msg == expected_msg
+    assert "[LEXICON_PROFILE]" in initial_msg
+    assert "[FORMS_GRID]" in initial_msg
+    assert "[INITIAL_LINGUIST_PRIORS source=antigravity_mcp]" in initial_msg
+    assert "Check labial lenition in LangA." in initial_msg
+
+    # Readable unique concept glosses + disambiguated collisions
+    assert {
+        "WATER",
+        "FIRE",
+        "BURN_1042",
+        "BURN_1043",
+        "SUN",
+        "MOON",
+        "STAR",
+        "STONE",
+        "TREE",
+        "LEAF",
+        "HAND",
+        "FOOT",
+    } == set(ws.wordlist_input.concept_ids)
+    # All form_ids canonical -> ZERO inline [form_id] tags in [FORMS_GRID]
+    for f in ws.wordlist_input.forms:
+        assert re.match(rf"^F_{re.escape(f.taxon_id)}_{re.escape(f.concept_id)}_\d\d$", f.form_id)
+    grid_section = initial_msg.split("[FORMS_GRID]", 1)[1].split("[INITIAL_LINGUIST_PRIORS", 1)[0]
+    assert not re.search(r"\[[^\]]+\]\s*=", grid_section)
+
+    # Materialized artifacts written inside run_dir
+    run_dir = Path(payload["run_dir"])
+    assert Path(payload["input_wordlist_path"]) == run_dir / "input_wordlist.json"
+    assert Path(payload["cldf_id_map_path"]) == run_dir / "cldf_id_map.json"
+    assert (run_dir / "input_wordlist.json").is_file()
+    id_map = json.loads((run_dir / "cldf_id_map.json").read_text(encoding="utf-8"))
+    assert id_map["dataset_id"] == "mocklex"
+    assert id_map["concepts"]["WATER"] == "948"
+    assert id_map["concepts"]["BURN_1042"] == "1042"
+    assert id_map["concepts"]["BURN_1043"] == "1043"
+    assert len(id_map["forms"]) == len(ws.wordlist_input.forms)
+
+    # Total serialized CallToolResult well under Antigravity's 1 MiB trajectory cap
+    total_bytes = sum(len(c.text.encode("utf-8")) for c in res.content)
+    assert total_bytes < 1_048_576
+    assert len(json.dumps(res.structured_content).encode("utf-8")) < 16_384
+
+    # 2. exclude_proto_taxa=False keeps ProtoMock & OldHist
+    res_all = mgr.call_tool(
+        "load_wordlist_workspace",
+        {
+            "input_path": str(cldf_dir),
+            "runs_dir": str(runs_dir),
+            "exclude_proto_taxa": False,
+        },
+    )
+    assert not res_all.is_error
+    payload_all = json.loads(res_all.content[0].text)
+    assert payload_all["auto_excluded_proto_taxa"] == []
+    assert set(payload_all["taxon_ids"]) == {
+        "LangA",
+        "LangB",
+        "LangC",
+        "ProtoMock",
+        "OldHist",
+    }
+
+    # 3. Explicit selected_taxa & selected_concepts (accepting both numeric IDs and clean glosses)
+    res_sub = mgr.call_tool(
+        "load_wordlist_workspace",
+        {
+            "input_path": str(cldf_dir),
+            "runs_dir": str(runs_dir),
+            "selected_taxa": ["LangA", "ProtoMock"],
+            "selected_concepts": [
+                "948",
+                "FIRE",
+                "1042",
+                "BURN_1043",
+                "SUN",
+                "MOON",
+                "STAR",
+                "STONE",
+                "TREE",
+                "LEAF",
+            ],
+        },
+    )
+    assert not res_sub.is_error
+    payload_sub = json.loads(res_sub.content[0].text)
+    assert payload_sub["auto_excluded_proto_taxa"] == []
+    assert payload_sub["taxon_ids"] == ["LangA", "ProtoMock"]
+    assert payload_sub["concept_count"] == 10
+    assert {"WATER", "FIRE", "BURN_1042", "BURN_1043"}.issubset(
+        set(mgr.session.workspace.wordlist_input.concept_ids)
+    )
+    assert "HAND" not in mgr.session.workspace.wordlist_input.concept_ids
+
+
+def test_synthphylo_blind_bundle_stays_untouched_with_turn1_grid(tmp_path: Path) -> None:
+    """SynthPhylo blind solver_input/ preserves opaque IDs, writes NO cldf_id_map, returns [FORMS_GRID]."""
+    bundle_root = _write_synthphylo_solver_input(tmp_path)
+    runs_dir = tmp_path / "runs_sp_parity"
+    mgr = WorkspaceSessionManager(
+        status_file=tmp_path / "status_sp_parity.json",
+        default_runs_dir=runs_dir,
+        workspace_root=tmp_path,
+    )
+    res = mgr.call_tool(
+        "load_wordlist_workspace",
+        {"input_path": str(bundle_root), "runs_dir": str(runs_dir)},
+    )
+    assert not res.is_error
+    assert len(res.content) == 2
+
+    payload = json.loads(res.content[0].text)
+    initial_msg = res.content[1].text
+    assert payload["auto_excluded_proto_taxa"] == []
+    assert "cldf_id_map_path" not in payload
+    run_dir = Path(payload["run_dir"])
+    assert not (run_dir / "cldf_id_map.json").exists()
+
+    assert mgr.session is not None
+    ws = mgr.session.workspace
+    assert ws.wordlist_input.taxon_ids == ("L01", "L02", "L03", "L04")
+    assert ws.wordlist_input.concept_ids[0] == "CONCEPT_001"
+    assert initial_msg == build_initial_family_user_message(ws)
+    assert "[FORMS_GRID]" in initial_msg
+    assert "CONCEPT_001:" in initial_msg
+
+
+def test_mcp_initial_message_byte_cap_spills_cleanly(tmp_path: Path) -> None:
+    """Byte-cap guard shrinks inline lexicon token budget cleanly to [FORMS_GRID_OVERFLOW]."""
+    wl_path = _write_wordlist_json(tmp_path)
+    mgr = WorkspaceSessionManager(
+        status_file=tmp_path / "status_cap.json",
+        default_runs_dir=tmp_path / "runs_cap",
+        workspace_root=tmp_path,
+    )
+    res = mgr.call_tool(
+        "load_wordlist_workspace",
+        {"input_path": str(wl_path), "runs_dir": str(tmp_path / "runs_cap")},
+    )
+    assert not res.is_error
+    assert mgr.session is not None
+    ws = mgr.session.workspace
+
+    # Normal call fits well within MAX_MCP_INITIAL_MESSAGE_BYTES
+    assert len(res.content[1].text.encode("utf-8")) < MAX_MCP_INITIAL_MESSAGE_BYTES
+
+    # Tight synthetic cap triggers clean [FORMS_GRID_OVERFLOW: ...] spilling without crashing
+    tight_msg = _render_mcp_initial_user_message(ws, max_bytes=1200)
+    assert "[FORMS_GRID]" in tight_msg
+    assert "[FORMS_GRID_OVERFLOW:" in tight_msg or len(tight_msg.encode("utf-8")) <= 1200
+
+
+def test_real_davletshinaztecan_mcp_parity_readonly(tmp_path: Path) -> None:
+    """Read-only integration test against real Lexibank davletshinaztecan (when present)."""
+    import re
+
+    real_ds = Path("/Users/acraev/Work/cognate-reconstruction/data/lexibank/davletshinaztecan")
+    if not real_ds.is_dir():
+        pytest.skip("Real Lexibank davletshinaztecan dataset not present on disk")
+
+    runs_dir = tmp_path / "runs_aztecan"
+    mgr = WorkspaceSessionManager(
+        status_file=tmp_path / "status_aztecan.json",
+        default_runs_dir=runs_dir,
+        workspace_root=tmp_path,
+    )
+    res = mgr.call_tool(
+        "load_wordlist_workspace",
+        {"input_path": str(real_ds), "runs_dir": str(runs_dir)},
+    )
+    assert not res.is_error
+    assert len(res.content) == 2
+
+    payload = json.loads(res.content[0].text)
+    initial_msg = res.content[1].text
+    assert payload["auto_excluded_proto_taxa"] == ["ProtoAztecan"]
+    assert len(payload["taxon_ids"]) == 8
+    assert "ProtoAztecan" not in payload["taxon_ids"]
+    assert not any(tid.startswith("davletshinaztecan:") for tid in payload["taxon_ids"])
+
+    assert mgr.session is not None
+    ws = mgr.session.workspace
+    assert {"ALL", "ASH", "GOOD"}.issubset(set(ws.wordlist_input.concept_ids))
+    assert initial_msg == build_initial_family_user_message(ws)
+    assert "[FORMS_GRID]" in initial_msg
+    # Zero inline [form_id] tags
+    grid_section = initial_msg.split("[FORMS_GRID]", 1)[1]
+    assert not re.search(r"\[[^\]]+\]\s*=", grid_section)
+    # Comfortably under Antigravity's 1 MiB CallToolResult cap
+    total_bytes = sum(len(c.text.encode("utf-8")) for c in res.content)
+    assert total_bytes < 250_000
+    assert Path(payload["cldf_id_map_path"]).is_file()
+
+    # Overriding exclude_proto_taxa=False restores all 9 taxa including ProtoAztecan
+    res_9 = mgr.call_tool(
+        "load_wordlist_workspace",
+        {
+            "input_path": str(real_ds),
+            "runs_dir": str(runs_dir),
+            "exclude_proto_taxa": False,
+        },
+    )
+    assert not res_9.is_error
+    payload_9 = json.loads(res_9.content[0].text)
+    assert payload_9["auto_excluded_proto_taxa"] == []
+    assert len(payload_9["taxon_ids"]) == 9
+    assert "ProtoAztecan" in payload_9["taxon_ids"]

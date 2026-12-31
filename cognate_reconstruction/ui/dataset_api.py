@@ -1570,6 +1570,7 @@ def _load_wordlist_bundle(
     selected_concepts: Sequence[str] | None = None,
     top_k_concepts: int | None = None,
     partial_priors: Mapping[str, Any] | None = None,
+    exclude_proto_taxa: bool = True,
 ) -> _LoadedWordlistBundle:
     """Load, proto-filter, subset, canonicalize (non-SynthPhylo CLDF), and validate a dataset."""
     warnings: list[str] = []
@@ -1883,7 +1884,7 @@ def _load_wordlist_bundle(
             valid_taxa=valid_taxa_set,
             raw_lang_to_clean=raw_lang_to_clean,
         )
-    elif not is_synthphylo:
+    elif exclude_proto_taxa and not is_synthphylo:
         proto_taxa = [
             t.taxon_id
             for t in taxa_list
@@ -2813,8 +2814,36 @@ def materialize_run_input_wordlist(
     return out_path
 
 
+LoadedWordlistBundle = _LoadedWordlistBundle
+
+
+def load_wordlist_bundle(
+    dataset_path: Path,
+    *,
+    include_paradigms: bool = False,
+    paradigms_path: Path | None = None,
+    selected_taxa: Sequence[str] | None = None,
+    selected_concepts: Sequence[str] | None = None,
+    top_k_concepts: int | None = None,
+    partial_priors: Mapping[str, Any] | None = None,
+    exclude_proto_taxa: bool = True,
+) -> LoadedWordlistBundle:
+    """Load, optionally proto-filter/subset, canonicalize (non-SynthPhylo CLDF), and validate a dataset."""
+    return _load_wordlist_bundle(
+        dataset_path,
+        include_paradigms=include_paradigms,
+        paradigms_path=paradigms_path,
+        selected_taxa=selected_taxa,
+        selected_concepts=selected_concepts,
+        top_k_concepts=top_k_concepts,
+        partial_priors=partial_priors,
+        exclude_proto_taxa=exclude_proto_taxa,
+    )
+
+
 __all__ = [
     "FORBIDDEN_PARADIGM_COLUMNS",
+    "LoadedWordlistBundle",
     "PathNotAllowedError",
     "REQUIRED_PARADIGM_COLUMNS",
     "convert_custom_dataset_preview",
@@ -2822,6 +2851,7 @@ __all__ = [
     "inspect_dataset",
     "list_local_datasets",
     "load_and_validate_paradigms_csv",
+    "load_wordlist_bundle",
     "load_wordlist_with_options",
     "materialize_run_input_wordlist",
     "resolve_allowed_path",
