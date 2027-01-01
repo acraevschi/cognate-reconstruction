@@ -875,7 +875,16 @@ class FamilyWorkspace:
 
         added_nodes = tuple(sorted(set(candidate.nodes) - set(prev_snapshot.nodes)))
         removed_nodes = tuple(sorted(set(prev_snapshot.nodes) - set(candidate.nodes)))
-        topology_changed = candidate.nodes != prev_snapshot.nodes
+        topology_changed = (
+            {
+                nid: (node.parent_id, node.children, node.is_leaf)
+                for nid, node in candidate.nodes.items()
+            }
+            != {
+                nid: (node.parent_id, node.children, node.is_leaf)
+                for nid, node in prev_snapshot.nodes.items()
+            }
+        )
         updated_edges = tuple(
             sorted(
                 edge

@@ -1665,7 +1665,7 @@ def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_Me
 
             # Partition common_taxa into taxa where pa == pb (merged) vs pa != pb (distinguished)
             merged_by_val: dict[str, set[str]] = defaultdict(set)
-            distinguished_taxa: set[str] = set()
+            raw_distinguished: dict[str, tuple[str, str]] = {}
             distinguished_pairs: Counter[tuple[str, str]] = Counter()
             for tid in sorted(common_taxa):
                 ra = pa.reflexes[tid]
@@ -1675,21 +1675,50 @@ def _detect_merger_pairs(patterns: Sequence[_CorrespondencePattern]) -> list[_Me
                 if ra == rb:
                     merged_by_val[ra].add(tid)
                 else:
-                    distinguished_taxa.add(tid)
+                    raw_distinguished[tid] = (ra, rb)
                     distinguished_pairs[(ra, rb)] += 1
 
-            if not merged_by_val or not distinguished_taxa:
+            if not merged_by_val or not raw_distinguished:
                 continue
 
             # Pick dominant merged reflex value
             merged_reflex, merged_taxa = max(
                 merged_by_val.items(), key=lambda kv: (len(kv[1]), kv[0])
             )
-            if not merged_taxa or not distinguished_taxa:
+            if not merged_taxa:
                 continue
 
-            # Ensure all merged_taxa truly have merged_reflex and distinguished_taxa keep a consistent contrast
-            (d_ra, d_rb), _ = distinguished_pairs.most_common(1)[0]
+            # Pick dominant contrast (d_ra, d_rb) deterministically. When a single
+            # asymmetric reflex pair (d_ra, d_rb) is genuinely shared by >= 2 taxa and
+            # its polarity strictly outnumbers the swapped polarity, exclude ONLY the
+            # minority swapped-polarity taxa (e.g. a single taxon with ('t', 'r') inside
+            # a 3-taxon ('tɬ', 't') -> 't' contrast), while preserving (False, False)
+            # shifted-reflex outgroups that keep the contrast and leaving 1-each
+            # scattered pairs untouched.
+            (d_ra, d_rb), dom_pair_count = min(
+                distinguished_pairs.items(), key=lambda kv: (-kv[1], kv[0])
+            )
+            polarity_counts: Counter[tuple[bool, bool]] = Counter(
+                (ra == merged_reflex, rb == merged_reflex)
+                for ra, rb in raw_distinguished.values()
+            )
+            dom_polarity = (d_ra == merged_reflex, d_rb == merged_reflex)
+            swapped_polarity = (not dom_polarity[0], not dom_polarity[1])
+            if (
+                dom_pair_count >= 2
+                and dom_polarity[0] != dom_polarity[1]
+                and polarity_counts[dom_polarity] > polarity_counts.get(swapped_polarity, 0)
+                and polarity_counts.get(swapped_polarity, 0) > 0
+            ):
+                distinguished_taxa = {
+                    tid
+                    for tid, (ra, rb) in raw_distinguished.items()
+                    if (ra == merged_reflex, rb == merged_reflex) != swapped_polarity
+                }
+            else:
+                distinguished_taxa = set(raw_distinguished.keys())
+            if not distinguished_taxa:
+                continue
             # Confirm it is a true 2-to-1 merger (at least one of d_ra, d_rb or both map onto merged_reflex)
             dedup_key = (
                 frozenset(merged_taxa),
@@ -5514,13 +5543,70 @@ def diagnose_root_asymmetries(
             else:
                 lone_survivor_vowel_types[solo_t].update(lt["deleted_segments"])
 
-    scored_candidates: list[dict[str, Any]] = []
-    for cand in candidates:
-        # Contract unary nodes (e.g. Former_Root pass-throughs) on THIS candidate-rooted tree
-        # so u_lca and monophyly checks operate on the true candidate topology.
-        c_children, c_root, leaves_under = _contract_candidate_tree(
-            cand.oriented_children, cand.root_key
+    def _count_dollo_transitions(
+        c_children: Mapping[str, tuple[str, ...]],
+        c_root: str,
+        leaves_under: Mapping[str, frozenset[str]],
+        derived_taxa: frozenset[str],
+        ancestral_taxa: frozenset[str],
+    ) -> int:
+        """Return exact Dollo irreversible 1->0 transition count on a candidate rooted tree.
+
+        Under irreversible loss/merger (1 -> 0 allowed; unconditioned split/epenthesis
+        0 -> 1 forbidden), every ancestor of an ``ancestral_taxa`` leaf must remain in
+        state 1, so the minimum number of 1 -> 0 events equals the number of maximal
+        subtrees containing >= 1 leaf of ``derived_taxa`` and 0 leaves of ``ancestral_taxa``.
+        """
+        transitions = 0
+
+        def _dfs(u: str) -> None:
+            nonlocal transitions
+            u_leaves = leaves_under.get(u, frozenset())
+            if not (u_leaves & derived_taxa):
+                return
+            if not (u_leaves & ancestral_taxa):
+                transitions += 1
+                return
+            for k in c_children.get(u, ()):
+                _dfs(k)
+
+        _dfs(c_root)
+        return transitions
+
+    # Contract unary nodes (e.g. Former_Root pass-throughs) once per candidate tree so
+    # u_lca, monophyly checks, and exact Dollo-excess baselines share one canonical tree.
+    contracted_candidates = [
+        _contract_candidate_tree(cand.oriented_children, cand.root_key)
+        for cand in candidates
+    ]
+    min_dollo_by_merger: list[int] = [
+        min(
+            (
+                _count_dollo_transitions(
+                    cc, cr, lu, m.merged_taxa, m.distinguishing_taxa
+                )
+                for cc, cr, lu in contracted_candidates
+            ),
+            default=0,
         )
+        for m in mergers
+    ]
+    min_dollo_by_lost_trigger: list[int] = [
+        min(
+            (
+                _count_dollo_transitions(
+                    cc, cr, lu, lt["deleted_taxa"], lt["preserved_taxa"]
+                )
+                for cc, cr, lu in contracted_candidates
+            ),
+            default=0,
+        )
+        for lt in lost_triggers
+    ]
+
+    scored_candidates: list[dict[str, Any]] = []
+    for cand_idx, cand in enumerate(candidates):
+        c_children, c_root, leaves_under = contracted_candidates[cand_idx]
         all_tree_leaves = leaves_under.get(c_root, frozenset())
 
         def _find_lca(target_taxa: frozenset[str]) -> str:
@@ -5549,7 +5635,7 @@ def diagnose_root_asymmetries(
         polarized_mergers: list[str] = []
         merger_score = 0.0
 
-        for m in mergers:
+        for m_idx, m in enumerate(mergers):
             u_lca = _find_lca(m.merged_taxa | m.distinguishing_taxa)
             u_parts = _partitions_at_lca(u_lca)
             subtrees_with_merged = [
@@ -5570,6 +5656,15 @@ def diagnose_root_asymmetries(
                     # Statistically significant conditioned split (p_bonf < 0.02, TVD >= 0.65):
                     # suppress impossible_splits veto so a private conditioned sound law does
                     # not force an impossible unconditioned 1-to-2 split penalty.
+                    continue
+                # Dollo-excess guard: if a polyphyletic parallel merger requires the exact
+                # same minimum number of independent mergers across EVERY rooting of this
+                # unrooted tree (excess == 0), this rooting adds zero extra mergers and does
+                # not force an impossible unconditioned split.
+                cand_dollo = _count_dollo_transitions(
+                    c_children, c_root, leaves_under, m.merged_taxa, m.distinguishing_taxa
+                )
+                if cand_dollo <= min_dollo_by_merger[m_idx]:
                     continue
                 # Merged taxa span >= 2 branches at u_lca while distinguishing taxa sit inside ONE branch ->
                 # forces an IMPOSSIBLE unconditioned 1-to-2 split!
@@ -5609,7 +5704,7 @@ def diagnose_root_asymmetries(
         # 2. Lost-Trigger / Counterbleeding Asymmetry (with matching u_lca & monophyly guard)
         lost_trigger_violations: list[str] = []
         lost_trigger_score = 0.0
-        for lt in lost_triggers:
+        for lt_idx, lt in enumerate(lost_triggers):
             if lt.get("paragoge_apocope_symmetric", False):
                 # Single-taxon uniform word-edge vowel ([V, None, ...]) is equally explained
                 # by single-branch paragoge/prothesis (Ø > V / C _ #) vs multi-branch apocope.
@@ -5633,6 +5728,11 @@ def diagnose_root_asymmetries(
                     solo_t = next(iter(remaining_non_para_pres))
                     if len(lone_survivor_vowel_types.get(solo_t, ())) < 2:
                         continue
+                lt_dollo = _count_dollo_transitions(
+                    c_children, c_root, leaves_under, lt_del, lt_pres
+                )
+                if lt_dollo <= min_dollo_by_lost_trigger[lt_idx]:
+                    continue
                 lost_trigger_score -= 8.0 * lt_w
                 lost_trigger_violations.append(
                     f"Rooting splits trigger-deleted taxa {sorted(lt_del)} across root, "
@@ -5739,6 +5839,8 @@ def diagnose_root_asymmetries(
             item["candidate_id"],
         )
     )
+    for rank_idx, cand_item in enumerate(scored_candidates, start=1):
+        cand_item["rank"] = rank_idx
 
     # Determine honest root ambiguity: top candidate ties another equal-impossible-split
     # candidate closely; when differential merger + lost-trigger signal is negligible, scale
@@ -5774,6 +5876,30 @@ def diagnose_root_asymmetries(
                 break
     elif len(scored_candidates) == 1:
         is_root_ambiguous = len(mergers) == 0 and len(lost_triggers) == 0
+
+    if max_candidates <= 0:
+        returned_candidates: list[dict[str, Any]] = []
+    elif len(scored_candidates) <= max_candidates:
+        returned_candidates = list(scored_candidates)
+    else:
+        returned_candidates = list(scored_candidates[:max_candidates])
+        if not any(c.get("is_current_root") for c in returned_candidates):
+            current_root_cand = next(
+                (
+                    c
+                    for c in scored_candidates[max_candidates:]
+                    if c.get("is_current_root")
+                ),
+                None,
+            )
+            if current_root_cand is not None:
+                if max_candidates == 1:
+                    returned_candidates = [scored_candidates[0], current_root_cand]
+                else:
+                    returned_candidates = [
+                        *scored_candidates[: max_candidates - 1],
+                        current_root_cand,
+                    ]
 
     return {
         "rev": snap.rev,
@@ -5811,7 +5937,7 @@ def diagnose_root_asymmetries(
         "branch_rule_merger_hints": branch_merger_notes,
         "is_root_ambiguous": is_root_ambiguous,
         "ambiguity_reason": ambiguity_reason,
-        "ranked_candidates": scored_candidates[:max_candidates],
+        "ranked_candidates": returned_candidates,
         "total_candidates_evaluated": len(scored_candidates),
     }
 

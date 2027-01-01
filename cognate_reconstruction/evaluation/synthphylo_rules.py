@@ -1113,8 +1113,12 @@ def _resolve_branch_tone_inventory(
     return None
 
 
-_DETERMINISTIC_STRESS_POLICIES: frozenset[str] = frozenset(
+_BASE_DETERMINISTIC_STRESS_POLICIES: frozenset[str] = frozenset(
     {"initial", "penultimate", "final", "weight_sensitive"}
+)
+_DETERMINISTIC_STRESS_POLICIES: frozenset[str] = (
+    _BASE_DETERMINISTIC_STRESS_POLICIES
+    | frozenset(f"{p}_polysyllabic" for p in _BASE_DETERMINISTIC_STRESS_POLICIES)
 )
 _SYLLABLE_GRAMMAR_DETAIL_KEYS: frozenset[str] = frozenset(
     {

@@ -48,6 +48,10 @@ from cognate_reconstruction.forward.synthesizer import (
 from cognate_reconstruction.phonology.conservatism import (
     compute_child_conservatism_reports,
 )
+from cognate_reconstruction.phonology.features import (
+    STRESS_MARKS,
+    is_vowel_segment,
+)
 from cognate_reconstruction.phonology.prosody import (
     DEFAULT_SYLLABLE_GRAMMAR,
     SyllableGrammar,
@@ -190,6 +194,7 @@ class RealRunSubstanceV2Report(WorkbenchModel):
     downgraded_post_repair_count: int = Field(default=0, ge=0)
     zero_improvement_downgraded_edges: tuple[str, ...] = ()
     regressed_downgraded_edges: tuple[str, ...] = ()
+    e2e_bled_crossed_edges: tuple[str, ...] = ()
     passed: bool = True
 
     def concise_advisories(self, *, max_items: int = 12) -> tuple[str, ...]:
@@ -1100,6 +1105,76 @@ def evaluate_real_run_substance_v2(
             stress_label = (
                 "Unassigned leaf stress" if child_is_leaf else "Unassigned child proto-node stress"
             )
+            mono_unmarked = 0
+            mono_total = 0
+            poly_marked = 0
+            poly_total = 0
+            if child_is_leaf:
+                for form in workspace.wordlist_input.forms:
+                    if form.taxon_id != child_id or form.witness_role == "relic_archaism":
+                        continue
+                    b_ann = snap.borrowings.get(form.form_id)
+                    if b_ann is not None and b_ann.status == "borrowed":
+                        continue
+                    segs_chk: Sequence[str] = form.segments
+                    pr_key = f"{form.taxon_id}:{form.concept_id}"
+                    if (
+                        form.origin == "llm_reconstructed"
+                        and pr_key in snap.promoted_proto_revisions
+                    ):
+                        segs_chk = snap.promoted_proto_revisions[pr_key].revised_segments
+                    elif (
+                        form.origin == "attested"
+                        and form.form_id in snap.orthography_emendations
+                    ):
+                        segs_chk = snap.orthography_emendations[form.form_id].emended_segments
+                    v_cnt = sum(1 for tok in segs_chk if is_vowel_segment(tok))
+                    if v_cnt <= 0:
+                        continue
+                    has_st = any(ch in tok for tok in segs_chk for ch in STRESS_MARKS)
+                    if v_cnt == 1:
+                        mono_total += 1
+                        if not has_st:
+                            mono_unmarked += 1
+                    else:
+                        poly_total += 1
+                        if has_st:
+                            poly_marked += 1
+
+            monosyllables_unmarked_conv = (
+                child_is_leaf
+                and mono_total >= 3
+                and (mono_unmarked / float(mono_total)) >= 0.60
+                and poly_total >= 2
+                and (poly_marked / float(poly_total)) >= 0.50
+            )
+            stress_evidence: dict[str, Any] = {
+                "evaluated_concept_count": br_res.evaluated_concept_count,
+                "stress_only_residual_count": br_res.stress_only_residual_count,
+                "raw_exact_match_rate": br_res.exact_match_rate,
+                "stress_adjusted_exact_match_rate": eff_exact_rate,
+                "stress_adjusted_mean_feature_ned": eff_mean_ned,
+                "segmental_exact_match_rate": br_res.segmental_exact_match_rate,
+                "segmental_mean_feature_ned": br_res.segmental_mean_feature_ned,
+            }
+            if monosyllables_unmarked_conv:
+                stress_evidence["monosyllables_unmarked_convention"] = True
+                stress_evidence["monosyllable_unmarked_count"] = mono_unmarked
+                stress_evidence["monosyllable_total_count"] = mono_total
+                stress_remediation = (
+                    f"Add a polysyllabic-only positional stress rule (STRESS > initial_polysyllabic | "
+                    f"penultimate_polysyllabic | final_polysyllabic | weight_sensitive_polysyllabic, "
+                    f"or e.g. 'STRESS > final / polysyllabic') on {edge_key}: {child_id!r} transcribes "
+                    f"stress on polysyllables ({poly_marked}/{poly_total}) while leaving monosyllables "
+                    f"unmarked ({mono_unmarked}/{mono_total}); otherwise no blocking defect is raised."
+                )
+            else:
+                stress_remediation = (
+                    f"Add a positional STRESS > initial | penultimate | final | weight_sensitive rule "
+                    f"(or <policy>_polysyllabic / '<policy> / polysyllabic' if monosyllables are unmarked) "
+                    f"on {edge_key} if {child_id!r} has predictable daughter-private stress; "
+                    "otherwise no blocking defect is raised."
+                )
             findings.append(
                 SubstanceV2Finding(
                     check_kind="forward_cascade_residual_mismatch",
@@ -1113,19 +1188,8 @@ def evaluate_real_run_substance_v2(
                         f"match segmentally (stress_adjusted_exact_match_rate={eff_exact_rate:.3f}) and differ "
                         f"only because parent {parent_id!r} carries no stress and no stress-assignment rule ran."
                     ),
-                    evidence={
-                        "evaluated_concept_count": br_res.evaluated_concept_count,
-                        "stress_only_residual_count": br_res.stress_only_residual_count,
-                        "raw_exact_match_rate": br_res.exact_match_rate,
-                        "stress_adjusted_exact_match_rate": eff_exact_rate,
-                        "stress_adjusted_mean_feature_ned": eff_mean_ned,
-                        "segmental_exact_match_rate": br_res.segmental_exact_match_rate,
-                        "segmental_mean_feature_ned": br_res.segmental_mean_feature_ned,
-                    },
-                    remediation=(
-                        f"Add a positional STRESS > ... rule on {edge_key} if {child_id!r} has "
-                        "predictable daughter-private stress; otherwise no blocking defect is raised."
-                    ),
+                    evidence=stress_evidence,
+                    remediation=stress_remediation,
                 )
             )
 

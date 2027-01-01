@@ -716,6 +716,9 @@ class FamilySessionContext:
         self.finalize_rejection_count: int = 0
         self.first_finalize_branch_exact_rates: dict[str, float] = {}
         self.first_finalize_branch_residual_counts: dict[str, int] = {}
+        self.last_finalize_branch_exact_rates: dict[str, float] = {}
+        self.last_finalize_branch_residual_counts: dict[str, int] = {}
+        self.last_finalize_e2e_bled_rule_apps: dict[str, dict[str, int]] = {}
         self.enable_ask_linguist: bool = bool(enable_ask_linguist)
         self.max_ask_linguist_calls: int = int(max_ask_linguist_calls)
         self.min_turns_between_asks: int = int(min_turns_between_asks)
@@ -2817,6 +2820,43 @@ class FamilySessionOrchestrator:
                     or {}
                 ).items()
             },
+            last_finalize_branch_exact_rates={
+                str(k): float(v)
+                for k, v in (
+                    getattr(
+                        self.session_context,
+                        "last_finalize_branch_exact_rates",
+                        None,
+                    )
+                    or {}
+                ).items()
+            },
+            last_finalize_branch_residual_counts={
+                str(k): int(v)
+                for k, v in (
+                    getattr(
+                        self.session_context,
+                        "last_finalize_branch_residual_counts",
+                        None,
+                    )
+                    or {}
+                ).items()
+            },
+            last_finalize_e2e_bled_rule_apps={
+                str(ek): {
+                    str(rid): int(cnt)
+                    for rid, cnt in rmap.items()
+                }
+                for ek, rmap in (
+                    getattr(
+                        self.session_context,
+                        "last_finalize_e2e_bled_rule_apps",
+                        None,
+                    )
+                    or {}
+                ).items()
+                if isinstance(rmap, Mapping)
+            },
             usage_totals=self._usage_totals,
         )
 
@@ -2959,6 +2999,26 @@ class FamilySessionOrchestrator:
                 getattr(session_state, "first_finalize_branch_residual_counts", None)
                 or {}
             ).items()
+        }
+        orch.session_context.last_finalize_branch_exact_rates = {
+            str(k): float(v)
+            for k, v in (
+                getattr(session_state, "last_finalize_branch_exact_rates", None) or {}
+            ).items()
+        }
+        orch.session_context.last_finalize_branch_residual_counts = {
+            str(k): int(v)
+            for k, v in (
+                getattr(session_state, "last_finalize_branch_residual_counts", None)
+                or {}
+            ).items()
+        }
+        orch.session_context.last_finalize_e2e_bled_rule_apps = {
+            str(ek): {str(rid): int(cnt) for rid, cnt in rmap.items()}
+            for ek, rmap in (
+                getattr(session_state, "last_finalize_e2e_bled_rule_apps", None) or {}
+            ).items()
+            if isinstance(rmap, Mapping)
         }
         orch.session_context.ask_linguist_calls_used = int(
             getattr(session_state, "ask_linguist_calls_used", 0)

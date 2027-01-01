@@ -142,7 +142,7 @@ _VALID_PROSODIC_ANCHORS: frozenset[str] = frozenset(
     }
 )
 
-_DETERMINISTIC_STRESS_POLICIES: frozenset[str] = frozenset(
+_BASE_DETERMINISTIC_STRESS_POLICIES: frozenset[str] = frozenset(
     {
         "initial",
         "penultimate",
@@ -150,8 +150,15 @@ _DETERMINISTIC_STRESS_POLICIES: frozenset[str] = frozenset(
         "weight_sensitive",
     }
 )
+_POLYSYLLABIC_STRESS_POLICIES: frozenset[str] = frozenset(
+    f"{p}_polysyllabic" for p in _BASE_DETERMINISTIC_STRESS_POLICIES
+)
+_DETERMINISTIC_STRESS_POLICIES: frozenset[str] = (
+    _BASE_DETERMINISTIC_STRESS_POLICIES | _POLYSYLLABIC_STRESS_POLICIES
+)
 _VALID_STRESS_POLICIES: frozenset[str] = _DETERMINISTIC_STRESS_POLICIES | frozenset({"none"})
 _ALL_STRESS_POLICIES: frozenset[str] = _VALID_STRESS_POLICIES | frozenset({"lexical"})
+_POLYSYLLABIC_ENV_ALIASES: frozenset[str] = frozenset({"polysyllabic", "@polysyllabic"})
 _STRESS_DSL_RE = re.compile(r"^\s*STRESS\s*>", re.IGNORECASE)
 _SYLLABLE_GRAMMAR_DSL_RE = re.compile(r"^\s*SYLLABLE_GRAMMAR\s*>", re.IGNORECASE)
 
@@ -1088,7 +1095,10 @@ def parse_forward_rule(
     if not lhs_raw:
         raise ValueError(f"Forward rule DSL has empty target before '>': {dsl!r}")
 
-    # Diachronic syllable-tier stress assignment / shift rules (`STRESS > initial|penultimate|final|weight_sensitive|none`)
+    # Diachronic syllable-tier stress assignment / shift rules
+    # (`STRESS > initial|penultimate|final|weight_sensitive|none`, plus polysyllabic-only
+    # variants `STRESS > <policy>_polysyllabic` or `STRESS > <policy> / polysyllabic` that
+    # leave monosyllabic words unmarked for fieldwork IPA conventions).
     if lhs_raw.upper() == "STRESS":
         if "/" in rhs_and_env:
             rhs_stress_raw, env_stress_raw = rhs_and_env.split("/", 1)
@@ -1096,14 +1106,23 @@ def parse_forward_rule(
             rhs_stress_raw, env_stress_raw = rhs_and_env, "_"
         policy = _TIER_DIRECTIVE_RE.sub("", rhs_stress_raw).strip().lower()
         env_stress_clean = _TIER_DIRECTIVE_RE.sub("", env_stress_raw).strip()
+        env_stress_lower = env_stress_clean.lower()
+        if env_stress_lower in _POLYSYLLABIC_ENV_ALIASES:
+            if policy in _BASE_DETERMINISTIC_STRESS_POLICIES:
+                policy = f"{policy}_polysyllabic"
+            elif policy not in _POLYSYLLABIC_STRESS_POLICIES:
+                raise ValueError(
+                    f"STRESS polysyllabic modifier {env_stress_clean!r} in {dsl!r} requires one of "
+                    f"{sorted(_BASE_DETERMINISTIC_STRESS_POLICIES)}, got {policy!r}"
+                )
+        elif env_stress_clean not in ("", "_"):
+            raise ValueError(
+                f"STRESS shift rule {dsl!r} does not accept segmental environment {env_stress_clean!r}"
+            )
         if policy not in _VALID_STRESS_POLICIES:
             raise ValueError(
                 f"Unsupported STRESS shift policy {policy!r} in {dsl!r}; "
                 f"expected one of {sorted(_VALID_STRESS_POLICIES)}"
-            )
-        if env_stress_clean not in ("", "_"):
-            raise ValueError(
-                f"STRESS shift rule {dsl!r} does not accept segmental environment {env_stress_clean!r}"
             )
         if prefix_op is not None and prefix_op != ForwardRuleOperation.SUBSTITUTE:
             raise ValueError(
@@ -3589,11 +3608,16 @@ class ForwardRuleEngine:
 
         - ``"lexical"`` is a safe no-op returning ``segments`` untouched.
         - ``"none"`` safely strips stress marks without assigning new stress.
+        - ``"*_polysyllabic"`` policies strip stress on monosyllabic words (< 2 total
+          syllables across domains) and apply the base policy on polysyllables (>= 2
+          syllables), matching real-world CLDF/fieldwork IPA conventions where
+          monosyllables leave stress unmarked.
         - Splits domains matching SynthPhylo ``_domain_spans_from_parts``: on ``+`` when
           ``respect_compound_boundary and grammar.compound_boundary_opaque`` (default True)
           and on ``-`` when ``not grammar.affix_boundary_transparent`` (default True).
         - Across multiple domains (compounds), assigns primary ``ˈ`` to the head domain
-          (rightmost for ``"final"``, leftmost otherwise) and secondary ``ˌ`` to the rest.
+          (rightmost for ``"final"`` / ``"final_polysyllabic"``, leftmost otherwise) and
+          secondary ``ˌ`` to the rest.
         """
         policy_norm = policy.strip().lower()
         if policy_norm == "lexical":
@@ -3602,6 +3626,10 @@ class ForwardRuleEngine:
             raise ValueError(
                 f"Unsupported stress policy {policy!r}; expected one of {sorted(_ALL_STRESS_POLICIES)}"
             )
+        polysyllabic_only = policy_norm.endswith("_polysyllabic")
+        base_policy = (
+            policy_norm[: -len("_polysyllabic")] if polysyllabic_only else policy_norm
+        )
 
         gram = syllable_grammar if syllable_grammar is not None else DEFAULT_SYLLABLE_GRAMMAR
         opaque_plus = (
@@ -3625,7 +3653,7 @@ class ForwardRuleEngine:
             domains.append((start, len(segments)))
 
         out = list(segments)
-        stressed_nuclei_in_order: list[int] = []
+        domain_syllables: list[list[Any]] = []
         for dom_lo, dom_hi in domains:
             # 1. Strip existing ˈ/ˌ from all tokens in this prosodic domain.
             for idx in range(dom_lo, dom_hi):
@@ -3634,7 +3662,7 @@ class ForwardRuleEngine:
                     if cleaned:
                         out[idx] = cleaned
 
-            if policy_norm == "none":
+            if base_policy == "none":
                 continue
 
             # 2. Syllabify transparently across any non-splitting boundaries inside the domain.
@@ -3644,6 +3672,7 @@ class ForwardRuleEngine:
                 if out[idx] not in MORPHOLOGICAL_BOUNDARY_TOKENS
             ]
             if not dom_non_boundary:
+                domain_syllables.append([])
                 continue
             syls = _syllabify_domain(
                 dom_non_boundary,
@@ -3652,15 +3681,25 @@ class ForwardRuleEngine:
                 domain_has_explicit_stress=True,
                 syllable_grammar=gram,
             )
+            domain_syllables.append(list(syls))
+
+        if base_policy == "none":
+            return tuple(out)
+
+        if polysyllabic_only and sum(len(s) for s in domain_syllables) < 2:
+            return tuple(out)
+
+        stressed_nuclei_in_order: list[int] = []
+        for syls in domain_syllables:
             num_syls = len(syls)
             if num_syls == 0:
                 continue
 
-            if policy_norm == "initial":
+            if base_policy == "initial":
                 target_syl = syls[0]
-            elif policy_norm == "final":
+            elif base_policy == "final":
                 target_syl = syls[-1]
-            elif policy_norm == "penultimate":
+            elif base_policy == "penultimate":
                 target_syl = syls[max(0, num_syls - 2)]
             else:  # weight_sensitive (matching SynthPhylo _pick_stressed_index)
                 if num_syls == 1:
@@ -3698,7 +3737,7 @@ class ForwardRuleEngine:
         if stressed_nuclei_in_order:
             primary_nuc_idx = (
                 stressed_nuclei_in_order[-1]
-                if policy_norm == "final"
+                if base_policy == "final"
                 else stressed_nuclei_in_order[0]
             )
             for nuc_idx in stressed_nuclei_in_order:

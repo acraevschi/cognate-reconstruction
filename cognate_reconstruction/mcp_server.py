@@ -16,13 +16,20 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+from collections import deque
 import hashlib
 import json
 import logging
 import os
 import re
+import selectors
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import uuid
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -87,6 +94,7 @@ DEFAULT_MCP_APP_HTML_PATH = (
     Path(__file__).resolve().parent / "mcp_app_static" / "tree.html"
 )
 ENV_MCP_APP_HTML = "COGNATE_MCP_APP_HTML"
+ENV_MCP_INPROCESS = "COGNATE_MCP_INPROCESS"
 ENV_STATUS_FILE = "COGNATE_MCP_STATUS_FILE"
 ENV_RUNS_DIR = "COGNATE_RUNS_DIR"
 # Antigravity offloads tool results above ~10 KB to output.txt (and saves AUX_PANE
@@ -109,7 +117,7 @@ _MCP_EXCLUDED_WORKSPACE_TOOLS: frozenset[str] = frozenset(
 _PRESERVED_FIELD_HINTS: Mapping[tuple[str, str], str] = {
     ("mark_borrowing", "donor"): "Use '?', 'EXT_SUBSTRATE', or a workspace node_id.",
     ("mark_borrowing", "stratum_label"): "External donor/stratum label (e.g. Spanish).",
-    ("edit_branch_rules", "rules"): "Ordered [{rationale, dsl, ...}]; stress uses STRESS > ...",
+    ("edit_branch_rules", "rules"): "Ordered [{rationale, dsl, ...}]; stress: STRESS > <policy> (or <policy>_polysyllabic / '/ polysyllabic').",
     ("propose_clade", "children"): "2..(len(parent.children)-1) direct children of parent_id.",
     ("read_lexicon_slice", "limit"): "Concepts per page (use <=35 to stay inline).",
     ("query_workspace_ledger", "limit"): "Entries per page (use <=15 for large ledgers).",
@@ -212,6 +220,7 @@ _PROTECTED_RESPONSE_KEYS: frozenset[str] = frozenset(
         "hypothesis_id",
         "summary",
         "blocking_defects",
+        "substance_v2_report",
         "missing_proto_node_ids",
         "submission_path",
         "audit_report_path",
@@ -230,6 +239,386 @@ _PROTECTED_RESPONSE_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_ROOT_CANDIDATE_WITNESS_KEYS: tuple[str, ...] = (
+    "impossible_split_witnesses",
+    "polarized_merger_witnesses",
+    "lost_trigger_violations",
+    "evidence",
+    "supporting_mergers",
+    "asymmetry_witnesses",
+    "witnesses",
+)
+
+_SUBSTANCE_V2_REPORT_KEYS: tuple[str, ...] = (
+    "passed",
+    "rev",
+    "blocking_count",
+    "advisory_count",
+    "counts_by_check",
+    "downgraded_post_repair_count",
+    "blocking_findings",
+    "advisory_summaries",
+    "advisories_omitted",
+)
+
+
+def _trim_text(value: Any, max_chars: int) -> Any:
+    if not isinstance(value, str) or len(value) <= max_chars:
+        return value
+    if max_chars <= 1:
+        return "…"
+    return value[: max_chars - 1].rstrip() + "…"
+
+
+def _compact_finding_evidence(
+    evidence: Any,
+    *,
+    max_str_chars: int = 120,
+    max_list_items: int = 4,
+) -> dict[str, Any]:
+    """Keep scalar metrics and short scalar lists from finding evidence; drop giant blobs."""
+    if not isinstance(evidence, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in evidence.items():
+        if v is None or isinstance(v, (bool, int, float)):
+            out[k] = v
+        elif isinstance(v, str):
+            out[k] = _trim_text(v, max_str_chars)
+        elif isinstance(v, list) and all(
+            item is None or isinstance(item, (bool, int, float, str)) for item in v
+        ):
+            trimmed = [_trim_text(item, 60) if isinstance(item, str) else item for item in v[:max_list_items]]
+            out[k] = trimmed
+    return out
+
+
+def _shrink_nested_list_to_fit(
+    root_data: dict[str, Any],
+    container: dict[str, Any],
+    key: str,
+    target_bytes: int,
+    *,
+    min_keep: int = 0,
+    truncated_meta: dict[str, Any],
+    meta_key: str,
+) -> None:
+    items = container.get(key)
+    if not isinstance(items, list) or len(items) <= min_keep:
+        return
+    if _compact_json_bytes(root_data) <= target_bytes:
+        return
+    orig_len = len(items)
+    existing_meta = truncated_meta.get(meta_key)
+    orig_total = (
+        int(existing_meta["total"])
+        if isinstance(existing_meta, Mapping) and isinstance(existing_meta.get("total"), int)
+        else orig_len
+    )
+    lo, hi = min_keep, orig_len
+    best = min_keep
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        container[key] = items[:mid]
+        if _compact_json_bytes(root_data) <= target_bytes:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    container[key] = items[:best]
+    if best < orig_total:
+        truncated_meta[meta_key] = {"shown": best, "total": orig_total}
+
+
+def _compact_finalize_reconstruction_payload(
+    data: dict[str, Any],
+    target_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+    total_advisories_override: int | None = None,
+) -> None:
+    """Progressively shrink finalize_reconstruction lists/descriptions while keeping all 9 substance_v2_report keys."""
+    if _compact_json_bytes(data) <= target_bytes:
+        return
+
+    report = data.get("substance_v2_report")
+    if isinstance(report, dict):
+        # Step 1: Trim/shrink advisory_summaries while keeping advisories_omitted accurate.
+        adv_summaries = report.get("advisory_summaries")
+        if isinstance(adv_summaries, list):
+            total_adv = (
+                total_advisories_override
+                if total_advisories_override is not None
+                else len(adv_summaries) + int(report.get("advisories_omitted") or 0)
+            )
+            for item in adv_summaries:
+                if isinstance(item, dict) and isinstance(item.get("summary"), str):
+                    item["summary"] = _trim_text(item["summary"], 140)
+            if _compact_json_bytes(data) > target_bytes and adv_summaries:
+                lo, hi = 0, len(adv_summaries)
+                best = 0
+                orig_adv = list(adv_summaries)
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    report["advisory_summaries"] = orig_adv[:mid]
+                    report["advisories_omitted"] = max(0, total_adv - mid)
+                    if _compact_json_bytes(data) <= target_bytes:
+                        best = mid
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                report["advisory_summaries"] = orig_adv[:best]
+                report["advisories_omitted"] = max(0, total_adv - best)
+                if best < total_adv:
+                    truncated_meta["advisory_summaries"] = {"shown": best, "total": total_adv}
+
+        # Step 2: Compact duplicated blocking_findings inside substance_v2_report (top-level blocking_defects has full details).
+        if _compact_json_bytes(data) > target_bytes and isinstance(report.get("blocking_findings"), list):
+            slim_bf: list[Any] = []
+            for f in report["blocking_findings"]:
+                if isinstance(f, dict):
+                    slim_item: dict[str, Any] = {
+                        k: f.get(k)
+                        for k in (
+                            "check_kind",
+                            "severity",
+                            "node_id",
+                            "edge_key",
+                            "subject_id",
+                            "summary",
+                            "remediation",
+                            "blocked_e2e_bled_attempt2_repair",
+                        )
+                        if f.get(k) is not None
+                    }
+                    ev = f.get("evidence")
+                    if (
+                        "blocked_e2e_bled_attempt2_repair" not in slim_item
+                        and isinstance(ev, Mapping)
+                        and "blocked_e2e_bled_attempt2_repair" in ev
+                    ):
+                        slim_item["blocked_e2e_bled_attempt2_repair"] = bool(
+                            ev["blocked_e2e_bled_attempt2_repair"]
+                        )
+                    slim_bf.append(slim_item)
+                else:
+                    slim_bf.append(f)
+            report["blocking_findings"] = slim_bf
+
+        if _compact_json_bytes(data) > target_bytes and isinstance(report.get("blocking_findings"), list):
+            for f in report["blocking_findings"]:
+                if isinstance(f, dict):
+                    if isinstance(f.get("summary"), str):
+                        f["summary"] = _trim_text(f["summary"], 160)
+                    f.pop("remediation", None)
+
+    # Step 3: Compact verbose evidence/descriptions inside top-level blocking_defects before dropping any defect.
+    if _compact_json_bytes(data) > target_bytes and isinstance(data.get("blocking_defects"), list):
+        for defect in data["blocking_defects"]:
+            if isinstance(defect, dict) and isinstance(defect.get("evidence"), Mapping):
+                defect["evidence"] = _compact_finding_evidence(defect["evidence"])
+    if _compact_json_bytes(data) > target_bytes and isinstance(data.get("blocking_defects"), list):
+        for defect in data["blocking_defects"]:
+            if isinstance(defect, dict):
+                ev = defect.pop("evidence", None)
+                if (
+                    "blocked_e2e_bled_attempt2_repair" not in defect
+                    and isinstance(ev, Mapping)
+                    and "blocked_e2e_bled_attempt2_repair" in ev
+                ):
+                    defect["blocked_e2e_bled_attempt2_repair"] = bool(
+                        ev["blocked_e2e_bled_attempt2_repair"]
+                    )
+    if _compact_json_bytes(data) > target_bytes and isinstance(data.get("blocking_defects"), list):
+        for max_chars in (200, 120):
+            if _compact_json_bytes(data) <= target_bytes:
+                break
+            for defect in data["blocking_defects"]:
+                if isinstance(defect, dict):
+                    if isinstance(defect.get("summary"), str):
+                        defect["summary"] = _trim_text(defect["summary"], max_chars)
+                    if isinstance(defect.get("remediation"), str):
+                        defect["remediation"] = _trim_text(defect["remediation"], max_chars)
+
+    # Step 4: Only if still over budget, shrink blocking_findings / blocking_defects list counts (never drop report keys).
+    if _compact_json_bytes(data) > target_bytes and isinstance(report, dict):
+        if isinstance(report.get("blocking_findings"), list):
+            for f in report["blocking_findings"]:
+                if isinstance(f, dict) and isinstance(f.get("summary"), str):
+                    f["summary"] = _trim_text(f["summary"], 90)
+            _shrink_nested_list_to_fit(
+                data,
+                report,
+                "blocking_findings",
+                target_bytes,
+                min_keep=1,
+                truncated_meta=truncated_meta,
+                meta_key="substance_v2_report.blocking_findings",
+            )
+            if _compact_json_bytes(data) > target_bytes:
+                _shrink_nested_list_to_fit(
+                    data,
+                    report,
+                    "blocking_findings",
+                    target_bytes,
+                    min_keep=0,
+                    truncated_meta=truncated_meta,
+                    meta_key="substance_v2_report.blocking_findings",
+                )
+
+    if _compact_json_bytes(data) > target_bytes and isinstance(data.get("blocking_defects"), list):
+        _shrink_list_to_fit(data, "blocking_defects", target_bytes, min_keep=1, truncated_meta=truncated_meta)
+        if _compact_json_bytes(data) > target_bytes:
+            _shrink_list_to_fit(data, "blocking_defects", target_bytes, min_keep=0, truncated_meta=truncated_meta)
+
+    if _compact_json_bytes(data) > target_bytes and isinstance(data.get("summary"), str) and len(data["summary"]) > 200:
+        data["summary"] = _trim_text(data["summary"], 200)
+
+
+def _trim_root_candidate_witnesses(
+    candidates: list[Any],
+    *,
+    max_items: int,
+    max_chars: int,
+) -> bool:
+    trimmed_any = False
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        for ev_k in _ROOT_CANDIDATE_WITNESS_KEYS:
+            items = cand.get(ev_k)
+            if not isinstance(items, list):
+                continue
+            new_items: list[Any] = []
+            if len(items) > max_items:
+                trimmed_any = True
+            for item in items[:max_items]:
+                if isinstance(item, str) and len(item) > max_chars:
+                    new_items.append(_trim_text(item, max_chars))
+                    trimmed_any = True
+                else:
+                    new_items.append(item)
+            cand[ev_k] = new_items
+    return trimmed_any
+
+
+def _compact_candidate_primary_subtrees(
+    candidates: list[Any],
+    *,
+    mode: Literal["summarize", "drop"],
+) -> bool:
+    changed = False
+    for cand in candidates:
+        if not isinstance(cand, dict) or "primary_subtrees" not in cand:
+            continue
+        if mode == "drop":
+            cand.pop("primary_subtrees", None)
+            changed = True
+            continue
+        subtrees = cand.get("primary_subtrees")
+        if not isinstance(subtrees, list):
+            continue
+        new_subtrees: list[Any] = []
+        for st in subtrees:
+            if isinstance(st, list) and len(st) > 3:
+                new_subtrees.append([st[0], st[1], f"...({len(st)} taxa)"])
+                changed = True
+            else:
+                new_subtrees.append(st)
+        cand["primary_subtrees"] = new_subtrees
+    return changed
+
+
+def _shrink_ranked_candidates_preserving_current_root(
+    data: dict[str, Any],
+    target_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+) -> None:
+    """Truncate diagnose_root_asymmetries.ranked_candidates while ALWAYS retaining is_current_root=True and its rank."""
+    items = data.get("ranked_candidates")
+    if not isinstance(items, list) or len(items) <= 1:
+        return
+    if _compact_json_bytes(data) <= target_bytes:
+        return
+
+    orig_len = len(items)
+    existing_meta = truncated_meta.get("ranked_candidates")
+    orig_total = (
+        int(existing_meta["total"])
+        if isinstance(existing_meta, Mapping) and isinstance(existing_meta.get("total"), int)
+        else orig_len
+    )
+
+    current_root_idx: int | None = None
+    for idx, cand in enumerate(items):
+        if isinstance(cand, dict) and cand.get("is_current_root") is True:
+            current_root_idx = idx
+            break
+    current_root = items[current_root_idx] if current_root_idx is not None else None
+
+    def _build_subset(prefix_k: int) -> list[Any]:
+        prefix = items[:prefix_k]
+        if current_root is not None and current_root_idx is not None and current_root_idx >= prefix_k:
+            return [*prefix, current_root]
+        return prefix
+
+    lo, hi = 1, orig_len
+    best_subset: list[Any] | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        subset = _build_subset(mid)
+        data["ranked_candidates"] = subset
+        if _compact_json_bytes(data) <= target_bytes:
+            best_subset = subset
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    if best_subset is None:
+        # Strip verbose witness arrays & primary_subtrees on the minimal kept set
+        # (rank #1 + current root) so BOTH survive with exact scalar scores and rank.
+        minimal = _build_subset(1)
+        slim_minimal: list[Any] = []
+        for cand in minimal:
+            if isinstance(cand, dict):
+                c_copy = dict(cand)
+                for ev_k in _ROOT_CANDIDATE_WITNESS_KEYS:
+                    if ev_k in c_copy:
+                        c_copy[ev_k] = []
+                c_copy.pop("primary_subtrees", None)
+                slim_minimal.append(c_copy)
+            else:
+                slim_minimal.append(cand)
+        data["ranked_candidates"] = slim_minimal
+        if _compact_json_bytes(data) > target_bytes:
+            for sec_k in (
+                "detected_merger_pairs",
+                "lost_trigger_witnesses",
+                "branch_rule_merger_hints",
+                "paradigm_ir_signals",
+            ):
+                _shrink_list_to_fit(
+                    data,
+                    sec_k,
+                    target_bytes,
+                    min_keep=0,
+                    truncated_meta=truncated_meta,
+                )
+                if _compact_json_bytes(data) <= target_bytes:
+                    break
+        best_subset = data["ranked_candidates"]
+    else:
+        data["ranked_candidates"] = best_subset
+
+    if len(best_subset) < orig_total:
+        meta: dict[str, Any] = {"shown": len(best_subset), "total": orig_total}
+        if current_root is not None:
+            meta["current_root_preserved"] = True
+            if isinstance(current_root, dict) and "rank" in current_root:
+                meta["current_root_rank"] = current_root["rank"]
+        truncated_meta["ranked_candidates"] = meta
+
 
 def _shrink_list_to_fit(
     data: dict[str, Any],
@@ -245,6 +634,12 @@ def _shrink_list_to_fit(
     if _compact_json_bytes(data) <= target_bytes:
         return
     orig_len = len(items)
+    existing_meta = truncated_meta.get(key)
+    orig_total = (
+        int(existing_meta["total"])
+        if isinstance(existing_meta, Mapping) and isinstance(existing_meta.get("total"), int)
+        else orig_len
+    )
     lo, hi = min_keep, orig_len
     best = min_keep
     while lo <= hi:
@@ -256,8 +651,8 @@ def _shrink_list_to_fit(
         else:
             hi = mid - 1
     data[key] = items[:best]
-    if best < orig_len:
-        truncated_meta[key] = {"shown": best, "total": orig_len}
+    if best < orig_total:
+        truncated_meta[key] = {"shown": best, "total": orig_total}
 
 
 def compact_mcp_tool_response(
@@ -280,6 +675,8 @@ def compact_mcp_tool_response(
     data: dict[str, Any] = json.loads(raw)
     truncated: dict[str, Any] = {}
     hint: str | None = None
+    reserve = min(220, max_bytes // 4)
+    target = max(128, max_bytes - reserve)
 
     if tool_name == "finalize_reconstruction":
         # Remove duplicated advisory_warnings (full audit is on disk at audit_report_path).
@@ -288,11 +685,13 @@ def compact_mcp_tool_response(
             if isinstance(adv_w, list):
                 truncated["advisory_warnings"] = {"shown": 0, "total": len(adv_w)}
         report = data.get("substance_v2_report")
+        total_advisories: int | None = None
         if isinstance(report, dict):
             findings = report.get("findings")
             if isinstance(findings, list):
                 blocking = [f for f in findings if isinstance(f, dict) and f.get("severity") == "blocking"]
                 advisories = [f for f in findings if isinstance(f, dict) and f.get("severity") != "blocking"]
+                total_advisories = len(advisories)
                 compact_adv = [
                     {
                         k: f.get(k)
@@ -301,7 +700,7 @@ def compact_mcp_tool_response(
                     }
                     for f in advisories[:10]
                 ]
-                data["substance_v2_report"] = {
+                compact_report: dict[str, Any] = {
                     "passed": report.get("passed"),
                     "rev": report.get("rev"),
                     "blocking_count": report.get("blocking_count"),
@@ -310,8 +709,22 @@ def compact_mcp_tool_response(
                     "downgraded_post_repair_count": report.get("downgraded_post_repair_count"),
                     "blocking_findings": blocking,
                     "advisory_summaries": compact_adv,
-                    "advisories_omitted": max(0, len(advisories) - len(compact_adv)),
+                    "advisories_omitted": max(0, total_advisories - len(compact_adv)),
                 }
+                for audit_key in (
+                    "zero_improvement_downgraded_edges",
+                    "regressed_downgraded_edges",
+                    "e2e_bled_crossed_edges",
+                ):
+                    if audit_key in report:
+                        compact_report[audit_key] = report.get(audit_key)
+                data["substance_v2_report"] = compact_report
+        _compact_finalize_reconstruction_payload(
+            data,
+            target,
+            truncated_meta=truncated,
+            total_advisories_override=total_advisories,
+        )
         hint = "Full audit persisted in audit_report_path (substance_v2_audit.json)."
 
     elif tool_name == "survey_node_dossier":
@@ -348,7 +761,7 @@ def compact_mcp_tool_response(
                     rep.pop("environment_profiles", None)
                     rep.pop("segment_profiles", None)
         if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "disagreeing_patterns", max_bytes - 220, min_keep=8, truncated_meta=truncated)
+            _shrink_list_to_fit(data, "disagreeing_patterns", target, min_keep=8, truncated_meta=truncated)
         if _compact_json_bytes(data) > max_bytes:
             data.pop("marginal_segment_profiles", None)
             truncated["marginal_segment_profiles"] = "omitted_for_inline_budget"
@@ -362,9 +775,9 @@ def compact_mcp_tool_response(
                 data[field_name] = data[field_name][:20]
                 truncated[field_name] = {"shown": 20, "total": orig}
         if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "cross_concept_shift_candidates", max_bytes - 220, min_keep=5, truncated_meta=truncated)
+            _shrink_list_to_fit(data, "cross_concept_shift_candidates", target, min_keep=5, truncated_meta=truncated)
         if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "borderline_pairs", max_bytes - 220, min_keep=5, truncated_meta=truncated)
+            _shrink_list_to_fit(data, "borderline_pairs", target, min_keep=5, truncated_meta=truncated)
         hint = "Pass concept_ids=[...] or smaller limit to inspect additional candidates."
 
     elif tool_name == "test_clade_consistency":
@@ -374,32 +787,103 @@ def compact_mcp_tool_response(
                 data[field_name] = data[field_name][:15]
                 truncated[field_name] = {"shown": 15, "total": orig}
         if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "cross_branch_conflicts", max_bytes - 220, min_keep=5, truncated_meta=truncated)
+            _shrink_list_to_fit(data, "cross_branch_conflicts", target, min_keep=5, truncated_meta=truncated)
         if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "consistent_synapomorphies", max_bytes - 220, min_keep=5, truncated_meta=truncated)
+            _shrink_list_to_fit(data, "consistent_synapomorphies", target, min_keep=5, truncated_meta=truncated)
         hint = "Scalar net_weighted_score, verdict, and alternative_clade_suggestions are complete; item lists trimmed to stay inline."
 
     elif tool_name == "diagnose_root_asymmetries":
-        if isinstance(data.get("ranked_candidates"), list):
-            for cand in data["ranked_candidates"]:
+        ranked = data.get("ranked_candidates")
+        if isinstance(ranked, list):
+            # Preserve true 1-indexed rank on every candidate before any truncation.
+            annotated: list[Any] = []
+            for idx, cand in enumerate(ranked):
                 if isinstance(cand, dict):
-                    for ev_k in ("evidence", "supporting_mergers", "asymmetry_witnesses", "witnesses"):
-                        if isinstance(cand.get(ev_k), list) and len(cand[ev_k]) > 4:
-                            cand[ev_k] = cand[ev_k][:4]
-        if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "detected_merger_pairs", max_bytes - 220, min_keep=6, truncated_meta=truncated)
-        if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "ranked_candidates", max_bytes - 220, min_keep=5, truncated_meta=truncated)
-        hint = "Top ranked root placements and merger asymmetries preserved inline."
+                    if "rank" in cand:
+                        annotated.append(cand)
+                    else:
+                        annotated.append({"rank": idx + 1, **cand})
+                else:
+                    annotated.append(cand)
+            data["ranked_candidates"] = annotated
+            ranked = annotated
+
+            # Pass 1: Trim verbose witness strings inside candidates first so more candidates fit inline.
+            if _trim_root_candidate_witnesses(ranked, max_items=3, max_chars=140):
+                truncated["candidate_witnesses"] = "capped_to_3_per_field"
+
+        # Pass 2: Trim secondary top-level lists before squeezing ranked_candidates.
+        if _compact_json_bytes(data) > target:
+            _shrink_list_to_fit(data, "detected_merger_pairs", target, min_keep=6, truncated_meta=truncated)
+        if _compact_json_bytes(data) > target:
+            _shrink_list_to_fit(data, "lost_trigger_witnesses", target, min_keep=4, truncated_meta=truncated)
+        if _compact_json_bytes(data) > target:
+            _shrink_list_to_fit(data, "branch_rule_merger_hints", target, min_keep=4, truncated_meta=truncated)
+        if _compact_json_bytes(data) > target:
+            _shrink_list_to_fit(data, "paradigm_ir_signals", target, min_keep=4, truncated_meta=truncated)
+
+        # Pass 3: Tighter witness & primary_subtrees compaction so top candidates fit richly.
+        if _compact_json_bytes(data) > target and isinstance(ranked, list):
+            if _trim_root_candidate_witnesses(ranked, max_items=2, max_chars=110):
+                truncated["candidate_witnesses"] = "capped_to_2_per_field"
+        if _compact_json_bytes(data) > target and isinstance(ranked, list):
+            if _compact_candidate_primary_subtrees(ranked, mode="summarize"):
+                truncated["primary_subtrees"] = "summarized"
+
+        # Pass 3b: If > 5 candidates still exceed budget, trim tail candidates (preserving
+        # is_current_root + its true 1-indexed rank!) before sacrificing witnesses/subtrees/mergers.
+        if _compact_json_bytes(data) > target and isinstance(ranked, list) and len(ranked) > 5:
+            orig_total = len(ranked)
+            cur_idx = next(
+                (i for i, c in enumerate(ranked) if isinstance(c, dict) and c.get("is_current_root") is True),
+                None,
+            )
+            trimmed_top5 = list(ranked[:5])
+            if cur_idx is not None and cur_idx >= 5:
+                trimmed_top5.append(ranked[cur_idx])
+            data["ranked_candidates"] = trimmed_top5
+            ranked = trimmed_top5
+            if len(trimmed_top5) < orig_total:
+                rc_meta: dict[str, Any] = {"shown": len(trimmed_top5), "total": orig_total}
+                if cur_idx is not None:
+                    rc_meta["current_root_preserved"] = True
+                    cur_cand = trimmed_top5[-1] if cur_idx >= 5 else trimmed_top5[cur_idx]
+                    if isinstance(cur_cand, dict) and "rank" in cur_cand:
+                        rc_meta["current_root_rank"] = cur_cand["rank"]
+                truncated["ranked_candidates"] = rc_meta
+
+        if _compact_json_bytes(data) > target:
+            _shrink_list_to_fit(data, "detected_merger_pairs", target, min_keep=2, truncated_meta=truncated)
+        if _compact_json_bytes(data) > target:
+            _shrink_list_to_fit(data, "lost_trigger_witnesses", target, min_keep=2, truncated_meta=truncated)
+        if _compact_json_bytes(data) > target:
+            _shrink_list_to_fit(data, "branch_rule_merger_hints", target, min_keep=0, truncated_meta=truncated)
+        if _compact_json_bytes(data) > target:
+            _shrink_list_to_fit(data, "paradigm_ir_signals", target, min_keep=0, truncated_meta=truncated)
+        if _compact_json_bytes(data) > target and isinstance(ranked, list):
+            if _trim_root_candidate_witnesses(ranked, max_items=1, max_chars=80):
+                truncated["candidate_witnesses"] = "capped_to_1_per_field"
+        if _compact_json_bytes(data) > target and isinstance(ranked, list):
+            if _compact_candidate_primary_subtrees(ranked, mode="drop"):
+                truncated["primary_subtrees"] = "omitted_for_inline_budget"
+
+        # Pass 4: If ranked_candidates still must be truncated, ALWAYS preserve is_current_root=True + its rank.
+        if _compact_json_bytes(data) > target:
+            _shrink_ranked_candidates_preserving_current_root(
+                data,
+                target,
+                truncated_meta=truncated,
+            )
+        hint = "Top ranked root placements (plus current Root with true rank) and merger asymmetries preserved inline."
 
     elif tool_name == "test_proto_assembly":
-        _shrink_list_to_fit(data, "concepts", max_bytes - 220, min_keep=8, truncated_meta=truncated)
+        _shrink_list_to_fit(data, "concepts", target, min_keep=8, truncated_meta=truncated)
         hint = "Use detail='summary' or 'delta_and_residuals' for compact assembly previews."
 
     elif tool_name == "verify_branch_derivation":
-        _shrink_list_to_fit(data, "entries", max_bytes - 220, min_keep=6, truncated_meta=truncated)
+        _shrink_list_to_fit(data, "entries", target, min_keep=6, truncated_meta=truncated)
         if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "ordering_diagnostics", max_bytes - 220, min_keep=3, truncated_meta=truncated)
+            _shrink_list_to_fit(data, "ordering_diagnostics", target, min_keep=3, truncated_meta=truncated)
         hint = "Pass concept_ids=[...] to inspect specific residual concepts."
 
     elif tool_name == "verify_family_derivation":
@@ -423,15 +907,15 @@ def compact_mcp_tool_response(
                 for br in data["branch_rollups"]
                 if isinstance(br, dict)
             ]
-        _shrink_list_to_fit(data, "leaf_attributions", max_bytes - 220, min_keep=4, truncated_meta=truncated)
+        _shrink_list_to_fit(data, "leaf_attributions", target, min_keep=4, truncated_meta=truncated)
         if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "advisories", max_bytes - 220, min_keep=4, truncated_meta=truncated)
+            _shrink_list_to_fit(data, "advisories", target, min_keep=4, truncated_meta=truncated)
         hint = "Call verify_branch_derivation(parent_id=..., child_id=...) to drill into a specific branch."
 
     elif tool_name == "query_workspace_ledger":
         orig_items = data.get("items")
         orig_len = len(orig_items) if isinstance(orig_items, list) else 0
-        _shrink_list_to_fit(data, "items", max_bytes - 220, min_keep=1, truncated_meta=truncated)
+        _shrink_list_to_fit(data, "items", target, min_keep=1, truncated_meta=truncated)
         if isinstance(data.get("items"), list) and len(data["items"]) < orig_len:
             offset_val = int(data.get("offset") or 0)
             total_val = int(data.get("total_count") or orig_len)
@@ -442,17 +926,18 @@ def compact_mcp_tool_response(
             hint = f"Page trimmed to fit inline budget; call query_workspace_ledger with offset={offset_val + shown}, limit={max(5, shown)}."
 
     elif tool_name == "get_alignments":
-        _shrink_list_to_fit(data, "alignments", max_bytes - 220, min_keep=2, truncated_meta=truncated)
+        _shrink_list_to_fit(data, "alignments", target, min_keep=2, truncated_meta=truncated)
         hint = "Pass concept_ids=[...] (<=10 concepts) to inspect specific alignments."
 
     # Generic fallback guard for any remaining oversized list/dict fields
-    reserve = 220
     for _ in range(12):
-        if _compact_json_bytes(data) <= max_bytes - reserve:
+        if _compact_json_bytes(data) <= target:
             break
         candidates: list[tuple[int, str]] = []
         for k, v in data.items():
             if k in _PROTECTED_RESPONSE_KEYS:
+                continue
+            if tool_name == "diagnose_root_asymmetries" and k == "ranked_candidates":
                 continue
             if isinstance(v, list) and len(v) > 1:
                 candidates.append((_compact_json_bytes(v), k))
@@ -466,7 +951,7 @@ def compact_mcp_tool_response(
         _, biggest_key = candidates[0]
         val = data[biggest_key]
         if isinstance(val, list):
-            _shrink_list_to_fit(data, biggest_key, max_bytes - reserve, min_keep=1, truncated_meta=truncated)
+            _shrink_list_to_fit(data, biggest_key, target, min_keep=1, truncated_meta=truncated)
             if len(data[biggest_key]) == len(val):
                 data[biggest_key] = val[: max(1, len(val) // 2)]
                 truncated[biggest_key] = {"shown": len(data[biggest_key]), "total": len(val)}
@@ -492,15 +977,36 @@ def compact_mcp_tool_response(
         data.pop("mcp_hint", None)
         out_str = _compact_json_str(data)
     if len(out_str.encode("utf-8")) > max_bytes:
-        for k in sorted(
-            [k for k in data if k not in _PROTECTED_RESPONSE_KEYS and isinstance(data[k], list)],
-            key=lambda k: -_compact_json_bytes(data[k]),
-        ):
-            _shrink_list_to_fit(data, k, max_bytes, min_keep=0, truncated_meta=truncated)
-            data["mcp_truncated"] = truncated
+        if tool_name == "finalize_reconstruction":
+            _compact_finalize_reconstruction_payload(data, max_bytes, truncated_meta=truncated)
+            if truncated:
+                data["mcp_truncated"] = truncated
             out_str = _compact_json_str(data)
-            if len(out_str.encode("utf-8")) <= max_bytes:
-                break
+        if len(out_str.encode("utf-8")) > max_bytes:
+            for k in sorted(
+                [
+                    k
+                    for k in data
+                    if k not in _PROTECTED_RESPONSE_KEYS
+                    and not (tool_name == "diagnose_root_asymmetries" and k == "ranked_candidates")
+                    and isinstance(data[k], list)
+                ],
+                key=lambda k: -_compact_json_bytes(data[k]),
+            ):
+                _shrink_list_to_fit(data, k, max_bytes, min_keep=0, truncated_meta=truncated)
+                data["mcp_truncated"] = truncated
+                out_str = _compact_json_str(data)
+                if len(out_str.encode("utf-8")) <= max_bytes:
+                    break
+        if len(out_str.encode("utf-8")) > max_bytes and tool_name == "diagnose_root_asymmetries":
+            _shrink_ranked_candidates_preserving_current_root(
+                data,
+                max_bytes,
+                truncated_meta=truncated,
+            )
+            if truncated:
+                data["mcp_truncated"] = truncated
+            out_str = _compact_json_str(data)
     return out_str
 
 AUX_PANE_TOOL_META: dict[str, Any] = {
@@ -1365,6 +1871,39 @@ class WorkspaceSessionManager:
     def _build_checkpoint(self, session: ActiveWorkspaceSession) -> FamilyCheckpoint:
         latest_snap, delta_journal, id_counters = session.workspace.export_checkpoint_state()
         stored_hyps, units_v3_maps = session.workspace.export_runtime_state()
+        first_rates = {
+            str(k): float(v)
+            for k, v in (
+                getattr(session.context, "first_finalize_branch_exact_rates", None) or {}
+            ).items()
+        }
+        first_residuals = {
+            str(k): int(v)
+            for k, v in (
+                getattr(session.context, "first_finalize_branch_residual_counts", None) or {}
+            ).items()
+        }
+        last_rates = {
+            str(k): float(v)
+            for k, v in (
+                getattr(session.context, "last_finalize_branch_exact_rates", None) or {}
+            ).items()
+        }
+        last_residuals = {
+            str(k): int(v)
+            for k, v in (
+                getattr(session.context, "last_finalize_branch_residual_counts", None) or {}
+            ).items()
+        }
+        last_bled_raw = (
+            getattr(session.context, "last_finalize_e2e_bled_rule_apps", None) or {}
+        )
+        last_bled_rule_apps = {
+            str(edge): {str(rid): int(cnt) for rid, cnt in rules.items()}
+            for edge, rules in last_bled_raw.items()
+            if isinstance(rules, Mapping)
+        }
+
         ws_session = WorkspaceSessionCheckpoint(
             dataset_id=session.workspace.dataset_id,
             wordlist_input=session.workspace.wordlist_input,
@@ -1379,6 +1918,11 @@ class WorkspaceSessionManager:
             compaction_watermark_tokens=session.context.context_ceiling_tokens,
             finalized=session.context.finalized,
             finalize_rejection_count=session.context.finalize_rejection_count,
+            first_finalize_branch_exact_rates=first_rates,
+            first_finalize_branch_residual_counts=first_residuals,
+            last_finalize_branch_exact_rates=last_rates,
+            last_finalize_branch_residual_counts=last_residuals,
+            last_finalize_e2e_bled_rule_apps=last_bled_rule_apps,
             ask_linguist_calls_used=session.context.ask_linguist_calls_used,
             last_ask_linguist_turn=session.context.last_ask_linguist_turn,
             initial_survey_tools_called=tuple(
@@ -1633,6 +2177,37 @@ class WorkspaceSessionManager:
                 context._orchestrator_emits_finalized = False
                 context.finalized = bool(ws_state.finalized)
                 context.finalize_rejection_count = int(ws_state.finalize_rejection_count)
+                context.first_finalize_branch_exact_rates = {
+                    str(k): float(v)
+                    for k, v in (
+                        getattr(ws_state, "first_finalize_branch_exact_rates", None) or {}
+                    ).items()
+                }
+                context.first_finalize_branch_residual_counts = {
+                    str(k): int(v)
+                    for k, v in (
+                        getattr(ws_state, "first_finalize_branch_residual_counts", None) or {}
+                    ).items()
+                }
+                context.last_finalize_branch_exact_rates = {
+                    str(k): float(v)
+                    for k, v in (
+                        getattr(ws_state, "last_finalize_branch_exact_rates", None) or {}
+                    ).items()
+                }
+                context.last_finalize_branch_residual_counts = {
+                    str(k): int(v)
+                    for k, v in (
+                        getattr(ws_state, "last_finalize_branch_residual_counts", None) or {}
+                    ).items()
+                }
+                context.last_finalize_e2e_bled_rule_apps = {
+                    str(edge): {str(rid): int(cnt) for rid, cnt in rules.items()}
+                    for edge, rules in (
+                        getattr(ws_state, "last_finalize_e2e_bled_rule_apps", None) or {}
+                    ).items()
+                    if isinstance(rules, Mapping)
+                }
                 context.current_turn = int(ws_state.turn_count)
                 context.initial_survey_tools_called = set(ws_state.initial_survey_tools_called)
                 context.human_interventions_log = list(ws_state.human_interventions_log)
@@ -2254,11 +2829,514 @@ class WorkspaceSessionManager:
         )
 
 
+def serialize_call_tool_result(result: types.CallToolResult) -> dict[str, Any]:
+    """Serialize ``mcp.types.CallToolResult`` to a plain JSON-compatible dict."""
+    payload: dict[str, Any] = {
+        "content": [
+            item.model_dump(mode="json", by_alias=True, exclude_none=True)
+            for item in result.content
+        ],
+        "structured_content": result.structured_content,
+        "is_error": bool(result.is_error),
+    }
+    if result.meta is not None:
+        payload["_meta"] = result.meta
+    return payload
+
+
+def deserialize_call_tool_result(data: Mapping[str, Any]) -> types.CallToolResult:
+    """Reconstruct ``mcp.types.CallToolResult`` from ``serialize_call_tool_result`` output."""
+    wire: dict[str, Any] = {
+        "content": list(data.get("content") or ()),
+        "structuredContent": data.get("structured_content", data.get("structuredContent")),
+        "isError": bool(data.get("is_error", data.get("isError", False))),
+    }
+    if "_meta" in data and data["_meta"] is not None:
+        wire["_meta"] = data["_meta"]
+    return types.CallToolResult.model_validate(wire)
+
+
+def _shutdown_subprocess_manager_weak(
+    ref: weakref.ReferenceType[SubprocessWorkspaceSessionManager],
+) -> None:
+    mgr = ref()
+    if mgr is not None:
+        mgr.shutdown()
+
+
+class SubprocessWorkspaceSessionManager:
+    """Session manager that isolates workspace execution in a respawnable worker subprocess.
+
+    Antigravity keeps ``python -m cognate_reconstruction.mcp_server`` open across runs.
+    By spawning a fresh ``python -m cognate_reconstruction.mcp_worker`` subprocess on
+    every ``load_wordlist_workspace`` call that specifies ``input_path`` or
+    ``checkpoint_path``, overnight edits to ``cognate_reconstruction/*.py`` (including
+    workspace tools, sound-change rules, evaluators, and response compaction) take effect
+    automatically on the very next session without restarting the persistent MCP server.
+    """
+
+    def __init__(
+        self,
+        *,
+        status_file: str | Path | None = None,
+        app_html_path: str | Path | None = None,
+        default_runs_dir: str | Path | None = None,
+        workspace_root: str | Path | None = None,
+        python_executable: str | None = None,
+        worker_env: Mapping[str, str] | None = None,
+        request_timeout: float | None = None,
+        shutdown_timeout: float = 5.0,
+    ) -> None:
+        self._metadata_manager = WorkspaceSessionManager(
+            status_file=status_file,
+            app_html_path=app_html_path,
+            default_runs_dir=default_runs_dir,
+            workspace_root=workspace_root,
+        )
+        self.workspace_root: Path = self._metadata_manager.workspace_root
+        self.status_file: Path = self._metadata_manager.status_file
+        self.app_html_path: Path | None = self._metadata_manager.app_html_path
+        self.default_runs_dir: str = self._metadata_manager.default_runs_dir
+        self._python_executable: str = python_executable or sys.executable
+        self._worker_env: dict[str, str] | None = (
+            dict(worker_env) if worker_env is not None else None
+        )
+        self._request_timeout: float | None = request_timeout
+        self._shutdown_timeout: float = shutdown_timeout
+
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_buf = bytearray()
+        self._stderr_tail: deque[str] = deque(maxlen=60)
+        self._stderr_thread: threading.Thread | None = None
+        self._next_req_id: int = 0
+
+        atexit.register(_shutdown_subprocess_manager_weak, weakref.ref(self))
+
+    def __enter__(self) -> SubprocessWorkspaceSessionManager:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.shutdown()
+
+    @property
+    def worker_pid(self) -> int | None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc.pid
+            return None
+
+    def workspace_tool_names(self) -> tuple[str, ...]:
+        return self._metadata_manager.workspace_tool_names()
+
+    def model_visible_tool_names(self) -> tuple[str, ...]:
+        return self._metadata_manager.model_visible_tool_names()
+
+    def read_app_html(self) -> str:
+        return self._metadata_manager.read_app_html()
+
+    def list_resources(self) -> list[types.Resource]:
+        return self._metadata_manager.list_resources()
+
+    def read_resource(self, uri: str) -> types.ReadResourceResult:
+        return self._metadata_manager.read_resource(uri)
+
+    def list_tools(self) -> list[types.Tool]:
+        return self._metadata_manager.list_tools()
+
+    def get_tool_input_schema(self, name: str) -> Mapping[str, Any] | None:
+        return self._metadata_manager.get_tool_input_schema(name)
+
+    def _worker_is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _build_worker_cmd(self) -> list[str]:
+        cmd = [
+            self._python_executable,
+            "-B",
+            "-m",
+            "cognate_reconstruction.mcp_worker",
+            "--status-file",
+            str(self.status_file),
+            "--default-runs-dir",
+            str(self.default_runs_dir),
+            "--workspace-root",
+            str(self.workspace_root),
+        ]
+        if self.app_html_path is not None:
+            cmd.extend(["--app-html-path", str(self.app_html_path)])
+        return cmd
+
+    def _build_worker_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if self._worker_env:
+            env.update(self._worker_env)
+        repo_root = str(Path(__file__).resolve().parents[1])
+        existing_py = env.get("PYTHONPATH", "").strip()
+        if existing_py:
+            parts = existing_py.split(os.pathsep)
+            if repo_root not in parts:
+                env["PYTHONPATH"] = existing_py + os.pathsep + repo_root
+        else:
+            env["PYTHONPATH"] = repo_root
+        return env
+
+    def _drain_stderr(
+        self,
+        stream: Any,
+        tail: deque[str],
+    ) -> None:
+        try:
+            for raw_line in iter(stream.readline, b""):
+                text = raw_line.decode("utf-8", errors="replace")
+                tail.append(text.rstrip("\r\n"))
+                try:
+                    sys.stderr.write(text)
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _start_worker(self) -> None:
+        cmd = self._build_worker_cmd()
+        env = self._build_worker_env()
+        self._stdout_buf = bytearray()
+        tail: deque[str] = deque(maxlen=60)
+        self._stderr_tail = tail
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(self.workspace_root),
+            env=env,
+            bufsize=0,
+        )
+        self._proc = proc
+        if proc.stderr is not None:
+            t = threading.Thread(
+                target=self._drain_stderr,
+                args=(proc.stderr, tail),
+                name=f"mcp-worker-stderr-{proc.pid}",
+                daemon=True,
+            )
+            t.start()
+            self._stderr_thread = t
+        else:
+            self._stderr_thread = None
+
+    def _stderr_excerpt(self, *, wait_briefly: bool = False) -> str:
+        if wait_briefly:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if self._stderr_thread is not None and self._stderr_thread.is_alive():
+                self._stderr_thread.join(timeout=0.5)
+        lines = list(self._stderr_tail)[-20:]
+        return "\n".join(lines).strip()
+
+    def _readline_from_worker(self, timeout: float | None) -> bytes | None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return None
+        nl = self._stdout_buf.find(b"\n")
+        if nl != -1:
+            line = bytes(self._stdout_buf[:nl])
+            del self._stdout_buf[: nl + 1]
+            return line
+
+        fd = proc.stdout.fileno()
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Worker did not respond within {timeout:.1f}s")
+                with selectors.DefaultSelector() as sel:
+                    sel.register(fd, selectors.EVENT_READ)
+                    ready = sel.select(timeout=remaining)
+                if not ready:
+                    raise TimeoutError(f"Worker did not respond within {timeout:.1f}s")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                if self._stdout_buf:
+                    line = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    return line
+                return None
+            prev_len = len(self._stdout_buf)
+            self._stdout_buf.extend(chunk)
+            nl = self._stdout_buf.find(b"\n", prev_len)
+            if nl != -1:
+                line = bytes(self._stdout_buf[:nl])
+                del self._stdout_buf[: nl + 1]
+                return line
+
+    def _send_request(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None,
+    ) -> dict[str, Any]:
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            raise RuntimeError("Worker subprocess is not running")
+        self._next_req_id += 1
+        req_id = self._next_req_id
+        wire = {"id": req_id, **payload}
+        # ensure_ascii=True prevents lone-surrogate UnicodeEncodeError on UTF-8 pipes.
+        encoded = (
+            json.dumps(wire, ensure_ascii=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        proc.stdin.write(encoded)
+        proc.stdin.flush()
+
+        raw_line = self._readline_from_worker(timeout)
+        if raw_line is None:
+            raise EOFError("Worker subprocess closed stdout without responding")
+        parsed = json.loads(raw_line.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Worker returned non-object response: {parsed!r}")
+        if parsed.get("id") != req_id:
+            raise RuntimeError(
+                f"Worker protocol desync: expected response id={req_id}, got {parsed.get('id')!r}"
+            )
+        return parsed
+
+    def _stop_worker(self) -> None:
+        proc = self._proc
+        thread = self._stderr_thread
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    self._send_request(
+                        {"op": "shutdown"},
+                        timeout=min(self._shutdown_timeout, 2.0),
+                    )
+                except Exception:
+                    pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=self._shutdown_timeout)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=1.0)
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+            self._proc = None
+            self._stderr_thread = None
+            self._stdout_buf.clear()
+
+    def _mark_status_file_inactive_fallback(self) -> None:
+        """Ensure status_file does not remain active=True if worker already exited."""
+        try:
+            if not self.status_file.is_file():
+                return
+            current = json.loads(self.status_file.read_text(encoding="utf-8"))
+            if isinstance(current, dict) and current.get("active") is True:
+                current["active"] = False
+                current["updated_at_utc"] = _utc_now_iso()
+                _atomic_write_json(self.status_file, current)
+        except Exception as exc:
+            logger.warning(
+                "Failed to mark status file %s inactive on fallback: %s",
+                self.status_file,
+                exc,
+            )
+
+    def ping(self) -> dict[str, Any] | None:
+        """Ping the live worker subprocess (returns None when no worker is running)."""
+        with self._lock:
+            if not self._worker_is_alive():
+                return None
+            resp = self._send_request({"op": "ping"}, timeout=self._request_timeout or 5.0)
+            if not resp.get("ok"):
+                raise RuntimeError(f"Worker ping failed: {resp.get('error')}")
+            result = resp.get("result")
+            return dict(result) if isinstance(result, Mapping) else None
+
+    def mark_inactive(self) -> None:
+        """Mark the active session status file inactive via the live worker or fallback."""
+        with self._lock:
+            if self._worker_is_alive():
+                try:
+                    self._send_request({"op": "mark_inactive"}, timeout=2.0)
+                    return
+                except Exception:
+                    pass
+            self._mark_status_file_inactive_fallback()
+
+    def shutdown(self) -> None:
+        """Gracefully terminate the worker subprocess and mark any active session inactive."""
+        with self._lock:
+            self._stop_worker()
+            self._mark_status_file_inactive_fallback()
+
+    def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> types.CallToolResult:
+        """Dispatch a tool call to the worker subprocess, respawning on dataset/checkpoint load."""
+        args_dict = dict(arguments) if arguments is not None else {}
+        should_respawn = (
+            name == "load_wordlist_workspace"
+            and (
+                args_dict.get("input_path") is not None
+                or args_dict.get("checkpoint_path") is not None
+            )
+        )
+        include_ui_env = self._metadata_manager._tool_meta_for(name) is not None
+
+        with self._lock:
+            if should_respawn:
+                self._stop_worker()
+                try:
+                    self._start_worker()
+                except Exception as exc:
+                    return self._metadata_manager._error_result(
+                        code="worker-spawn-failed",
+                        message=f"Failed to spawn MCP worker subprocess: {exc}",
+                        error_type=type(exc).__name__,
+                        tool_name=name,
+                        include_ui_envelope=True,
+                    )
+            elif not self._worker_is_alive():
+                if self._proc is not None:
+                    rc = self._proc.poll()
+                    stderr_excerpt = self._stderr_excerpt(wait_briefly=True)
+                    self._stop_worker()
+                    if name not in {"load_wordlist_workspace", "get_workspace_snapshot"}:
+                        msg = (
+                            f"MCP worker subprocess exited unexpectedly before {name!r} "
+                            f"(rc={rc})."
+                        )
+                        if stderr_excerpt:
+                            msg = f"{msg}\nWorker stderr:\n{stderr_excerpt}"
+                        return self._metadata_manager._error_result(
+                            code="worker-crashed",
+                            message=msg,
+                            error_type="RuntimeError",
+                            remediation=(
+                                "Call load_wordlist_workspace(checkpoint_path=...) or "
+                                "load_wordlist_workspace(input_path=...) to start a fresh worker."
+                            ),
+                            tool_name=name,
+                            include_ui_envelope=include_ui_env,
+                        )
+                return self._metadata_manager.call_tool(name, args_dict)
+
+            try:
+                resp = self._send_request(
+                    {
+                        "op": "call_tool",
+                        "name": name,
+                        "arguments": args_dict,
+                    },
+                    timeout=self._request_timeout,
+                )
+            except TimeoutError as exc:
+                stderr_excerpt = self._stderr_excerpt(wait_briefly=False)
+                self._stop_worker()
+                msg = f"MCP worker timed out while executing {name!r}: {exc}"
+                if stderr_excerpt:
+                    msg = f"{msg}\nWorker stderr:\n{stderr_excerpt}"
+                return self._metadata_manager._error_result(
+                    code="worker-timeout",
+                    message=msg,
+                    error_type="TimeoutError",
+                    remediation=(
+                        "Retry or resume the session via "
+                        "load_wordlist_workspace(checkpoint_path=...)."
+                    ),
+                    tool_name=name,
+                    include_ui_envelope=include_ui_env,
+                )
+            except Exception as exc:
+                stderr_excerpt = self._stderr_excerpt(wait_briefly=True)
+                rc = self._proc.poll() if self._proc is not None else None
+                self._stop_worker()
+                msg = f"MCP worker subprocess failed during {name!r} (rc={rc}): {exc}"
+                if stderr_excerpt:
+                    msg = f"{msg}\nWorker stderr:\n{stderr_excerpt}"
+                return self._metadata_manager._error_result(
+                    code="worker-crashed",
+                    message=msg,
+                    error_type=type(exc).__name__,
+                    remediation=(
+                        "Call load_wordlist_workspace(checkpoint_path=...) or "
+                        "load_wordlist_workspace(input_path=...) to start a fresh worker."
+                    ),
+                    tool_name=name,
+                    include_ui_envelope=include_ui_env,
+                )
+
+            if not resp.get("ok"):
+                err = resp.get("error") if isinstance(resp.get("error"), Mapping) else {}
+                return self._metadata_manager._error_result(
+                    code=str(err.get("code") or "worker-error"),
+                    message=str(err.get("message") or f"Worker error executing {name!r}"),
+                    error_type=str(err.get("error_type") or "WorkerError"),
+                    tool_name=name,
+                    include_ui_envelope=include_ui_env,
+                )
+
+            raw_result = resp.get("result")
+            if not isinstance(raw_result, Mapping):
+                return self._metadata_manager._error_result(
+                    code="worker-invalid-result",
+                    message=f"Worker returned invalid CallToolResult payload for {name!r}",
+                    error_type="ValueError",
+                    tool_name=name,
+                    include_ui_envelope=include_ui_env,
+                )
+            return deserialize_call_tool_result(raw_result)
+
+
+SessionManagerLike = WorkspaceSessionManager | SubprocessWorkspaceSessionManager
+
+
+def _use_inprocess_manager() -> bool:
+    raw = os.environ.get(ENV_MCP_INPROCESS, "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 def create_mcp_server(
-    manager: WorkspaceSessionManager | None = None,
-) -> tuple[Server[Any], WorkspaceSessionManager]:
-    """Build the mcp 2.4.1 lowlevel Server bound to ``WorkspaceSessionManager``."""
-    session_manager = manager or WorkspaceSessionManager()
+    manager: SessionManagerLike | None = None,
+) -> tuple[Server[Any], SessionManagerLike]:
+    """Build the mcp 2.4.1 lowlevel Server bound to a session manager."""
+    session_manager: SessionManagerLike = manager or WorkspaceSessionManager()
 
     async def handle_list_tools(
         _ctx: ServerRequestContext[Any],
@@ -2302,11 +3380,18 @@ def create_mcp_server(
 
 
 async def run_stdio_server(
-    manager: WorkspaceSessionManager | None = None,
+    manager: SessionManagerLike | None = None,
 ) -> None:
     """Serve the Cognate Reconstruction MCP server over stdio."""
     server, session_manager = create_mcp_server(manager)
-    atexit.register(session_manager.mark_inactive)
+
+    def _cleanup() -> None:
+        if isinstance(session_manager, SubprocessWorkspaceSessionManager):
+            session_manager.shutdown()
+        else:
+            session_manager.mark_inactive()
+
+    atexit.register(_cleanup)
     try:
         async with stdio_server() as (read_stream, write_stream):
             await server.run(
@@ -2315,14 +3400,19 @@ async def run_stdio_server(
                 server.create_initialization_options(),
             )
     finally:
-        session_manager.mark_inactive()
+        _cleanup()
 
 
 def main() -> None:
     logging.basicConfig(
         level=os.environ.get("COGNATE_MCP_LOG_LEVEL", "WARNING").upper(),
     )
-    asyncio.run(run_stdio_server())
+    manager: SessionManagerLike = (
+        WorkspaceSessionManager()
+        if _use_inprocess_manager()
+        else SubprocessWorkspaceSessionManager()
+    )
+    asyncio.run(run_stdio_server(manager))
 
 
 __all__ = [
@@ -2331,6 +3421,7 @@ __all__ = [
     "ActiveWorkspaceSession",
     "DEFAULT_MCP_APP_HTML_PATH",
     "ENV_MCP_APP_HTML",
+    "ENV_MCP_INPROCESS",
     "ENV_RUNS_DIR",
     "ENV_STATUS_FILE",
     "ExportSubmissionArgs",
@@ -2342,6 +3433,8 @@ __all__ = [
     "MCP_APP_MIME_TYPE",
     "SERVER_NAME",
     "SERVER_VERSION",
+    "SessionManagerLike",
+    "SubprocessWorkspaceSessionManager",
     "UI_RESOURCE_META",
     "UI_RESOURCE_URI",
     "WORKSPACE_MUTATING_UI_TOOLS",
@@ -2351,9 +3444,11 @@ __all__ = [
     "compute_snapshot_diff",
     "create_mcp_server",
     "default_status_file_path",
+    "deserialize_call_tool_result",
     "load_wordlist_from_path",
     "main",
     "run_stdio_server",
+    "serialize_call_tool_result",
 ]
 
 

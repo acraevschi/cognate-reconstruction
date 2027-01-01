@@ -790,7 +790,26 @@ def finalize_reconstruction(
 
     current_blocking_rates: dict[str, float] = {}
     current_blocking_residuals: dict[str, int] = {}
+    current_blocking_eval_counts: dict[str, int] = {}
+    current_all_edge_rates: dict[str, float] = {}
+    current_all_edge_residuals: dict[str, int] = {}
+    current_all_edge_eval_counts: dict[str, int] = {}
+    current_e2e_bled_rule_apps: dict[str, dict[str, int]] = {}
     for f in report.findings:
+        if (
+            f.check_kind == "forward_cascade_residual_mismatch"
+            and f.edge_key is not None
+            and f.subject_id == f.edge_key
+        ):
+            raw_rate = f.evidence.get("exact_match_rate")
+            if isinstance(raw_rate, (int, float)):
+                current_all_edge_rates[f.edge_key] = float(raw_rate)
+            raw_res = f.evidence.get("residual_count")
+            if isinstance(raw_res, int):
+                current_all_edge_residuals[f.edge_key] = raw_res
+            raw_eval = f.evidence.get("evaluated_concept_count")
+            if isinstance(raw_eval, int):
+                current_all_edge_eval_counts[f.edge_key] = raw_eval
         if _is_empirical_branch_residual_shortfall(f) and f.edge_key is not None:
             raw_rate = f.evidence.get("exact_match_rate")
             if isinstance(raw_rate, (int, float)):
@@ -798,6 +817,19 @@ def finalize_reconstruction(
             raw_res = f.evidence.get("residual_count")
             if isinstance(raw_res, int):
                 current_blocking_residuals[f.edge_key] = raw_res
+            raw_eval = f.evidence.get("evaluated_concept_count")
+            if isinstance(raw_eval, int):
+                current_blocking_eval_counts[f.edge_key] = raw_eval
+        if (
+            f.check_kind == "chronology_ordering_inconsistency"
+            and f.edge_key is not None
+            and isinstance(f.subject_id, str)
+            and f.subject_id.startswith("e2e_bled:")
+        ):
+            raw_local_apps = f.evidence.get("local_application_count")
+            rid = str(f.evidence.get("rule_id") or f.subject_id.split(":", 1)[1]).strip()
+            if isinstance(raw_local_apps, int) and raw_local_apps > 0 and rid:
+                current_e2e_bled_rule_apps.setdefault(f.edge_key, {})[rid] = raw_local_apps
 
     first_rates_raw = getattr(context, "first_finalize_branch_exact_rates", None)
     first_residuals_raw = getattr(context, "first_finalize_branch_residual_counts", None)
@@ -813,6 +845,7 @@ def finalize_reconstruction(
 
     prev_rates_raw = getattr(context, "last_finalize_branch_exact_rates", None)
     prev_residuals_raw = getattr(context, "last_finalize_branch_residual_counts", None)
+    prev_bled_rules_raw = getattr(context, "last_finalize_e2e_bled_rule_apps", None)
     has_prior_empirical_shortfalls = (
         isinstance(prev_rates_raw, Mapping) and len(prev_rates_raw) > 0
     )
@@ -822,24 +855,149 @@ def finalize_reconstruction(
     prev_residuals: Mapping[str, int] = (
         prev_residuals_raw if isinstance(prev_residuals_raw, Mapping) else {}
     )
+    prev_bled_rule_apps: dict[str, dict[str, int]] = (
+        {
+            str(ek): {str(rid): int(cnt) for rid, cnt in rmap.items()}
+            for ek, rmap in prev_bled_rules_raw.items()
+            if isinstance(rmap, Mapping)
+        }
+        if isinstance(prev_bled_rules_raw, Mapping)
+        else {}
+    )
 
     base_rates: Mapping[str, float] | None = first_rates or prev_rates
     base_residuals: Mapping[str, int] = first_residuals or prev_residuals
 
-    any_failing_branch_improved_residuals = False
+    def _new_e2e_bled_rule_apps(ek: str) -> dict[str, int]:
+        """Return e2e_bled rules on ``ek`` that were NOT already e2e_bled at the prior attempt."""
+        prior_map = prev_bled_rule_apps.get(ek, {})
+        return {
+            rid: cnt
+            for rid, cnt in current_e2e_bled_rule_apps.get(ek, {}).items()
+            if rid not in prior_map
+        }
+
+    def _added_e2e_bled_apps(ek: str) -> int:
+        return sum(_new_e2e_bled_rule_apps(ek).values())
+
+    def _gain_explained_only_by_e2e_bled(
+        ek: str,
+        cur_rate: float,
+        prev_rate: float,
+        cur_res: int | None,
+        prev_res: int | None,
+        eval_n: int,
+        *,
+        bled_apps: int | None = None,
+    ) -> bool:
+        added_bled = _added_e2e_bled_apps(ek) if bled_apps is None else bled_apps
+        if added_bled <= 0:
+            return False
+        if prev_res is not None and cur_res is not None and (prev_res - cur_res) > added_bled:
+            return False
+        rate_gain = cur_rate - prev_rate
+        bled_rate_cap = (added_bled / float(eval_n)) if eval_n > 0 else 1.0
+        return rate_gain <= bled_rate_cap + 1e-6
+
+    def _resolve_nonblocking_edge_metrics(
+        ek: str,
+    ) -> tuple[float | None, int | None, int]:
+        """Resolve (exact_match_rate, residual_count, evaluated_concept_count) even when >= 0.75."""
+        cur_r = current_all_edge_rates.get(ek)
+        cur_res_cnt = current_all_edge_residuals.get(ek)
+        eval_cnt = current_all_edge_eval_counts.get(ek, 0)
+        if cur_r is not None and eval_cnt > 0:
+            return cur_r, cur_res_cnt, eval_cnt
+        if "->" not in ek:
+            return None, None, 0
+        p_id, c_id = ek.split("->", 1)
+        if p_id not in snap.nodes or c_id not in snap.nodes:
+            return None, None, 0
+        from cognate_reconstruction.forward.verifier import verify_branch_derivation
+
+        br = verify_branch_derivation(workspace, p_id, c_id, failures_only=False)
+        if br.evaluated_concept_count <= 0:
+            return None, None, 0
+        return float(br.exact_match_rate), int(br.residual_count), int(br.evaluated_concept_count)
+
+    # Edges that were blocking at Attempt #1 and only cleared the 0.50 threshold via e2e_bled
+    # zero-fire rule(s) (blocking on Attempt #2 for newly bled rule_ids; recorded as audit
+    # provenance on Attempt #3+ so convergence never deadlocks silently).
+    e2e_bled_crossed_edges: set[str] = set()
+    e2e_bled_crossed_new_rule_ids: dict[str, set[str]] = {}
+    if not missing_nodes:
+        if prior_rejections == 1 and prev_rates is not None:
+            for prev_ek, prev_r in prev_rates.items():
+                if prev_ek in current_blocking_rates:
+                    continue
+                new_bled_map = _new_e2e_bled_rule_apps(prev_ek)
+                added_bled = sum(new_bled_map.values())
+                if added_bled <= 0:
+                    continue
+                cur_r, cur_res_cnt, eval_cnt = _resolve_nonblocking_edge_metrics(prev_ek)
+                prev_res_cnt = prev_residuals.get(prev_ek)
+                if cur_r is None or eval_cnt <= 0:
+                    continue
+                if _gain_explained_only_by_e2e_bled(
+                    prev_ek,
+                    cur_r,
+                    float(prev_r),
+                    cur_res_cnt,
+                    prev_res_cnt,
+                    eval_cnt,
+                    bled_apps=added_bled,
+                ):
+                    adj_exact = max(0, (eval_cnt - (cur_res_cnt or 0)) - added_bled)
+                    if (adj_exact / float(eval_cnt)) < 0.50:
+                        e2e_bled_crossed_edges.add(prev_ek)
+                        e2e_bled_crossed_new_rule_ids[prev_ek] = set(new_bled_map.keys())
+        elif prior_rejections >= 2 and base_rates is not None:
+            for base_ek, base_r in base_rates.items():
+                if base_ek in current_blocking_rates:
+                    continue
+                total_bled = sum(current_e2e_bled_rule_apps.get(base_ek, {}).values())
+                if total_bled <= 0:
+                    continue
+                cur_r, cur_res_cnt, eval_cnt = _resolve_nonblocking_edge_metrics(base_ek)
+                base_res_cnt = base_residuals.get(base_ek)
+                if cur_r is None or eval_cnt <= 0:
+                    continue
+                if _gain_explained_only_by_e2e_bled(
+                    base_ek,
+                    cur_r,
+                    float(base_r),
+                    cur_res_cnt,
+                    base_res_cnt,
+                    eval_cnt,
+                    bled_apps=total_bled,
+                ):
+                    adj_exact = max(0, (eval_cnt - (cur_res_cnt or 0)) - total_bled)
+                    if (adj_exact / float(eval_cnt)) < 0.50:
+                        e2e_bled_crossed_edges.add(base_ek)
+
+    any_failing_branch_genuinely_improved = False
     if prev_rates is not None:
-        for prev_ek in prev_rates:
+        for prev_ek, prev_r in prev_rates.items():
             if prev_ek not in current_blocking_rates:
-                any_failing_branch_improved_residuals = True
-                break
+                if prev_ek not in e2e_bled_crossed_edges:
+                    any_failing_branch_genuinely_improved = True
+                    break
+                continue
+            cur_r = current_blocking_rates.get(prev_ek, 0.0)
             prev_res_cnt = prev_residuals.get(prev_ek)
             cur_res_cnt = current_blocking_residuals.get(prev_ek)
+            eval_cnt = current_blocking_eval_counts.get(prev_ek, 0)
             if (
-                prev_res_cnt is not None
-                and cur_res_cnt is not None
-                and cur_res_cnt < prev_res_cnt
+                (cur_r > float(prev_r) + 1e-6)
+                or (
+                    prev_res_cnt is not None
+                    and cur_res_cnt is not None
+                    and cur_res_cnt < prev_res_cnt
+                )
+            ) and not _gain_explained_only_by_e2e_bled(
+                prev_ek, cur_r, float(prev_r), cur_res_cnt, prev_res_cnt, eval_cnt
             ):
-                any_failing_branch_improved_residuals = True
+                any_failing_branch_genuinely_improved = True
                 break
 
     def _is_strictly_regressed_vs_baseline(ek: str) -> bool:
@@ -868,11 +1026,40 @@ def finalize_reconstruction(
 
     effective_findings: list[SubstanceV2Finding] = []
     downgraded_count = 0
+    promoted_e2e_bled_count = 0
     unimproved_attempt2_edges: list[str] = []
+    e2e_bled_attempt2_edges: list[str] = []
     regressed_attempt3_edges: list[str] = []
     zero_improvement_downgraded_edges: list[str] = []
     regressed_downgraded_edges: list[str] = []
     for f in report.findings:
+        if (
+            not missing_nodes
+            and prior_rejections == 1
+            and f.check_kind == "chronology_ordering_inconsistency"
+            and f.edge_key in e2e_bled_crossed_edges
+            and isinstance(f.subject_id, str)
+            and f.subject_id.startswith("e2e_bled:")
+            and (
+                str(f.evidence.get("rule_id") or f.subject_id.split(":", 1)[1]).strip()
+                in e2e_bled_crossed_new_rule_ids.get(f.edge_key, set())
+            )
+        ):
+            promoted_e2e_bled_count += 1
+            if f.edge_key is not None and f.edge_key not in e2e_bled_attempt2_edges:
+                e2e_bled_attempt2_edges.append(f.edge_key)
+            effective_findings.append(
+                f.model_copy(
+                    update={
+                        "severity": "blocking",
+                        "evidence": {
+                            **f.evidence,
+                            "blocked_e2e_bled_attempt2_repair": True,
+                        },
+                    }
+                )
+            )
+            continue
         if not missing_nodes and _is_empirical_branch_residual_shortfall(f):
             edge_regressed_on_downgrade = False
             if prior_rejections >= 3:
@@ -903,7 +1090,7 @@ def finalize_reconstruction(
                     if f.edge_key is not None:
                         unimproved_attempt2_edges.append(f.edge_key)
                 elif f.edge_key is None:
-                    allow_downgrade = any_failing_branch_improved_residuals
+                    allow_downgrade = any_failing_branch_genuinely_improved
                 elif f.edge_key not in prev_rates:
                     # Brand-new empirical shortfall introduced after Attempt #1 (regressed < 0.50).
                     allow_downgrade = False
@@ -913,6 +1100,7 @@ def finalize_reconstruction(
                     prev_rate = float(prev_rates[f.edge_key])
                     cur_res = current_blocking_residuals.get(f.edge_key)
                     prev_res = prev_residuals.get(f.edge_key)
+                    eval_n = current_blocking_eval_counts.get(f.edge_key, 0)
                     branch_regressed = cur_rate < prev_rate - 1e-6 and (
                         prev_res is None
                         or cur_res is None
@@ -921,10 +1109,28 @@ def finalize_reconstruction(
                     if branch_regressed:
                         allow_downgrade = False
                     else:
+                        # Attempt #2 requires PER-EDGE genuine improvement (rate increase or
+                        # residual reduction on THIS specific edge), closing the cross-edge
+                        # loophole where fixing one edge waived untouched low-fit edges.
                         branch_rate_improved = cur_rate > prev_rate + 1e-6
-                        allow_downgrade = (
-                            branch_rate_improved or any_failing_branch_improved_residuals
+                        branch_residuals_improved = (
+                            prev_res is not None
+                            and cur_res is not None
+                            and cur_res < prev_res
                         )
+                        edge_improved = branch_rate_improved or branch_residuals_improved
+                        if edge_improved and _gain_explained_only_by_e2e_bled(
+                            f.edge_key,
+                            cur_rate,
+                            prev_rate,
+                            cur_res,
+                            prev_res,
+                            eval_n,
+                        ):
+                            edge_improved = False
+                            if f.edge_key not in e2e_bled_attempt2_edges:
+                                e2e_bled_attempt2_edges.append(f.edge_key)
+                        allow_downgrade = edge_improved
                     if not allow_downgrade:
                         unimproved_attempt2_edges.append(f.edge_key)
                     elif _is_zero_improvement_vs_baseline(f.edge_key):
@@ -981,7 +1187,12 @@ def finalize_reconstruction(
                     ),
                 )
             )
-    if downgraded_count > 0 or missing_root_concepts:
+    if (
+        downgraded_count > 0
+        or promoted_e2e_bled_count > 0
+        or e2e_bled_crossed_edges
+        or missing_root_concepts
+    ):
         new_blocking_count = sum(
             1 for f in effective_findings if f.severity == "blocking"
         )
@@ -1006,6 +1217,7 @@ def finalize_reconstruction(
                 "regressed_downgraded_edges": tuple(
                     sorted(dict.fromkeys(regressed_downgraded_edges))
                 ),
+                "e2e_bled_crossed_edges": tuple(sorted(e2e_bled_crossed_edges)),
                 "passed": (new_blocking_count == 0),
             }
         )
@@ -1038,6 +1250,14 @@ def finalize_reconstruction(
                     "last_finalize_branch_residual_counts",
                     dict(current_blocking_residuals),
                 )
+                setattr(
+                    context,
+                    "last_finalize_e2e_bled_rule_apps",
+                    {
+                        ek: dict(rmap)
+                        for ek, rmap in current_e2e_bled_rule_apps.items()
+                    },
+                )
             except AttributeError:
                 pass
         parts: list[str] = []
@@ -1067,12 +1287,21 @@ def finalize_reconstruction(
                 "downgraded to non-blocking advisories once measurable branch improvement "
                 "is achieved (or on a subsequent finalization call)."
             )
-        elif unimproved_attempt2_edges:
+        elif unimproved_attempt2_edges or e2e_bled_attempt2_edges:
+            kept_edges = list(
+                dict.fromkeys(unimproved_attempt2_edges + e2e_bled_attempt2_edges)
+            )
+            e2e_note = (
+                f" (edges {e2e_bled_attempt2_edges} only gained via e2e_bled zero-fire rules)"
+                if e2e_bled_attempt2_edges
+                else ""
+            )
             summary_text += (
-                f". Attempt #2 kept {unimproved_attempt2_edges} blocking because no failing "
-                "branch improved its exact_match_rate or residual_count since Attempt #1; "
-                "perform a genuine rule/lexicon repair pass (or call finalize_reconstruction "
-                "a 3rd time to finalize with advisories if residuals are irreducible)."
+                f". Attempt #2 kept {kept_edges} blocking because each failing branch must "
+                f"independently improve its exact_match_rate or residual_count since Attempt #1"
+                f"{e2e_note}; perform a genuine per-edge rule/lexicon repair pass (or call "
+                "finalize_reconstruction a 3rd time to finalize with advisories if residuals "
+                "are irreducible)."
             )
         elif regressed_attempt3_edges:
             summary_text += (
