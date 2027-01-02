@@ -1528,10 +1528,9 @@ def compact_mcp_tool_response(
 
     if tool_name == "finalize_reconstruction":
         # Remove duplicated advisory_warnings (full audit is on disk at audit_report_path).
-        if "advisory_warnings" in data:
-            adv_w = data.pop("advisory_warnings")
-            if isinstance(adv_w, list):
-                truncated["advisory_warnings"] = {"shown": 0, "total": len(adv_w)}
+        # Only report truncation for advisory_warnings if non-substance warnings exist
+        # beyond substance_v2_report.advisory_summaries.
+        adv_w = data.pop("advisory_warnings", None)
         report = data.get("substance_v2_report")
         total_advisories: int | None = None
         if isinstance(report, dict):
@@ -1548,6 +1547,7 @@ def compact_mcp_tool_response(
                     }
                     for f in advisories[:10]
                 ]
+                omitted = max(0, total_advisories - len(compact_adv))
                 compact_report: dict[str, Any] = {
                     "passed": report.get("passed"),
                     "rev": report.get("rev"),
@@ -1557,7 +1557,7 @@ def compact_mcp_tool_response(
                     "downgraded_post_repair_count": report.get("downgraded_post_repair_count"),
                     "blocking_findings": blocking,
                     "advisory_summaries": compact_adv,
-                    "advisories_omitted": max(0, total_advisories - len(compact_adv)),
+                    "advisories_omitted": omitted,
                 }
                 for audit_key in (
                     "zero_improvement_downgraded_edges",
@@ -1567,6 +1567,15 @@ def compact_mcp_tool_response(
                     if audit_key in report:
                         compact_report[audit_key] = report.get(audit_key)
                 data["substance_v2_report"] = compact_report
+                if omitted > 0:
+                    truncated["advisory_summaries"] = {
+                        "shown": len(compact_adv),
+                        "total": total_advisories,
+                    }
+        if isinstance(adv_w, list) and adv_w and (
+            total_advisories is None or len(adv_w) > total_advisories
+        ):
+            truncated["advisory_warnings"] = {"shown": 0, "total": len(adv_w)}
         _compact_finalize_reconstruction_payload(
             data,
             target,

@@ -754,17 +754,32 @@ def _reconcile_borrowings_for_branch_edit(
     return (updated_borrowings if borrowings_changed else None), reconciled_refs, advisories
 
 
+def _uses_seg_stress_adj(
+    workspace: FamilyWorkspace,
+    parent_id: str,
+    res: VerifyBranchDerivationResult | FamilyBranchRollup,
+) -> bool:
+    """Return True iff ``res`` qualifies for stress-adjusted segmental fit on ``parent_id``."""
+    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
+    return (
+        not parent_has_stress
+        and res.stress_only_residual_count > 0
+        and res.stress_adjusted_exact_match_rate is not None
+    )
+
+
 def _effective_branch_fit_metrics(
     workspace: FamilyWorkspace,
     parent_id: str,
     res: VerifyBranchDerivationResult | FamilyBranchRollup,
+    *,
+    force_seg_adj: bool | None = None,
 ) -> tuple[float, float]:
     """Return ``(effective_exact_match_rate, effective_mean_feature_ned)`` matching ``verifier.py``."""
-    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
     use_seg_stress_adj = (
-        not parent_has_stress
-        and res.stress_only_residual_count > 0
-        and res.stress_adjusted_exact_match_rate is not None
+        force_seg_adj
+        if force_seg_adj is not None
+        else _uses_seg_stress_adj(workspace, parent_id, res)
     )
     eff_rate = (
         float(res.stress_adjusted_exact_match_rate)
@@ -783,13 +798,14 @@ def _entry_effective_pass_map(
     workspace: FamilyWorkspace,
     parent_id: str,
     res: VerifyBranchDerivationResult,
+    *,
+    force_seg_adj: bool | None = None,
 ) -> dict[str, bool]:
     """Return per-concept effective pass/fail map aligned with stress-adjusted branch fit."""
-    parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
     use_seg_stress_adj = (
-        not parent_has_stress
-        and res.stress_only_residual_count > 0
-        and res.stress_adjusted_exact_match_rate is not None
+        force_seg_adj
+        if force_seg_adj is not None
+        else _uses_seg_stress_adj(workspace, parent_id, res)
     )
     passed: dict[str, bool] = {}
     for entry in res.entries:
@@ -805,6 +821,29 @@ def _entry_effective_pass_map(
         else:
             passed[entry.concept_id] = False
     return passed
+
+
+def _branch_stress_rule_signatures(
+    engine: ForwardRuleEngine,
+    rules: Sequence[OrderedSoundRule],
+) -> tuple[str, ...]:
+    """Return canonical ordered STRESS-shift target signatures on a branch."""
+    sigs: list[str] = []
+    for r in rules:
+        try:
+            pr = engine.parse(
+                r.dsl,
+                operation=r.operation,
+                rule_id=r.rule_id,
+                tier=r.tier,
+                notes=r.notes,
+            )
+        except ValueError:
+            continue
+        if is_stress_shift_rule(pr):
+            target = pr.replacements[0].literal if pr.replacements else r.dsl.strip()
+            sigs.append(str(target or r.dsl.strip()).strip().lower())
+    return tuple(sigs)
 
 
 def _extract_simple_substitution_pairs(
@@ -1417,21 +1456,51 @@ def edit_branch_rules(
         and after_ver.evaluated_concept_count > 0
         and after_exact_rate is not None
     ):
+        before_uses_seg = _uses_seg_stress_adj(workspace, args.parent_id, before_ver)
+        after_uses_seg = _uses_seg_stress_adj(workspace, args.parent_id, after_ver)
+        lock_seg_adj = before_uses_seg or after_uses_seg
         before_exact_rate, before_mean_ned = _effective_branch_fit_metrics(
-            workspace, args.parent_id, before_ver
+            workspace, args.parent_id, before_ver, force_seg_adj=lock_seg_adj
         )
-        before_pass_map = _entry_effective_pass_map(workspace, args.parent_id, before_ver)
-        after_pass_map = _entry_effective_pass_map(workspace, args.parent_id, after_ver)
+        before_pass_map = _entry_effective_pass_map(
+            workspace, args.parent_id, before_ver, force_seg_adj=lock_seg_adj
+        )
+        after_pass_map = _entry_effective_pass_map(
+            workspace, args.parent_id, after_ver, force_seg_adj=lock_seg_adj
+        )
         readmitted_cids = tuple(sorted(set(after_pass_map) - set(before_pass_map)))
         common_cids = sorted(set(before_pass_map) & set(after_pass_map))
         if common_cids:
             common_before_pass = sum(1 for cid in common_cids if before_pass_map[cid])
             common_after_pass = sum(1 for cid in common_cids if after_pass_map[cid])
+            locked_before_rate = round(common_before_pass / float(len(common_cids)), 6)
+            locked_after_rate = round(common_after_pass / float(len(common_cids)), 6)
             exact_delta = round(
                 (common_after_pass - common_before_pass) / float(len(common_cids)),
                 6,
             )
+            if lock_seg_adj and before_uses_seg != after_uses_seg:
+                before_exact_rate = (
+                    round(
+                        sum(1 for ok in before_pass_map.values() if ok)
+                        / float(len(before_pass_map)),
+                        6,
+                    )
+                    if before_pass_map
+                    else locked_before_rate
+                )
+                after_exact_rate = (
+                    round(
+                        sum(1 for ok in after_pass_map.values() if ok)
+                        / float(len(after_pass_map)),
+                        6,
+                    )
+                    if after_pass_map
+                    else locked_after_rate
+                )
         else:
+            locked_before_rate = before_exact_rate
+            locked_after_rate = after_exact_rate
             exact_delta = round(after_exact_rate - before_exact_rate, 6)
         newly_broken = tuple(
             sorted(
@@ -1449,10 +1518,30 @@ def edit_branch_rules(
             )
             edit_advisories.append(
                 f"REGRESSION WARNING ({edge_key}): exact_match dropped "
-                f"{before_exact_rate:.1%} -> {after_exact_rate:.1%} ({exact_delta:+.1%}); "
+                f"{locked_before_rate:.1%} -> {locked_after_rate:.1%} ({exact_delta:+.1%}); "
                 f"{len(newly_broken)} newly broken concept(s): {broken_sample}{extra_broken}. "
                 "Inspect residuals or narrow/revert the offending rule before proceeding."
             )
+        before_stress_sigs = _branch_stress_rule_signatures(engine, existing)
+        after_stress_sigs = _branch_stress_rule_signatures(
+            engine, cur_snap.branch_rules.get(edge_key, ())
+        )
+        if before_stress_sigs != after_stress_sigs:
+            raw_before = float(before_ver.exact_match_rate)
+            raw_after = float(after_ver.exact_match_rate)
+            raw_delta = round(raw_after - raw_before, 6)
+            if lock_seg_adj:
+                edit_advisories.append(
+                    f"STRESS_RULE_CHANGE ({edge_key}): raw stress-strict exact_match "
+                    f"{raw_before:.1%} -> {raw_after:.1%} ({raw_delta:+.1%}); "
+                    f"segmental comparison locked ({locked_before_rate:.1%} -> "
+                    f"{locked_after_rate:.1%}, {exact_delta:+.1%})."
+                )
+            else:
+                edit_advisories.append(
+                    f"STRESS_RULE_CHANGE ({edge_key}): raw stress-strict exact_match "
+                    f"{raw_before:.1%} -> {raw_after:.1%} ({raw_delta:+.1%})."
+                )
 
     if args.action in {"append", "insert_at", "replace", "batch_set"} and parsed_by_idx:
         edit_advisories.extend(

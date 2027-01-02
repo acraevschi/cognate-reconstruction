@@ -2510,22 +2510,57 @@ def workspace_polarize(
     )
 
     # Opt-in paradigm internal reconstruction signals (0 CPU when include_paradigms=False!).
+    # Strict 4-condition gate:
+    # (a) sig.variety_id descends from some child ch_pos of args.node_id;
+    # (b) that child's reflex in this pattern equals sig.neutralized_segment
+    #     (stripping stress when not supports_stress);
+    # (c) sig.proposed_underlying_segment is attested in observed_segs (never inject unattested IR);
+    # (d) concept overlap with matched_concepts (without overlap, scale bonus weight by 0.5).
     ir_signals: tuple[InternalReconstructionSignal, ...] = ()
-    ir_underlying: set[str] = set()
+    ir_weight_by_cand: dict[str, float] = {}
     if workspace.wordlist_input.include_paradigms and workspace.wordlist_input.paradigms:
         desc_leaves = sorted(workspace.descendant_leaves(args.node_id))
         report = analyze_family_paradigms(
             workspace.wordlist_input.paradigms,
             variety_ids=desc_leaves,
         )
-        relevant_sigs = [
-            sig
-            for sig in report.signals
-            if sig.neutralized_segment in observed_segs
-            or sig.alternating_segment in observed_segs
-        ]
+        leaf_to_child_pos: dict[str, int] = {}
+        for ch_pos, ch_id in enumerate(child_ids):
+            for leaf in workspace.descendant_leaves(ch_id):
+                leaf_to_child_pos[leaf] = ch_pos
+
+        def _norm_ir_seg(seg: str) -> str:
+            if supports_stress:
+                return seg
+            return strip_stress_marks(seg) or seg
+
+        observed_norm_to_cands: dict[str, list[str]] = defaultdict(list)
+        for seg in observed_segs:
+            observed_norm_to_cands[_norm_ir_seg(seg)].append(seg)
+        matched_concept_set = set(matched_concepts)
+
+        relevant_sigs: list[InternalReconstructionSignal] = []
+        for sig in report.signals:
+            ch_pos = leaf_to_child_pos.get(sig.variety_id)
+            if ch_pos is None or ch_pos >= len(target_reflexes):
+                continue
+            ch_reflex = target_reflexes[ch_pos]
+            if ch_reflex is None:
+                continue
+            if _norm_ir_seg(ch_reflex) != _norm_ir_seg(sig.neutralized_segment):
+                continue
+            prop_norm = _norm_ir_seg(sig.proposed_underlying_segment)
+            matched_cands = observed_norm_to_cands.get(prop_norm)
+            if not matched_cands:
+                continue
+            relevant_sigs.append(sig)
+            ir_w = min(1.0, max(0.0, float(sig.log_bayes_factor)) / 3.0)
+            if not (set(sig.alternating_concept_ids) & matched_concept_set):
+                ir_w *= 0.5
+            for cand_seg in matched_cands:
+                if ir_w > ir_weight_by_cand.get(cand_seg, 0.0):
+                    ir_weight_by_cand[cand_seg] = ir_w
         ir_signals = tuple(relevant_sigs)
-        ir_underlying = {sig.proposed_underlying_segment for sig in relevant_sigs}
 
     # Also collect ambiguous_slots options & relic_archaism witnesses on llm_reconstructed children
     # at matched concepts so Stage-3 polarization treats ambiguous_slots as compatible with all options!
@@ -2602,7 +2637,7 @@ def workspace_polarize(
                     )
     elif len(eff_non_null_in_clade) < n_present:
         # Regime 2: 2 <= len(eff_non_null_in_clade) < len(present_children):
-        # restrict outgroup pool strictly to in-clade reflexes (+ ambiguous_slots / ir_underlying).
+        # restrict outgroup pool strictly to in-clade reflexes (+ ambiguous_slots).
         admitted_outgroup_pool = set()
     elif len(eff_non_null_in_clade) == n_present and n_present >= 2:
         # Regime 3: every present child has a distinct reflex (e.g. ('t','d')):
@@ -2626,10 +2661,14 @@ def workspace_polarize(
             if og_eff not in eff_non_null_in_clade and (o_frac > max_in_og_frac or o_frac >= 0.5):
                 admitted_outgroup_pool.add(og_s)
 
-    base_pool = set(observed_segs) | extra_ambig_pool | admitted_outgroup_pool | ir_underlying
+    base_pool = set(observed_segs) | extra_ambig_pool | admitted_outgroup_pool
     if has_genuine_deletion:
         base_pool.add("Ø")
     candidate_pool = sorted(base_pool)
+    max_cand_og_frac = max(
+        (outgroup_fracs.get(c, 0.0) for c in candidate_pool if c != "Ø"),
+        default=0.0,
+    )
 
     scored_cands: list[PolarizeCandidateScore] = []
     for cand in candidate_pool:
@@ -2660,8 +2699,11 @@ def workspace_polarize(
                     nat_log_p += log_naturalness_prior(cand_src, ref)
         og_cnt = outgroup_counts.get(cand, 0) if cand != "Ø" else 0
         og_frac = outgroup_fracs.get(cand, 0.0) if cand != "Ø" else 0.0
-        ir_hit = cand in ir_underlying
-        combined = round(nat_log_p + 3.0 * og_frac + (2.5 if ir_hit else 0.0), 4)
+        raw_ir_w = ir_weight_by_cand.get(cand, 0.0)
+        ir_vetoed = og_frac == 0.0 and max_cand_og_frac >= 0.5
+        eff_ir_w = 0.0 if ir_vetoed else raw_ir_w
+        ir_hit = eff_ir_w > 0.0
+        combined = round(nat_log_p + 3.0 * og_frac + 1.0 * eff_ir_w, 4)
         scored_cands.append(
             PolarizeCandidateScore(
                 candidate_segment=cand,

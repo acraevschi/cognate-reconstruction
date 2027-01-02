@@ -1337,8 +1337,10 @@ def finalize_reconstruction(
                 "semantic shifts, or needs_revision ancestor nodes), then call "
                 "finalize_reconstruction again — on your post-repair finalization call, "
                 "remaining empirical branch exact_match_rate < 0.50 shortfalls are "
-                "downgraded to non-blocking advisories once measurable branch improvement "
-                "is achieved (or on a subsequent finalization call)."
+                "downgraded to non-blocking advisories only for edges where each failing "
+                "branch independently improves its exact_match_rate or residual_count since "
+                "Attempt #1 (e2e_bled zero-fire gains don't count; regressed edges stay "
+                "blocking), or on a subsequent finalization call."
             )
         elif unimproved_attempt2_edges or e2e_bled_attempt2_edges:
             kept_edges = list(

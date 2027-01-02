@@ -960,3 +960,135 @@ def test_wire_schemas_and_preserved_field_hints_hot_reload_safe(tmp_path: Path) 
     assert para_schema is not None
     assert "offset" not in para_schema.get("properties", {})
 
+
+# ---------------------------------------------------------------------------
+# Batch 2 B4b: finalize_reconstruction mcp_truncated advisory reporting
+# ---------------------------------------------------------------------------
+
+
+def test_b4b_finalize_reconstruction_omits_misleading_advisory_warnings_zero_shown() -> None:
+    """B4b: No mcp_truncated['advisory_warnings']={shown:0} when all advisories are in advisory_summaries."""
+    # Case 1: 4 advisories, all 4 represented in substance_v2_report.advisory_summaries (omitted == 0)
+    # Use large blocking_defects to force compaction (> max_bytes) while all 4 advisories still fit.
+    advisories_4 = [
+        {
+            "severity": "advisory",
+            "check_kind": "forward_cascade_residual_mismatch",
+            "edge_key": f"Root->L{i:02d}",
+            "summary": f"Minor residual on L{i:02d}",
+            "evidence": {"blob": "y" * 200},
+        }
+        for i in range(1, 5)
+    ]
+    payload_all_shown = {
+        "accepted": False,
+        "status": "rejected",
+        "rev": 30,
+        "blocking_defects": [
+            {
+                "check_kind": "forward_cascade_residual_mismatch",
+                "severity": "blocking",
+                "edge_key": "Root->L99",
+                "summary": "Low fit 0.30",
+                "remediation": "Fix rules",
+                "evidence": {"blob": "z" * 400},
+            }
+        ],
+        "advisory_warnings": advisories_4,
+        "substance_v2_report": {
+            "passed": False,
+            "rev": 30,
+            "blocking_count": 1,
+            "advisory_count": 4,
+            "counts_by_check": {"forward_cascade_residual_mismatch": 5},
+            "downgraded_post_repair_count": 0,
+            "findings": [
+                {
+                    "severity": "blocking",
+                    "check_kind": "forward_cascade_residual_mismatch",
+                    "edge_key": "Root->L99",
+                    "summary": "Low fit 0.30",
+                },
+                *advisories_4,
+            ],
+        },
+        "audit_report_path": "/tmp/substance_v2_audit.json",
+        "summary": "Finalization rejected.",
+    }
+    raw_len = len(json.dumps(payload_all_shown, separators=(",", ":")).encode("utf-8"))
+    comp1 = compact_mcp_tool_response(
+        "finalize_reconstruction",
+        payload_all_shown,
+        max_bytes=raw_len - 100,
+    )
+    parsed1 = json.loads(comp1)
+    assert "advisory_warnings" not in parsed1
+    assert len(parsed1["substance_v2_report"]["advisory_summaries"]) == 4
+    assert parsed1["substance_v2_report"]["advisories_omitted"] == 0
+    trunc1 = parsed1.get("mcp_truncated", {})
+    assert "advisory_warnings" not in trunc1
+    assert "advisory_summaries" not in trunc1
+
+    # Case 2: 14 advisories (10 shown in advisory_summaries, 4 omitted) -> advisory_summaries only!
+    advisories_14 = [
+        {
+            "severity": "advisory",
+            "check_kind": "forward_cascade_residual_mismatch",
+            "edge_key": f"Root->L{i:02d}",
+            "summary": f"Adv {i}",
+            "evidence": {"blob": "y" * 200},
+        }
+        for i in range(1, 15)
+    ]
+    payload_14 = {
+        **payload_all_shown,
+        "advisory_warnings": advisories_14,
+        "substance_v2_report": {
+            **payload_all_shown["substance_v2_report"],
+            "advisory_count": 14,
+            "findings": [
+                payload_all_shown["substance_v2_report"]["findings"][0],
+                *advisories_14,
+            ],
+        },
+    }
+    comp2 = compact_mcp_tool_response("finalize_reconstruction", payload_14, max_bytes=4_500)
+    parsed2 = json.loads(comp2)
+    rep2 = parsed2["substance_v2_report"]
+    assert len(rep2["advisory_summaries"]) == 10
+    assert rep2["advisories_omitted"] == 4
+    trunc2 = parsed2.get("mcp_truncated", {})
+    assert "advisory_warnings" not in trunc2
+    assert trunc2["advisory_summaries"] == {"shown": 10, "total": 14}
+
+    # Case 3: Extra non-substance warnings (len(adv_w) > total_advisories) -> advisory_warnings kept!
+    payload_extra = {
+        **payload_all_shown,
+        "advisory_warnings": [*advisories_4, {"summary": "Extra non-substance warning"}],
+    }
+    comp3 = compact_mcp_tool_response(
+        "finalize_reconstruction",
+        payload_extra,
+        max_bytes=len(json.dumps(payload_extra, separators=(",", ":")).encode("utf-8")) - 100,
+    )
+    parsed3 = json.loads(comp3)
+    assert parsed3["mcp_truncated"]["advisory_warnings"] == {"shown": 0, "total": 5}
+
+    # Case 4: No substance_v2_report (total_advisories is None) -> advisory_warnings kept!
+    payload_no_rep = {
+        "accepted": False,
+        "status": "rejected",
+        "rev": 30,
+        "blocking_defects": [],
+        "advisory_warnings": [f"Warn #{i}: " + ("w" * 200) for i in range(6)],
+        "summary": "Finalization rejected without report.",
+    }
+    comp4 = compact_mcp_tool_response(
+        "finalize_reconstruction",
+        payload_no_rep,
+        max_bytes=len(json.dumps(payload_no_rep, separators=(",", ":")).encode("utf-8")) - 50,
+    )
+    parsed4 = json.loads(comp4)
+    assert parsed4["mcp_truncated"]["advisory_warnings"] == {"shown": 0, "total": 6}
+
+

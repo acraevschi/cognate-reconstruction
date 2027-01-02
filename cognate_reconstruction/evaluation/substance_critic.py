@@ -38,6 +38,9 @@ from cognate_reconstruction.alignment.correspondence_sets import (
     build_correspondence_sets,
     prosodic_context_association_pairs,
 )
+from cognate_reconstruction.evaluation.synthphylo_rules import (
+    _normalize_deterministic_stress_policy,
+)
 from cognate_reconstruction.forward.synthesizer import (
     is_node_within_subtree,
     resolve_leaf_active_forms,
@@ -102,6 +105,19 @@ DEFAULT_HARD_BLOCKING_BRANCH_EXACT_THRESHOLD = 0.30
 DEFAULT_BLOCKING_BRANCH_EXACT_THRESHOLD = 0.50
 DEFAULT_BLOCKING_BRANCH_MEAN_FEATURE_NED_THRESHOLD = 0.10
 DEFAULT_ADVISORY_BRANCH_EXACT_THRESHOLD = 0.75
+
+_PROSODIC_CONDITIONING_ANCHORS: frozenset[str] = frozenset(
+    {
+        "stressed",
+        "unstressed",
+        "checked_stop_coda",
+        "sonorant_coda",
+        "open",
+        "initial_syllable",
+        "final_syllable",
+        "penultimate_syllable",
+    }
+)
 
 _STOPWORDS: frozenset[str] = frozenset(
     {
@@ -442,7 +458,18 @@ def _check_node_conservatism_and_prosody_and_dispositions(
                     rule_id=rule.rule_id,
                     tier=rule.tier,
                 )
-                if tone_check_engine._rule_references_explicit_tone(parsed_r):
+                if (
+                    tone_check_engine._rule_references_explicit_tone(parsed_r)
+                    or parsed_r.environment_prosodic_anchor in _PROSODIC_CONDITIONING_ANCHORS
+                    or any(
+                        m.prosodic_slot in _PROSODIC_CONDITIONING_ANCHORS
+                        for m in (
+                            *parsed_r.targets,
+                            *parsed_r.left_context,
+                            *parsed_r.right_context,
+                        )
+                    )
+                ):
                     has_outgoing_prosodic_rule = True
                     break
             except ValueError:
@@ -737,6 +764,35 @@ def _compute_e2e_rule_application_counts(
     return dict(e2e_counts), traversed_edges
 
 
+def _inherited_stress_policy(
+    workspace: FamilyWorkspace,
+    compiled_by_edge: Mapping[str, Sequence[Any]],
+    parent_id: str,
+) -> str | None:
+    """Walk ``Root -> ... -> parent_id`` and return the active deterministic ``STRESS >`` policy."""
+    nodes = workspace.current_snapshot.nodes
+    rev_path: list[str] = []
+    cur: str | None = parent_id
+    seen: set[str] = set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        rev_path.append(cur)
+        node = nodes.get(cur)
+        if node is None:
+            break
+        cur = node.parent_id
+    rev_path.reverse()
+    active_policy: str | None = None
+    for idx in range(len(rev_path) - 1):
+        ek = f"{rev_path[idx]}->{rev_path[idx + 1]}"
+        for er in compiled_by_edge.get(ek, ()):
+            if is_stress_shift_rule(er) and er.replacements:
+                active_policy = _normalize_deterministic_stress_policy(
+                    er.replacements[0].literal
+                )
+    return active_policy
+
+
 def evaluate_real_run_substance_v2(
     workspace: FamilyWorkspace,
     *,
@@ -844,6 +900,27 @@ def evaluate_real_run_substance_v2(
             edges_bfs.append((parent, child))
             if not snap.nodes[child].is_leaf:
                 bfs_q.append(child)
+
+    # Pre-compile all branch rules once for ancestor stress inheritance (Check 4),
+    # Check 5c end-to-end tracking, and Check 6b loan auditing.
+    compiled_by_edge: dict[str, tuple[Any, ...]] = {}
+    for ek, raw_rules in snap.branch_rules.items():
+        parsed_list = []
+        for r in raw_rules:
+            try:
+                parsed_list.append(
+                    engine.parse(
+                        r.dsl,
+                        operation=r.operation,
+                        rule_id=r.rule_id,
+                        tier=r.tier,
+                        notes=r.notes,
+                    )
+                )
+            except ValueError:
+                parsed_list = []
+                break
+        compiled_by_edge[ek] = tuple(parsed_list)
 
     for parent_id, child_id in edges_bfs:
         edge_key = f"{parent_id}->{child_id}"
@@ -1113,7 +1190,10 @@ def evaluate_real_run_substance_v2(
                 )
             )
 
-        if use_segmental_stress_gate:
+        inherited_policy = _inherited_stress_policy(
+            workspace, compiled_by_edge, parent_id
+        )
+        if use_segmental_stress_gate and inherited_policy is None:
             child_is_leaf = snap.nodes[child_id].is_leaf
             stress_subj_prefix = (
                 "unassigned_leaf_stress" if child_is_leaf else "unassigned_child_stress"
@@ -1283,26 +1363,6 @@ def evaluate_real_run_substance_v2(
                             ),
                         )
                     )
-
-    # Pre-compile all branch rules once for Check 5c end-to-end tracking & Check 6b.
-    compiled_by_edge: dict[str, tuple[Any, ...]] = {}
-    for edge_key, raw_rules in snap.branch_rules.items():
-        parsed_list = []
-        for r in raw_rules:
-            try:
-                parsed_list.append(
-                    engine.parse(
-                        r.dsl,
-                        operation=r.operation,
-                        rule_id=r.rule_id,
-                        tier=r.tier,
-                        notes=r.notes,
-                    )
-                )
-            except ValueError:
-                parsed_list = []
-                break
-        compiled_by_edge[edge_key] = tuple(parsed_list)
 
     e2e_app_counts, e2e_traversed_edges = _compute_e2e_rule_application_counts(
         workspace, engine, compiled_by_edge, edges_bfs
