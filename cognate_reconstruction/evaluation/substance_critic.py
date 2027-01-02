@@ -50,6 +50,7 @@ from cognate_reconstruction.phonology.conservatism import (
 )
 from cognate_reconstruction.phonology.features import (
     STRESS_MARKS,
+    is_tone_token,
     is_vowel_segment,
 )
 from cognate_reconstruction.phonology.prosody import (
@@ -492,6 +493,21 @@ def _check_node_conservatism_and_prosody_and_dispositions(
                 if splitting_children
                 else f"outgoing branch(es) of {node_id}"
             )
+            if is_tone_token(pa_seg):
+                seg_kind = "proto-tone"
+                daughter_plural = "post-split daughter tones"
+                summary_rule_hint = "tone/prosodic"
+                remediation_rule_hint = "tone/registrogenesis/tonogenesis"
+            elif is_vowel_segment(pa_seg):
+                seg_kind = "proto-vowel"
+                daughter_plural = "post-split daughter reflexes"
+                summary_rule_hint = "prosodic"
+                remediation_rule_hint = "prosodic/stress-conditioned"
+            else:
+                seg_kind = "proto-segment"
+                daughter_plural = "post-split daughter reflexes"
+                summary_rule_hint = "prosodic"
+                remediation_rule_hint = "prosodic/stress-conditioned"
             findings.append(
                 SubstanceV2Finding(
                     check_kind="unconditioned_prosodic_merger",
@@ -499,9 +515,9 @@ def _check_node_conservatism_and_prosody_and_dispositions(
                     node_id=node_id,
                     subject_id=f"{p_a}+{p_b}",
                     summary=(
-                        f"Patterns {p_a} and {p_b} at {node_id} reconstruct to single proto-tone "
+                        f"Patterns {p_a} and {p_b} at {node_id} reconstruct to single {seg_kind} "
                         f"{pa_seg!r} with significant prosodic conditioning {assoc.condition!r} "
-                        f"(Fisher p={assoc.fisher_p_value:.4g}) and no outgoing tone/prosodic rule yet."
+                        f"(Fisher p={assoc.fisher_p_value:.4g}) and no outgoing {summary_rule_hint} rule yet."
                     ),
                     evidence={
                         "pattern_ids": [p_a, p_b],
@@ -513,9 +529,9 @@ def _check_node_conservatism_and_prosody_and_dispositions(
                         "splitting_children": splitting_children,
                     },
                     remediation=(
-                        f"KEEP single proto-tone {pa_seg!r} at {node_id} (do NOT split into "
-                        f"post-split daughter tones); model {assoc.condition} via an outgoing "
-                        f"tone/registrogenesis/tonogenesis rule on the splitting branch(es) ({branch_hint})."
+                        f"KEEP single {seg_kind} {pa_seg!r} at {node_id} (do NOT split into "
+                        f"{daughter_plural}); model {assoc.condition} via an outgoing "
+                        f"{remediation_rule_hint} rule on the splitting branch(es) ({branch_hint})."
                     ),
                 )
             )

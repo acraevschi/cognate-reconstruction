@@ -872,6 +872,22 @@ def _parse_environment_clause(
                 matcher, tok_gram = _parse_token_matcher_with_grammar(
                     tok, phoneme_classes=phoneme_classes
                 )
+                if matcher.kind == "disjunction" and "#" in matcher.literals:
+                    if i != 0:
+                        raise ValueError(
+                            f"Word-edge '#' inside braced disjunction {tok!r} on left side "
+                            f"must be outermost in {env_text!r}"
+                        )
+                    if matcher.literals == ("#",):
+                        if matcher.feature_predicates or matcher.prosodic_slot != "any":
+                            raise ValueError(
+                                f"Standalone word-edge '{{#}}' cannot carry features or prosodic slot in {env_text!r}"
+                            )
+                        word_initial = True
+                        grammar_overrides = _merge_syllable_grammar_overrides(
+                            grammar_overrides, tok_gram, env_text
+                        )
+                        continue
                 left_matchers.append(matcher)
                 grammar_overrides = _merge_syllable_grammar_overrides(
                     grammar_overrides, tok_gram, env_text
@@ -898,6 +914,22 @@ def _parse_environment_clause(
                 matcher, tok_gram = _parse_token_matcher_with_grammar(
                     tok, phoneme_classes=phoneme_classes
                 )
+                if matcher.kind == "disjunction" and "#" in matcher.literals:
+                    if i != len(right_toks) - 1:
+                        raise ValueError(
+                            f"Word-edge '#' inside braced disjunction {tok!r} on right side "
+                            f"must be outermost in {env_text!r}"
+                        )
+                    if matcher.literals == ("#",):
+                        if matcher.feature_predicates or matcher.prosodic_slot != "any":
+                            raise ValueError(
+                                f"Standalone word-edge '{{#}}' cannot carry features or prosodic slot in {env_text!r}"
+                            )
+                        word_final = True
+                        grammar_overrides = _merge_syllable_grammar_overrides(
+                            grammar_overrides, tok_gram, env_text
+                        )
+                        continue
                 right_matchers.append(matcher)
                 grammar_overrides = _merge_syllable_grammar_overrides(
                     grammar_overrides, tok_gram, env_text
@@ -939,7 +971,7 @@ def _matcher_is_pure_vowel(
 
     if matcher.kind in {"literal", "disjunction"}:
         return bool(matcher.literals) and all(
-            is_vowel_segment(lit) for lit in matcher.literals
+            lit != "#" and is_vowel_segment(lit) for lit in matcher.literals
         )
 
     if matcher.kind == "class":
@@ -1285,6 +1317,10 @@ def parse_forward_rule(
         matcher, tok_gram = _parse_token_matcher_with_grammar(
             tok, phoneme_classes=phoneme_classes
         )
+        if "#" in matcher.literals:
+            raise ValueError(
+                f"Word-edge marker '#' is not allowed in rule LHS {lhs_raw!r} of {dsl!r}"
+            )
         parsed_targets.append(matcher)
         rule_grammar_overrides = _merge_syllable_grammar_overrides(
             rule_grammar_overrides, tok_gram, dsl
@@ -1728,6 +1764,8 @@ class ForwardRuleEngine:
         if matcher.kind in ("literal", "disjunction"):
             matched_lit = False
             for lit in matcher.literals:
+                if lit == "#":
+                    continue
                 lit_base, lit_stress = strip_stress_from_segment(lit)
                 if lit_stress:
                     if lit_stress == tok_stress and lit_base == base_tok:
@@ -1955,6 +1993,7 @@ class ForwardRuleEngine:
         )
         # Left context (transparent across `-` and sub-minimal `+`, stops at opaque `+` boundary).
         cursor = span_start - 1
+        left_count = len(rule.left_context)
         for ctx_idx, matcher in enumerate(reversed(rule.left_context)):
             skip_tones = (
                 not self._matcher_targets_tone(matcher)
@@ -1966,7 +2005,15 @@ class ForwardRuleEngine:
                 or (skip_tones and is_tone_token(segments[cursor]))
             ):
                 cursor -= 1
-            if cursor < dom_start or not self._matches_token(
+            if cursor < dom_start:
+                if (
+                    ctx_idx == left_count - 1
+                    and matcher.kind == "disjunction"
+                    and "#" in matcher.literals
+                ):
+                    break
+                return False
+            if not self._matches_token(
                 matcher,
                 segments[cursor],
                 prosody,
@@ -1992,6 +2039,7 @@ class ForwardRuleEngine:
 
         # Right context (transparent across `-` and sub-minimal `+`, stops at opaque `+` boundary).
         cursor = span_end
+        right_count = len(rule.right_context)
         for ctx_idx, matcher in enumerate(rule.right_context):
             skip_tones = (
                 not self._matcher_targets_tone(matcher)
@@ -2003,7 +2051,15 @@ class ForwardRuleEngine:
                 or (skip_tones and is_tone_token(segments[cursor]))
             ):
                 cursor += 1
-            if cursor >= dom_end or not self._matches_token(
+            if cursor >= dom_end:
+                if (
+                    ctx_idx == right_count - 1
+                    and matcher.kind == "disjunction"
+                    and "#" in matcher.literals
+                ):
+                    break
+                return False
+            if not self._matches_token(
                 matcher,
                 segments[cursor],
                 prosody,

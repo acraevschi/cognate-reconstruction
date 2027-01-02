@@ -1669,19 +1669,31 @@ def survey_node_dossier(
                     # Enforce 3-regime subclade parsimony rule for outgroup_hint:
                     if len(eff_non_null) <= 1:
                         # Regime 1: all attesting children agree on 1 segment (with a deletion on a present child).
-                        # Never emit an unattested outgroup override; emit ancestor_innovation_cue if outgroups differ.
+                        # Never emit an unattested outgroup override; emit ancestor_innovation_cue only when
+                        # >= 2 children attest the segment (a single attester is a parsimony tie).
                         in_seg = next(iter(sorted(eff_non_null))) if eff_non_null else ""
                         top_s, top_n = min(
                             og_counts.items(),
                             key=lambda kv: (-og_fracs.get(kv[0], 0.0), -kv[1], kv[0]),
                         )
                         top_s_eff = top_s if supports_stress else (strip_stress_marks(top_s) or top_s)
+                        n_att = sum(
+                            1
+                            for s in cset.segments
+                            if s is not None and (supports_stress or strip_stress_marks(s))
+                        )
                         if in_seg and top_s_eff != in_seg:
-                            og_hint = (
-                                f"ancestor_innovation_cue: all attesting children agree on '{in_seg}' "
-                                f"(outgroups attest '{top_s}' — likely parent->{args.node_id} shift; "
-                                f"reconstruct *{in_seg} here and *{top_s} at parent)"
-                            )
+                            if n_att >= 2:
+                                og_hint = (
+                                    f"ancestor_innovation_cue: all attesting children agree on '{in_seg}' "
+                                    f"(outgroups attest '{top_s}' — likely parent->{args.node_id} shift; "
+                                    f"reconstruct *{in_seg} here and *{top_s} at parent)"
+                                )
+                            else:
+                                og_hint = (
+                                    f"outgroups attest '{top_s}' ({top_n} homologous hits; "
+                                    "single attesting child: node-level vs child-level shift ambiguous)"
+                                )
                         elif in_seg and top_s_eff == in_seg:
                             og_hint = f"outgroups attest '{top_s}' ({top_n} homologous hits)"
                     elif len(eff_non_null) < n_present:
@@ -2562,20 +2574,32 @@ def workspace_polarize(
 
     if len(eff_non_null_in_clade) <= 1:
         # Regime 1: unanimous across all attesting children (incl. partial-presence (None,'o','o')).
-        # NEVER inject unattested outgroup overrides; emit explicit ancestor_innovation_cue if outgroups differ.
+        # NEVER inject unattested outgroup overrides; emit explicit ancestor_innovation_cue only
+        # when >= 2 children attest the segment (a single attester is a parsimony tie).
         if outgroup_counts and eff_non_null_in_clade:
             in_seg = next(iter(sorted(eff_non_null_in_clade)))
-            top_og_s, _ = min(
+            top_og_s, top_og_n = min(
                 outgroup_counts.items(),
                 key=lambda kv: (-outgroup_fracs.get(kv[0], 0.0), -kv[1], kv[0]),
             )
             top_og_eff = top_og_s if supports_stress else (strip_stress_marks(top_og_s) or top_og_s)
+            n_att = sum(
+                1
+                for s in target_reflexes
+                if s is not None and (supports_stress or strip_stress_marks(s))
+            )
             if top_og_eff != in_seg:
-                ancestor_innovation_cue = (
-                    f"ancestor_innovation_cue: all attesting children agree on '{in_seg}' "
-                    f"(outgroups attest '{top_og_s}' — likely parent->{args.node_id} shift; "
-                    f"reconstruct *{in_seg} here and *{top_og_s} at parent)"
-                )
+                if n_att >= 2:
+                    ancestor_innovation_cue = (
+                        f"ancestor_innovation_cue: all attesting children agree on '{in_seg}' "
+                        f"(outgroups attest '{top_og_s}' — likely parent->{args.node_id} shift; "
+                        f"reconstruct *{in_seg} here and *{top_og_s} at parent)"
+                    )
+                else:
+                    ancestor_innovation_cue = (
+                        f"outgroups attest '{top_og_s}' ({top_og_n} homologous hits; "
+                        "single attesting child: node-level vs child-level shift ambiguous)"
+                    )
     elif len(eff_non_null_in_clade) < n_present:
         # Regime 2: 2 <= len(eff_non_null_in_clade) < len(present_children):
         # restrict outgroup pool strictly to in-clade reflexes (+ ambiguous_slots / ir_underlying).
@@ -2787,6 +2811,7 @@ class WorkspaceTestProtoAssemblyResult(WorkbenchModel):
     changed_concept_count: int = Field(default=0, ge=0)
     changed_by_patch_count: int = Field(default=0, ge=0)
     changed_vs_committed_count: int | None = Field(default=None, ge=0)
+    rebound_drift_concept_ids: tuple[NonEmptyStr, ...] = ()
     legacy_rebound_baseline: bool = False
     unaccounted_column_rate: float = Field(ge=0.0, le=1.0)
     tie_break_policy: str
@@ -3641,7 +3666,7 @@ def _collect_outgroup_corroborated_single_child_concepts(
                                 and proj_child_ned <= 0.22
                             )
                         )
-                        if exact_child or proj_match or cluster_match:
+                        if exact_child or proj_match:
                             anc_corroborated = True
                             corroborated = True
                             eff_ext_ned = min(eff_ext_ned, proj_child_ned)
@@ -7306,6 +7331,16 @@ def workspace_test_proto_assembly(
         displayed_base = {}
         rebound_base = {}
 
+    rebound_drift_concept_ids: tuple[str, ...] = ()
+    if base_record is not None and not legacy_rebound_baseline:
+        rebound_drift_concept_ids = tuple(
+            sorted(
+                cid
+                for cid in (set(displayed_base) | set(rebound_base))
+                if displayed_base.get(cid) != rebound_base.get(cid)
+            )
+        )
+
     previews: list[AssembledConceptPreview] = []
     changed_count = 0
     changed_by_patch_count = 0
@@ -7368,6 +7403,7 @@ def workspace_test_proto_assembly(
         changed_concept_count=changed_count,
         changed_by_patch_count=changed_by_patch_count,
         changed_vs_committed_count=changed_vs_committed_count,
+        rebound_drift_concept_ids=rebound_drift_concept_ids,
         legacy_rebound_baseline=legacy_rebound_baseline,
         unaccounted_column_rate=unacc_rate,
         tie_break_policy=effective_tie_break_policy,

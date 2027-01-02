@@ -833,6 +833,13 @@ def finalize_reconstruction(
 
     first_rates_raw = getattr(context, "first_finalize_branch_exact_rates", None)
     first_residuals_raw = getattr(context, "first_finalize_branch_residual_counts", None)
+    raw_first_finalize_rev = getattr(context, "first_finalize_rev", None)
+    first_finalize_rev: int | None = (
+        int(raw_first_finalize_rev)
+        if isinstance(raw_first_finalize_rev, int)
+        and not isinstance(raw_first_finalize_rev, bool)
+        else None
+    )
     has_first_empirical_shortfalls = (
         isinstance(first_rates_raw, Mapping) and len(first_rates_raw) > 0
     )
@@ -846,6 +853,13 @@ def finalize_reconstruction(
     prev_rates_raw = getattr(context, "last_finalize_branch_exact_rates", None)
     prev_residuals_raw = getattr(context, "last_finalize_branch_residual_counts", None)
     prev_bled_rules_raw = getattr(context, "last_finalize_e2e_bled_rule_apps", None)
+    raw_last_finalize_rev = getattr(context, "last_finalize_rev", None)
+    last_finalize_rev: int | None = (
+        int(raw_last_finalize_rev)
+        if isinstance(raw_last_finalize_rev, int)
+        and not isinstance(raw_last_finalize_rev, bool)
+        else None
+    )
     has_prior_empirical_shortfalls = (
         isinstance(prev_rates_raw, Mapping) and len(prev_rates_raw) > 0
     )
@@ -867,14 +881,39 @@ def finalize_reconstruction(
 
     base_rates: Mapping[str, float] | None = first_rates or prev_rates
     base_residuals: Mapping[str, int] = first_residuals or prev_residuals
+    base_rev: int | None = (
+        first_finalize_rev if first_rates is not None else last_finalize_rev
+    )
+
+    def _is_e2e_bled_rule_post_rev(
+        ek: str, rid: str, ref_rev: int | None
+    ) -> bool:
+        """Return True iff ``rid`` on ``ek`` was created/replaced or parent proto re-committed after ``ref_rev``.
+
+        When ``ref_rev`` is None (legacy checkpoints without persisted finalize rev),
+        preserves previous behavior by returning True.
+        """
+        if ref_rev is None:
+            return True
+        if "->" in ek:
+            p_id, _ = ek.split("->", 1)
+            parent_lex = snap.node_proto_lexicons.get(p_id)
+            if parent_lex is not None and parent_lex.committed_at_rev > ref_rev:
+                return True
+        edge_rules = snap.branch_rules.get(ek, ())
+        rule_obj = next((r for r in edge_rules if r.rule_id == rid), None)
+        if rule_obj is None:
+            return True
+        return rule_obj.created_at_rev > ref_rev
 
     def _new_e2e_bled_rule_apps(ek: str) -> dict[str, int]:
-        """Return e2e_bled rules on ``ek`` that were NOT already e2e_bled at the prior attempt."""
+        """Return e2e_bled rules on ``ek`` added/re-committed after the prior finalize attempt."""
         prior_map = prev_bled_rule_apps.get(ek, {})
         return {
             rid: cnt
             for rid, cnt in current_e2e_bled_rule_apps.get(ek, {}).items()
             if rid not in prior_map
+            and _is_e2e_bled_rule_post_rev(ek, rid, last_finalize_rev)
         }
 
     def _added_e2e_bled_apps(ek: str) -> int:
@@ -955,7 +994,11 @@ def finalize_reconstruction(
             for base_ek, base_r in base_rates.items():
                 if base_ek in current_blocking_rates:
                     continue
-                total_bled = sum(current_e2e_bled_rule_apps.get(base_ek, {}).values())
+                total_bled = sum(
+                    cnt
+                    for rid, cnt in current_e2e_bled_rule_apps.get(base_ek, {}).items()
+                    if _is_e2e_bled_rule_post_rev(base_ek, rid, base_rev)
+                )
                 if total_bled <= 0:
                     continue
                 cur_r, cur_res_cnt, eval_cnt = _resolve_nonblocking_edge_metrics(base_ek)
@@ -1240,6 +1283,11 @@ def finalize_reconstruction(
                         "first_finalize_branch_residual_counts",
                         dict(current_blocking_residuals),
                     )
+                    setattr(
+                        context,
+                        "first_finalize_rev",
+                        int(workspace.rev),
+                    )
                 setattr(
                     context,
                     "last_finalize_branch_exact_rates",
@@ -1257,6 +1305,11 @@ def finalize_reconstruction(
                         ek: dict(rmap)
                         for ek, rmap in current_e2e_bled_rule_apps.items()
                     },
+                )
+                setattr(
+                    context,
+                    "last_finalize_rev",
+                    int(workspace.rev),
                 )
             except AttributeError:
                 pass

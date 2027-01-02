@@ -1832,6 +1832,7 @@ def prosodic_context_association_pairs(
         is_vowel_segment,
         parse_bipa_segment,
         segment_matches_builtin_class,
+        strip_stress_marks,
     )
     from cognate_reconstruction.phonology.prosody import analyze_prosodic_word
 
@@ -1997,6 +1998,10 @@ def prosodic_context_association_pairs(
                 ra, rb = keys[i], keys[j]
                 if require_shared_reflex and not any(
                     a is not None and a == b for a, b in zip(ra, rb, strict=True)
+                ):
+                    continue
+                if tuple(strip_stress_marks(x) if x else x for x in ra) == tuple(
+                    strip_stress_marks(x) if x else x for x in rb
                 ):
                     continue
                 units_a = bucket[ra]

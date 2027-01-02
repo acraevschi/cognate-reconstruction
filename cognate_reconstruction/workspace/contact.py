@@ -633,12 +633,18 @@ class _LoanStratumWorkspaceContext:
     leaf_forms_excl: dict[str, dict[str, list[ResolvedNodeForm]]] = field(
         default_factory=dict
     )
+    leaf_forms_surface_excl: dict[str, dict[str, list[ResolvedNodeForm]]] = field(
+        default_factory=dict
+    )
+    leaf_forms_surface_all: dict[str, dict[str, list[ResolvedNodeForm]]] = field(
+        default_factory=dict
+    )
     internal_node_forms_excl: dict[tuple[str, str], list[ResolvedNodeForm]] = field(
         default_factory=dict
     )
     donor_stages_cache: dict[
         tuple[str, str],
-        dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool]],
+        dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool, bool]],
     ] = field(default_factory=dict)
     donor_raw_stages_cache: dict[
         tuple[str, str],
@@ -650,6 +656,7 @@ class _LoanStratumWorkspaceContext:
                 bool,
                 int | None,
                 int | None,
+                bool,
             ]
         ],
     ] = field(default_factory=dict)
@@ -966,7 +973,7 @@ def check_loan_stratum(
 
     def _get_donor_dedup_stages(
         did: str,
-    ) -> dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool]]:
+    ) -> dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool, bool]]:
         donor_path = _lineage_path_from_root(snap, did)
         lca_id = _lca_node_id(rec_path, donor_path)
         lca_idx = donor_path.index(lca_id) if lca_id in donor_path else 0
@@ -982,10 +989,11 @@ def check_loan_stratum(
             compiled_donor = _compiled_path_rules(donor_path, compiled_by_edge)
 
             # Build raw donor stages once per (did, concept_id):
-            # (stage_segments, donor_form_id, baked_in_donor_rule_ids, is_cascade_verified, anc_idx, p_step)
+            # (stage_segments, donor_form_id, baked_in_donor_rule_ids, is_cascade_verified, anc_idx, p_step, is_surface)
             raw_stages = []
 
             # 1. Surface / committed forms of donor node itself
+            d_surface_forms: list[ResolvedNodeForm] = []
             if snap.nodes[did].is_leaf:
                 if did not in ctx.leaf_forms_excl:
                     excl_map, _ = resolve_leaf_active_forms(
@@ -997,6 +1005,28 @@ def check_loan_stratum(
                 )
                 if not d_forms:
                     d_forms = list(ctx.leaf_forms_all.get(did, {}).get(concept_id, ()))
+
+                # B15: also collect unstripped surface phonology when donor has morpheme patterns
+                # so loans borrowed WITH a donor prefix/affix (which recipient lacks as a pattern)
+                # are scored directly against the full surface donor form.
+                if any(mp.language_id == did for mp in snap.morpheme_patterns):
+                    if did not in ctx.leaf_forms_surface_excl:
+                        surf_excl_map, _ = resolve_leaf_active_forms(
+                            workspace, did, exclude_borrowed=True, apply_morpheme_patterns=False
+                        )
+                        ctx.leaf_forms_surface_excl[did] = surf_excl_map
+                    d_surface_forms = list(
+                        ctx.leaf_forms_surface_excl[did].get(concept_id, ())
+                    )
+                    if not d_surface_forms:
+                        if did not in ctx.leaf_forms_surface_all:
+                            surf_all_map, _ = resolve_leaf_active_forms(
+                                workspace, did, exclude_borrowed=False, apply_morpheme_patterns=False
+                            )
+                            ctx.leaf_forms_surface_all[did] = surf_all_map
+                        d_surface_forms = list(
+                            ctx.leaf_forms_surface_all[did].get(concept_id, ())
+                        )
             else:
                 internal_slot = (did, concept_id)
                 if internal_slot not in ctx.internal_node_forms_excl:
@@ -1039,15 +1069,24 @@ def check_loan_stratum(
                     )
 
             baked_all = tuple(r.rule_id for r in donor_rule_objs)
+            stripped_phon_by_fid: dict[str, tuple[str, ...]] = {}
             for df in d_forms:
                 phon = df.phonetic_segments
                 if phon:
+                    stripped_phon_by_fid[df.form_id] = phon
                     if verified_full_donor_applied is not None:
                         raw_stages.append(
-                            (phon, df.form_id, verified_full_donor_applied, True, None, None)
+                            (phon, df.form_id, verified_full_donor_applied, True, None, None, False)
                         )
                     else:
-                        raw_stages.append((phon, df.form_id, baked_all, False, None, None))
+                        raw_stages.append((phon, df.form_id, baked_all, False, None, None, False))
+
+            for sf in d_surface_forms:
+                surf_phon = sf.phonetic_segments
+                if surf_phon and surf_phon != stripped_phon_by_fid.get(sf.form_id):
+                    raw_stages.append(
+                        (surf_phon, sf.form_id, baked_all, False, None, None, True)
+                    )
 
             # 2. Intermediate donor rule prefixes from nearest committed ancestor sharing etymon,
             #    derived in O(L) from a SINGLE apply_cascade trace's per-step outputs!
@@ -1078,12 +1117,13 @@ def check_loan_stratum(
                         break
                     # p = 0 (unmodified ancestor proto)
                     raw_stages.append(
-                        (anc_segs, f"{anc_id}:{concept_id}:p0", (), True, anc_idx, 0)
+                        (anc_segs, f"{anc_id}:{concept_id}:p0", (), True, anc_idx, 0, False)
                     )
                     baked_acc: list[str] = []
                     for p, st in enumerate(full_d_trace.steps, start=1):
-                        if st.applied:
-                            baked_acc.append(st.rule_id)
+                        if not st.applied:
+                            continue
+                        baked_acc.append(st.rule_id)
                         stage_phon = _phonetic(st.output_segments)
                         raw_stages.append(
                             (
@@ -1093,6 +1133,7 @@ def check_loan_stratum(
                                 True,
                                 anc_idx,
                                 p,
+                                False,
                             )
                         )
                     break
@@ -1103,24 +1144,26 @@ def check_loan_stratum(
         # Filter intermediate donor stages strictly BELOW LCA(did, recipient_taxon)
         # (anc_idx >= lca_idx, and p >= 1 when anc_idx == lca_idx) before deduplicating!
         stages = [
-            (s_phon, s_fid, s_baked, s_verified)
-            for s_phon, s_fid, s_baked, s_verified, s_anc_idx, s_p in raw_stages
+            (s_phon, s_fid, s_baked, s_verified, s_is_surface)
+            for s_phon, s_fid, s_baked, s_verified, s_anc_idx, s_p, s_is_surface in raw_stages
             if s_anc_idx is None
             or (s_anc_idx > lca_idx)
             or (s_anc_idx == lca_idx and (s_p or 0) >= 1)
         ]
 
         # Deduplicate identical donor stages: strictly prefer cascade-verified applied rules
-        # over blind baked_all, and prefer observed donor form IDs when equally verified!
-        dedup_stages: dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool]] = {}
-        for s_phon, s_fid, s_baked, s_verified in stages:
+        # over blind baked_all, prefer non-surface over surface on equal phon, and prefer
+        # observed donor form IDs when equally verified!
+        dedup_stages: dict[tuple[str, ...], tuple[str | None, tuple[str, ...], bool, bool]] = {}
+        for s_phon, s_fid, s_baked, s_verified, s_is_surface in stages:
             prev = dedup_stages.get(s_phon)
             if prev is None:
-                dedup_stages[s_phon] = (s_fid, s_baked, s_verified)
+                dedup_stages[s_phon] = (s_fid, s_baked, s_verified, s_is_surface)
                 continue
-            prev_fid, prev_baked, prev_verified = prev
+            prev_fid, prev_baked, prev_verified, prev_is_surface = prev
             cand_rank = (
                 1 if s_verified else 0,
+                0 if s_is_surface else 1,
                 1
                 if (
                     s_fid in workspace.forms_by_id
@@ -1132,6 +1175,7 @@ def check_loan_stratum(
             )
             prev_rank = (
                 1 if prev_verified else 0,
+                0 if prev_is_surface else 1,
                 1
                 if (
                     prev_fid in workspace.forms_by_id
@@ -1142,7 +1186,7 @@ def check_loan_stratum(
                 len(prev_baked),
             )
             if cand_rank > prev_rank:
-                dedup_stages[s_phon] = (s_fid, s_baked, s_verified)
+                dedup_stages[s_phon] = (s_fid, s_baked, s_verified, s_is_surface)
 
         if use_ctx_engine:
             ctx.donor_stages_cache[cache_slot] = dedup_stages
@@ -1171,7 +1215,12 @@ def check_loan_stratum(
 
         # For each donor stage, sweep ALL recipient entry points q = 0..m
         best_for_donor: tuple[tuple[float, int, int], LoanStratumCandidate] | None = None
-        for stage_phon, (stage_fid, stage_baked, _stage_verified) in dedup_stages.items():
+        for stage_phon, (
+            stage_fid,
+            stage_baked,
+            _stage_verified,
+            stage_is_surface,
+        ) in dedup_stages.items():
             cached_sweep = stage_sweep_cache.get(stage_phon)
             if cached_sweep is None:
                 q_results: list[tuple[int, float, bool, tuple[str, ...], tuple[str, ...]]] = []
@@ -1232,8 +1281,25 @@ def check_loan_stratum(
 
             baked_report = stage_baked
 
+            stage_owner: str | None = None
+            if stage_fid is not None:
+                if stage_fid in workspace.forms_by_id:
+                    stage_owner = workspace.forms_by_id[stage_fid].taxon_id
+                elif ":" in stage_fid:
+                    stage_owner = stage_fid.split(":", 1)[0]
+            if stage_owner is not None and stage_owner != did and stage_owner in snap.nodes:
+                stage_label = (
+                    f"Donor {did} (stage from ancestor {stage_owner} of donor {did}) "
+                    f"'{''.join(stage_phon)}'"
+                )
+            else:
+                stage_label = (
+                    f"Donor {did} stage '{''.join(stage_phon)}'"
+                    + (" (surface)" if stage_is_surface else "")
+                )
+
             expl = (
-                f"Donor {did} stage '{''.join(stage_phon)}' -> predicted '{''.join(rep_pred)}' "
+                f"{stage_label} -> predicted '{''.join(rep_pred)}' "
                 f"vs observed '{''.join(observed_phon)}' (BIPA NED={rep_ned:.3f}"
                 + (", EXACT" if rep_exact else "")
                 + ")"
@@ -1256,10 +1322,13 @@ def check_loan_stratum(
                 suggested_before_rule=suggested_before,
                 explanation=expl,
             )
-            # Prefer lowest NED, then observed donor leaf form, then more skipped/baked evidence
+            # Prefer lowest NED, then observed non-surface donor leaf form, then observed surface,
+            # then synthetic ancestor stage, then more baked evidence.
             score_key = (
                 rep_ned,
-                0 if (stage_fid in workspace.forms_by_id) else 1,
+                0
+                if (stage_fid in workspace.forms_by_id and not stage_is_surface)
+                else (1 if stage_fid in workspace.forms_by_id else 2),
                 -len(baked_report),
             )
             if best_for_donor is None or score_key < best_for_donor[0]:

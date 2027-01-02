@@ -154,6 +154,9 @@ class EditBranchRulesResult(WorkbenchModel):
     before_exact_match_rate: float | None = None
     after_exact_match_rate: float | None = None
     exact_match_delta: float | None = None
+    before_evaluated_concept_count: int | None = Field(default=None, ge=0)
+    after_evaluated_concept_count: int | None = Field(default=None, ge=0)
+    readmitted_concept_ids: tuple[NonEmptyStr, ...] = ()
     before_mean_feature_ned: float | None = None
     after_mean_feature_ned: float | None = None
     newly_broken_concepts: tuple[str, ...] = ()
@@ -201,6 +204,18 @@ class WorkspaceTestSoundLawArgs(WorkbenchModel):
     )
     max_samples: int = Field(default=15, ge=1, le=50)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_optional_editorial_keys(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            cleaned = dict(data)
+            cleaned.pop("rationale", None)
+            cleaned.pop("notes", None)
+            if isinstance(cleaned.get("concept_ids"), list):
+                cleaned["concept_ids"] = tuple(cleaned["concept_ids"])
+            return cleaned
+        return data
+
 
 class SoundLawSampleDiff(WorkbenchModel):
     concept_id: NonEmptyStr
@@ -224,6 +239,8 @@ class WorkspaceTestSoundLawResult(WorkbenchModel):
     branch_segmental_exact_match_delta: int | None = None
     before_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     after_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    evaluated_concept_count: int | None = Field(default=None, ge=0)
+    evaluation_scope_note: str | None = None
     helped_concepts: tuple[NonEmptyStr, ...] = ()
     hurt_concepts: tuple[NonEmptyStr, ...] = ()
     changed_samples: tuple[SoundLawSampleDiff, ...] = ()
@@ -237,6 +254,16 @@ class WorkspaceCascadeRulePreviewSpec(WorkbenchModel):
     operation: ForwardRuleOperation | None = None
     dsl: NonEmptyStr
     tier: ProsodicTier = ProsodicTier.SEGMENTAL
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_optional_editorial_keys(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            cleaned = dict(data)
+            cleaned.pop("rationale", None)
+            cleaned.pop("notes", None)
+            return cleaned
+        return data
 
 
 class WorkspaceTestRuleCascadeArgs(WorkbenchModel):
@@ -266,6 +293,20 @@ class WorkspaceTestRuleCascadeArgs(WorkbenchModel):
     concept_ids: tuple[NonEmptyStr, ...] = ()
     max_samples: int = Field(default=15, ge=1, le=50)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_optional_editorial_keys(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            cleaned = dict(data)
+            cleaned.pop("rationale", None)
+            cleaned.pop("notes", None)
+            if isinstance(cleaned.get("rules"), list):
+                cleaned["rules"] = tuple(cleaned["rules"])
+            if isinstance(cleaned.get("concept_ids"), list):
+                cleaned["concept_ids"] = tuple(cleaned["concept_ids"])
+            return cleaned
+        return data
+
 
 class WorkspaceTestRuleCascadeResult(WorkbenchModel):
     """Compact read-only preview result for workspace ``test_rule_cascade``."""
@@ -282,6 +323,8 @@ class WorkspaceTestRuleCascadeResult(WorkbenchModel):
     branch_segmental_exact_match_delta: int | None = None
     before_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     after_exact_match_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    evaluated_concept_count: int | None = Field(default=None, ge=0)
+    evaluation_scope_note: str | None = None
     helped_concepts: tuple[NonEmptyStr, ...] = ()
     hurt_concepts: tuple[NonEmptyStr, ...] = ()
     changed_samples: tuple[SoundLawSampleDiff, ...] = ()
@@ -1349,6 +1392,13 @@ def edit_branch_rules(
     before_exact_rate: float | None = None
     after_exact_rate: float | None = None
     exact_delta: float | None = None
+    before_eval_count: int | None = (
+        before_ver.evaluated_concept_count if before_ver is not None else None
+    )
+    after_eval_count: int | None = (
+        after_ver.evaluated_concept_count if after_ver is not None else None
+    )
+    readmitted_cids: tuple[str, ...] = ()
     before_mean_ned: float | None = None
     after_mean_ned: float | None = None
     newly_broken: tuple[str, ...] = ()
@@ -1370,9 +1420,19 @@ def edit_branch_rules(
         before_exact_rate, before_mean_ned = _effective_branch_fit_metrics(
             workspace, args.parent_id, before_ver
         )
-        exact_delta = round(after_exact_rate - before_exact_rate, 6)
         before_pass_map = _entry_effective_pass_map(workspace, args.parent_id, before_ver)
         after_pass_map = _entry_effective_pass_map(workspace, args.parent_id, after_ver)
+        readmitted_cids = tuple(sorted(set(after_pass_map) - set(before_pass_map)))
+        common_cids = sorted(set(before_pass_map) & set(after_pass_map))
+        if common_cids:
+            common_before_pass = sum(1 for cid in common_cids if before_pass_map[cid])
+            common_after_pass = sum(1 for cid in common_cids if after_pass_map[cid])
+            exact_delta = round(
+                (common_after_pass - common_before_pass) / float(len(common_cids)),
+                6,
+            )
+        else:
+            exact_delta = round(after_exact_rate - before_exact_rate, 6)
         newly_broken = tuple(
             sorted(
                 cid
@@ -1411,10 +1471,21 @@ def edit_branch_rules(
     all_advisories = tuple(dict.fromkeys([*edit_advisories, *reconcile_advisories_holder]))
     summary_txt = f"Branch {edge_key} updated via {args.action}: rule order = {list(final_ids)}"
     if before_exact_rate is not None and after_exact_rate is not None and exact_delta is not None:
-        summary_txt += (
-            f"; exact_match {before_exact_rate:.1%} -> {after_exact_rate:.1%} "
-            f"({exact_delta:+.1%})"
-        )
+        if (
+            before_eval_count is not None
+            and after_eval_count is not None
+            and before_eval_count != after_eval_count
+        ):
+            summary_txt += (
+                f"; exact_match {before_exact_rate:.1%} (n={before_eval_count}) -> "
+                f"{after_exact_rate:.1%} (n={after_eval_count}; fixed-set delta {exact_delta:+.1%}, "
+                f"readmitted={len(readmitted_cids)})"
+            )
+        else:
+            summary_txt += (
+                f"; exact_match {before_exact_rate:.1%} -> {after_exact_rate:.1%} "
+                f"({exact_delta:+.1%})"
+            )
     if refreshed_nodes_holder:
         summary_txt += f"; refreshed backfilled proto-lexicons on {refreshed_nodes_holder}"
     return EditBranchRulesResult(
@@ -1425,6 +1496,9 @@ def edit_branch_rules(
         before_exact_match_rate=before_exact_rate,
         after_exact_match_rate=after_exact_rate,
         exact_match_delta=exact_delta,
+        before_evaluated_concept_count=before_eval_count,
+        after_evaluated_concept_count=after_eval_count,
+        readmitted_concept_ids=readmitted_cids,
         before_mean_feature_ned=before_mean_ned,
         after_mean_feature_ned=after_mean_ned,
         newly_broken_concepts=newly_broken,
@@ -1535,8 +1609,8 @@ def _evaluate_preview_target_delta(
     prefix_rules: Sequence[ParsedForwardRule],
     preview_rules: Sequence[ParsedForwardRule],
     concept_ids: Sequence[str] = (),
-) -> tuple[int, int, float, float, tuple[str, ...], tuple[str, ...]]:
-    """Compute stress-adjusted before/after exact-match delta, helped, and hurt concepts against ``child_id``."""
+) -> tuple[int, int, float, float, tuple[str, ...], tuple[str, ...], int]:
+    """Compute stress-adjusted before/after exact-match delta, helped, hurt, and evaluated count against ``child_id``."""
     child_forms_by_c, _ = resolve_node_forms(
         workspace,
         child_id,
@@ -1553,7 +1627,7 @@ def _evaluate_preview_target_delta(
         if parent_forms_by_c[cid] and child_forms_by_c[cid]
     ]
     if not paired:
-        return 0, 0, 1.0, 1.0, (), ()
+        return 0, 0, 1.0, 1.0, (), (), 0
 
     parent_has_stress = taxon_has_explicit_stress(workspace, parent_id)
     child_stress = taxon_has_explicit_stress(workspace, child_id)
@@ -1628,6 +1702,7 @@ def _evaluate_preview_target_delta(
         after_rate,
         tuple(helped),
         tuple(hurt),
+        len(paired),
     )
 
 
@@ -1763,6 +1838,8 @@ def workspace_test_sound_law(
     delta_seg: int | None = None
     before_rate: float | None = None
     after_rate: float | None = None
+    eval_count: int | None = None
+    scope_note: str | None = None
     helped: tuple[str, ...] = ()
     hurt: tuple[str, ...] = ()
     if args.child_id is not None:
@@ -1773,6 +1850,7 @@ def workspace_test_sound_law(
             after_rate,
             helped,
             hurt,
+            eval_count,
         ) = _evaluate_preview_target_delta(
             workspace,
             engine,
@@ -1782,6 +1860,10 @@ def workspace_test_sound_law(
             prefix_rules=prefix_rules,
             preview_rules=(parsed,),
             concept_ids=args.concept_ids,
+        )
+        scope_note = (
+            f"Preview evaluates all {eval_count} shared non-borrowed concept(s) "
+            "(without rule-dependent lexical-replacement exclusions)."
         )
 
     return WorkspaceTestSoundLawResult(
@@ -1797,6 +1879,8 @@ def workspace_test_sound_law(
         branch_segmental_exact_match_delta=delta_seg,
         before_exact_match_rate=before_rate,
         after_exact_match_rate=after_rate,
+        evaluated_concept_count=eval_count,
+        evaluation_scope_note=scope_note,
         helped_concepts=helped,
         hurt_concepts=hurt,
         changed_samples=tuple(samples),
@@ -1949,6 +2033,8 @@ def workspace_test_rule_cascade(
     delta_seg: int | None = None
     before_rate: float | None = None
     after_rate: float | None = None
+    eval_count: int | None = None
+    scope_note: str | None = None
     helped: tuple[str, ...] = ()
     hurt: tuple[str, ...] = ()
     if args.child_id is not None:
@@ -1959,6 +2045,7 @@ def workspace_test_rule_cascade(
             after_rate,
             helped,
             hurt,
+            eval_count,
         ) = _evaluate_preview_target_delta(
             workspace,
             engine,
@@ -1968,6 +2055,10 @@ def workspace_test_rule_cascade(
             prefix_rules=prefix_rules,
             preview_rules=parsed_rules,
             concept_ids=args.concept_ids,
+        )
+        scope_note = (
+            f"Preview evaluates all {eval_count} shared non-borrowed concept(s) "
+            "(without rule-dependent lexical-replacement exclusions)."
         )
 
     return WorkspaceTestRuleCascadeResult(
@@ -1983,6 +2074,8 @@ def workspace_test_rule_cascade(
         branch_segmental_exact_match_delta=delta_seg,
         before_exact_match_rate=before_rate,
         after_exact_match_rate=after_rate,
+        evaluated_concept_count=eval_count,
+        evaluation_scope_note=scope_note,
         helped_concepts=helped,
         hurt_concepts=hurt,
         changed_samples=tuple(samples),

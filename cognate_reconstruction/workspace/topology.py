@@ -2393,17 +2393,48 @@ def _parse_simple_dsl(
     return dataclasses.replace(cached, rule_id=rule.rule_id)
 
 
+def _pq_bleeding_targets_for_env_set(
+    pq: _ParsedSimpleRule,
+    env_set: frozenset[str],
+) -> frozenset[str]:
+    if not env_set:
+        return frozenset()
+    if pq.is_deletion:
+        return pq.target_tokens & env_set
+    if pq.mapping_pairs:
+        return frozenset(
+            s for s, d in pq.mapping_pairs if s in env_set and d not in env_set
+        )
+    if not (pq.replacement_tokens <= env_set):
+        return pq.target_tokens & env_set
+    return frozenset()
+
+
 def _pq_bleeds_env_set(
     pq: _ParsedSimpleRule,
     env_set: frozenset[str],
+    *,
+    side: Literal["left", "right"],
+    focus_tokens: frozenset[str] = frozenset(),
 ) -> bool:
     if not env_set:
         return False
-    if pq.is_deletion:
-        return bool(pq.target_tokens & env_set)
-    if pq.mapping_pairs:
-        return any(s in env_set and d not in env_set for s, d in pq.mapping_pairs)
-    return bool(pq.target_tokens & env_set) and not (pq.replacement_tokens <= env_set)
+    # Static positional compatibility gate:
+    # - When pq bleeds pr's LEFT conditioning slot, pq's focus immediately precedes pr's target,
+    #   so pq cannot fire there if pq requires word-final with no right_seq (`_ #`) or if
+    #   pq.right_seq[0] is disjoint from pr's target (`focus_tokens`).
+    # - Mirror image on the RIGHT conditioning slot.
+    if side == "left":
+        if pq.requires_word_final and not pq.right_seq:
+            return False
+        if pq.right_seq and focus_tokens and not (pq.right_seq[0] & focus_tokens):
+            return False
+    elif side == "right":
+        if pq.requires_word_initial and not pq.left_seq:
+            return False
+        if pq.left_seq and focus_tokens and not (pq.left_seq[-1] & focus_tokens):
+            return False
+    return bool(_pq_bleeding_targets_for_env_set(pq, env_set))
 
 
 def _child_satisfies_pr_1hop_context(
@@ -2546,16 +2577,39 @@ def _detect_chronology_prefix_violations(
                 ):
                     has_left_1hop = len(pr.left_seq) == 1 and bool(pr.left_seq[-1])
                     has_right_1hop = len(pr.right_seq) == 1 and bool(pr.right_seq[0])
-                    bleeds_left = has_left_1hop and _pq_bleeds_env_set(pq, pr.left_seq[-1])
-                    bleeds_right = has_right_1hop and _pq_bleeds_env_set(pq, pr.right_seq[0])
+                    bleeds_left = has_left_1hop and _pq_bleeds_env_set(
+                        pq,
+                        pr.left_seq[-1],
+                        side="left",
+                        focus_tokens=pr.target_tokens,
+                    )
+                    bleeds_right = has_right_1hop and _pq_bleeds_env_set(
+                        pq,
+                        pr.right_seq[0],
+                        side="right",
+                        focus_tokens=pr.target_tokens,
+                    )
 
                     if bleeds_left or bleeds_right:
                         adj_left = pr.left_seq[-1] if has_left_1hop else frozenset()
                         adj_right = pr.right_seq[0] if has_right_1hop else frozenset()
+                        left_bleed_targets = (
+                            _pq_bleeding_targets_for_env_set(pq, adj_left)
+                            if bleeds_left
+                            else frozenset()
+                        )
+                        right_bleed_targets = (
+                            _pq_bleeding_targets_for_env_set(pq, adj_right)
+                            if bleeds_right
+                            else frozenset()
+                        )
                         bled_concepts: list[str] = []
                         for pat in patterns:
                             for w in pat.witnesses:
-                                sister_ok = False
+                                # Witness gate: sister never underwent pq, so on a bleeding side
+                                # the sister's trigger slot must hold one of pq's bleeding targets.
+                                sister_bleed_left = False
+                                sister_bleed_right = False
                                 for sl in sister_leaves:
                                     if w.reflexes.get(sl) not in pr_pure_outputs:
                                         continue
@@ -2575,19 +2629,31 @@ def _detect_chronology_prefix_violations(
                                         and w.right_context.get(sl) != "#"
                                     ):
                                         continue
-                                    sister_ok = True
-                                    break
-                                if not sister_ok:
+                                    if (
+                                        bleeds_left
+                                        and w.left_context.get(sl) in left_bleed_targets
+                                    ):
+                                        sister_bleed_left = True
+                                    if (
+                                        bleeds_right
+                                        and w.right_context.get(sl) in right_bleed_targets
+                                    ):
+                                        sister_bleed_right = True
+                                    if (not bleeds_left or sister_bleed_left) and (
+                                        not bleeds_right or sister_bleed_right
+                                    ):
+                                        break
+                                if not (sister_bleed_left or sister_bleed_right):
                                     continue
 
                                 child_ok = False
                                 for cl in child_leaves:
                                     if w.reflexes.get(cl) not in pr_pure_targets:
                                         continue
-                                    lost_left = bleeds_left and (
+                                    lost_left = sister_bleed_left and (
                                         w.left_context.get(cl) not in adj_left
                                     )
-                                    lost_right = bleeds_right and (
+                                    lost_right = sister_bleed_right and (
                                         w.right_context.get(cl) not in adj_right
                                     )
                                     if lost_left or lost_right:

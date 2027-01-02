@@ -1369,9 +1369,11 @@ def inspect_cognate_candidates(
                         f"{clade_id}'s sisters inside {snap.nodes[clade_id].parent_id} retain a "
                         "native cluster shared with outgroups"
                     )
+                cmp = "<=" if d_ned <= d_cap else ">"
                 reason_parts.append(
                     f"corroborated by external donor {donor_rf.taxon_id}:{donor_rf.form_id} "
-                    f"'{''.join(donor_rf.phonetic_segments)}' (NED={d_ned:.2f} <= cap={d_cap:.2f}"
+                    f"'{''.join(donor_rf.phonetic_segments)}' (NED={d_ned:.2f} {cmp} cap={d_cap:.2f}"
+                    + (", admitted via same disjunct cluster" if d_ned > d_cap else "")
                     + (", regular in donor lineage" if d_regular else "")
                     + f"); call check_loan_stratum / mark_borrowing(recipient_node_id={clade_id!r}, donor={donor_rf.taxon_id!r})"
                 )

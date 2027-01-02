@@ -88,11 +88,13 @@ class WorkspaceSessionCheckpoint(WorkbenchModel):
     responses_without_cost: int = Field(default=0, ge=0)
     first_finalize_branch_exact_rates: dict[str, float] = Field(default_factory=dict)
     first_finalize_branch_residual_counts: dict[str, int] = Field(default_factory=dict)
+    first_finalize_rev: int | None = None
     last_finalize_branch_exact_rates: dict[str, float] = Field(default_factory=dict)
     last_finalize_branch_residual_counts: dict[str, int] = Field(default_factory=dict)
     last_finalize_e2e_bled_rule_apps: dict[str, dict[str, int]] = Field(
         default_factory=dict
     )
+    last_finalize_rev: int | None = None
     usage_totals: SessionUsageTotals = Field(default_factory=SessionUsageTotals)
 
     @field_validator("provider_thinking_blocks")

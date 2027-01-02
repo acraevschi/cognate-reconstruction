@@ -520,6 +520,110 @@ def build_morpheme_pattern_form_analysis(
     )
 
 
+def _sanitize_segmented_tokens(segments: Sequence[str]) -> tuple[str, ...]:
+    """Normalize tokens, reattach standalone stress, collapse duplicate boundaries, and trim edges."""
+    normed = reattach_standalone_stress_tokens(tuple(_norm_tok(t) for t in segments))
+    out: list[str] = []
+    for tok in normed:
+        if tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            if not out:
+                continue
+            if out[-1] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+                if tok == "+":
+                    out[-1] = "+"
+                continue
+        out.append(tok)
+    while out and out[-1] in MORPHOLOGICAL_BOUNDARY_TOKENS:
+        out.pop()
+    return tuple(out)
+
+
+def _initial_stem_map(segmented: Sequence[str]) -> tuple[int, ...]:
+    return tuple(
+        idx for idx, tok in enumerate(segmented) if tok not in MORPHOLOGICAL_BOUNDARY_TOKENS
+    )
+
+
+def _apply_pattern_preserving_boundaries(
+    running_seg: tuple[str, ...],
+    stem_map: tuple[int, ...],
+    *,
+    pattern_kind: MorphemePatternKind,
+    affix_segments: Sequence[str],
+    boundary_marker: MorphemeBoundaryMarker = "-",
+    min_stem_length: int = 2,
+) -> tuple[MorphemePatternMatch, tuple[str, ...], tuple[int, ...]]:
+    """Match a pattern against the current stem phones while preserving existing boundaries.
+
+    - Maps stem-relative affix/stem cut points onto ``running_seg`` via ``stem_map``.
+    - Rejects with ``skipped_reason='affix_straddles_boundary'`` if an existing boundary
+      falls strictly inside an affix run.
+    - Inserts ``boundary_marker`` at each affix/stem cut point ONLY when no boundary token
+      already sits between those two phones (preserving existing ``+``/``-`` boundaries).
+    """
+    stem_phones = tuple(running_seg[i] for i in stem_map)
+    m = match_morpheme_pattern(
+        stem_phones,
+        pattern_kind=pattern_kind,
+        affix_segments=affix_segments,
+        boundary_marker=boundary_marker,
+        min_stem_length=min_stem_length,
+    )
+    if not m.matched:
+        return m, running_seg, stem_map
+
+    affix_set = set(m.affix_positions)
+    insert_at: set[int] = set()
+    for p in range(len(stem_map) - 1):
+        p_in_aff = p in affix_set
+        next_in_aff = (p + 1) in affix_set
+        left_idx = stem_map[p]
+        right_idx = stem_map[p + 1]
+        has_bnd_between = any(
+            tok in MORPHOLOGICAL_BOUNDARY_TOKENS
+            for tok in running_seg[left_idx + 1 : right_idx]
+        )
+        if p_in_aff and next_in_aff:
+            if has_bnd_between:
+                return (
+                    MorphemePatternMatch(
+                        matched=False,
+                        stem_segments=stem_phones,
+                        segmented_segments=running_seg,
+                        skipped_reason="affix_straddles_boundary",
+                    ),
+                    running_seg,
+                    stem_map,
+                )
+        elif p_in_aff != next_in_aff:
+            if not has_bnd_between:
+                insert_at.add(right_idx)
+
+    if insert_at:
+        new_seg_list: list[str] = []
+        old_to_new: dict[int, int] = {}
+        for idx, tok in enumerate(running_seg):
+            if idx in insert_at:
+                new_seg_list.append(boundary_marker)
+            old_to_new[idx] = len(new_seg_list)
+            new_seg_list.append(tok)
+        new_seg = tuple(new_seg_list)
+        new_stem_map = tuple(old_to_new[stem_map[p]] for p in m.stem_positions)
+    else:
+        new_seg = running_seg
+        new_stem_map = tuple(stem_map[p] for p in m.stem_positions)
+
+    preserved_match = MorphemePatternMatch(
+        matched=True,
+        stem_segments=m.stem_segments,
+        segmented_segments=new_seg,
+        skipped_reason=None,
+        affix_positions=m.affix_positions,
+        stem_positions=m.stem_positions,
+    )
+    return preserved_match, new_seg, new_stem_map
+
+
 def apply_morpheme_patterns_to_segments(
     form_id: str,
     taxon_id: str,
@@ -529,10 +633,10 @@ def apply_morpheme_patterns_to_segments(
     pos: str | None = None,
 ) -> tuple[str, ...]:
     """Non-destructively strip all active ``MorphemePatternRule``s (all 5 kinds) to yield bare stem."""
-    phon = _strip_boundaries(segments)
-    if not phon:
+    cur_seg = _sanitize_segmented_tokens(segments)
+    cur_smap = _initial_stem_map(cur_seg)
+    if not cur_smap:
         return tuple(segments)
-    cur = phon
     for pat in patterns:
         if pat.language_id != taxon_id:
             continue
@@ -546,16 +650,19 @@ def apply_morpheme_patterns_to_segments(
             continue
         if pat.pos_filter is not None and pos is None:
             continue
-        m = match_morpheme_pattern(
-            cur,
+        m, next_seg, next_smap = _apply_pattern_preserving_boundaries(
+            cur_seg,
+            cur_smap,
             pattern_kind=pat.pattern_kind,
             affix_segments=pat.affix_segments,
             boundary_marker=pat.boundary_marker,
             min_stem_length=pat.min_stem_length,
         )
         if m.matched and m.stem_segments:
-            cur = m.stem_segments
-    return cur if cur else phon
+            cur_seg = next_seg
+            cur_smap = next_smap
+    stem_out = tuple(cur_seg[i] for i in cur_smap)
+    return stem_out if stem_out else _strip_boundaries(segments)
 
 
 def _base_attested_segments_for_form(
@@ -590,13 +697,15 @@ def synchronize_morpheme_patterns_and_overlays(
     Guarantees complete order-independence across ``apply_morpheme_pattern``,
     ``emend_form_orthography``, ``revert_orthography_emendation``, ``mark_borrowing``,
     and ``revert_workspace(preserve_lexical_annotations=True)`` while preserving manual
-    ``segment_morphemes`` edits whose phonetic tokens remain compatible.
+    ``segment_morphemes`` edits, existing inner ``+``/``-`` boundaries, and cumulative
+    boundaries across sequential patterns on the same form.
     """
     prev_mp_fids: set[str] = set()
     for mp in (*prev_snap.morpheme_patterns, *morpheme_patterns):
         prev_mp_fids.update(mp.affected_form_ids)
 
-    # Active non-borrowed base phonetic stems under the updated orthography_emendations.
+    # Active non-borrowed base segments (preserving raw `+`/`-` boundaries) under updated e*.
+    base_seg_by_fid: dict[str, tuple[str, ...]] = {}
     base_phon_by_fid: dict[str, tuple[str, ...]] = {}
     for form in workspace.wordlist_input.forms:
         if form.witness_role == "relic_archaism":
@@ -608,7 +717,9 @@ def synchronize_morpheme_patterns_and_overlays(
             raw_segs = orthography_emendations[form.form_id].emended_segments
         else:
             raw_segs = form.segments
-        base_phon_by_fid[form.form_id] = _strip_boundaries(raw_segs)
+        sanitized = _sanitize_segmented_tokens(raw_segs)
+        base_seg_by_fid[form.form_id] = sanitized
+        base_phon_by_fid[form.form_id] = _strip_boundaries(sanitized)
 
     # Keep manual segment_morphemes entries (excluding forms owned by morpheme_patterns).
     manual_entries: dict[str, tuple[str, ...]] = {}
@@ -619,11 +730,17 @@ def synchronize_morpheme_patterns_and_overlays(
             cur_phon = base_phon_by_fid.get(fid)
             if cur_phon is None:
                 continue
-            ov_norm = tuple(_norm_tok(t) for t in segs)
+            ov_norm = _sanitize_segmented_tokens(segs)
             if _strip_boundaries(ov_norm) == cur_phon:
                 manual_entries[fid] = ov_norm
 
-    running_stems: dict[str, tuple[str, ...]] = dict(base_phon_by_fid)
+    running_seg: dict[str, tuple[str, ...]] = {
+        fid: manual_entries.get(fid, base_seg)
+        for fid, base_seg in base_seg_by_fid.items()
+    }
+    stem_map: dict[str, tuple[int, ...]] = {
+        fid: _initial_stem_map(segs) for fid, segs in running_seg.items()
+    }
     pattern_segmented: dict[str, tuple[str, ...]] = {}
     rebuilt_patterns: list[MorphemePatternRule] = []
 
@@ -635,7 +752,7 @@ def synchronize_morpheme_patterns_and_overlays(
             if form.taxon_id != pat.language_id:
                 continue
             fid = form.form_id
-            if fid not in running_stems:
+            if fid not in running_seg:
                 continue
             if fid in excl_set:
                 continue
@@ -643,8 +760,9 @@ def synchronize_morpheme_patterns_and_overlays(
                 continue
             if pat.pos_filter is not None and form.pos != pat.pos_filter:
                 continue
-            m = match_morpheme_pattern(
-                running_stems[fid],
+            m, next_seg, next_smap = _apply_pattern_preserving_boundaries(
+                running_seg[fid],
+                stem_map[fid],
                 pattern_kind=pat.pattern_kind,
                 affix_segments=pat.affix_segments,
                 boundary_marker=pat.boundary_marker,
@@ -652,8 +770,9 @@ def synchronize_morpheme_patterns_and_overlays(
             )
             if m.matched:
                 new_affected.append(fid)
-                running_stems[fid] = m.stem_segments
-                pattern_segmented[fid] = m.segmented_segments
+                running_seg[fid] = next_seg
+                stem_map[fid] = next_smap
+                pattern_segmented[fid] = next_seg
         rebuilt_patterns.append(
             pat.model_copy(update={"affected_form_ids": tuple(new_affected)})
         )
@@ -698,14 +817,15 @@ def _rebuild_segmentation_overlay_for_patterns(
     *,
     drop_pattern_ids: frozenset[str] = frozenset(),
 ) -> dict[str, tuple[str, ...]]:
-    """Recompute active segmentation overlay preserving manual ``segment_morphemes`` edits."""
-    # Identify forms previously managed strictly by dropped patterns so manual edits survive.
-    dropped_fids: set[str] = set()
+    """Recompute active segmentation overlay preserving manual ``segment_morphemes`` edits and inner boundaries."""
+    # Identify forms previously managed strictly by active/dropped patterns so manual edits survive.
+    managed_mp_fids: set[str] = set()
     for mp in snap.morpheme_patterns:
-        if mp.pattern_id in drop_pattern_ids:
-            dropped_fids.update(mp.affected_form_ids)
+        managed_mp_fids.update(mp.affected_form_ids)
+    for mp in patterns:
+        managed_mp_fids.update(mp.affected_form_ids)
 
-    base_overlay: dict[str, tuple[str, ...]] = {}
+    manual_overlay: dict[str, tuple[str, ...]] = {}
     if snap.active_segmentation_overlay_id:
         prior = snap.segmentation_overlays.get(
             snap.active_segmentation_overlay_id,
@@ -714,28 +834,43 @@ def _rebuild_segmentation_overlay_for_patterns(
             ),
         )
         for fid, segs in prior.items():
-            if fid in dropped_fids:
+            if fid in managed_mp_fids:
                 continue
-            base_overlay[fid] = tuple(_norm_tok(t) for t in segs)
+            manual_overlay[fid] = _sanitize_segmented_tokens(segs)
 
-    # Re-apply remaining active patterns deterministically onto affected forms.
+    running_seg: dict[str, tuple[str, ...]] = {}
+    stem_map: dict[str, tuple[int, ...]] = {}
+    pattern_overlay: dict[str, tuple[str, ...]] = {}
+
+    # Re-apply remaining active patterns deterministically preserving raw and cumulative boundaries.
     for pat in patterns:
         for fid in pat.affected_form_ids:
             form = workspace.forms_by_id.get(fid)
             if form is None:
                 continue
-            cur_segs = base_overlay.get(fid, _base_attested_segments_for_form(workspace, fid, snap))
-            m = match_morpheme_pattern(
-                cur_segs,
+            if fid not in running_seg:
+                init_seg = manual_overlay.get(
+                    fid,
+                    _sanitize_segmented_tokens(
+                        _base_attested_segments_for_form(workspace, fid, snap)
+                    ),
+                )
+                running_seg[fid] = init_seg
+                stem_map[fid] = _initial_stem_map(init_seg)
+            m, next_seg, next_smap = _apply_pattern_preserving_boundaries(
+                running_seg[fid],
+                stem_map[fid],
                 pattern_kind=pat.pattern_kind,
                 affix_segments=pat.affix_segments,
                 boundary_marker=pat.boundary_marker,
                 min_stem_length=pat.min_stem_length,
             )
             if m.matched:
-                base_overlay[fid] = m.segmented_segments
+                running_seg[fid] = next_seg
+                stem_map[fid] = next_smap
+                pattern_overlay[fid] = next_seg
 
-    return base_overlay
+    return {**manual_overlay, **pattern_overlay}
 
 
 # ---------------------------------------------------------------------------
@@ -875,6 +1010,10 @@ def apply_morpheme_pattern(
             ),
         )
 
+    prior_mp_fids: set[str] = {
+        fid for mp in snap.morpheme_patterns for fid in mp.affected_form_ids
+    }
+
     for form in workspace.wordlist_input.forms:
         if form.taxon_id != language_id:
             continue
@@ -888,20 +1027,49 @@ def apply_morpheme_pattern(
         if pos_filter is not None and form.pos != pos_filter:
             continue
 
-        # Base segments include any orthography emendation and prior morpheme patterns.
+        # Base segments include any orthography emendation and prior morpheme patterns
+        # (replayed with boundary preservation so inner '+'/'-' and prior affixes stay intact).
         base_segs = _base_attested_segments_for_form(workspace, form.form_id, snap)
         pre_pattern_segs = reattach_standalone_stress_tokens(
             active_prior_ov.get(form.form_id, base_segs)
         )
-        cur_stem = apply_morpheme_patterns_to_segments(
-            form.form_id,
-            form.taxon_id,
-            base_segs,
-            snap.morpheme_patterns,
-            pos=form.pos,
-        )
-        m = match_morpheme_pattern(
-            cur_stem,
+        base_sanitized = _sanitize_segmented_tokens(base_segs)
+        if (
+            form.form_id not in prior_mp_fids
+            and form.form_id in active_prior_ov
+            and _strip_boundaries(active_prior_ov[form.form_id]) == _strip_boundaries(base_sanitized)
+        ):
+            cur_seg = _sanitize_segmented_tokens(active_prior_ov[form.form_id])
+        else:
+            cur_seg = base_sanitized
+        cur_smap = _initial_stem_map(cur_seg)
+        for prior_pat in snap.morpheme_patterns:
+            if prior_pat.language_id != form.taxon_id:
+                continue
+            if form.form_id in prior_pat.exclude_form_ids:
+                continue
+            if prior_pat.irregular_exception:
+                allowed = prior_pat.exception_form_ids or prior_pat.affected_form_ids
+                if allowed and form.form_id not in allowed:
+                    continue
+            if prior_pat.pos_filter is not None and form.pos != prior_pat.pos_filter:
+                continue
+            pm, next_seg, next_smap = _apply_pattern_preserving_boundaries(
+                cur_seg,
+                cur_smap,
+                pattern_kind=prior_pat.pattern_kind,
+                affix_segments=prior_pat.affix_segments,
+                boundary_marker=prior_pat.boundary_marker,
+                min_stem_length=prior_pat.min_stem_length,
+            )
+            if pm.matched and pm.stem_segments:
+                cur_seg = next_seg
+                cur_smap = next_smap
+
+        cur_stem = tuple(cur_seg[i] for i in cur_smap)
+        m, next_seg, _next_smap = _apply_pattern_preserving_boundaries(
+            cur_seg,
+            cur_smap,
             pattern_kind=pattern_kind,
             affix_segments=norm_affix,
             boundary_marker=boundary_marker,
@@ -917,7 +1085,7 @@ def apply_morpheme_pattern(
 
         has_pre_boundary = any(t in MORPHOLOGICAL_BOUNDARY_TOKENS for t in pre_pattern_segs)
         if has_pre_boundary:
-            if pre_pattern_segs == m.segmented_segments:
+            if pre_pattern_segs == next_seg:
                 already_segmented_count += 1
             else:
                 replaces_existing_boundary_count += 1

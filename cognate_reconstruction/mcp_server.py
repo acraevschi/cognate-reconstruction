@@ -236,8 +236,23 @@ _PROTECTED_RESPONSE_KEYS: frozenset[str] = frozenset(
         "next_offset",
         "returned_count",
         "total_count",
+        "returned_concept_count",
+        "total_matching_concepts",
+        "paradigm_count",
+        "returned_paradigm_count",
     }
 )
+
+_TOOL_PROTECTED_KEYS: Mapping[str, frozenset[str]] = {
+    "diagnose_root_asymmetries": frozenset({"ranked_candidates"}),
+    "read_lexicon_slice": frozenset({"rendered_grid"}),
+    "survey_node_dossier": frozenset({"conservatism_reports", "child_badges", "child_node_ids"}),
+    "verify_family_derivation": frozenset({"branch_rollups"}),
+    "inspect_cognate_candidates": frozenset(
+        {"cluster_outliers", "borderline_pairs", "cross_concept_shift_candidates"}
+    ),
+    "inspect_paradigms": frozenset({"affixes", "signals", "paradigms"}),
+}
 
 _ROOT_CANDIDATE_WITNESS_KEYS: tuple[str, ...] = (
     "impossible_split_witnesses",
@@ -655,6 +670,838 @@ def _shrink_list_to_fit(
         truncated_meta[key] = {"shown": best, "total": orig_total}
 
 
+def _round_sig(val: Any, sig: int = 4) -> Any:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return val
+    return float(f"{float(val):.{sig}g}")
+
+
+def _round_dp(val: Any, dp: int = 3) -> Any:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return val
+    return round(float(val), dp)
+
+
+def _water_fill_buckets(
+    data: dict[str, Any],
+    bucket_specs: tuple[tuple[str, float, int], ...],
+    target_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+) -> bool:
+    """Water-fill ``target_bytes`` proportionally across list buckets, keeping small lists untouched.
+
+    Each entry in ``bucket_specs`` is ``(key, weight, min_keep)``. Any bucket whose full
+    serialized size fits within its provisional share keeps 100% of its items and donates
+    its unused bytes to the remaining oversized buckets. Returns True if total payload fits
+    within ``target_bytes`` after enforcing ``min_keep``.
+    """
+    present: list[tuple[str, float, int]] = [
+        (k, w, mk)
+        for k, w, mk in bucket_specs
+        if isinstance(data.get(k), list)
+    ]
+    if not present:
+        return _compact_json_bytes(data) <= target_bytes
+
+    orig: dict[str, list[Any]] = {k: list(data[k]) for k, _w, _mk in present}
+    orig_totals: dict[str, int] = {}
+    for k, _w, _mk in present:
+        existing_meta = truncated_meta.get(k)
+        if isinstance(existing_meta, Mapping) and isinstance(existing_meta.get("total"), int):
+            orig_totals[k] = int(existing_meta["total"])
+        else:
+            orig_totals[k] = len(orig[k])
+
+    for k in orig:
+        data[k] = []
+    base_bytes = _compact_json_bytes(data)
+    avail_bytes = max(0, target_bytes - base_bytes)
+
+    full_bytes: dict[str, int] = {
+        k: max(0, _compact_json_bytes(items) - 2) for k, items in orig.items()
+    }
+    weights: dict[str, float] = {k: w for k, w, _mk in present}
+    min_keeps: dict[str, int] = {k: mk for k, _w, mk in present}
+
+    remaining = [k for k, _w, _mk in present]
+    remaining_budget = float(avail_bytes)
+    alloc: dict[str, int] = {}
+
+    while remaining:
+        total_w = sum(weights[k] for k in remaining)
+        if total_w <= 0:
+            for k in remaining:
+                alloc[k] = 0
+            break
+        locked: list[str] = []
+        for k in remaining:
+            share = remaining_budget * (weights[k] / total_w)
+            if full_bytes[k] <= share:
+                alloc[k] = full_bytes[k]
+                remaining_budget = max(0.0, remaining_budget - full_bytes[k])
+                locked.append(k)
+        if not locked:
+            for k in remaining:
+                alloc[k] = int(remaining_budget * (weights[k] / total_w))
+            break
+        remaining = [k for k in remaining if k not in locked]
+
+    for k, _w, _mk in present:
+        items = orig[k]
+        if not items or full_bytes[k] <= alloc.get(k, 0):
+            data[k] = items
+            continue
+        floor_k = min(min_keeps[k], len(items))
+        budget_k = alloc.get(k, 0)
+        lo, hi = floor_k, len(items)
+        best = floor_k
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if _compact_json_bytes(items[:mid]) - 2 <= budget_k:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        data[k] = items[:best]
+
+    # Round-robin greedy top-up with any leftover discrete bytes
+    while _compact_json_bytes(data) <= target_bytes:
+        added_any = False
+        for k, _w, _mk in present:
+            cur_n = len(data[k])
+            if cur_n < len(orig[k]):
+                data[k] = orig[k][: cur_n + 1]
+                if _compact_json_bytes(data) <= target_bytes:
+                    added_any = True
+                else:
+                    data[k] = orig[k][:cur_n]
+        if not added_any:
+            break
+
+    for k, _w, _mk in present:
+        shown = len(data[k])
+        if shown < orig_totals[k]:
+            truncated_meta[k] = {"shown": shown, "total": orig_totals[k]}
+        elif k in truncated_meta and shown == orig_totals[k]:
+            truncated_meta.pop(k, None)
+
+    return _compact_json_bytes(data) <= target_bytes
+
+
+def _shrink_largest_buckets_to_fit(
+    data: dict[str, Any],
+    keys: tuple[str, ...],
+    limit_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+    min_keep: int = 1,
+) -> None:
+    """Trim one item at a time from the largest bucket among ``keys`` until ``<= limit_bytes``."""
+    orig_totals: dict[str, int] = {}
+    for k in keys:
+        if isinstance(data.get(k), list):
+            existing = truncated_meta.get(k)
+            orig_totals[k] = (
+                int(existing["total"])
+                if isinstance(existing, Mapping) and isinstance(existing.get("total"), int)
+                else len(data[k])
+            )
+    while _compact_json_bytes(data) > limit_bytes:
+        candidates = [
+            (_compact_json_bytes(data[k]), k)
+            for k in keys
+            if isinstance(data.get(k), list) and len(data[k]) > min_keep
+        ]
+        if not candidates:
+            break
+        candidates.sort(reverse=True)
+        _, biggest = candidates[0]
+        data[biggest] = data[biggest][:-1]
+        shown = len(data[biggest])
+        if shown < orig_totals[biggest]:
+            truncated_meta[biggest] = {"shown": shown, "total": orig_totals[biggest]}
+
+
+def _compact_read_lexicon_slice_payload(
+    data: dict[str, Any],
+    limit_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+) -> str | None:
+    """Row-aligned binary-search compactor for ``read_lexicon_slice`` (never mid-row splits)."""
+    grid = data.get("rendered_grid")
+    if not isinstance(grid, str) or not grid:
+        return None
+    rows = grid.split("\n")
+    n_rows = len(rows)
+    existing_meta = truncated_meta.get("rendered_grid_rows")
+    orig_page_rows = (
+        int(existing_meta["total"])
+        if isinstance(existing_meta, Mapping) and isinstance(existing_meta.get("total"), int)
+        else n_rows
+    )
+    total_matching_raw = data.get("total_matching_concepts")
+    total_matching = (
+        int(total_matching_raw)
+        if isinstance(total_matching_raw, int) and not isinstance(total_matching_raw, bool)
+        else max(orig_page_rows, n_rows)
+    )
+    orig_next = data.get("next_offset")
+    if isinstance(data.get("offset"), int) and not isinstance(data.get("offset"), bool):
+        offset = max(0, int(data["offset"]))
+    elif isinstance(orig_next, int) and not isinstance(orig_next, bool):
+        offset = max(0, orig_next - n_rows)
+    else:
+        offset = max(0, total_matching - n_rows)
+
+    def _apply_k(k: int) -> None:
+        data["rendered_grid"] = "\n".join(rows[:k])
+        data["returned_concept_count"] = k
+        data["next_offset"] = (offset + k) if (offset + k < total_matching) else None
+
+    lo, hi = 1, n_rows
+    best_k = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        _apply_k(mid)
+        if _compact_json_bytes(data) <= limit_bytes:
+            best_k = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    if best_k >= 1:
+        _apply_k(best_k)
+        new_next = data["next_offset"]
+        if best_k < orig_page_rows:
+            truncated_meta["rendered_grid_rows"] = {
+                "shown": best_k,
+                "total": orig_page_rows,
+            }
+            if new_next is not None:
+                return (
+                    f"Row-aligned page trimmed to {best_k} concepts; continue with "
+                    f"read_lexicon_slice(offset={new_next}, limit={best_k})."
+                )
+            return f"Row-aligned page trimmed to {best_k} concepts to fit inline budget."
+        return None
+
+    # Even 1 row overflows limit_bytes: char-trim that single row with marker and advance by 1.
+    row0 = rows[0]
+    marker = "… [row truncated]"
+    data["returned_concept_count"] = 1
+    new_next = (offset + 1) if (offset + 1 < total_matching) else None
+    data["next_offset"] = new_next
+
+    lo_c, hi_c = 1, len(row0)
+    best_c = 1
+    while lo_c <= hi_c:
+        mid_c = (lo_c + hi_c) // 2
+        data["rendered_grid"] = row0[:mid_c].rstrip() + marker
+        if _compact_json_bytes(data) <= limit_bytes:
+            best_c = mid_c
+            lo_c = mid_c + 1
+        else:
+            hi_c = mid_c - 1
+    data["rendered_grid"] = row0[:best_c].rstrip() + marker
+    truncated_meta["rendered_grid_rows"] = {
+        "shown": 1,
+        "total": orig_page_rows,
+        "row_char_trimmed": True,
+    }
+    if new_next is not None:
+        return (
+            f"Single row char-trimmed to fit inline budget; continue with "
+            f"read_lexicon_slice(offset={new_next}, limit=1)."
+        )
+    return "Single row char-trimmed to fit inline budget."
+
+
+def _slim_conservatism_report_dict(rep: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "taxon_id": rep.get("taxon_id"),
+        "conservatism_score": _round_dp(rep.get("conservatism_score", 0.0), 3),
+        "recommended_witness": bool(rep.get("recommended_witness", False)),
+        "erosion_flags": list(rep.get("erosion_flags") or ()),
+        "collapse": _round_dp(
+            rep.get("collapse")
+            if "collapse" in rep
+            else rep.get("correspondence_collapse_ratio", 0.0),
+            3,
+        ),
+        "coda_loss": _round_dp(
+            rep.get("coda_loss")
+            if "coda_loss" in rep
+            else rep.get("final_coda_loss_rate", 0.0),
+            3,
+        ),
+        "apocope": _round_dp(
+            rep.get("apocope")
+            if "apocope" in rep
+            else rep.get("final_apocope_exposure_rate", 0.0),
+            3,
+        ),
+    }
+
+
+def _format_conservatism_report_str(rep: Mapping[str, Any]) -> str:
+    tid = rep.get("taxon_id") or "?"
+    star = "*" if rep.get("recommended_witness") else ""
+    score = float(rep.get("conservatism_score") or 0.0)
+    col = float(
+        rep.get("collapse")
+        if "collapse" in rep
+        else (rep.get("correspondence_collapse_ratio") or 0.0)
+    )
+    coda = float(
+        rep.get("coda_loss")
+        if "coda_loss" in rep
+        else (rep.get("final_coda_loss_rate") or 0.0)
+    )
+    apoc = float(
+        rep.get("apocope")
+        if "apocope" in rep
+        else (rep.get("final_apocope_exposure_rate") or 0.0)
+    )
+    flags = [str(f) for f in (rep.get("erosion_flags") or ())]
+    flag_part = f" flags=[{','.join(flags)}]" if flags else ""
+    return f"{tid}{star}: score={score:.3f} col={col:.3f} coda={coda:.3f} apoc={apoc:.3f}{flag_part}"
+
+
+def _is_conservatism_witness_item(item: Any) -> bool:
+    if isinstance(item, Mapping):
+        return bool(item.get("recommended_witness"))
+    if isinstance(item, str):
+        head = item.split(":", 1)[0]
+        return head.endswith("*")
+    return False
+
+
+def _conservatism_reports_to_strings(data: dict[str, Any], truncated_meta: dict[str, Any]) -> bool:
+    reps = data.get("conservatism_reports")
+    if not isinstance(reps, list) or not any(isinstance(r, Mapping) for r in reps):
+        return False
+    data["conservatism_reports"] = [
+        _format_conservatism_report_str(r) if isinstance(r, Mapping) else r
+        for r in reps
+    ]
+    truncated_meta["conservatism_reports_format"] = "compact_strings"
+    return True
+
+
+def _shrink_conservatism_preserving_witness(
+    data: dict[str, Any],
+    limit_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+) -> None:
+    """Last-resort shrink of ``conservatism_reports`` that NEVER drops ``recommended_witness``."""
+    _conservatism_reports_to_strings(data, truncated_meta)
+    items = data.get("conservatism_reports")
+    if not isinstance(items, list) or not items or _compact_json_bytes(data) <= limit_bytes:
+        return
+    orig_len = len(items)
+    existing_meta = truncated_meta.get("conservatism_reports")
+    orig_total = (
+        int(existing_meta["total"])
+        if isinstance(existing_meta, Mapping) and isinstance(existing_meta.get("total"), int)
+        else orig_len
+    )
+    witnesses = [it for it in items if _is_conservatism_witness_item(it)]
+    others = [it for it in items if not _is_conservatism_witness_item(it)]
+    kept = list(items)
+    # Drop non-witness entries from the end first
+    while _compact_json_bytes(data) > limit_bytes and others:
+        drop_item = others.pop()
+        for idx in range(len(kept) - 1, -1, -1):
+            if kept[idx] == drop_item:
+                kept.pop(idx)
+                break
+        data["conservatism_reports"] = kept
+    if len(kept) < orig_total:
+        truncated_meta["conservatism_reports"] = {
+            "shown": len(kept),
+            "total": orig_total,
+            "recommended_witness_preserved": bool(witnesses),
+        }
+
+
+def _compact_survey_node_dossier_payload(
+    data: dict[str, Any],
+    target_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+) -> str:
+    """Compact ``survey_node_dossier`` while protecting ``conservatism_reports`` & ``child_badges``."""
+    # Step 0 (B13): render unanimous_identities as "P1:n×10" using reflexes when segment is absent.
+    if isinstance(data.get("unanimous_identities"), list) and data["unanimous_identities"]:
+        compact_u: list[str] = []
+        for item in data["unanimous_identities"]:
+            if isinstance(item, Mapping):
+                pid = item.get("pattern_id") or item.get("set_id")
+                seg = (
+                    item.get("segment")
+                    or item.get("proto_segment")
+                    or item.get("reflex")
+                    or next((r for r in (item.get("reflexes") or ()) if r), None)
+                    or "?"
+                )
+                sup = item.get("support")
+                if sup is None:
+                    sup = item.get("support_count")
+                if sup is None:
+                    sup = item.get("count")
+                core = f"{seg}×{sup}" if sup is not None else str(seg)
+                compact_u.append(f"{pid}:{core}" if pid else core)
+            else:
+                compact_u.append(str(item))
+        data["unanimous_identities"] = compact_u
+
+    # Step 1: Compact marginal_segment_profiles (real schema is a LIST; also handle legacy dict).
+    msp = data.get("marginal_segment_profiles")
+    if _compact_json_bytes(data) > target_bytes and isinstance(msp, list) and msp:
+        # 1a: Drop verbose note & cap sample_concept_ids
+        slim_msp: list[Any] = []
+        for item in msp:
+            if isinstance(item, Mapping):
+                d = {k: v for k, v in item.items() if k != "note"}
+                if isinstance(d.get("sample_concept_ids"), list) and len(d["sample_concept_ids"]) > 3:
+                    d["sample_concept_ids"] = d["sample_concept_ids"][:3]
+                if "relative_frequency" in d:
+                    d["relative_frequency"] = _round_dp(d["relative_frequency"], 4)
+                slim_msp.append(d)
+            else:
+                slim_msp.append(item)
+        data["marginal_segment_profiles"] = slim_msp
+        # 1b: If still over budget, compress to concise strings "h@L06×1 relic"
+        if _compact_json_bytes(data) > target_bytes:
+            str_msp: list[Any] = []
+            for item in data["marginal_segment_profiles"]:
+                if isinstance(item, Mapping):
+                    seg = item.get("segment") or "?"
+                    taxa = ",".join(str(t) for t in (item.get("taxon_ids") or ()))
+                    occ = item.get("occurrence_count", "?")
+                    cls = str(item.get("classification") or "")
+                    tag = "relic" if "relic" in cls else ("loan" if "loan" in cls else cls)
+                    s = f"{seg}@{taxa}×{occ}" + (f" {tag}" if tag else "")
+                    samples = item.get("sample_concept_ids") or ()
+                    if samples:
+                        s += f" ({','.join(str(c) for c in samples[:2])})"
+                    str_msp.append(s)
+                else:
+                    str_msp.append(item)
+            data["marginal_segment_profiles"] = str_msp
+            truncated_meta["marginal_segment_profiles"] = "compact_strings"
+    elif _compact_json_bytes(data) > target_bytes and isinstance(msp, dict):
+        slim_profiles: dict[str, Any] = {}
+        for child_id, prof in msp.items():
+            if isinstance(prof, dict):
+                top_items = sorted(
+                    prof.items(),
+                    key=lambda kv: (-(kv[1] if isinstance(kv[1], (int, float)) else 0), str(kv[0])),
+                )[:12]
+                slim_profiles[child_id] = dict(top_items)
+            elif isinstance(prof, list):
+                slim_profiles[child_id] = prof[:12]
+            else:
+                slim_profiles[child_id] = prof
+        data["marginal_segment_profiles"] = slim_profiles
+        truncated_meta["marginal_segment_profiles"] = "top_12_per_child"
+
+    # Step 2: Compact disagreeing_patterns to "P2:∅|∅|i|…×7" (preserving outgroup_hint when it fits).
+    if _compact_json_bytes(data) > target_bytes and isinstance(data.get("disagreeing_patterns"), list):
+        compact_d: list[Any] = []
+        for item in data["disagreeing_patterns"]:
+            if isinstance(item, Mapping):
+                pid = item.get("pattern_id") or item.get("set_id") or "?"
+                refs = "|".join("∅" if r is None else str(r) for r in (item.get("reflexes") or ()))
+                sup = item.get("support")
+                base = f"{pid}:{refs}×{sup}" if sup is not None else f"{pid}:{refs}"
+                og = item.get("outgroup_hint")
+                if isinstance(og, str) and og:
+                    base += f" [{_trim_text(og, 60)}]"
+                compact_d.append(base)
+            else:
+                compact_d.append(item)
+        data["disagreeing_patterns"] = compact_d
+        if _compact_json_bytes(data) > target_bytes:
+            data["disagreeing_patterns"] = [
+                s.split(" [", 1)[0] if isinstance(s, str) and " [" in s else s
+                for s in data["disagreeing_patterns"]
+            ]
+
+    # Step 3: Compact prosodic_associations (drop segments & contributing_node_ids).
+    if _compact_json_bytes(data) > target_bytes and isinstance(data.get("prosodic_associations"), list):
+        slim_pa: list[Any] = []
+        for item in data["prosodic_associations"]:
+            if isinstance(item, Mapping):
+                d = {
+                    k: v
+                    for k, v in item.items()
+                    if k not in ("segments", "contributing_node_ids")
+                }
+                if "fisher_p_value" in d:
+                    d["fisher_p_value"] = _round_sig(d["fisher_p_value"], 4)
+                slim_pa.append(d)
+            else:
+                slim_pa.append(item)
+        data["prosodic_associations"] = slim_pa
+        if _compact_json_bytes(data) > target_bytes:
+            for item in data["prosodic_associations"]:
+                if isinstance(item, dict) and isinstance(item.get("explanation"), str):
+                    item["explanation"] = _trim_text(item["explanation"], 120)
+
+    # Step 4: Slim conservatism_reports to essential keys with 3dp floats (never drop children!).
+    if _compact_json_bytes(data) > target_bytes and isinstance(data.get("conservatism_reports"), list):
+        data["conservatism_reports"] = [
+            _slim_conservatism_report_dict(rep) if isinstance(rep, Mapping) else rep
+            for rep in data["conservatism_reports"]
+        ]
+
+    # Step 5: Shrink secondary lists BEFORE degrading conservatism_reports to 1-string-per-child.
+    for sec_key, mk in (
+        ("marginal_segment_profiles", 4),
+        ("prosodic_associations", 4),
+        ("ambiguous_slot_forms", 4),
+        ("relic_archaism_forms", 4),
+        ("boundary_fusion_summary", 4),
+        ("reduplicated_concept_ids", 6),
+        ("structural_alerts", 4),
+    ):
+        if _compact_json_bytes(data) > target_bytes and isinstance(data.get(sec_key), list):
+            _shrink_list_to_fit(data, sec_key, target_bytes, min_keep=mk, truncated_meta=truncated_meta)
+
+    if _compact_json_bytes(data) > target_bytes:
+        _shrink_list_to_fit(
+            data,
+            "disagreeing_patterns",
+            target_bytes,
+            min_keep=12,
+            truncated_meta=truncated_meta,
+        )
+
+    for sec_key in (
+        "marginal_segment_profiles",
+        "prosodic_associations",
+        "ambiguous_slot_forms",
+        "relic_archaism_forms",
+        "boundary_fusion_summary",
+        "reduplicated_concept_ids",
+        "structural_alerts",
+    ):
+        if _compact_json_bytes(data) > target_bytes and isinstance(data.get(sec_key), list):
+            _shrink_list_to_fit(data, sec_key, target_bytes, min_keep=0, truncated_meta=truncated_meta)
+
+    # Step 6: Last-resort 1-string-per-child format for conservatism_reports (keeps ALL children!).
+    if _compact_json_bytes(data) > target_bytes:
+        _conservatism_reports_to_strings(data, truncated_meta)
+
+    if _compact_json_bytes(data) > target_bytes:
+        _shrink_list_to_fit(
+            data,
+            "disagreeing_patterns",
+            target_bytes,
+            min_keep=6,
+            truncated_meta=truncated_meta,
+        )
+
+    return "Call summarize_correspondences(node_id=..., offset=..., limit=25) to paginate remaining P* patterns."
+
+
+def _slim_branch_rollup_dict(br: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in (
+        "edge_key",
+        "rule_count",
+        "evaluated_concept_count",
+        "exact_match_rate",
+        "segmental_exact_match_rate",
+        "mean_feature_ned",
+        "residual_count",
+        "vacuous_rule_ids",
+        "e2e_vacuous_rule_ids",
+        "beneficial_swap_count",
+    ):
+        if k not in br:
+            continue
+        val = br[k]
+        if k == "e2e_vacuous_rule_ids" and not val:
+            continue
+        if k in ("exact_match_rate", "segmental_exact_match_rate", "mean_feature_ned"):
+            out[k] = _round_dp(val, 3)
+        else:
+            out[k] = val
+    return out
+
+
+def _format_branch_rollup_str(br: Mapping[str, Any]) -> str:
+    ek = br.get("edge_key") or "?"
+    rc = br.get("rule_count", 0)
+    n = br.get("evaluated_concept_count", 0)
+    em = float(br.get("exact_match_rate") or 0.0)
+    ned = float(br.get("mean_feature_ned") or 0.0)
+    res = br.get("residual_count", 0)
+    parts = [f"{ek}: r={rc} n={n} em={em:.3f} ned={ned:.3f} res={res}"]
+    seg_em = br.get("segmental_exact_match_rate")
+    if (
+        isinstance(seg_em, (int, float))
+        and not isinstance(seg_em, bool)
+        and abs(float(seg_em) - em) > 0.001
+    ):
+        parts.append(f"seg={float(seg_em):.3f}")
+    vac = br.get("vacuous_rule_ids") or ()
+    if vac:
+        parts.append(f"vac={len(vac)}")
+    e2e_vac = br.get("e2e_vacuous_rule_ids") or ()
+    if e2e_vac:
+        parts.append(f"e2e_vac={len(e2e_vac)}")
+    swaps = br.get("beneficial_swap_count") or 0
+    if swaps:
+        parts.append(f"swap={swaps}")
+    return " ".join(parts)
+
+
+def _branch_rollups_to_strings(data: dict[str, Any], truncated_meta: dict[str, Any]) -> bool:
+    rollups = data.get("branch_rollups")
+    if not isinstance(rollups, list) or not any(isinstance(br, Mapping) for br in rollups):
+        return False
+    data["branch_rollups"] = [
+        _format_branch_rollup_str(br) if isinstance(br, Mapping) else br
+        for br in rollups
+    ]
+    truncated_meta["branch_rollups_format"] = "compact_strings"
+    return True
+
+
+def _compact_verify_family_derivation_payload(
+    data: dict[str, Any],
+    target_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+) -> str:
+    """Compact ``verify_family_derivation`` while protecting ALL ``branch_rollups`` edges."""
+    if isinstance(data.get("branch_rollups"), list):
+        data["branch_rollups"] = [
+            _slim_branch_rollup_dict(br) if isinstance(br, Mapping) else br
+            for br in data["branch_rollups"]
+        ]
+
+    # Cap open_residual_concept_ids to 15 + explicit count
+    open_res = data.get("open_residual_concept_ids")
+    if isinstance(open_res, list) and len(open_res) > 15:
+        orig_n = len(open_res)
+        data["open_residual_concept_ids"] = open_res[:15]
+        data["open_residual_concept_count"] = orig_n
+        truncated_meta["open_residual_concept_ids"] = {"shown": 15, "total": orig_n}
+
+    # Trim leaf_attributions path_trace before shrinking counts
+    if _compact_json_bytes(data) > target_bytes and isinstance(data.get("leaf_attributions"), list):
+        for attr in data["leaf_attributions"]:
+            if isinstance(attr, dict) and isinstance(attr.get("path_trace"), list) and len(attr["path_trace"]) > 3:
+                attr["path_trace"] = attr["path_trace"][:3]
+
+    # Shrink secondary lists down to min 2 first, then 0 before switching branch_rollups to 1-line strings
+    for min_k in (2, 0):
+        if _compact_json_bytes(data) <= target_bytes:
+            break
+        _shrink_list_to_fit(data, "leaf_attributions", target_bytes, min_keep=min_k, truncated_meta=truncated_meta)
+        if _compact_json_bytes(data) > target_bytes:
+            _shrink_list_to_fit(data, "advisories", target_bytes, min_keep=min_k, truncated_meta=truncated_meta)
+        if min_k == 0 and _compact_json_bytes(data) > target_bytes:
+            _shrink_list_to_fit(
+                data,
+                "open_residual_concept_ids",
+                target_bytes,
+                min_keep=0,
+                truncated_meta=truncated_meta,
+            )
+
+    # Last-resort tier: ultra-compact 1-line string per edge so all 15-30+ edges fit inline!
+    if _compact_json_bytes(data) > target_bytes:
+        _branch_rollups_to_strings(data, truncated_meta)
+
+    return "Call verify_branch_derivation(parent_id=..., child_id=...) to drill into a specific branch."
+
+
+def _slim_cognate_candidate_items(
+    data: dict[str, Any],
+    *,
+    max_prose_chars: int = 100,
+    max_id_list: int = 4,
+) -> None:
+    if isinstance(data.get("cluster_outliers"), list):
+        for item in data["cluster_outliers"]:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("reason"), str) and len(item["reason"]) > max_prose_chars:
+                item["reason"] = _trim_text(item["reason"], max_prose_chars)
+            co_ids = item.get("co_recipient_form_ids")
+            if isinstance(co_ids, list) and len(co_ids) > max_id_list:
+                item.setdefault("co_recipient_form_ids_count", len(co_ids))
+                item["co_recipient_form_ids"] = co_ids[:max_id_list]
+
+    if isinstance(data.get("borderline_pairs"), list):
+        for item in data["borderline_pairs"]:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("suggestion"), str) and len(item["suggestion"]) > max_prose_chars:
+                item["suggestion"] = _trim_text(item["suggestion"], max_prose_chars)
+
+    if isinstance(data.get("cross_concept_shift_candidates"), list):
+        for item in data["cross_concept_shift_candidates"]:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("explanation"), str) and len(item["explanation"]) > max_prose_chars:
+                item["explanation"] = _trim_text(item["explanation"], max_prose_chars)
+            for list_key in ("applied_rule_ids", "source_member_form_ids"):
+                vals = item.get(list_key)
+                if isinstance(vals, list) and len(vals) > max_id_list:
+                    item.setdefault(f"{list_key}_count", len(vals))
+                    item[list_key] = vals[:max_id_list]
+
+
+def _compact_inspect_cognate_candidates_payload(
+    data: dict[str, Any],
+    target_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+) -> str:
+    """Slim item bloat then water-fill budget across outliers (40%), borderline (30%), shifts (30%)."""
+    _slim_cognate_candidate_items(data, max_prose_chars=100, max_id_list=4)
+    if _compact_json_bytes(data) <= target_bytes:
+        return "Pass concept_ids=[...] or smaller limit to inspect additional candidates."
+
+    bucket_specs = (
+        ("cluster_outliers", 0.40, 3),
+        ("borderline_pairs", 0.30, 3),
+        ("cross_concept_shift_candidates", 0.30, 3),
+    )
+    fits = _water_fill_buckets(data, bucket_specs, target_bytes, truncated_meta=truncated_meta)
+    if not fits:
+        _slim_cognate_candidate_items(data, max_prose_chars=60, max_id_list=2)
+        if _compact_json_bytes(data) > target_bytes:
+            _shrink_largest_buckets_to_fit(
+                data,
+                ("cluster_outliers", "borderline_pairs", "cross_concept_shift_candidates"),
+                target_bytes,
+                truncated_meta=truncated_meta,
+                min_keep=1,
+            )
+    return "Pass concept_ids=[...] or smaller limit to inspect additional candidates."
+
+
+def _format_paradigm_affix_str(item: Mapping[str, Any]) -> str:
+    vid = item.get("variety_id") or "?"
+    cid = item.get("cell_id") or "?"
+    pos = item.get("affix_position") or "none"
+    segs = " ".join(str(s) for s in (item.get("affix_segments") or ()))
+    if pos == "suffix":
+        aff = f"-{segs}" if segs else "-∅"
+    elif pos == "prefix":
+        aff = f"{segs}-" if segs else "∅-"
+    else:
+        aff = segs or "∅"
+    matched = item.get("matched_lexeme_count", 0)
+    total = item.get("total_lexeme_count", 0)
+    bits = int(round(float(item.get("mdl_bits_saved") or 0.0)))
+    return f"{vid} {cid} {aff} {matched}/{total} {bits}b"
+
+
+def _format_paradigm_entry_str(item: Mapping[str, Any]) -> str:
+    vid = item.get("variety_id") or "?"
+    cid = item.get("concept_id") or "?"
+    cit_fid = item.get("citation_form_id")
+    cell_parts: list[str] = []
+    for cell in item.get("cells") or ():
+        if isinstance(cell, Mapping):
+            cell_id = cell.get("cell_id") or "?"
+            is_cit = bool(cell.get("is_citation")) or (
+                cit_fid is not None and cell.get("cell_form_id") == cit_fid
+            )
+            segs = " ".join(str(s) for s in (cell.get("segments") or ()))
+            star = "*" if is_cit else ""
+            cell_parts.append(f"{cell_id}{star}={segs}")
+    return f"{vid}/{cid}: {' | '.join(cell_parts)}"
+
+
+def _compact_inspect_paradigms_payload(
+    data: dict[str, Any],
+    target_bytes: int,
+    *,
+    truncated_meta: dict[str, Any],
+) -> str:
+    """Compact ``inspect_paradigms`` signals/affixes/paradigms with balanced ~45/20/35 budget."""
+    # 1. Slim signals (cap concept-id lists to 4, trim prose to 100 chars, round floats)
+    if isinstance(data.get("signals"), list):
+        for sig in data["signals"]:
+            if not isinstance(sig, dict):
+                continue
+            for cid_key in ("alternating_concept_ids", "non_alternating_concept_ids"):
+                vals = sig.get(cid_key)
+                if isinstance(vals, list) and len(vals) > 4:
+                    sig[cid_key] = vals[:4]
+            samples = sig.get("sample_paradigms")
+            if isinstance(samples, list):
+                sig["sample_paradigms"] = [_trim_text(s, 80) for s in samples[:2]]
+            for prose_key in ("environment_description", "directionality_evidence"):
+                if isinstance(sig.get(prose_key), str) and len(sig[prose_key]) > 100:
+                    sig[prose_key] = _trim_text(sig[prose_key], 100)
+            if "fisher_p_value" in sig:
+                sig["fisher_p_value"] = _round_sig(sig["fisher_p_value"], 4)
+            if "log_bayes_factor" in sig:
+                sig["log_bayes_factor"] = _round_dp(sig["log_bayes_factor"], 2)
+
+    # 2. Compact affixes -> sorted concise strings "L01 CELL_02 -b e 29/29 916b"
+    if isinstance(data.get("affixes"), list) and any(isinstance(a, Mapping) for a in data["affixes"]):
+        dict_affixes = [a for a in data["affixes"] if isinstance(a, Mapping)]
+        other_affixes = [a for a in data["affixes"] if not isinstance(a, Mapping)]
+        dict_affixes.sort(
+            key=lambda a: (
+                -float(a.get("mdl_bits_saved") or 0.0),
+                str(a.get("variety_id") or ""),
+                str(a.get("cell_id") or ""),
+            )
+        )
+        data["affixes"] = [
+            *(_format_paradigm_affix_str(a) for a in dict_affixes),
+            *other_affixes,
+        ]
+
+    # 3. Compact paradigms -> concise cell strings dropping cell_form_id & boundary tokens metadata
+    if isinstance(data.get("paradigms"), list) and any(isinstance(p, Mapping) for p in data["paradigms"]):
+        data["paradigms"] = [
+            _format_paradigm_entry_str(p) if isinstance(p, Mapping) else p
+            for p in data["paradigms"]
+        ]
+
+    # 4. Water-fill balanced budget: signals 45%, affixes 20%, paradigms 35%
+    if _compact_json_bytes(data) > target_bytes:
+        fits = _water_fill_buckets(
+            data,
+            (
+                ("signals", 0.45, 2),
+                ("affixes", 0.20, 5),
+                ("paradigms", 0.35, 3),
+            ),
+            target_bytes,
+            truncated_meta=truncated_meta,
+        )
+        if not fits:
+            _shrink_largest_buckets_to_fit(
+                data,
+                ("signals", "paradigms", "affixes"),
+                target_bytes,
+                truncated_meta=truncated_meta,
+                min_keep=1,
+            )
+
+    if isinstance(data.get("paradigms"), list):
+        data["returned_paradigm_count"] = len(data["paradigms"])
+
+    return "Pass variety_ids=[...] and/or concept_ids=[...] to inspect specific paradigms."
+
+
 def compact_mcp_tool_response(
     tool_name: str,
     payload: Any,
@@ -677,6 +1524,7 @@ def compact_mcp_tool_response(
     hint: str | None = None
     reserve = min(220, max_bytes // 4)
     target = max(128, max_bytes - reserve)
+    tool_protected = _TOOL_PROTECTED_KEYS.get(tool_name, frozenset())
 
     if tool_name == "finalize_reconstruction":
         # Remove duplicated advisory_warnings (full audit is on disk at audit_report_path).
@@ -727,58 +1575,17 @@ def compact_mcp_tool_response(
         )
         hint = "Full audit persisted in audit_report_path (substance_v2_audit.json)."
 
+    elif tool_name == "read_lexicon_slice":
+        hint = _compact_read_lexicon_slice_payload(data, target, truncated_meta=truncated)
+
     elif tool_name == "survey_node_dossier":
-        if isinstance(data.get("unanimous_identities"), list) and len(data["unanimous_identities"]) > 12:
-            unans = data["unanimous_identities"]
-            compact_u: list[str] = []
-            for item in unans:
-                if isinstance(item, dict):
-                    seg = item.get("segment") or item.get("proto_segment") or item.get("reflex") or "?"
-                    sup = item.get("support") or item.get("support_count") or item.get("count")
-                    compact_u.append(f"{seg}:{sup}" if sup is not None else str(seg))
-                else:
-                    compact_u.append(str(item))
-            data["unanimous_identities"] = compact_u
-        if isinstance(data.get("marginal_segment_profiles"), dict):
-            profiles = data["marginal_segment_profiles"]
-            slim_profiles: dict[str, Any] = {}
-            for child_id, prof in profiles.items():
-                if isinstance(prof, dict):
-                    top_items = sorted(
-                        prof.items(),
-                        key=lambda kv: (-(kv[1] if isinstance(kv[1], (int, float)) else 0), str(kv[0])),
-                    )[:12]
-                    slim_profiles[child_id] = dict(top_items)
-                elif isinstance(prof, list):
-                    slim_profiles[child_id] = prof[:12]
-                else:
-                    slim_profiles[child_id] = prof
-            data["marginal_segment_profiles"] = slim_profiles
-            truncated["marginal_segment_profiles"] = "top_12_per_child"
-        if _compact_json_bytes(data) > max_bytes and isinstance(data.get("conservatism_reports"), list):
-            for rep in data["conservatism_reports"]:
-                if isinstance(rep, dict):
-                    rep.pop("environment_profiles", None)
-                    rep.pop("segment_profiles", None)
-        if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "disagreeing_patterns", target, min_keep=8, truncated_meta=truncated)
-        if _compact_json_bytes(data) > max_bytes:
-            data.pop("marginal_segment_profiles", None)
-            truncated["marginal_segment_profiles"] = "omitted_for_inline_budget"
-        hint = "Call summarize_correspondences(node_id=..., offset=..., limit=25) to paginate remaining P* patterns."
+        hint = _compact_survey_node_dossier_payload(data, target, truncated_meta=truncated)
 
     elif tool_name == "inspect_cognate_candidates":
-        # Preserve cluster_outliers first; share remaining budget across borderline_pairs & cross_concept_shift_candidates.
-        for field_name in ("cross_concept_shift_candidates", "borderline_pairs"):
-            if isinstance(data.get(field_name), list) and len(data[field_name]) > 20:
-                orig = len(data[field_name])
-                data[field_name] = data[field_name][:20]
-                truncated[field_name] = {"shown": 20, "total": orig}
-        if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "cross_concept_shift_candidates", target, min_keep=5, truncated_meta=truncated)
-        if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "borderline_pairs", target, min_keep=5, truncated_meta=truncated)
-        hint = "Pass concept_ids=[...] or smaller limit to inspect additional candidates."
+        hint = _compact_inspect_cognate_candidates_payload(data, target, truncated_meta=truncated)
+
+    elif tool_name == "inspect_paradigms":
+        hint = _compact_inspect_paradigms_payload(data, target, truncated_meta=truncated)
 
     elif tool_name == "test_clade_consistency":
         for field_name in ("cross_branch_conflicts", "consistent_synapomorphies"):
@@ -887,30 +1694,7 @@ def compact_mcp_tool_response(
         hint = "Pass concept_ids=[...] to inspect specific residual concepts."
 
     elif tool_name == "verify_family_derivation":
-        if isinstance(data.get("branch_rollups"), list):
-            data["branch_rollups"] = [
-                {
-                    k: br.get(k)
-                    for k in (
-                        "edge_key",
-                        "rule_count",
-                        "evaluated_concept_count",
-                        "exact_match_rate",
-                        "segmental_exact_match_rate",
-                        "mean_feature_ned",
-                        "residual_count",
-                        "vacuous_rule_ids",
-                        "beneficial_swap_count",
-                    )
-                    if k in br
-                }
-                for br in data["branch_rollups"]
-                if isinstance(br, dict)
-            ]
-        _shrink_list_to_fit(data, "leaf_attributions", target, min_keep=4, truncated_meta=truncated)
-        if _compact_json_bytes(data) > max_bytes:
-            _shrink_list_to_fit(data, "advisories", target, min_keep=4, truncated_meta=truncated)
-        hint = "Call verify_branch_derivation(parent_id=..., child_id=...) to drill into a specific branch."
+        hint = _compact_verify_family_derivation_payload(data, target, truncated_meta=truncated)
 
     elif tool_name == "query_workspace_ledger":
         orig_items = data.get("items")
@@ -935,9 +1719,7 @@ def compact_mcp_tool_response(
             break
         candidates: list[tuple[int, str]] = []
         for k, v in data.items():
-            if k in _PROTECTED_RESPONSE_KEYS:
-                continue
-            if tool_name == "diagnose_root_asymmetries" and k == "ranked_candidates":
+            if k in _PROTECTED_RESPONSE_KEYS or k in tool_protected:
                 continue
             if isinstance(v, list) and len(v) > 1:
                 candidates.append((_compact_json_bytes(v), k))
@@ -982,13 +1764,31 @@ def compact_mcp_tool_response(
             if truncated:
                 data["mcp_truncated"] = truncated
             out_str = _compact_json_str(data)
+        elif tool_name == "read_lexicon_slice":
+            if truncated:
+                data["mcp_truncated"] = truncated
+            _compact_read_lexicon_slice_payload(data, max(64, max_bytes - 32), truncated_meta=truncated)
+            if truncated:
+                data["mcp_truncated"] = truncated
+            out_str = _compact_json_str(data)
+            if len(out_str.encode("utf-8")) > max_bytes:
+                data.pop("mcp_truncated", None)
+                meta_overhead = _compact_json_bytes({"mcp_truncated": truncated}) + 32
+                _compact_read_lexicon_slice_payload(
+                    data,
+                    max(64, max_bytes - meta_overhead),
+                    truncated_meta=truncated,
+                )
+                if truncated:
+                    data["mcp_truncated"] = truncated
+                out_str = _compact_json_str(data)
         if len(out_str.encode("utf-8")) > max_bytes:
             for k in sorted(
                 [
                     k
                     for k in data
                     if k not in _PROTECTED_RESPONSE_KEYS
-                    and not (tool_name == "diagnose_root_asymmetries" and k == "ranked_candidates")
+                    and k not in tool_protected
                     and isinstance(data[k], list)
                 ],
                 key=lambda k: -_compact_json_bytes(data[k]),
@@ -1004,6 +1804,66 @@ def compact_mcp_tool_response(
                 max_bytes,
                 truncated_meta=truncated,
             )
+            if truncated:
+                data["mcp_truncated"] = truncated
+            out_str = _compact_json_str(data)
+        if len(out_str.encode("utf-8")) > max_bytes and tool_name == "survey_node_dossier":
+            _shrink_conservatism_preserving_witness(
+                data,
+                max_bytes,
+                truncated_meta=truncated,
+            )
+            if truncated:
+                data["mcp_truncated"] = truncated
+            out_str = _compact_json_str(data)
+        if len(out_str.encode("utf-8")) > max_bytes and tool_name == "verify_family_derivation":
+            _branch_rollups_to_strings(data, truncated)
+            if truncated:
+                data["mcp_truncated"] = truncated
+            out_str = _compact_json_str(data)
+            if len(out_str.encode("utf-8")) > max_bytes and isinstance(
+                data.get("residuals_by_first_diverging_branch"), dict
+            ):
+                orig_r = data["residuals_by_first_diverging_branch"]
+                data["residuals_by_first_diverging_branch"] = {}
+                truncated["residuals_by_first_diverging_branch"] = {
+                    "shown": 0,
+                    "total": len(orig_r),
+                }
+                data["mcp_truncated"] = truncated
+                out_str = _compact_json_str(data)
+            if len(out_str.encode("utf-8")) > max_bytes:
+                _shrink_list_to_fit(data, "branch_rollups", max_bytes, min_keep=1, truncated_meta=truncated)
+                data["mcp_truncated"] = truncated
+                out_str = _compact_json_str(data)
+        if len(out_str.encode("utf-8")) > max_bytes and tool_name == "inspect_cognate_candidates":
+            _slim_cognate_candidate_items(data, max_prose_chars=60, max_id_list=2)
+            for mk in (1, 0):
+                if _compact_json_bytes(data) <= max_bytes:
+                    break
+                _shrink_largest_buckets_to_fit(
+                    data,
+                    ("cluster_outliers", "borderline_pairs", "cross_concept_shift_candidates"),
+                    max_bytes,
+                    truncated_meta=truncated,
+                    min_keep=mk,
+                )
+            if truncated:
+                data["mcp_truncated"] = truncated
+            out_str = _compact_json_str(data)
+        if len(out_str.encode("utf-8")) > max_bytes and tool_name == "inspect_paradigms":
+            for mk in (1, 0):
+                if _compact_json_bytes(data) <= max_bytes:
+                    break
+                _shrink_largest_buckets_to_fit(
+                    data,
+                    ("signals", "paradigms", "affixes"),
+                    max_bytes,
+                    truncated_meta=truncated,
+                    min_keep=mk,
+                )
+            if isinstance(data.get("paradigms"), list):
+                data["returned_paradigm_count"] = len(data["paradigms"])
             if truncated:
                 data["mcp_truncated"] = truncated
             out_str = _compact_json_str(data)
@@ -1155,6 +2015,102 @@ class _MCPWordlistLoadResult:
     warnings: tuple[str, ...] = ()
 
 
+def _compact_forms_grid_overflow(text: str) -> str:
+    """Replace verbose ``remaining concept_ids=[...]`` overflow list with a concise pagination pointer."""
+    return re.sub(
+        r"\[FORMS_GRID_OVERFLOW: showed (\d+)/(\d+) concepts; remaining concept_ids=\[.*?\] -> inspect via read_lexicon_slice\]",
+        r"[FORMS_GRID_OVERFLOW: showed \1/\2 concepts -> paginate via read_lexicon_slice(limit=35, offset=0)]",
+        text,
+        flags=re.S,
+    )
+
+
+def _collapse_header_concepts(header_section: str) -> str:
+    """Collapse ``Concepts (N): c1, c2, ..., cN`` into ``c1…cN (paginate via read_lexicon_slice)``."""
+    lines = header_section.split("\n")
+    out: list[str] = []
+    for line in lines:
+        m = re.match(r"^(Concepts \((\d+)\): )(.+)$", line)
+        if m:
+            prefix, _cnt_s, items_s = m.groups()
+            items = [it.strip() for it in items_s.split(",") if it.strip()]
+            if len(items) > 4:
+                out.append(
+                    f"{prefix}{items[0]}…{items[-1]} (paginate via read_lexicon_slice(limit=35, offset=0))"
+                )
+                continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def _collapse_header_taxa_if_plain(header_section: str) -> str:
+    """Collapse plain ``- TID [origin=attested]`` lines to one comma-separated ``Taxa (N): ...`` line."""
+    lines = header_section.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^Taxa \((\d+)\):$", lines[i])
+        if m:
+            taxa_names: list[str] = []
+            j = i + 1
+            all_plain = True
+            while j < len(lines) and lines[j].startswith("- "):
+                tm = re.match(r"^- ([^\s\[]+) \[origin=attested\]$", lines[j])
+                if tm:
+                    taxa_names.append(tm.group(1))
+                else:
+                    all_plain = False
+                    break
+                j += 1
+            if all_plain and taxa_names:
+                out.append(f"Taxa ({len(taxa_names)}): {', '.join(taxa_names)}")
+                i = j
+                continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
+
+
+def _compact_lexicon_profile_section(
+    section: str,
+    *,
+    detail: Literal["compact", "minimal", "minimal_short_tones"],
+) -> str:
+    """Degrade ``[LEXICON_PROFILE]`` taxon lines cleanly inside ``mcp_server.py`` without slicing."""
+    lines = section.split("\n")
+    if not lines or not lines[0].startswith("[LEXICON_PROFILE"):
+        return section
+    out = [lines[0]]
+    verbose_prefixes = ("frequent_edges=", "rare_segs=", "explicit_affixes=")
+    minimal_prefixes = ("forms=", "doublets=", "stress=", "tones=")
+    for line in lines[1:]:
+        if ": " not in line:
+            out.append(line)
+            continue
+        tid, rest = line.split(": ", 1)
+        parts = [p.strip() for p in rest.split("; ") if p.strip()]
+        if detail == "compact":
+            kept = [p for p in parts if not p.startswith(verbose_prefixes)]
+        else:
+            kept = [p for p in parts if p.startswith(minimal_prefixes)]
+            if detail == "minimal_short_tones":
+                kept = [
+                    re.sub(r"^(tones=\d+)\s+\[.*\]$", r"\1", p) if p.startswith("tones=") else p
+                    for p in kept
+                ]
+        out.append(f"{tid}: {'; '.join(kept)}" if kept else line)
+    return "\n".join(out)
+
+
+def _compact_forms_grid_comments(section: str) -> str:
+    """Shorten verbose ``# Format:`` / ``# form_id rule:`` comments while preserving header & overflow."""
+    lines = section.split("\n")
+    if not lines or lines[0] != "[FORMS_GRID]":
+        return section
+    non_comment = [ln for ln in lines[1:] if not ln.startswith("#")]
+    return "\n".join(["[FORMS_GRID]", *non_comment])
+
+
 def _render_mcp_initial_user_message(
     workspace: FamilyWorkspace,
     *,
@@ -1164,8 +2120,11 @@ def _render_mcp_initial_user_message(
 
     Small datasets fit 100% verbatim. Larger wordlists pack as many inline ``[FORMS_GRID]``
     concepts as fit within ``max_bytes`` and spill the remainder cleanly to
-    ``[FORMS_GRID_OVERFLOW: ... -> inspect via read_lexicon_slice(limit=35, offset=...)]``
-    so Antigravity never offloads ``load_wordlist_workspace`` to a zero-preview ``output.txt``.
+    ``[FORMS_GRID_OVERFLOW: ... -> inspect via read_lexicon_slice(limit=35, offset=...)]``.
+    When even zero inline grid rows exceed ``max_bytes``, degrades cleanly by section
+    (collapsing the concept list, compacting ``[LEXICON_PROFILE]`` attributes, then cutting
+    only complete taxon lines with ``[LEXICON_PROFILE: k/n taxa]``) while NEVER dropping
+    ``[LEAF_PHONEME_CLASSES]``, ``[FORMS_GRID]`` header/overflow pointer, or priors.
     """
     full = build_initial_family_user_message(
         workspace,
@@ -1174,45 +2133,129 @@ def _render_mcp_initial_user_message(
     if len(full.encode("utf-8")) <= max_bytes:
         return full
 
+    def _annotate_overflow(text: str) -> str:
+        return text.replace(
+            "-> inspect via read_lexicon_slice]",
+            "-> inspect via read_lexicon_slice(limit=35, offset=...)]",
+        )
+
     zero_grid = build_initial_family_user_message(
         workspace,
         max_inline_lexicon_tokens=0,
     )
-    if len(zero_grid.encode("utf-8")) <= max_bytes:
+    zero_annotated = _annotate_overflow(zero_grid)
+    if len(zero_annotated.encode("utf-8")) <= max_bytes:
         # Binary-search the largest inline token budget that stays <= max_bytes.
         lo = 0
         hi = min(DEFAULT_MAX_INLINE_LEXICON_TOKENS, max(256, max_bytes // 2))
-        best = zero_grid
+        best = zero_annotated
         while lo <= hi:
             mid = (lo + hi) // 2
-            cand = build_initial_family_user_message(
-                workspace,
-                max_inline_lexicon_tokens=mid,
+            cand = _annotate_overflow(
+                build_initial_family_user_message(
+                    workspace,
+                    max_inline_lexicon_tokens=mid,
+                )
             )
             if len(cand.encode("utf-8")) <= max_bytes:
                 best = cand
                 lo = mid + 1
             else:
                 hi = mid - 1
-        return best.replace(
-            "-> inspect via read_lexicon_slice]",
-            "-> inspect via read_lexicon_slice(limit=35, offset=...)]",
-        )
+        return best
 
-    # Even zero inline grid rows exceeded max_bytes (e.g. giant 100+ concept ID list):
-    # shorten the overflow ID list cleanly while preserving [LEXICON_PROFILE] and priors.
-    compacted = re.sub(
-        r"\[FORMS_GRID_OVERFLOW: showed (\d+)/(\d+) concepts; remaining concept_ids=\[.*?\] -> inspect via read_lexicon_slice\]",
-        r"[FORMS_GRID_OVERFLOW: showed \1/\2 concepts -> paginate via read_lexicon_slice(limit=35, offset=0)]",
-        zero_grid,
-        flags=re.S,
-    )
+    # Zero-grid overflow list alone exceeded max_bytes: compact the overflow ID list first.
+    compacted = _compact_forms_grid_overflow(zero_grid)
     if len(compacted.encode("utf-8")) <= max_bytes:
         return compacted
-    encoded = compacted.encode("utf-8")
-    suffix = "\n... [truncated for inline MCP budget; paginate via read_lexicon_slice(limit=35, offset=0)]"
-    keep = max(256, max_bytes - len(suffix.encode("utf-8")))
-    return encoded[:keep].decode("utf-8", errors="ignore") + suffix
+
+    # Section-aware degradation: preserve [LEAF_PHONEME_CLASSES], [FORMS_GRID] header/overflow,
+    # [PARTIAL_STRUCTURED_PRIORS], and [INITIAL_LINGUIST_PRIORS] at every tier!
+    sections = compacted.split("\n\n")
+
+    def _joined() -> str:
+        return "\n\n".join(sections)
+
+    def _fits() -> bool:
+        return len(_joined().encode("utf-8")) <= max_bytes
+
+    def _find_idx(prefix: str) -> int | None:
+        for idx, sec in enumerate(sections):
+            if sec.startswith(prefix):
+                return idx
+        return None
+
+    # Step (a): Collapse Concepts (N): ... list in header
+    if sections:
+        sections[0] = _collapse_header_concepts(sections[0])
+        if _fits():
+            return _joined()
+
+    # Step (b): Compact [LEXICON_PROFILE] taxon lines (compact -> minimal -> minimal_short_tones)
+    prof_idx = _find_idx("[LEXICON_PROFILE]")
+    if prof_idx is not None:
+        for detail in ("compact", "minimal", "minimal_short_tones"):
+            sections[prof_idx] = _compact_lexicon_profile_section(
+                sections[prof_idx],
+                detail=detail,  # type: ignore[arg-type]
+            )
+            if _fits():
+                return _joined()
+
+    # Step (c): Compact verbose [FORMS_GRID] comments & plain Taxa header lines before cutting taxa
+    grid_idx = _find_idx("[FORMS_GRID]")
+    if grid_idx is not None:
+        sections[grid_idx] = _compact_forms_grid_comments(sections[grid_idx])
+        if _fits():
+            return _joined()
+
+    if sections:
+        sections[0] = _collapse_header_taxa_if_plain(sections[0])
+        if _fits():
+            return _joined()
+
+    # Step (d): Line-aligned cut on [LEXICON_PROFILE] ONLY, annotating [LEXICON_PROFILE: k/n taxa]
+    prof_idx = _find_idx("[LEXICON_PROFILE]")
+    if prof_idx is not None:
+        prof_lines = sections[prof_idx].split("\n")
+        taxon_lines = prof_lines[1:]
+        n_taxa = len(taxon_lines)
+        if n_taxa > 0:
+            lo_k, hi_k = 0, n_taxa
+            best_k = 0
+            while lo_k <= hi_k:
+                mid_k = (lo_k + hi_k) // 2
+                if mid_k == n_taxa:
+                    cand_prof = "\n".join(["[LEXICON_PROFILE]", *taxon_lines])
+                else:
+                    cand_prof = "\n".join(
+                        [
+                            "[LEXICON_PROFILE]",
+                            *taxon_lines[:mid_k],
+                            f"[LEXICON_PROFILE: {mid_k}/{n_taxa} taxa]",
+                        ]
+                    )
+                sections[prof_idx] = cand_prof
+                if _fits():
+                    best_k = mid_k
+                    lo_k = mid_k + 1
+                else:
+                    hi_k = mid_k - 1
+            if best_k == n_taxa:
+                sections[prof_idx] = "\n".join(["[LEXICON_PROFILE]", *taxon_lines])
+            else:
+                sections[prof_idx] = "\n".join(
+                    [
+                        "[LEXICON_PROFILE]",
+                        *taxon_lines[:best_k],
+                        f"[LEXICON_PROFILE: {best_k}/{n_taxa} taxa]",
+                    ]
+                )
+            if _fits():
+                return _joined()
+
+    # Never drop [LEAF_PHONEME_CLASSES], [FORMS_GRID] header/overflow, or [INITIAL_LINGUIST_PRIORS].
+    return _joined()
 
 
 def _load_wordlist_for_mcp(
@@ -1903,6 +2946,14 @@ class WorkspaceSessionManager:
             for edge, rules in last_bled_raw.items()
             if isinstance(rules, Mapping)
         }
+        first_fin_rev_raw = getattr(session.context, "first_finalize_rev", None)
+        first_finalize_rev = (
+            int(first_fin_rev_raw) if first_fin_rev_raw is not None else None
+        )
+        last_fin_rev_raw = getattr(session.context, "last_finalize_rev", None)
+        last_finalize_rev = (
+            int(last_fin_rev_raw) if last_fin_rev_raw is not None else None
+        )
 
         ws_session = WorkspaceSessionCheckpoint(
             dataset_id=session.workspace.dataset_id,
@@ -1920,9 +2971,11 @@ class WorkspaceSessionManager:
             finalize_rejection_count=session.context.finalize_rejection_count,
             first_finalize_branch_exact_rates=first_rates,
             first_finalize_branch_residual_counts=first_residuals,
+            first_finalize_rev=first_finalize_rev,
             last_finalize_branch_exact_rates=last_rates,
             last_finalize_branch_residual_counts=last_residuals,
             last_finalize_e2e_bled_rule_apps=last_bled_rule_apps,
+            last_finalize_rev=last_finalize_rev,
             ask_linguist_calls_used=session.context.ask_linguist_calls_used,
             last_ask_linguist_turn=session.context.last_ask_linguist_turn,
             initial_survey_tools_called=tuple(
@@ -2208,6 +3261,14 @@ class WorkspaceSessionManager:
                     ).items()
                     if isinstance(rules, Mapping)
                 }
+                first_fin_rev = getattr(ws_state, "first_finalize_rev", None)
+                context.first_finalize_rev = (
+                    int(first_fin_rev) if first_fin_rev is not None else None
+                )
+                last_fin_rev = getattr(ws_state, "last_finalize_rev", None)
+                context.last_finalize_rev = (
+                    int(last_fin_rev) if last_fin_rev is not None else None
+                )
                 context.current_turn = int(ws_state.turn_count)
                 context.initial_survey_tools_called = set(ws_state.initial_survey_tools_called)
                 context.human_interventions_log = list(ws_state.human_interventions_log)
@@ -2423,8 +3484,17 @@ class WorkspaceSessionManager:
         # so Antigravity NEVER offloads load_wordlist_workspace to a zero-preview output.txt.
         meta_json = _compact_json_str(result_payload)
         meta_bytes = len(meta_json.encode("utf-8"))
-        if meta_bytes > MAX_MCP_INLINE_RESPONSE_BYTES - 2_800:
-            # Compact working_board if it dominates the inline budget (e.g. rich resumed rev)
+        zero_grid_msg = _compact_forms_grid_overflow(
+            build_initial_family_user_message(ws, max_inline_lexicon_tokens=0)
+        )
+        zero_grid_bytes = len(zero_grid_msg.encode("utf-8"))
+        if (
+            meta_bytes + zero_grid_bytes > MAX_MCP_INLINE_RESPONSE_BYTES
+            or meta_bytes > MAX_MCP_INLINE_RESPONSE_BYTES - 2_800
+        ):
+            # Compact working_board whenever meta + zero-grid initial message would exceed
+            # the inline budget (e.g. 10-12+ taxa or rich resumed rev) so [LEXICON_PROFILE]
+            # and [FORMS_GRID] fit cleanly without truncation.
             result_payload["working_board"] = {
                 "rev": board.rev,
                 "topology_ascii": board.topology_ascii,
@@ -2434,7 +3504,7 @@ class WorkspaceSessionManager:
             meta_json = _compact_json_str(result_payload)
             meta_bytes = len(meta_json.encode("utf-8"))
 
-        grid_budget = max(1_200, MAX_MCP_INLINE_RESPONSE_BYTES - meta_bytes)
+        grid_budget = max(512, MAX_MCP_INLINE_RESPONSE_BYTES - meta_bytes)
         initial_user_message = _render_mcp_initial_user_message(ws, max_bytes=grid_budget)
 
         return types.CallToolResult(
