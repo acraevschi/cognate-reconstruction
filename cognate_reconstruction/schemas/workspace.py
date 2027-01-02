@@ -600,6 +600,7 @@ class VerifyBranchDerivationArgs(WorkbenchModel):
     failures_only: bool = True
     include_passing: bool = False
     max_residuals: int = Field(default=15, ge=1, le=50)
+    residual_offset: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _validate_exception_first_flags(self) -> VerifyBranchDerivationArgs:

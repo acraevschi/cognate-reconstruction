@@ -226,6 +226,8 @@ class VerifyBranchDerivationResult(WorkbenchModel):
     failures_only: bool = True
     omitted_passing_count: int = Field(default=0, ge=0)
     truncated_residual_count: int = Field(default=0, ge=0)
+    residual_offset: int = Field(default=0, ge=0)
+    next_residual_offset: int | None = Field(default=None, ge=0)
     rule_stats: tuple[RuleApplicationStats, ...] = ()
     recurring_residual_clusters: tuple[ResidualCluster, ...] = ()
     ordering_diagnostics: tuple[OrderingSwapDiagnostic, ...] = ()

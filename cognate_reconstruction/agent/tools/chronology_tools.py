@@ -1617,6 +1617,7 @@ def verify_branch_derivation_tool(
         failures_only=args.failures_only,
         include_passing=args.include_passing,
         max_residuals=args.max_residuals,
+        residual_offset=args.residual_offset,
     )
     if (
         not args.concept_ids

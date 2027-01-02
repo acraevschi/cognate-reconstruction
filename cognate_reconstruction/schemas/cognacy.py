@@ -26,6 +26,14 @@ from cognate_reconstruction.schemas.workspace import (
 CognateEditAction = Literal["merge_forms", "split_form", "eject_false_cognate"]
 
 
+CognateCandidateCategory = Literal[
+    "all",
+    "borderline_pairs",
+    "cluster_outliers",
+    "cross_concept_shifts",
+]
+
+
 class InspectCognateCandidatesArgs(WorkbenchModel):
     """Read-only deterministic scanner for borderline cognates, outliers, and cross-concept shifts (no rationale)."""
 
@@ -39,6 +47,18 @@ class InspectCognateCandidatesArgs(WorkbenchModel):
             "Whether to project draft/committed proto-forms and sister stems forward across "
             "concepts to surface cross-concept semantic shift candidates (Dist_BIPA <= 0.15)."
         ),
+    )
+    category: CognateCandidateCategory = Field(
+        default="all",
+        description=(
+            "Optional bucket filter ('all', 'borderline_pairs', 'cluster_outliers', or "
+            "'cross_concept_shifts') for focused pagination."
+        ),
+    )
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description="Zero-based pagination offset into returned candidate bucket(s).",
     )
     limit: int = Field(
         default=25,
@@ -108,6 +128,12 @@ class InspectCognateCandidatesResult(WorkbenchModel):
     borderline_min: float = Field(default=0.25, ge=0.0, le=1.0)
     cross_concept_max_ned: float = Field(default=0.15, ge=0.0, le=1.0)
     scanned_concept_count: int = Field(ge=0)
+    category: CognateCandidateCategory = "all"
+    offset: int = Field(default=0, ge=0)
+    total_borderline_pairs: int = Field(default=0, ge=0)
+    total_cluster_outliers: int = Field(default=0, ge=0)
+    total_cross_concept_shift_candidates: int = Field(default=0, ge=0)
+    next_offset: int | None = Field(default=None, ge=0)
     borderline_pairs: tuple[BorderlineCognatePair, ...] = ()
     cluster_outliers: tuple[ClusterOutlierCandidate, ...] = ()
     cross_concept_shift_candidates: tuple[CrossConceptShiftCandidate, ...] = ()
@@ -163,6 +189,7 @@ class EditCognateClustersResult(WorkbenchModel):
 __all__ = [
     "BorderlineCognatePair",
     "ClusterOutlierCandidate",
+    "CognateCandidateCategory",
     "CognateEditAction",
     "CrossConceptShiftCandidate",
     "EditCognateClustersArgs",

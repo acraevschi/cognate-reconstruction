@@ -946,7 +946,7 @@ def test_tool_protected_keys_honored_by_generic_and_final_safety_loops() -> None
 
 
 def test_wire_schemas_and_preserved_field_hints_hot_reload_safe(tmp_path: Path) -> None:
-    """Confirm no new args (e.g. offset) were added to inspect_* and _PRESERVED_FIELD_HINTS stayed intact."""
+    """Confirm pagination args on inspect_cognate_candidates/verify_branch_derivation & _PRESERVED_FIELD_HINTS stay intact."""
     assert ("read_lexicon_slice", "limit") in _PRESERVED_FIELD_HINTS
     mgr = WorkspaceSessionManager(
         status_file=tmp_path / "status_schema_check.json",
@@ -954,7 +954,12 @@ def test_wire_schemas_and_preserved_field_hints_hot_reload_safe(tmp_path: Path) 
     )
     cand_schema = mgr.get_tool_input_schema("inspect_cognate_candidates")
     assert cand_schema is not None
-    assert "offset" not in cand_schema.get("properties", {})
+    assert "offset" in cand_schema.get("properties", {})
+    assert "category" in cand_schema.get("properties", {})
+
+    vbd_schema = mgr.get_tool_input_schema("verify_branch_derivation")
+    assert vbd_schema is not None
+    assert "residual_offset" in vbd_schema.get("properties", {})
 
     para_schema = mgr.get_tool_input_schema("inspect_paradigms")
     assert para_schema is not None

@@ -2603,15 +2603,47 @@ def _detect_chronology_prefix_violations(
                             if bleeds_right
                             else frozenset()
                         )
+                        # Build pair-specific (target -> outputs) map for pr and collect any
+                        # reversal pairs (output -> target) enacted by later clade rules or
+                        # daughter rules (e.g. daughter `b > p` or `d > t / _ #` reversing
+                        # clade `{p,t,k} > {b,d,g}` is NOT an unshifted retention bled by pq!).
+                        pr_allowed_pairs: set[tuple[str, str]] = (
+                            {
+                                (s, d)
+                                for s, d in pr.mapping_pairs
+                                if s in pr_pure_targets and d in pr_pure_outputs
+                            }
+                            if pr.mapping_pairs
+                            else {
+                                (s, d)
+                                for s in pr_pure_targets
+                                for d in pr_pure_outputs
+                            }
+                        )
+                        reversal_pairs: set[tuple[str, str]] = set()
+                        for rev_rule in (
+                            *[r_p for r_p in parsed_clade[clade_idx + 1 :] if r_p is not None],
+                            *[r_p for r_p in parsed_daughter if r_p is not None],
+                        ):
+                            if rev_rule.is_deletion:
+                                continue
+                            if rev_rule.mapping_pairs:
+                                reversal_pairs.update(rev_rule.mapping_pairs)
+                            elif len(rev_rule.replacement_tokens) == 1:
+                                only_rep = next(iter(rev_rule.replacement_tokens))
+                                for src_t in rev_rule.target_tokens:
+                                    reversal_pairs.add((src_t, only_rep))
+
                         bled_concepts: list[str] = []
                         for pat in patterns:
                             for w in pat.witnesses:
                                 # Witness gate: sister never underwent pq, so on a bleeding side
                                 # the sister's trigger slot must hold one of pq's bleeding targets.
-                                sister_bleed_left = False
-                                sister_bleed_right = False
+                                sister_bleed_left_segs: set[str] = set()
+                                sister_bleed_right_segs: set[str] = set()
                                 for sl in sister_leaves:
-                                    if w.reflexes.get(sl) not in pr_pure_outputs:
+                                    sl_seg = w.reflexes.get(sl)
+                                    if sl_seg not in pr_pure_outputs:
                                         continue
                                     if has_left_1hop and w.left_context.get(sl) not in adj_left:
                                         continue
@@ -2633,36 +2665,165 @@ def _detect_chronology_prefix_violations(
                                         bleeds_left
                                         and w.left_context.get(sl) in left_bleed_targets
                                     ):
-                                        sister_bleed_left = True
+                                        sister_bleed_left_segs.add(sl_seg)
                                     if (
                                         bleeds_right
                                         and w.right_context.get(sl) in right_bleed_targets
                                     ):
-                                        sister_bleed_right = True
-                                    if (not bleeds_left or sister_bleed_left) and (
-                                        not bleeds_right or sister_bleed_right
-                                    ):
-                                        break
-                                if not (sister_bleed_left or sister_bleed_right):
+                                        sister_bleed_right_segs.add(sl_seg)
+                                if not (sister_bleed_left_segs or sister_bleed_right_segs):
                                     continue
 
                                 child_ok = False
                                 for cl in child_leaves:
-                                    if w.reflexes.get(cl) not in pr_pure_targets:
+                                    cl_seg = w.reflexes.get(cl)
+                                    if cl_seg not in pr_pure_targets:
                                         continue
-                                    lost_left = sister_bleed_left and (
+                                    lost_left = bool(sister_bleed_left_segs) and (
                                         w.left_context.get(cl) not in adj_left
                                     )
-                                    lost_right = sister_bleed_right and (
+                                    lost_right = bool(sister_bleed_right_segs) and (
                                         w.right_context.get(cl) not in adj_right
                                     )
-                                    if lost_left or lost_right:
+                                    if not (lost_left or lost_right):
+                                        continue
+                                    matched_sister_segs: set[str] = set()
+                                    if lost_left:
+                                        matched_sister_segs.update(sister_bleed_left_segs)
+                                    if lost_right:
+                                        matched_sister_segs.update(sister_bleed_right_segs)
+                                    if any(
+                                        (cl_seg, sl_s) in pr_allowed_pairs
+                                        and (sl_s, cl_seg) not in reversal_pairs
+                                        for sl_s in matched_sister_segs
+                                    ):
                                         child_ok = True
                                         break
                                 if child_ok:
                                     bled_concepts.append(w.concept_id)
 
                         unique_bled = tuple(dict.fromkeys(bled_concepts))
+                        # Empirical forward-cascade filter when committed proto-lexicons exist:
+                        # (1) pq must actually apply to the concept's clade or parent proto-form;
+                        # (2) if the actual clade_edge >> daughter_edge cascade derives child's
+                        #     attested form segmentally, the chronological order empirically succeeds.
+                        if unique_bled:
+                            clade_lex = snap.node_proto_lexicons.get(node_id)
+                            parent_lex = snap.node_proto_lexicons.get(node.parent_id)
+                            if clade_lex is not None and clade_lex.proto_forms_by_concept:
+                                from cognate_reconstruction.forward.synthesizer import (
+                                    resolve_node_forms,
+                                )
+                                from cognate_reconstruction.rules.forward_engine import (
+                                    ForwardRuleEngine,
+                                )
+
+                                emp_engine = ForwardRuleEngine()
+                                raw_pq_rule = daughter_rules[daughter_idx]
+                                try:
+                                    compiled_pq = emp_engine.parse(
+                                        raw_pq_rule.dsl,
+                                        operation=raw_pq_rule.operation,
+                                        rule_id=raw_pq_rule.rule_id,
+                                        tier=raw_pq_rule.tier,
+                                        notes=raw_pq_rule.notes,
+                                    )
+                                    compiled_clade_all = tuple(
+                                        emp_engine.parse(
+                                            r_c.dsl,
+                                            operation=r_c.operation,
+                                            rule_id=r_c.rule_id,
+                                            tier=r_c.tier,
+                                            notes=r_c.notes,
+                                        )
+                                        for r_c in clade_rules
+                                    )
+                                    compiled_daughter_all = tuple(
+                                        emp_engine.parse(
+                                            r_d.dsl,
+                                            operation=r_d.operation,
+                                            rule_id=r_d.rule_id,
+                                            tier=r_d.tier,
+                                            notes=r_d.notes,
+                                        )
+                                        for r_d in daughter_rules
+                                    )
+                                except ValueError:
+                                    compiled_pq = None
+                                    compiled_clade_all = ()
+                                    compiled_daughter_all = ()
+
+                                if compiled_pq is not None:
+                                    child_forms_by_c, _ = resolve_node_forms(
+                                        workspace,
+                                        child_id,
+                                        concept_ids=unique_bled,
+                                        exclude_borrowed=True,
+                                        apply_morpheme_patterns=True,
+                                        apply_semantic_shifts=True,
+                                        observer_node_id=node_id,
+                                    )
+                                    verified_bled: list[str] = []
+                                    for cid in unique_bled:
+                                        c_form = clade_lex.proto_forms_by_concept.get(cid)
+                                        p_form = (
+                                            parent_lex.proto_forms_by_concept.get(cid)
+                                            if parent_lex is not None
+                                            else None
+                                        )
+                                        # Filter (1): pq must actually fire on clade_form or parent_form.
+                                        if c_form is not None:
+                                            pq_fired = False
+                                            d_tr = emp_engine.apply_cascade(
+                                                compiled_daughter_all[: daughter_idx + 1],
+                                                c_form,
+                                                concept_id=cid,
+                                            )
+                                            if any(
+                                                st.rule_id == raw_pq_rule.rule_id and st.applied
+                                                for st in d_tr.steps
+                                            ):
+                                                pq_fired = True
+                                            elif emp_engine.apply_rule(
+                                                compiled_pq, c_form, form_id=f"{node_id}:{cid}"
+                                            ).applied:
+                                                pq_fired = True
+                                            elif p_form is not None and emp_engine.apply_rule(
+                                                compiled_pq, p_form, form_id=f"{node.parent_id}:{cid}"
+                                            ).applied:
+                                                pq_fired = True
+                                            if not pq_fired:
+                                                continue
+                                        # Filter (2): if parent -> clade -> child cascade segmentally
+                                        # matches an attested child form, no bleeding occurred.
+                                        if p_form is not None:
+                                            c_targets = child_forms_by_c.get(cid, ())
+                                            if c_targets:
+                                                clade_tr = emp_engine.apply_cascade(
+                                                    compiled_clade_all, p_form, concept_id=cid
+                                                )
+                                                child_tr = emp_engine.apply_cascade(
+                                                    compiled_daughter_all,
+                                                    clade_tr.predicted_segments,
+                                                    concept_id=cid,
+                                                )
+                                                pred_seg = tuple(
+                                                    strip_stress_marks(t)
+                                                    for t in child_tr.predicted_segments
+                                                    if t not in MORPHOLOGICAL_BOUNDARY_TOKENS
+                                                )
+                                                if any(
+                                                    pred_seg
+                                                    == tuple(
+                                                        strip_stress_marks(t)
+                                                        for t in cf.phonetic_segments
+                                                    )
+                                                    for cf in c_targets
+                                                ):
+                                                    continue
+                                        verified_bled.append(cid)
+                                    unique_bled = tuple(verified_bled)
+
                         if unique_bled:
                             violations.append(
                                 {

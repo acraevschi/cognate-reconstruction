@@ -1878,6 +1878,7 @@ def verify_branch_derivation(
     failures_only: bool = True,
     include_passing: bool = False,
     max_residuals: int = 15,
+    residual_offset: int = 0,
     leveling_form_ids: frozenset[str] = frozenset(),
     leveling_concept_ids: frozenset[str] = frozenset(),
 ) -> VerifyBranchDerivationResult:
@@ -2239,21 +2240,46 @@ def verify_branch_derivation(
         )
     else:
         ordered_indices = list(range(len(unmasked_items)))
-    filtered_summary = filter_derivation_entries_exception_first(
-        [
-            {"exact_match": unmasked_items[idx].exact_match, "idx": idx}
-            for idx in ordered_indices
-        ],
-        failures_only=failures_only,
-        include_passing=include_passing,
-        max_residuals=max_residuals,
-    )
-    selected_indices = [row["idx"] for row in filtered_summary["residuals"]]
-    if not effective_failures_only:
-        selected_indices.extend(row["idx"] for row in filtered_summary.get("passing", ()))
+    all_residual_indices = [
+        idx for idx in ordered_indices if not unmasked_items[idx].exact_match
+    ]
+    all_passing_indices = [
+        idx for idx in ordered_indices if unmasked_items[idx].exact_match
+    ]
+    eff_res_offset = max(0, int(residual_offset))
+    if eff_res_offset == 0:
+        filtered_summary = filter_derivation_entries_exception_first(
+            [
+                {"exact_match": unmasked_items[idx].exact_match, "idx": idx}
+                for idx in ordered_indices
+            ],
+            failures_only=failures_only,
+            include_passing=include_passing,
+            max_residuals=max_residuals,
+        )
+        selected_residual_indices = [row["idx"] for row in filtered_summary["residuals"]]
+        selected_passing_indices = (
+            [row["idx"] for row in filtered_summary.get("passing", ())]
+            if not effective_failures_only
+            else []
+        )
+        omitted_passing = int(filtered_summary["omitted_passing_count"])
+    else:
+        selected_residual_indices = all_residual_indices[
+            eff_res_offset : eff_res_offset + max_residuals
+        ]
+        selected_passing_indices = [] if effective_failures_only else all_passing_indices
+        omitted_passing = len(all_passing_indices) if effective_failures_only else 0
+    selected_indices = [*selected_residual_indices, *selected_passing_indices]
     filtered_entries = tuple(unmasked_items[idx] for idx in selected_indices)
-    omitted_passing = int(filtered_summary["omitted_passing_count"])
-    truncated_residuals = max(0, resid_n - len(filtered_summary["residuals"]))
+    truncated_residuals = max(
+        0, len(all_residual_indices) - (eff_res_offset + len(selected_residual_indices))
+    )
+    next_residual_offset = (
+        (eff_res_offset + len(selected_residual_indices))
+        if (eff_res_offset + len(selected_residual_indices) < len(all_residual_indices))
+        else None
+    )
 
     if total_n > 0 and not concept_ids and hasattr(workspace, "record_live_branch_fit"):
         workspace.record_live_branch_fit(workspace.rev, edge_key, eff_exact_rate)
@@ -2281,6 +2307,8 @@ def verify_branch_derivation(
         failures_only=effective_failures_only,
         omitted_passing_count=omitted_passing,
         truncated_residual_count=truncated_residuals,
+        residual_offset=eff_res_offset,
+        next_residual_offset=next_residual_offset,
         rule_stats=tuple(rule_stats),
         recurring_residual_clusters=clusters,
         ordering_diagnostics=ordering_diags,

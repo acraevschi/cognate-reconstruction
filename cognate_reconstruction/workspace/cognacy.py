@@ -253,6 +253,8 @@ def inspect_cognate_candidates(
     *,
     concept_ids: Sequence[str] = (),
     include_cross_concept_shifts: bool = True,
+    category: Literal["all", "borderline_pairs", "cluster_outliers", "cross_concept_shifts"] = "all",
+    offset: int = 0,
     limit: int = 25,
 ) -> InspectCognateCandidatesResult:
     """Scan active forms for borderline cognate pairs, cluster outliers & cross-concept shifts."""
@@ -349,7 +351,12 @@ def inspect_cognate_candidates(
                         )
                     )
     borderline_raw.sort(key=lambda item: item[0])
-    borderline_pairs = tuple(item[1] for item in borderline_raw[:limit])
+    total_borderline = len(borderline_raw)
+    borderline_pairs = (
+        tuple(item[1] for item in borderline_raw[offset : offset + limit])
+        if category in {"all", "borderline_pairs"}
+        else ()
+    )
 
     # Prepare ForwardRuleEngine for outlier & cross-concept forward projections.
     all_tokens = sorted(
@@ -2621,13 +2628,19 @@ def inspect_cognate_candidates(
                     emitted_outlier_fids.add(rf.form_id)
 
     outliers_raw.sort(key=lambda item: item[0])
-    cluster_outliers = tuple(item[1] for item in outliers_raw[:limit])
+    total_outliers = len(outliers_raw)
+    cluster_outliers = (
+        tuple(item[1] for item in outliers_raw[offset : offset + limit])
+        if category in {"all", "cluster_outliers"}
+        else ()
+    )
 
     # ------------------------------------------------------------------
     # (c) Cross-concept forward-projection shift candidates (Dist_BIPA <= 0.15)
     # ------------------------------------------------------------------
     shift_candidates: tuple[CrossConceptShiftCandidate, ...] = ()
-    if include_cross_concept_shifts:
+    total_shifts = 0
+    if include_cross_concept_shifts and category in {"all", "cross_concept_shifts"}:
         already_linked_pairs: set[tuple[str, str]] = set()
         for sh in snap.semantic_shifts:
             for fid in sh.linked_form_ids:
@@ -2828,13 +2841,24 @@ def inspect_cognate_candidates(
                             )
 
         ordered_shifts = sorted(best_by_key.values(), key=lambda item: item[0])
-        shift_candidates = tuple(item[1] for item in ordered_shifts[:limit])
+        total_shifts = len(ordered_shifts)
+        shift_candidates = tuple(item[1] for item in ordered_shifts[offset : offset + limit])
+
+    active_totals: list[int] = []
+    if category in {"all", "borderline_pairs"}:
+        active_totals.append(total_borderline)
+    if category in {"all", "cluster_outliers"}:
+        active_totals.append(total_outliers)
+    if include_cross_concept_shifts and category in {"all", "cross_concept_shifts"}:
+        active_totals.append(total_shifts)
+    max_active_total = max(active_totals) if active_totals else 0
+    next_offset = (offset + limit) if (offset + limit < max_active_total) else None
 
     summary = (
-        f"Scanned {len(target_set)} concept(s): "
-        f"{len(borderline_pairs)} borderline pair(s) (0.25<=P_PMI<0.62), "
-        f"{len(cluster_outliers)} cluster outlier(s), "
-        f"{len(shift_candidates)} cross-concept shift candidate(s) (Dist_BIPA<=0.15)."
+        f"Scanned {len(target_set)} concept(s) (category={category}, offset={offset}): "
+        f"{len(borderline_pairs)}/{total_borderline} borderline pair(s) (0.25<=P_PMI<0.62), "
+        f"{len(cluster_outliers)}/{total_outliers} cluster outlier(s), "
+        f"{len(shift_candidates)}/{total_shifts} cross-concept shift candidate(s) (Dist_BIPA<=0.15)."
     )
     return InspectCognateCandidatesResult(
         rev=workspace.rev,
@@ -2842,6 +2866,12 @@ def inspect_cognate_candidates(
         borderline_min=DEFAULT_BORDERLINE_MIN,
         cross_concept_max_ned=CROSS_CONCEPT_MAX_NED,
         scanned_concept_count=len(target_set),
+        category=category,
+        offset=offset,
+        total_borderline_pairs=total_borderline,
+        total_cluster_outliers=total_outliers,
+        total_cross_concept_shift_candidates=total_shifts,
+        next_offset=next_offset,
         borderline_pairs=borderline_pairs,
         cluster_outliers=cluster_outliers,
         cross_concept_shift_candidates=shift_candidates,

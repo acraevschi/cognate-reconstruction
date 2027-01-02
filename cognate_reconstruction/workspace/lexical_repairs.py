@@ -1009,6 +1009,23 @@ def _rebuild_segmentation_overlay_for_patterns(
 # ---------------------------------------------------------------------------
 
 
+def _format_affix_label(
+    pattern_kind: MorphemePatternKind,
+    affix_segments: Sequence[str],
+    boundary_marker: str,
+) -> str:
+    joined = "".join(affix_segments)
+    if pattern_kind == "prefix":
+        return f"{joined}{boundary_marker}"
+    if pattern_kind == "suffix":
+        return f"{boundary_marker}{joined}"
+    if pattern_kind == "infix":
+        return f"{boundary_marker}{joined}{boundary_marker}"
+    if pattern_kind == "reduplication":
+        return f"{joined}{boundary_marker}"
+    return joined
+
+
 def apply_morpheme_pattern(
     workspace: FamilyWorkspace,
     *,
@@ -1315,9 +1332,10 @@ def apply_morpheme_pattern(
                 f", already_segmented={already_segmented_count}, "
                 f"replaces_existing_boundary={replaces_existing_boundary_count}"
             )
+        affix_label = _format_affix_label(pattern_kind, norm_affix, boundary_marker)
         summary = (
             f"[dry_run] apply_morpheme_pattern({language_id}, {pattern_kind} "
-            f"{boundary_marker}{''.join(norm_affix)}): matched={matched_count}, "
+            f"{affix_label}): matched={matched_count}, "
             f"sister_corroborated={corroborated_count}{boundary_note}, skipped_short={len(skipped_short)}, "
             f"consistency_gate={'PASS' if consistency_passed else 'FAIL (<3 matches)'}."
         )
@@ -1428,8 +1446,9 @@ def apply_morpheme_pattern(
             "segmentation_overlays": new_overlays,
         }
 
+    affix_label = _format_affix_label(pattern_kind, norm_affix, boundary_marker)
     summary = (
-        f"Applied lexicon-wide {pattern_kind} {boundary_marker}{''.join(norm_affix)} "
+        f"Applied lexicon-wide {pattern_kind} {affix_label} "
         f"on {language_id} across {matched_count} form(s) (sister_corroborated={corroborated_count})."
     )
     commit = workspace.commit_mutation(
@@ -1467,7 +1486,7 @@ def apply_morpheme_pattern(
         rebind_summary=rebind_summary,
         summary=(
             f"{mp_obj.pattern_id} (overlay {seg_ov_id_out}) on {language_id}: "
-            f"{pattern_kind} {boundary_marker}{''.join(norm_affix)} applied to {matched_count} form(s)."
+            f"{pattern_kind} {affix_label} applied to {matched_count} form(s)."
         ),
         board_delta=commit.board_delta,
     )

@@ -48,6 +48,8 @@ def inspect_cognate_candidates_tool(
         workspace,
         concept_ids=args.concept_ids,
         include_cross_concept_shifts=args.include_cross_concept_shifts,
+        category=args.category,
+        offset=args.offset,
         limit=args.limit,
     )
 
