@@ -248,12 +248,25 @@ class WorkspaceTestSoundLawResult(WorkbenchModel):
 
 
 class WorkspaceCascadeRulePreviewSpec(WorkbenchModel):
-    """Rule entry for read-only workspace ``test_rule_cascade`` preview (no rationale)."""
+    """Rule entry for read-only workspace ``test_rule_cascade`` preview.
+
+    Declares optional ``rationale`` and ``notes`` on the nested rule schema so
+    rule dicts copied from ``edit_branch_rules`` pass strict client-side MCP
+    JSON-Schema validation; both fields are ignored in the read-only preview.
+    """
 
     rule_id: NonEmptyStr | None = None
     operation: ForwardRuleOperation | None = None
     dsl: NonEmptyStr
     tier: ProsodicTier = ProsodicTier.SEGMENTAL
+    rationale: str | None = Field(
+        default=None,
+        description="Optional editorial rationale (ignored in read-only preview).",
+    )
+    notes: str | None = Field(
+        default=None,
+        description="Optional editorial notes (ignored in read-only preview).",
+    )
 
     @model_validator(mode="before")
     @classmethod

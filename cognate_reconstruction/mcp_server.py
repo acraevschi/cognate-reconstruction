@@ -1698,7 +1698,10 @@ def _compact_test_proto_assembly_payload(
 
     detail_mode = str(data.get("detail_mode") or "")
     if detail_mode in {"summary", "delta_and_residuals"}:
-        return "Compact proto preview; pass concept_ids=[...] or detail='delta_and_residuals' to inspect specific concepts."
+        return (
+            "Compact proto preview; use detail='delta_and_residuals' with base_hypothesis_id "
+            "for targeted diffs, or read_lexicon_slice/get_alignments to inspect specific concepts."
+        )
     return "Use detail='summary' or 'delta_and_residuals' for compact assembly previews."
 
 

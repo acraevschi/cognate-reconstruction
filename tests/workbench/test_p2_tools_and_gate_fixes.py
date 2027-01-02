@@ -879,16 +879,20 @@ def test_b7_preview_schemas_accept_optional_rationale_without_exposing_in_schema
     assert res_casc.ok is True, res_casc.error
     assert res_casc.result["evaluated_concept_count"] == 1
 
-    # JSON schemas MUST omit rationale and notes (preserving read-only schema contract tests)
+    # Top-level read-only JSON schemas MUST omit rationale and notes (preserving Class-C schema contract)
     for schema in (
-        WorkspaceCascadeRulePreviewSpec.model_json_schema(),
         WorkspaceTestSoundLawArgs.model_json_schema(),
         WorkspaceTestRuleCascadeArgs.model_json_schema(),
     ):
         assert "rationale" not in schema["properties"]
         assert "notes" not in schema["properties"]
+    # Nested WorkspaceCascadeRulePreviewSpec explicitly exposes optional rationale/notes so strict
+    # client-side MCP JSON-Schema validators accept rule dicts copied from edit_branch_rules.
     cascade_defs = WorkspaceTestRuleCascadeArgs.model_json_schema()["$defs"]
-    assert "rationale" not in cascade_defs["WorkspaceCascadeRulePreviewSpec"]["properties"]
+    nested_spec_schema = cascade_defs["WorkspaceCascadeRulePreviewSpec"]
+    assert "rationale" in nested_spec_schema["properties"]
+    assert "notes" in nested_spec_schema["properties"]
+    assert nested_spec_schema["required"] == ["dsl"]
 
 
 # =============================================================================

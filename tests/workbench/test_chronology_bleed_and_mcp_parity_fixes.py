@@ -504,3 +504,53 @@ def test_mcp_high_density_compactors_preserve_more_items_inline() -> None:
     parsed_tpa = json.loads(comp_tpa)
     assert len(parsed_tpa["concepts"]) == 40
     assert "Use detail='summary'" not in (parsed_tpa.get("mcp_hint") or "")
+    assert "pass concept_ids" not in (parsed_tpa.get("mcp_hint") or "")
+
+
+def test_mcp_wire_schema_accepts_nested_cascade_rationale_and_tpa_hint_matches_schema() -> None:
+    """test_rule_cascade MCP wire schema allows optional nested rationale; test_proto_assembly hint never suggests concept_ids."""
+    from cognate_reconstruction.mcp_server import SubprocessWorkspaceSessionManager
+
+    mgr = SubprocessWorkspaceSessionManager()
+    cascade_schema = mgr.get_tool_input_schema("test_rule_cascade")
+    assert cascade_schema is not None
+    # Top-level read-only contract preserved
+    assert "rationale" not in cascade_schema["properties"]
+    # Nested WorkspaceCascadeRulePreviewSpec explicitly lists optional rationale/notes for strict MCP clients
+    nested_spec = cascade_schema["$defs"]["WorkspaceCascadeRulePreviewSpec"]
+    assert "rationale" in nested_spec["properties"]
+    assert "notes" in nested_spec["properties"]
+    assert nested_spec["required"] == ["dsl"]
+
+    # Oversized test_proto_assembly summary triggers truncation + mcp_hint without suggesting nonexistent concept_ids
+    huge_tpa: dict[str, Any] = {
+        "rev": 10,
+        "node_id": "Proto_A",
+        "hypothesis_id": "h1",
+        "detail_mode": "summary",
+        "concepts": [
+            {
+                "concept_id": f"CONCEPT_{i:03d}",
+                "top1_segments": ["t", "ˈi", "ŋ", "a", "m", "-", "k", "a", "l", "o"],
+                "candidate_count": 3,
+                "top_candidates": [
+                    ["t", "ˈi", "ŋ", "a", "m", "-", "k", "a", "l", "o"],
+                    ["t", "i", "ŋ", "a", "m", "-", "k", "a", "l", "o"],
+                    ["ʃ", "ˈi", "ŋ", "a", "m", "-", "k", "a", "l", "o"],
+                ],
+                "unaccounted_columns": 1,
+                "changed_from_base": True,
+                "source_kind": "aligned",
+            }
+            for i in range(1, 101)
+        ],
+    }
+    comp_huge = compact_mcp_tool_response("test_proto_assembly", huge_tpa)
+    assert len(comp_huge.encode("utf-8")) <= MAX_MCP_INLINE_RESPONSE_BYTES
+    parsed_huge = json.loads(comp_huge)
+    tpa_schema = mgr.get_tool_input_schema("test_proto_assembly")
+    assert tpa_schema is not None
+    assert "concept_ids" not in tpa_schema["properties"]
+    hint = parsed_huge.get("mcp_hint") or ""
+    assert "concept_ids" not in hint
+    assert "delta_and_residuals" in hint
