@@ -696,7 +696,11 @@ def _get_loan_stratum_context(
 
     for tid in sorted(workspace.taxa_by_id):
         lf_map, _ = resolve_leaf_active_forms(
-            workspace, tid, exclude_borrowed=False, apply_morpheme_patterns=True
+            workspace,
+            tid,
+            exclude_borrowed=False,
+            apply_morpheme_patterns=True,
+            morpheme_pattern_mode="stem",
         )
         leaf_forms_all[tid] = lf_map
         entries: list[tuple[str, tuple[str, ...]]] = []
@@ -997,7 +1001,11 @@ def check_loan_stratum(
             if snap.nodes[did].is_leaf:
                 if did not in ctx.leaf_forms_excl:
                     excl_map, _ = resolve_leaf_active_forms(
-                        workspace, did, exclude_borrowed=True, apply_morpheme_patterns=True
+                        workspace,
+                        did,
+                        exclude_borrowed=True,
+                        apply_morpheme_patterns=True,
+                        morpheme_pattern_mode="stem",
                     )
                     ctx.leaf_forms_excl[did] = excl_map
                 d_forms: list[ResolvedNodeForm] = list(
@@ -1036,6 +1044,7 @@ def check_loan_stratum(
                         concept_ids=(concept_id,),
                         exclude_borrowed=True,
                         apply_morpheme_patterns=True,
+                        morpheme_pattern_mode="stem",
                     )
                     ctx.internal_node_forms_excl[internal_slot] = list(
                         d_forms_map.get(concept_id, ())

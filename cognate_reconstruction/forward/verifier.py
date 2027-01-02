@@ -2453,6 +2453,7 @@ def verify_family_derivation(
     }
 
     from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        _cluster_has_descendant_member,
         _dominant_cluster_for_internal_child,
     )
 
@@ -2524,7 +2525,9 @@ def verify_family_derivation(
                     ):
                         expected_inter = inter_proto.proto_forms_by_concept[cid]
                         inter_cg = inter_proto.source_cluster_by_concept.get(cid)
-                        if inter_cg is None or inter_cg not in snap.cognate_clusters:
+                        if inter_cg is None or not _cluster_has_descendant_member(
+                            workspace, c_id, inter_cg
+                        ):
                             inter_cg = _dominant_cluster_for_internal_child(
                                 workspace, c_id, cid
                             )

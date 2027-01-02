@@ -553,20 +553,21 @@ def test_b11_preserve_inner_boundaries_multi_pattern_stacking_and_straddle_guard
     assert ov_sync["F_L1_C05_01"] == ("m", "ə", "-", "b", "u", "+", "r", "i")
     assert "F_L1_C04_01" not in ov_sync
 
-    # Direct `apply_morpheme_patterns_to_segments` agrees on straddler C04 (does NOT strip kə!)
+    # Direct `apply_morpheme_patterns_to_segments` agrees on straddler C04 (does NOT strip kə,
+    # and preserves original `+` boundary on unmatched forms!).
     assert apply_morpheme_patterns_to_segments(
         "F_L1_C04_01",
         "L1",
         ("k", "+", "ə", "m", "ə", "l", "a", "n"),
         snap_sync.morpheme_patterns,
-    ) == ("k", "ə", "m", "ə", "l", "a", "n")
-    # And strips BOTH prefixes cleanly on C02!
+    ) == ("k", "+", "ə", "m", "ə", "l", "a", "n")
+    # And strips BOTH private prefixes cleanly on C02 while preserving inner `+`!
     assert apply_morpheme_patterns_to_segments(
         "F_L1_C02_01",
         "L1",
         ov_sync["F_L1_C02_01"],
         snap_sync.morpheme_patterns,
-    ) == ("t", "a", "k", "u")
+    ) == ("t", "a", "+", "k", "u")
 
     # Removing pattern 2 cleanly restores pattern 1 + inner `+` boundaries!
     remove_morpheme_pattern(

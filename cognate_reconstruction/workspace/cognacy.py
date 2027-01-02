@@ -184,6 +184,7 @@ def _active_leaf_forms_all(
             tid,
             exclude_borrowed=True,
             apply_morpheme_patterns=True,
+            morpheme_pattern_mode="stem",
         )
         by_taxon_concept[tid] = forms_map
         for flist in forms_map.values():

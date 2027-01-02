@@ -16,6 +16,8 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
+import weakref
+from collections import OrderedDict, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
@@ -624,6 +626,78 @@ def _apply_pattern_preserving_boundaries(
     return preserved_match, new_seg, new_stem_map
 
 
+_SHARED_MORPHEME_PAIRS_CACHE_MAXSIZE: int = 32
+_SHARED_MORPHEME_PAIRS_CACHE: OrderedDict[
+    tuple[int, int],
+    tuple[
+        weakref.ReferenceType[Any],
+        weakref.ReferenceType[Any],
+        frozenset[tuple[str, str]],
+    ],
+] = OrderedDict()
+
+
+def shared_morpheme_pattern_pairs(
+    workspace: FamilyWorkspace,
+) -> frozenset[tuple[str, str]]:
+    """Return ``(pattern_id, form_id)`` pairs representing affixes shared across ``>= 2`` languages.
+
+    A ``(pattern_id, form_id)`` pair is shared iff at least two distinct ``language_id``s have
+    active ``morpheme_patterns`` of the same ``pattern_kind`` whose ``affected_form_ids`` fall
+    in the same cognate cluster (or the same ``concept_id`` when ``form_id`` is unclustered).
+    Cached per ``(id(workspace), snap.rev)`` using weakrefs to avoid leaking workspace references.
+    """
+    snap = workspace.current_snapshot
+    if not snap.morpheme_patterns:
+        return frozenset()
+
+    key = (id(workspace), snap.rev)
+    cached = _SHARED_MORPHEME_PAIRS_CACHE.get(key)
+    if cached is not None:
+        ws_ref, snap_ref, cached_pairs = cached
+        if ws_ref() is workspace and snap_ref() is snap:
+            _SHARED_MORPHEME_PAIRS_CACHE.move_to_end(key)
+            return cached_pairs
+        _SHARED_MORPHEME_PAIRS_CACHE.pop(key, None)
+
+    form_clusters: dict[str, list[str]] = defaultdict(list)
+    for cg_id, cg in snap.cognate_clusters.items():
+        for fid in cg.form_ids:
+            form_clusters[fid].append(cg_id)
+
+    bucket_langs: dict[tuple[str, tuple[str, str]], set[str]] = defaultdict(set)
+    bucket_pairs: dict[tuple[str, tuple[str, str]], list[tuple[str, str]]] = defaultdict(list)
+    for pat in snap.morpheme_patterns:
+        for fid in pat.affected_form_ids:
+            cgs = form_clusters.get(fid)
+            if cgs:
+                gkeys = [("cg", cg_id) for cg_id in cgs]
+            else:
+                form = workspace.forms_by_id.get(fid)
+                if form is None:
+                    continue
+                gkeys = [("concept", form.concept_id)]
+            for gk in gkeys:
+                bkey = (pat.pattern_kind, gk)
+                bucket_langs[bkey].add(pat.language_id)
+                bucket_pairs[bkey].append((pat.pattern_id, fid))
+
+    shared: set[tuple[str, str]] = set()
+    for bkey, langs in bucket_langs.items():
+        if len(langs) >= 2:
+            shared.update(bucket_pairs[bkey])
+
+    result = frozenset(shared)
+    _SHARED_MORPHEME_PAIRS_CACHE[key] = (
+        weakref.ref(workspace),
+        weakref.ref(snap),
+        result,
+    )
+    while len(_SHARED_MORPHEME_PAIRS_CACHE) > _SHARED_MORPHEME_PAIRS_CACHE_MAXSIZE:
+        _SHARED_MORPHEME_PAIRS_CACHE.popitem(last=False)
+    return result
+
+
 def apply_morpheme_patterns_to_segments(
     form_id: str,
     taxon_id: str,
@@ -631,12 +705,23 @@ def apply_morpheme_patterns_to_segments(
     patterns: Sequence[MorphemePatternRule],
     *,
     pos: str | None = None,
+    keep_pairs: frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[str, ...]:
-    """Non-destructively strip all active ``MorphemePatternRule``s (all 5 kinds) to yield bare stem."""
+    """Non-destructively apply active ``MorphemePatternRule``s (all 5 kinds) while preserving boundaries.
+
+    - Unmatched forms (including taxa with no active patterns) are returned unchanged as
+      ``tuple(segments)``, preserving all ``-``/``+`` boundaries.
+    - Matched patterns whose ``(pattern_id, form_id)`` is in ``keep_pairs`` retain their affix
+      material as segmented tokens (e.g. ``stem-affix``), while private affixes are stripped.
+    - Surviving inner ``+``/``-`` boundaries whose nearest left and right phones both survive
+      are preserved, whereas boundaries adjacent to stripped affix phones are dropped.
+    """
     cur_seg = _sanitize_segmented_tokens(segments)
     cur_smap = _initial_stem_map(cur_seg)
     if not cur_smap:
         return tuple(segments)
+    surviving_phones: set[int] = set(cur_smap)
+    any_matched = False
     for pat in patterns:
         if pat.language_id != taxon_id:
             continue
@@ -659,10 +744,56 @@ def apply_morpheme_patterns_to_segments(
             min_stem_length=pat.min_stem_length,
         )
         if m.matched and m.stem_segments:
+            old_all_phones = _initial_stem_map(cur_seg)
+            new_all_phones = _initial_stem_map(next_seg)
+            phone_old_to_new = dict(zip(old_all_phones, new_all_phones, strict=True))
+            surviving_phones = {phone_old_to_new[i] for i in surviving_phones}
+            if (pat.pattern_id, form_id) not in keep_pairs:
+                removed_phones = {
+                    phone_old_to_new[cur_smap[p]] for p in m.affix_positions
+                }
+                surviving_phones -= removed_phones
             cur_seg = next_seg
             cur_smap = next_smap
-    stem_out = tuple(cur_seg[i] for i in cur_smap)
-    return stem_out if stem_out else _strip_boundaries(segments)
+            any_matched = True
+
+    if not any_matched:
+        return tuple(segments)
+    if not surviving_phones:
+        return tuple(segments)
+
+    n = len(cur_seg)
+    prev_phone: list[int | None] = [None] * n
+    last_p: int | None = None
+    for idx, tok in enumerate(cur_seg):
+        prev_phone[idx] = last_p
+        if tok not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            last_p = idx
+
+    next_phone: list[int | None] = [None] * n
+    next_p: int | None = None
+    for idx in range(n - 1, -1, -1):
+        next_phone[idx] = next_p
+        if cur_seg[idx] not in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            next_p = idx
+
+    out_tokens: list[str] = []
+    for idx, tok in enumerate(cur_seg):
+        if tok in MORPHOLOGICAL_BOUNDARY_TOKENS:
+            lp = prev_phone[idx]
+            rp = next_phone[idx]
+            if (
+                lp is not None
+                and rp is not None
+                and lp in surviving_phones
+                and rp in surviving_phones
+            ):
+                out_tokens.append(tok)
+        elif idx in surviving_phones:
+            out_tokens.append(tok)
+
+    sanitized_out = _sanitize_segmented_tokens(out_tokens)
+    return sanitized_out if sanitized_out else tuple(segments)
 
 
 def _base_attested_segments_for_form(
@@ -982,12 +1113,14 @@ def apply_morpheme_pattern(
         if b_other is not None and b_other.status == "borrowed":
             continue
         other_segs = _base_attested_segments_for_form(workspace, other_form.form_id, snap)
-        other_stem = apply_morpheme_patterns_to_segments(
-            other_form.form_id,
-            other_form.taxon_id,
-            other_segs,
-            snap.morpheme_patterns,
-            pos=other_form.pos,
+        other_stem = _strip_boundaries(
+            apply_morpheme_patterns_to_segments(
+                other_form.form_id,
+                other_form.taxon_id,
+                other_segs,
+                snap.morpheme_patterns,
+                pos=other_form.pos,
+            )
         )
         if other_stem:
             sister_forms_by_concept.setdefault(other_form.concept_id, []).append(other_stem)
@@ -1696,6 +1829,7 @@ __all__ = [
     "parse_circumfix_spec",
     "remove_morpheme_pattern",
     "revert_orthography_emendation",
+    "shared_morpheme_pattern_pairs",
     "synchronize_morpheme_patterns_and_overlays",
     "validate_morpheme_pattern_spec",
 ]

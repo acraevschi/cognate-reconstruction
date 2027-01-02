@@ -7,7 +7,7 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from cognate_reconstruction.phonology.features import (
     PRIMARY_STRESS_MARK,
@@ -141,8 +141,13 @@ def is_internal_proto_concept_clade_loan(
     proto_state = snap.node_proto_lexicons.get(node_id)
     if proto_state is not None:
         prov_cg = proto_state.source_cluster_by_concept.get(concept_id)
-        if prov_cg is not None and prov_cg in snap.cognate_clusters:
-            return prov_cg in loan_cgs
+        if prov_cg is not None:
+            from cognate_reconstruction.agent.tools.node_assembly_tools import (
+                _cluster_has_descendant_member,
+            )
+
+            if _cluster_has_descendant_member(workspace, node_id, prov_cg):
+                return prov_cg in loan_cgs
 
     desc_leaves = workspace.descendant_leaves(node_id)
     desc_forms = [
@@ -178,14 +183,15 @@ def _apply_morpheme_patterns_to_segments(
     patterns: Sequence[MorphemePatternRule],
     *,
     pos: str | None = None,
+    keep_pairs: frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[str, ...]:
-    """Non-destructively strip active workspace ``MorphemePatternRule``s (all 5 kinds)."""
+    """Non-destructively apply active workspace ``MorphemePatternRule``s (all 5 kinds)."""
     from cognate_reconstruction.workspace.lexical_repairs import (
         apply_morpheme_patterns_to_segments,
     )
 
     return apply_morpheme_patterns_to_segments(
-        form_id, taxon_id, segments, patterns, pos=pos
+        form_id, taxon_id, segments, patterns, pos=pos, keep_pairs=keep_pairs
     )
 
 
@@ -196,6 +202,7 @@ def resolve_leaf_active_forms(
     concept_ids: Sequence[str] = (),
     exclude_borrowed: bool = True,
     apply_morpheme_patterns: bool = True,
+    morpheme_pattern_mode: Literal["reconstruct", "stem"] = "reconstruct",
     include_relic_archaisms: bool = False,
     apply_semantic_shifts: bool = False,
     observer_node_id: str | None = None,
@@ -242,6 +249,18 @@ def resolve_leaf_active_forms(
 
     by_concept: dict[str, list[ResolvedNodeForm]] = defaultdict(list)
     excluded_borrowed = 0
+
+    keep_pairs: frozenset[tuple[str, str]] = frozenset()
+    if (
+        apply_morpheme_patterns
+        and snap.morpheme_patterns
+        and morpheme_pattern_mode == "reconstruct"
+    ):
+        from cognate_reconstruction.workspace.lexical_repairs import (
+            shared_morpheme_pattern_pairs,
+        )
+
+        keep_pairs = shared_morpheme_pattern_pairs(workspace)
 
     for form in workspace.wordlist_input.forms:
         if form.taxon_id != taxon_id:
@@ -299,6 +318,7 @@ def resolve_leaf_active_forms(
                 segs,
                 snap.morpheme_patterns,
                 pos=form.pos,
+                keep_pairs=keep_pairs,
             )
 
         target_cid = (
@@ -350,6 +370,7 @@ def resolve_node_forms(
     concept_ids: Sequence[str] = (),
     exclude_borrowed: bool = True,
     apply_morpheme_patterns: bool = True,
+    morpheme_pattern_mode: Literal["reconstruct", "stem"] = "reconstruct",
     include_relic_archaisms: bool = False,
     apply_semantic_shifts: bool = False,
     observer_node_id: str | None = None,
@@ -366,6 +387,7 @@ def resolve_node_forms(
             concept_ids=concept_ids,
             exclude_borrowed=exclude_borrowed,
             apply_morpheme_patterns=apply_morpheme_patterns,
+            morpheme_pattern_mode=morpheme_pattern_mode,
             include_relic_archaisms=include_relic_archaisms,
             apply_semantic_shifts=apply_semantic_shifts,
             observer_node_id=observer_node_id,
@@ -389,6 +411,7 @@ def resolve_node_forms(
     )
 
     from cognate_reconstruction.agent.tools.node_assembly_tools import (
+        _cluster_has_descendant_member,
         _dominant_cluster_for_internal_child,
     )
 
@@ -401,7 +424,9 @@ def resolve_node_forms(
             excluded_borrowed += 1
             continue
         prov_cg = proto_state.source_cluster_by_concept.get(cid)
-        if prov_cg is None or prov_cg not in snap.cognate_clusters:
+        if prov_cg is None or not _cluster_has_descendant_member(
+            workspace, node_id, prov_cg
+        ):
             prov_cg = _dominant_cluster_for_internal_child(workspace, node_id, cid)
         norm_segs = tuple(unicodedata.normalize("NFC", t) for t in segs)
         entries = [

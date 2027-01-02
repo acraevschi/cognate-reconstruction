@@ -347,6 +347,22 @@ def _get_dominant_cluster_cache_bucket(
     return by_concept, results
 
 
+def _cluster_has_descendant_member(
+    workspace: FamilyWorkspace,
+    node_id: str,
+    cg_id: str,
+) -> bool:
+    """Return True iff active cluster ``cg_id`` still contains >= 1 form from a descendant leaf of ``node_id``."""
+    cg = workspace.current_snapshot.cognate_clusters.get(cg_id)
+    if cg is None:
+        return False
+    leaves = set(workspace.descendant_leaves(node_id))
+    return any(
+        (f := workspace.forms_by_id.get(fid)) is not None and f.taxon_id in leaves
+        for fid in cg.form_ids
+    )
+
+
 def _dominant_cluster_for_internal_child(
     workspace: FamilyWorkspace,
     child_node_id: str,
@@ -355,7 +371,8 @@ def _dominant_cluster_for_internal_child(
     """Resolve the dominant descendant ``cg*`` cluster ID for an internal-node proto-form.
 
     1. Provenance-first: if ``child_node_id`` has a committed ``NodeProtoLexiconState``
-       (or stored draft hypothesis) with a valid active ``source_cluster_by_concept[concept_id]``,
+       (or stored draft hypothesis) with a valid active ``source_cluster_by_concept[concept_id]``
+       that still contains at least one descendant leaf member of ``child_node_id``,
        return it directly!
     2. Fallback heuristic (cached per ``(id(workspace), snap.rev)``): compute
        ``best_ned = min(proj_ned, raw_ned)`` across active descendant leaves (cascading
@@ -371,13 +388,17 @@ def _dominant_cluster_for_internal_child(
     proto_state = snap.node_proto_lexicons.get(child_node_id)
     if proto_state is not None:
         prov_cg = proto_state.source_cluster_by_concept.get(concept_id)
-        if prov_cg is not None and prov_cg in snap.cognate_clusters:
+        if prov_cg is not None and _cluster_has_descendant_member(
+            workspace, child_node_id, prov_cg
+        ):
             return prov_cg
         if proto_state.hypothesis_id:
             hyp = workspace._node_hypotheses.get(proto_state.hypothesis_id)
             if hyp is not None:
                 hyp_cg = hyp.get("source_cluster_by_concept", {}).get(concept_id)
-                if hyp_cg is not None and hyp_cg in snap.cognate_clusters:
+                if hyp_cg is not None and _cluster_has_descendant_member(
+                    workspace, child_node_id, hyp_cg
+                ):
                     return hyp_cg
     else:
         draft_hyps = [
@@ -395,7 +416,9 @@ def _dominant_cluster_for_internal_child(
                 ),
             )
             draft_cg = latest_hyp["source_cluster_by_concept"].get(concept_id)
-            if draft_cg is not None and draft_cg in snap.cognate_clusters:
+            if draft_cg is not None and _cluster_has_descendant_member(
+                workspace, child_node_id, draft_cg
+            ):
                 return draft_cg
 
     clusters_by_concept, fallback_cache = _get_dominant_cluster_cache_bucket(workspace, snap)
@@ -6213,7 +6236,9 @@ def _assemble_node_proto_candidates(
                         ch_proto = snap_cur.node_proto_lexicons.get(ch)
                         if ch_proto is not None:
                             prov = ch_proto.source_cluster_by_concept.get(concept_id)
-                            if prov is not None and prov in snap_cur.cognate_clusters:
+                            if prov is not None and _cluster_has_descendant_member(
+                                workspace, ch, prov
+                            ):
                                 cg_val = prov
                         if cg_val is None:
                             cg_val = _dominant_cluster_for_internal_child(
